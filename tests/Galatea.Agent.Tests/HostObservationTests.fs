@@ -66,7 +66,7 @@ let observationTests =
                             fixture (fun config ->
                                 { config with
                                     instructions =
-                                        fun _ _ ->
+                                        fun _ ->
                                             rendering.TrySetResult() |> ignore
                                             Expect.isTrue (resume.Wait within) "the observation was released"
                                             "live prefix"
@@ -78,7 +78,7 @@ let observationTests =
                             f.store.Append(s.id, MessageBody.Notice "committed", DateTimeOffset.UtcNow).message.id
 
                         let observing =
-                            Task.Run(fun () -> f.host.ObserveSession(s.id, liveInstructions = true))
+                            dedicated (fun () -> f.host.ObserveSession(s.id, liveInstructions = true))
 
                         try
                             do! rendering.Task.WaitAsync within
@@ -160,7 +160,12 @@ let observationTests =
                 withUnreadableBody f input (fun () ->
                     withUnreadableBody f queued (fun () ->
                         let pending =
-                            f.store.CreateTask(s.id, issued, TaskState.WaitingForPermission(Some "/work"), prefix.id)
+                            f.store.CreateTask(
+                                s.id,
+                                issued,
+                                (TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work"))),
+                                prefix.id
+                            )
 
                         let sameHead = f.host.ObserveSession(s.id).Value
                         Expect.equal sameHead.summary.session.head (Some prefix.id) "the committed head stays put"
@@ -170,7 +175,11 @@ let observationTests =
                             (Some [ Part.Text "preview" ])
                             "cached preview metadata is reused"
 
-                        Expect.equal sameHead.summary.unfinishedTasks [ pending ] "unfinished tasks are refreshed"
+                        Expect.equal
+                            (sameHead.summary.unfinishedTasks |> List.map TaskRecord.toTask)
+                            [ pending ]
+                            "unfinished tasks are refreshed"
+
                         Expect.equal sameHead.estimatedTokens before "the attached and queued costs are reused"
 
                         let notice = f.store.Append(s.id, MessageBody.Notice "new suffix", now).message
@@ -306,7 +315,7 @@ let observationTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                instructions = fun _ _ -> prefix
+                                instructions = fun _ -> prefix
                                 toolSnapshot = fun () -> tools
                             })
 
@@ -361,11 +370,13 @@ let observationTests =
                                 }
                         }
 
-                    do!
+                    let drained, _ =
                         f.host.ReplaceToolSnapshot(
                             [ previous.spec ],
                             fun () -> tools <- ToolSnapshot.defaults [ replacement ]
                         )
+
+                    do! drained
 
                     Expect.isGreaterThan
                         (expectObservation f s.id "reloaded tools while the fixed prefix dominates")

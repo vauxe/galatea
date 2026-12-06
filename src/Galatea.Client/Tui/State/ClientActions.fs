@@ -24,20 +24,6 @@ module internal ClientActions =
         },
         []
 
-    let actDisableAvatar problem (state: ClientSnapshot) =
-        let next =
-            { state with
-                interaction =
-                    { state.interaction with
-                        avatar = state.interaction.avatar |> Option.filter _.uiHidden
-                    }
-            }
-
-        { next with
-            feedback = localFeedback ClientOperation.Avatar problem next
-        },
-        []
-
     let actSelectSession id (state: ClientSnapshot) = selectSession true id state
 
     let actRefreshSelectedSessionMetadata (state: ClientSnapshot) =
@@ -215,13 +201,8 @@ module internal ClientActions =
 
         openPanel PanelRouter.openPanel (PanelPage.Hub browser) state
 
-    let actOpenModelSettings (state: ClientSnapshot) =
-        let settings =
-            state.panel
-            |> Option.bind _.settings
-            |> Option.orElse state.conversationDefaults
-
-        openPanel PanelRouter.openPanel (PanelPage.ModelPicker(ModelPickerModel.Create settings)) state
+    let actOpenModelSettings state =
+        openPanel PanelRouter.openPanel (PanelPage.ModelPicker ModelPickerModel.Empty) state
 
     let actOpenAvatarSettings field state =
         let next, effects = actOpenPanel PanelKind.Settings state
@@ -654,7 +635,7 @@ module internal ClientActions =
 
     let private copyLatestSession (state: ClientSnapshot) =
         let latest =
-            ConversationItems.ordered (conversation state)
+            (conversation state).timeline.Ordered
             |> List.tryFindBack (fun i -> i.kind = ItemKind.Assistant && i.state = ItemState.Complete)
 
         match latest with
@@ -695,10 +676,10 @@ module internal ClientActions =
 
     let actOpenPanelExternalEditor field (state: ClientSnapshot) =
         match state.panel with
-        | Some panel when panel.requestId.IsSome ->
+        | Some panel when panel.request.IsSome ->
             actNotice "Wait for the current request to finish before opening $EDITOR." state
         | Some panel when
-            (panelMultilineFields panel |> List.contains field)
+            (panelMultilineFields state.conversationDefaults panel |> List.contains field)
             && not state.interaction.exiting
             ->
             let editor = ClientEditors.pageEditor panel field ""
@@ -738,7 +719,7 @@ module internal ClientActions =
                 | Some panel when
                     panel.scope = scope
                     && state.active = origin
-                    && panel.requestId.IsNone
+                    && panel.request.IsNone
                     && (panel.tryEditor field |> Option.exists (fun editor -> editor.Version = version))
                     ->
                     let next =
@@ -867,8 +848,7 @@ module internal ClientActions =
                 |> Option.orElseWith (fun () ->
                     state.conversationDefaults
                     |> Option.bind _.config.permissions
-                    |> Option.bind _.mode
-                    |> Option.bind SessionPermissionMode.tryOfKey)
+                    |> Option.bind _.mode)
                 |> Option.filter (fun mode -> mode = SessionPermissionMode.Auto || mode = SessionPermissionMode.Ask)
                 |> Option.defaultValue SessionPermissionMode.Auto
             | _ -> SessionPermissionMode.Plan
@@ -1171,7 +1151,8 @@ module internal ClientActions =
                 ->
                 initializePanel panel next
             | Some({
-                       state = PanelPage.Status { snapshot = None; request = None }
+                       state = PanelPage.Status { snapshot = None }
+                       request = None
                    } as panel) when before.panel |> Option.forall (fun previous -> previous.scope <> panel.scope) ->
                 initializePanel panel next
             | _ -> next, []

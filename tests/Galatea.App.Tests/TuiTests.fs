@@ -699,7 +699,11 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
                         let chosen, _ = act (ClientAction.SetBinding(None, None, Some "high")) initial
                         let changed, _ = act (ClientAction.SetBinding(Some "/project", None, None)) chosen
-                        Expect.equal (ClientState.conversation changed).effort (Some "high") "local choice remains"
+
+                        Expect.equal
+                            ((ClientState.conversation changed).Effort(changed.sessions))
+                            (Some "high")
+                            "local choice remains"
 
                         let bound, _ =
                             (ClientTransition.update 0L)
@@ -935,7 +939,7 @@ let tests =
                         let picker =
                             bound
                             |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                            |> QueryResponseFixtures.configured SettingsFixtures.defaults
 
                         for start, action, model, effort in
                             [
@@ -1041,22 +1045,25 @@ let tests =
                                 ))
                                 awaiting
 
-                        Expect.equal (ClientState.conversation learned).model (Some "personal") "user choice remains"
+                        Expect.equal
+                            ((ClientState.conversation learned).Model(learned.sessions))
+                            (Some "personal")
+                            "user choice remains"
 
                         Expect.equal
-                            (ClientState.conversation learned).effort
+                            ((ClientState.conversation learned).Effort(learned.sessions))
                             (Some "medium")
                             "missing choice uses saved defaults"
 
                         let fresh, _ = act (ClientAction.NewSession "another") learned
 
                         Expect.equal
-                            (ClientState.conversation fresh).model
+                            ((ClientState.conversation fresh).Model(fresh.sessions))
                             (Some "later")
                             "new draft uses the saved model"
 
                         Expect.equal
-                            (ClientState.conversation fresh).effort
+                            ((ClientState.conversation fresh).Effort(fresh.sessions))
                             (Some "medium")
                             "new effort uses the saved default"
                     testCase "project defaults are displayed without becoming explicit first-message overrides"
@@ -1096,11 +1103,14 @@ let tests =
                                 loading
 
                         Expect.equal
-                            (ClientState.conversation loaded).model
+                            ((ClientState.conversation loaded).Model(loaded.sessions))
                             (Some "project-model")
                             "project model is shown"
 
-                        Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
+                        Expect.equal
+                            ((ClientState.conversation loaded).Effort(loaded.sessions))
+                            (Some "high")
+                            "project effort is shown"
 
                         Expect.equal
                             loaded.conversationDefaults.Value.saved.Value.model
@@ -1156,12 +1166,12 @@ let tests =
                             "new directory receives its own query"
 
                         Expect.equal
-                            (ClientState.conversation moved).model
+                            ((ClientState.conversation moved).Model(moved.sessions))
                             (Some "personal-model")
                             "explicit model survives directory change"
 
                         Expect.isNone
-                            (ClientState.conversation moved).effort
+                            ((ClientState.conversation moved).Effort(moved.sessions))
                             "old automatic effort is cleared while loading"
 
                         let refreshed, _ =
@@ -1177,12 +1187,12 @@ let tests =
                                 moved
 
                         Expect.equal
-                            (ClientState.conversation refreshed).model
+                            ((ClientState.conversation refreshed).Model(refreshed.sessions))
                             (Some "personal-model")
                             "query preserves explicit model"
 
                         Expect.equal
-                            (ClientState.conversation refreshed).effort
+                            ((ClientState.conversation refreshed).Effort(refreshed.sessions))
                             (Some "high")
                             "query refreshes automatic effort"
 
@@ -1211,7 +1221,7 @@ let tests =
                         let picker =
                             explicit
                             |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                            |> QueryResponseFixtures.configured SettingsFixtures.defaults
 
                         let cleared, _ =
                             act
@@ -1219,7 +1229,7 @@ let tests =
                                 picker
 
                         Expect.isNone
-                            (ClientState.conversation cleared).effort
+                            ((ClientState.conversation cleared).Effort(cleared.sessions))
                             "non-reasoning model clears project effort"
 
                         let _, effects =
@@ -1269,7 +1279,7 @@ let tests =
                                 latest
 
                         Expect.equal
-                            (ClientState.conversation stale).model
+                            ((ClientState.conversation stale).Model(stale.sessions))
                             (Some "latest-model")
                             "old response from the same directory cannot replace a newer query"
 
@@ -1295,11 +1305,13 @@ let tests =
                         Expect.equal received.selected "other" "reply does not change selected draft"
 
                         Expect.equal
-                            received.conversations["main"].model
+                            (received.conversations["main"].Model(received.sessions))
                             (Some "main-model")
                             "reply updates its source draft"
 
-                        Expect.isNone received.conversations["other"].model "reply does not seed another directory"
+                        Expect.isNone
+                            (received.conversations["other"].Model(received.sessions))
+                            "reply does not seed another directory"
                     testCase "defaults replies cannot rebind an admitted Session"
                     <| fun _ ->
                         let initial = ClientState.create "/tmp" "main"
@@ -1327,12 +1339,12 @@ let tests =
                                 bound
 
                         Expect.equal
-                            (ClientState.conversation after).model
+                            ((ClientState.conversation after).Model(after.sessions))
                             (Some session.binding.model)
                             "saved binding remains authoritative"
 
                         Expect.equal
-                            (ClientState.conversation after).effort
+                            ((ClientState.conversation after).Effort(after.sessions))
                             session.binding.reasoning_effort
                             "saved effort remains authoritative"
                     testCase "failed project defaults clear automatic display values and keep explicit choices"
@@ -1379,11 +1391,13 @@ let tests =
                                 loading
 
                         Expect.equal
-                            (ClientState.conversation failed).model
+                            ((ClientState.conversation failed).Model(failed.sessions))
                             (Some "personal-model")
                             "explicit model remains available"
 
-                        Expect.isNone (ClientState.conversation failed).effort "failed automatic effort is unavailable"
+                        Expect.isNone
+                            ((ClientState.conversation failed).Effort(failed.sessions))
+                            "failed automatic effort is unavailable"
 
                         Expect.equal
                             failed.notice
@@ -1424,7 +1438,7 @@ let tests =
                         Expect.equal configuration.saved.Value.model "global" "global model is available"
 
                         Expect.equal
-                            (ClientState.conversation loaded).model
+                            ((ClientState.conversation loaded).Model(loaded.sessions))
                             (Some session.binding.model)
                             "existing binding is preserved"
                     testCase "history around target remains until revealed"
@@ -1661,7 +1675,7 @@ let tests =
                                     bound.conversations.Add(
                                         "main",
                                         { view with
-                                            items = Map.ofList [ reopenedItem.id, reopenedItem ]
+                                            timeline = ConversationTimeline.put reopenedItem ConversationTimeline.Empty
                                         }
                                     )
                             }
@@ -1764,15 +1778,14 @@ let tests =
                                     listed.conversations.Add(
                                         "main",
                                         { view with
-                                            items =
-                                                view.items.Add(
-                                                    "stream:turn",
+                                            timeline =
+                                                ConversationTimeline.put
                                                     { view.items["stream:turn"] with
                                                         record = Some(RecordId.create "other-record")
                                                         availability = Some ContentAvailability.Exact
                                                         parts = [ reference ]
                                                     }
-                                                )
+                                                    view.timeline
                                         }
                                     )
                             }
@@ -2278,7 +2291,8 @@ let tests =
                                                                             MessageTarget.Selector(
                                                                                 "main",
                                                                                 { SessionSetup.empty with
-                                                                                    workdir = Some root
+                                                                                    workdir =
+                                                                                        Some(AbsolutePath.create root)
                                                                                 }
                                                                             )
                                                                         text = String('中', 180000)

@@ -244,16 +244,16 @@ module internal SetupWizardView =
         controls
         |> Ui.fixedHeight (max (fieldRows + buttonRows) (UiMeasure.height controls width))
 
-    let private providerBody width (palette: TerminalPalette) dispatch (state: Model) (form: ProviderForm) =
+    let private providerBody settings width (palette: TerminalPalette) dispatch (state: Model) form =
         [
-            match state.baseline with
+            match settings with
             | None ->
                 if state.loading.IsNone then
                     for reason in Option.toList state.baselineError do
                         yield note palette.Attention reason
             | Some settings ->
                 let saved, presets =
-                    providerChoices state.baseline
+                    providerChoices (Some settings)
                     |> List.partition (function
                         | ProviderChoice.Existing _ -> true
                         | _ -> false)
@@ -267,7 +267,7 @@ module internal SetupWizardView =
                             | Some _ when
                                 settings.config.providers
                                 |> Option.bind (Map.tryFind name)
-                                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt.key)
+                                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt)
                                 ->
                                 "! sign in", ListValueTone.Attention
                             | Some _ -> "! needs key", ListValueTone.Attention
@@ -301,7 +301,7 @@ module internal SetupWizardView =
                 yield providerControls width palette dispatch form
         ]
 
-    let private credentialBody (palette: TerminalPalette) dispatch (state: Model) credential =
+    let private credentialBody (data: Data) (palette: TerminalPalette) dispatch (state: Model) credential =
         let switch id label choice =
             button dispatch id label (Msg.SelectCredential choice)
 
@@ -333,7 +333,7 @@ module internal SetupWizardView =
                 [
                     entry Field.Key value "Paste API key" "Hidden input" true
                     if
-                        (state.baseline
+                        ((baseline data state)
                          |> Option.bind (fun baseline -> savedCredential baseline provider))
                             .IsSome
                     then
@@ -449,8 +449,8 @@ module internal SetupWizardView =
                 ]
             ]
 
-    let private modelBody width (palette: TerminalPalette) dispatch state (form: ModelForm) =
-        let options = modelChoices state form
+    let private modelBody (data: Data) width (palette: TerminalPalette) dispatch state (form: ModelForm) =
+        let options = modelChoices data state form
 
         let target =
             match form.credential with
@@ -467,7 +467,7 @@ module internal SetupWizardView =
 
         [
             if form.save = Editing then
-                match form.discovery, form.available with
+                match form.discovery, data.models with
                 | Discovering _, None ->
                     yield note palette.Muted ("Loading models from " + target + "… You can also type a model ID below.")
                 | Discovering _, Some _ -> yield note palette.Muted ("Refreshing models from " + target + "…")
@@ -495,7 +495,7 @@ module internal SetupWizardView =
                     |> List.mapi (fun index (slug, label) ->
                         let badge =
                             if label = slug then
-                                modelBadge state form.credential slug
+                                modelBadge data state form.credential slug
                             else
                                 slug
 
@@ -507,13 +507,13 @@ module internal SetupWizardView =
                         dispatch Msg.Advance)
             if form.save = Editing then
                 let label, placeholder =
-                    match form.available with
+                    match data.models with
                     | Some(_ :: _) -> "Filter or custom Model ID", "Type to filter list or enter any model ID"
                     | _ -> "Model ID", "Enter a model ID"
 
                 yield entry palette dispatch Field.ModelId form.model label placeholder false
 
-                match reasoning form with
+                match reasoning data form with
                 | ReasoningSupport.Supported(_, preferred) ->
                     let value = defaultArg form.reasoningEffort preferred
 
@@ -535,7 +535,7 @@ module internal SetupWizardView =
                 let retry =
                     match form.discovery with
                     | DiscoveryFailed _ -> true
-                    | Discovered -> form.available = Some []
+                    | Discovered -> data.models = Some []
                     | _ -> false
 
                 if retry then
@@ -543,7 +543,7 @@ module internal SetupWizardView =
             yield modelSummary width palette form
         ]
 
-    let private progressRail width (palette: TerminalPalette) state =
+    let private progressRail (data: Data) width (palette: TerminalPalette) state =
         let step = stepNumber state
 
         let signIn =
@@ -554,10 +554,10 @@ module internal SetupWizardView =
             | Provider {
                            choice = ProviderChoice.Existing name
                        } ->
-                state.baseline
+                (baseline data state)
                 |> Option.bind _.config.providers
                 |> Option.bind (Map.tryFind name)
-                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt.key)
+                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt)
             | Credential(ChatGpt _)
             | Model { credential = ChatGpt _ } -> true
             | _ -> false
@@ -630,7 +630,7 @@ module internal SetupWizardView =
         elif TextWidth.measure short <= width then short
         else "Enter · Esc"
 
-    let private card (palette: TerminalPalette) dispatch state width availableRows =
+    let private card (data: Data) (palette: TerminalPalette) dispatch state width availableRows =
         let innerWidth = width - 4
 
         let primary id title message =
@@ -643,31 +643,33 @@ module internal SetupWizardView =
         let dialogue, keys, body, actions =
             match state.step with
             | Provider form ->
-                (if state.baseline.IsSome then "Choose a provider."
+                let settings = baseline data state
+
+                (if settings.IsSome then "Choose a provider."
                  elif state.loading.IsSome then "Loading settings…"
                  else "Settings unavailable."),
-                (if state.baseline.IsNone && state.loading.IsSome then
-                     if state.preferences.avatar.IsNone then
+                (if settings.IsNone && state.loading.IsSome then
+                     if data.preferences.avatar.IsNone then
                          "Esc back · Ctrl+C exit"
                      else
                          "Esc skip · Ctrl+C exit"
-                 elif state.baseline.IsNone then
-                     if state.preferences.avatar.IsNone then
+                 elif settings.IsNone then
+                     if data.preferences.avatar.IsNone then
                          "Enter retry · Esc back · Ctrl+C exit"
                      else
                          "Enter retry · Esc skip · Ctrl+C exit"
-                 elif state.preferences.avatar.IsNone then
+                 elif data.preferences.avatar.IsNone then
                      keybar
                          innerWidth
                          "↑↓ select · Enter continue · Esc back · Ctrl+C exit"
                          "↑↓ · Enter · Esc back · ^C exit"
                  else
                      keybar innerWidth "↑↓ select · Enter continue · Esc skip" "↑↓ · Enter · Esc"),
-                providerBody innerWidth palette dispatch state form,
+                providerBody settings innerWidth palette dispatch state form,
                 [
                     if state.loading.IsNone then
-                        yield primary "advance" (if state.baseline.IsSome then "Continue" else "Retry") Msg.Advance
-                    if state.preferences.avatar.IsNone then
+                        yield primary "advance" (if settings.IsSome then "Continue" else "Retry") Msg.Advance
+                    if data.preferences.avatar.IsNone then
                         yield back
                 ]
             | Credential credential ->
@@ -681,7 +683,7 @@ module internal SetupWizardView =
                          innerWidth
                          "Enter continue · Tab switch · Esc back · Ctrl+C exit"
                          "Enter · Tab · Esc back · ^C exit"),
-                credentialBody palette dispatch state credential,
+                credentialBody data palette dispatch state credential,
                 [
                     match credential with
                     | ChatGpt(_, SigningIn(_, _, _, true)) -> ()
@@ -716,7 +718,7 @@ module internal SetupWizardView =
                          "↑↓ · Ctrl+S · r refresh · Esc back"
                  else
                      ""),
-                modelBody innerWidth palette dispatch state form,
+                modelBody data innerWidth palette dispatch state form,
                 (if form.save <> Editing then
                      []
                  else
@@ -829,9 +831,14 @@ module internal SetupWizardView =
             Ui.vertical
                 [
                     if state.mode = ManageChatGpt then
-                        note palette.Accent ("ChatGPT sign-in · " + state.providers.name.Text)
+                        let name =
+                            match state.step with
+                            | Credential(ChatGpt(provider, _)) -> provider.name
+                            | _ -> ""
+
+                        note palette.Accent ("ChatGPT sign-in · " + name)
                     else
-                        progressRail innerWidth palette state
+                        progressRail data innerWidth palette state
                     body
                     footer
                 ]
@@ -867,8 +874,8 @@ module internal SetupWizardView =
 
         Ui.layers [ Ui.backdrop backdrop; Ui.layer plate ]
 
-    let renderWithGallery tileFrame (palette: TerminalPalette) dispatch state columns rows layout stage =
-        let card = card palette dispatch state
+    let renderWithGallery tileFrame (data: Data) (palette: TerminalPalette) dispatch state columns rows layout stage =
+        let card = card data palette dispatch state
 
         let centered paneWidth paneRows width =
             let form, height = card width paneRows
@@ -886,7 +893,7 @@ module internal SetupWizardView =
 
                 label
                 |> Ui.placed ((columns - width) / 2) (max 0 ((rows - UiMeasure.height label width) / 2))
-            | Companion form, _ -> SetupRosterView.render palette dispatch state form columns rows tileFrame
+            | Companion form, _ -> SetupRosterView.render data palette dispatch state form columns rows tileFrame
             | _, Landscape(width, _) ->
                 Ui.horizontal
                     [
@@ -922,4 +929,5 @@ module internal SetupWizardView =
 
             bindings.Bind("Ctrl+C", fun () -> dispatch Msg.Cancel))
 
-    let render = renderWithGallery (fun _ _ _ _ -> None)
+    let render data palette dispatch state columns rows layout stage =
+        renderWithGallery (fun _ _ _ _ -> None) data palette dispatch state columns rows layout stage

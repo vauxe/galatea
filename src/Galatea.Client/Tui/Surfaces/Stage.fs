@@ -19,10 +19,28 @@ module internal Stage =
             match event with
             | ClientEvent.Act ClientAction.Escape ->
                 Some(ClientEvent.Act(ClientAction.Avatar(AvatarAction.SetUiHidden false)))
-            | ClientEvent.Act(ClientAction.Avatar _ | ClientAction.PanAvatar _ | ClientAction.EditStagePreferences _ | ClientAction.EnableAvatar _ | ClientAction.DisableAvatar _ | ClientAction.AvatarNotice _ | ClientAction.EnableCompanion _ | ClientAction.ClearStage | ClientAction.RetryFrameCopy | ClientAction.Notice _ | ClientAction.Progress _ | ClientAction.SetExiting _ | ClientAction.RefreshGitBranch | ClientAction.RefreshSelectedSessionMetadata) ->
+            | ClientEvent.Act(ClientAction.Avatar _ | ClientAction.PanAvatar _ | ClientAction.EditStagePreferences _ | ClientAction.AvatarNotice _ | ClientAction.RetryFrameCopy | ClientAction.Notice _ | ClientAction.Progress _ | ClientAction.SetExiting _ | ClientAction.RefreshGitBranch | ClientAction.RefreshSelectedSessionMetadata) ->
                 Some event
             | ClientEvent.Act _ -> None
             | _ -> Some event
+
+    let reconcile (state: ClientSnapshot) =
+        let available =
+            state.preferences.avatar.IsSome || (DirectorInput.resolveCompanion state).IsSome
+
+        match state.interaction.avatar, available with
+        | None, true ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        avatar = Some AvatarInteraction.initial
+                    }
+            }
+        | Some avatar, false when not avatar.uiHidden ->
+            { state with
+                interaction = { state.interaction with avatar = None }
+            }
+        | _ -> state
 
     let update action (state: ClientSnapshot) =
         match action with
@@ -272,10 +290,10 @@ module internal Stage =
             ]
         |> Ui.fixedHeight 1
 
-    let backdrop columns lines render avatar frost =
+    let backdrop columns lines render stage avatar frost =
         match render, avatar with
-        | Some render, Some(avatar: AvatarInteraction) when
-            (match avatar.display with
+        | Some render, Some avatar when
+            (match stage with
              | StageDisplay.Pmx _ -> TerminalLayout.pmxBackdropActive columns lines
              | StageDisplay.Companion _ -> CompanionRenderer.shouldRender columns lines)
             ->

@@ -485,13 +485,23 @@ let private cliTests =
                     [
                         [], WorktreeRequest.List(None, None), false
                         [ "list"; "--json" ], WorktreeRequest.List(None, None), true
-                        [ "apply"; "wt" ], WorktreeRequest.Apply("wt", Directory.GetCurrentDirectory(), false), false
+                        [ "apply"; "wt" ],
+                        WorktreeRequest.Apply(
+                            WorktreeId.create "wt",
+                            AbsolutePath.create (Directory.GetCurrentDirectory()),
+                            false
+                        ),
+                        false
                         [ "apply"; "wt"; "--json"; "--workdir"; "."; "--reclaim" ],
-                        WorktreeRequest.Apply("wt", Directory.GetCurrentDirectory(), true),
+                        WorktreeRequest.Apply(
+                            WorktreeId.create "wt",
+                            AbsolutePath.create (Directory.GetCurrentDirectory()),
+                            true
+                        ),
                         true
                         [ "prune" ], WorktreeRequest.Prune false, false
                         [ "prune"; "--all-sealed"; "--json" ], WorktreeRequest.Prune true, true
-                        [ "prune"; "--json"; "--id"; "wt" ], WorktreeRequest.Reclaim "wt", true
+                        [ "prune"; "--json"; "--id"; "wt" ], WorktreeRequest.Reclaim(WorktreeId.create "wt"), true
                     ] do
                     Expect.equal (parse args) (Ok(request, json)) "CLI operation"
 
@@ -511,14 +521,21 @@ let private cliTests =
                     Expect.isError (parse [ "prune"; "--id"; id ]) "CLI rejects invalid identifier"
 
                     let wire =
-                        (ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Reclaim "TOKEN")))
+                        (ClientProtocol.encode (
+                            Request.Worktree("id", WorktreeRequest.Reclaim(WorktreeId.create "TOKEN"))
+                        ))
                             .Replace(TestJson.text "TOKEN", TestJson.text id)
 
                     Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid identifier"
 
                 for dir in [ ""; "relative"; "/a\u0000b"; "/a\nb"; "/" + String.replicate 1366 "猫" ] do
                     let wire =
-                        (ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Apply("wt", "/TOKEN", false))))
+                        (ClientProtocol.encode (
+                            Request.Worktree(
+                                "id",
+                                WorktreeRequest.Apply(WorktreeId.create "wt", AbsolutePath.create ("/TOKEN"), false)
+                            )
+                        ))
                             .Replace(TestJson.text "/TOKEN", TestJson.text dir)
 
                     Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid target directory"
@@ -571,7 +588,7 @@ let private cliTests =
                 for flag in [ "-c"; "--continue" ] do
                     match parsed [ flag; "--workdir"; "." ] with
                     | CliInvocation.Attach(SessionSelection.ContinueWorkdir workdir) ->
-                        Expect.equal workdir (Path.GetFullPath cwd) "target directory is canonical"
+                        Expect.equal workdir.value (Path.GetFullPath cwd) "target directory is canonical"
                     | _ -> failtest "Expected an interactive continue."
 
                 for flag in [ "-r"; "--resume" ] do
@@ -607,7 +624,7 @@ let private cliTests =
                         (SessionSelection.Resume "saved")
                         "execution targets a stored Session"
 
-                    Expect.equal options.binding.workdir (Some cwd) "canonical override"
+                    Expect.equal options.binding.workdir (Some(AbsolutePath.create cwd)) "canonical override"
                     Expect.equal options.binding.provider (Some "mock") "provider"
                     Expect.equal options.binding.model (Some "chosen") "model"
                     Expect.equal options.binding.reasoning_effort (Galatea.Protocol.Change.Set "high") "effort"
@@ -634,6 +651,18 @@ let private cliTests =
                         [ "-p"; "--workdir"; "missing-directory-56391" ]
                     ] do
                     Expect.isError (parse bad) (sprintf "refused arguments %O" bad)
+
+            testCase "existing directories with control characters are refused before encoding"
+            <| fun () ->
+                Fixtures.withDirectorySync "cli-path-" (fun root ->
+                    let directory =
+                        Directory.CreateDirectory(Path.Combine(root, "invalid\npath")).FullName
+
+                    for flag in [ "-p"; "-c" ] do
+                        Expect.isError
+                            (CliArgs.parse root [| flag; "--workdir"; directory |])
+                            "absolute path validation returns an expected refusal")
+
         ]
 
 let private printAdmissionTests =
@@ -915,7 +944,7 @@ let private printOutputTests =
                             ignore
                             connection
                             CancellationToken.None
-                            (SessionSelection.ContinueWorkdir workdir)
+                            (SessionSelection.ContinueWorkdir(AbsolutePath.create workdir))
 
                     for detail in
                         [
@@ -938,7 +967,7 @@ let private printOutputTests =
 
                         let options =
                             { printOptions PrintFormat.Text with
-                                selection = SessionSelection.ContinueWorkdir workdir
+                                selection = SessionSelection.ContinueWorkdir(AbsolutePath.create workdir)
                             }
 
                         use writer = new StringWriter()
@@ -964,7 +993,7 @@ let private printOutputTests =
 
                     match List.ofSeq requests with
                     | [ Request.ContinueSession(_, path) ] ->
-                        Expect.equal path workdir "one request for the canonical directory"
+                        Expect.equal path.value workdir "one request for the canonical directory"
                     | other -> failtestf "Expected one continuation request, got %O" other
                 }
             for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
@@ -2084,7 +2113,6 @@ let private forcedRetirementTest =
                     {
                         prefix = "fixture"
                         required = true
-                        auth = None
                         discoveryTimeout = TimeSpan.FromSeconds 3.
                         callTimeout = TimeSpan.FromSeconds 30.
                         transport =
@@ -2098,6 +2126,7 @@ let private forcedRetirementTest =
 
                 let options =
                     {
+                        directory = root
                         shell = sandbox
                         allowUnsandboxed = fun () -> true
                         shellEnvironment = fun _ -> Set.empty, Set.empty
@@ -2108,7 +2137,7 @@ let private forcedRetirementTest =
                         prepareImage = fun _ -> failtest "The fixture has no images."
                         mcp = [ mount ]
                         providerName =
-                            Config.sessionModel
+                            Config.ModelBindings().Read
                             >> Result.toOption
                             >> Option.flatten
                             >> Option.map _.provider
@@ -2157,16 +2186,23 @@ let private forcedRetirementTest =
                 let blocked =
                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                use store = Store.Open(Path.Combine(root, "store"))
+
+                use host =
+                    Host.Start(
+                        store,
+                        { HostConfig.defaults store (fun _ -> failtest "no model") [] with
+                            toolSnapshot = tools.snapshot
+                        }
+                    )
+
+                let taskId = TaskId "fixture"
+                host.Runtime.TrackAdapterTask(taskId, (adapter.spec, blocked.Task))
+
                 try
                     do! waitUntil "retiring MCP call starts" (fun () -> File.Exists(pidFile + ".calling"))
 
-                    let! result =
-                        tools.reload
-                            []
-                            (fun _ _ publish ->
-                                publish ()
-                                blocked.Task)
-                            CancellationToken.None
+                    let! result = tools.reload host [] CancellationToken.None
 
                     Expect.isOk result "the mount is retired"
                     Expect.isTrue (alive pid && alive childPid) "retirement waits before shutdown"
@@ -2184,6 +2220,7 @@ let private forcedRetirementTest =
                     | outcome -> failtestf "Expected the forced close to end the call, got %O." outcome
                 finally
                     blocked.TrySetResult() |> ignore
+                    host.Runtime.FinishAdapterTask taskId
             })
 
 let private reloadProcessTests =
@@ -2884,11 +2921,10 @@ let private debugRequestTests =
                                     let s =
                                         store.CreateSession(
                                             settings,
-                                            None,
+                                            SessionLineage.Root(Some "stored"),
                                             None,
                                             now,
-                                            id = Selectors.session "stored",
-                                            selector = "stored"
+                                            id = Selectors.session "stored"
                                         )
                                         |> Result.defaultWith failtest
 
@@ -3089,8 +3125,7 @@ let tests =
                                             WorktreeHost.acquireWorktree
                                                 data
                                                 store
-                                                None
-                                                (SessionId "fixture")
+                                                store.ReserveWorktree
                                                 repo
                                                 CancellationToken.None
 
@@ -3118,8 +3153,7 @@ let tests =
                                             WorktreeHost.acquireWorktree
                                                 data
                                                 store
-                                                None
-                                                (SessionId "candidate")
+                                                store.ReserveWorktree
                                                 repo
                                                 CancellationToken.None
 
@@ -4320,7 +4354,7 @@ let tests =
 
                                     store.CreateSession(
                                         settings,
-                                        None,
+                                        SessionLineage.Root None,
                                         None,
                                         DateTimeOffset.UtcNow,
                                         id = SessionId "existing"
@@ -4461,7 +4495,7 @@ let tests =
                                     for selector in selectors do
                                         store.CreateSession(
                                             settings,
-                                            None,
+                                            SessionLineage.Root None,
                                             None,
                                             DateTimeOffset.UtcNow,
                                             SessionId selector
@@ -4637,16 +4671,17 @@ let tests =
                                     let create (selector: string) parent =
                                         store.CreateSession(
                                             settings,
-                                            parent,
+                                            Fixtures.lineageFor
+                                                store
+                                                parent
+                                                (if parent.IsNone then Some selector else None),
                                             None,
                                             DateTimeOffset.UtcNow,
                                             ?id =
                                                 (if parent.IsNone then
                                                      Some(Galatea.App.Backend.Selectors.session selector)
                                                  else
-                                                     None),
-                                            ?origin = Fixtures.originFor store parent,
-                                            ?selector = (if parent.IsNone then Some selector else None)
+                                                     None)
                                         )
                                         |> Result.defaultWith failtest
 

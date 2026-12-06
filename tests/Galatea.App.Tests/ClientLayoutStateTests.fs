@@ -141,7 +141,7 @@ let tests =
                             initial
                             |> act ClientAction.OpenModelSettings
                             |> fst
-                            |> PanelRouter.update (ClientPanel.acceptSettings catalog)
+                            |> QueryResponseFixtures.configured catalog
 
                         let frame width height (state: ClientSnapshot) =
                             let inputs: TerminalClientView.FrameInputs =
@@ -220,15 +220,12 @@ let tests =
 
                         let config =
                             initial
-                            |> act (
-                                ClientAction.EnableAvatar(
-                                    AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx")
-                                )
+                            |> QueryResponseFixtures.withPmx (
+                                AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx")
                             )
-                            |> fst
                             |> act (ClientAction.OpenPanel PanelKind.Settings)
                             |> fst
-                            |> PanelRouter.update (ClientPanel.acceptSettings catalog)
+                            |> QueryResponseFixtures.configured catalog
 
                         let wide = frame 126 40 config
                         let stage = bounds "test.stage" wide
@@ -322,12 +319,9 @@ let tests =
                         let render = renderAt 82
 
                         let enableAvatar =
-                            act (
-                                ClientAction.EnableAvatar(
-                                    AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx")
-                                )
+                            QueryResponseFixtures.withPmx (
+                                AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx")
                             )
-                            >> fst
 
                         let enabled = ClientState.create (absolutePath "/project") "first" |> enableAvatar
 
@@ -429,7 +423,7 @@ let tests =
 
                         let companion =
                             ClientState.create (absolutePath "/project") "first"
-                            |> (act (ClientAction.EnableCompanion CompanionOptions.defaults) >> fst)
+                            |> QueryResponseFixtures.withCompanion CompanionOptions.defaults
                             |> (act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) >> fst)
 
                         for width, expected in
@@ -493,7 +487,7 @@ let tests =
                             "closing picker restores settings"
 
                         Expect.equal
-                            (restored.panel |> Option.bind _.settings |> Option.map _.version)
+                            (restored.conversationDefaults |> Option.map _.version)
                             (Some "1")
                             "settings retained across picker"
 
@@ -541,7 +535,7 @@ let tests =
                             reply "settings" applyId (json (TestJson.objectValue [ "version", box ("new") ])) applying
 
                         Expect.equal
-                            (saved.panel.Value.settings |> Option.map _.version)
+                            (saved.conversationDefaults |> Option.map _.version)
                             (Some "new")
                             "version advances"
 
@@ -567,7 +561,7 @@ let tests =
                         Expect.equal failed.notice (Some "conflict") "the write failure stays visible"
 
                         Expect.equal
-                            (failed.panel.Value.settings |> Option.map _.version)
+                            (failed.conversationDefaults |> Option.map _.version)
                             (Some "new")
                             "saved data survives failure"
                     testCase "composer keeps work area readable as rows disappear"

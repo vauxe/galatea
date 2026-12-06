@@ -640,7 +640,7 @@ let private existingTests =
                             12
                             {
                                 title = String('<', 200)
-                                status = "pending"
+                                status = Galatea.Protocol.TodoStatus.Pending
                             }
 
                     let title = Some(String('<', 1_048_576))
@@ -876,7 +876,11 @@ let private existingTests =
                     let allocated = GC.GetAllocatedBytesForCurrentThread() - before
                     printfn "Status: 40 summary broadcasts allocated %d bytes" allocated
                     Expect.isLessThan allocated (4L * 1024L * 1024L) $"40 broadcasts allocated {allocated} bytes"
-                    Expect.isTrue (obj.ReferenceEquals(loaded.panel, state.panel)) "Status panel option is reused"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(loaded.panel.Value, state.panel.Value))
+                        "Status panel instance is reused"
+
                     Expect.equal (state.sessions.row "0") (Some row) "referenced summary updated"
                     Expect.isNone (state.sessions.row "unrelated") "unrelated summary ignored"
 
@@ -1500,7 +1504,8 @@ module private PanelInteraction =
                     let id =
                         sends
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Worktree(id, WorktreeRequest.Reclaim "wt")) -> Some id
+                            | ClientEffect.Send(Request.Worktree(id, WorktreeRequest.Reclaim wt)) when wt.value = "wt" ->
+                                Some id
                             | _ -> None)
 
                     let wt =
@@ -1668,7 +1673,11 @@ module private PanelInteraction =
                             "Apply to repo…",
                             "Apply sealed worktree changes to /repo?",
                             HubConfirmation.ApplyWorktree("root", "wt", dir),
-                            (fun id -> Request.Worktree(id, WorktreeRequest.Apply("wt", dir, false))),
+                            (fun id ->
+                                Request.Worktree(
+                                    id,
+                                    WorktreeRequest.Apply(WorktreeId.create "wt", AbsolutePath.create (dir), false)
+                                )),
                             (fun id ->
                                 ServerFrame.Reply(
                                     HostReply.Worktree(id, WorktreeReply.Applied(wt, dir, "1 file changed"))

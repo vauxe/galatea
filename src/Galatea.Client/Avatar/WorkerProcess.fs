@@ -19,7 +19,7 @@ open Galatea.App.Common
 type internal IWorkerRenderer =
     inherit IDisposable
     abstract Camera: WorkerCamera
-    abstract Render: SceneState * int * int * int * int * GraphicsScrim list -> CellFrame
+    abstract Render: SceneState * int * int * int * int * GraphicsScrim list -> RenderedViewport
 
 type internal WorkerDeadlines =
     {
@@ -448,7 +448,7 @@ type internal IAvatarRenderer =
     abstract Description: string
     abstract IsSoftware: bool
     abstract ModelHeight: float32
-    abstract Render: FrameRequest * CancellationToken -> Task<CellFrame>
+    abstract Render: FrameRequest * CancellationToken -> Task<RenderedViewport>
     abstract Pan: int * int * int * int * SceneState -> SceneState
 
 [<NoComparison>]

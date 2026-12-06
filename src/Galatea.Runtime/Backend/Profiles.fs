@@ -54,11 +54,10 @@ module internal PresetFiles =
                  )))
             "The entry must be a regular file without links."
 
-    let target category extension data name =
+    let target category extension data (name: ProfileName) =
         result {
-            let! name = RequestChecks.profileName "$.name" name
             let! folder = folder category data
-            let path = Path.Combine(folder, name + extension)
+            let path = Path.Combine(folder, name.value + extension)
             do! directFile path
             return folder, path
         }
@@ -263,20 +262,24 @@ module internal Profiles =
                 return names
             })
 
-    let get data name =
+    let getNamed data (name: ProfileName) =
         guard (fun () ->
             result {
                 let! _, path = target data name
                 do! check (File.Exists path) "Profile is unavailable."
                 let bytes = BoundedIO.readDirectFile maximumBytes "profile" path
-                return! parse name (encoding.GetString bytes)
+                return! parse name.value (encoding.GetString bytes)
             })
+
+    let get data name =
+        ProfileName.tryCreate name |> Result.bind (getNamed data)
 
     let save data profile =
         guard (fun () ->
             result {
                 let! profile = CollaborationChecks.profile profile
-                let! folder, path = target data profile.name
+                let! name = ProfileName.tryCreate profile.name
+                let! folder, path = target data name
                 let content = serialize profile
                 let! _ = parse profile.name content
 
@@ -287,11 +290,11 @@ module internal Profiles =
                 return profile
             })
 
-    let delete data name =
+    let delete data (name: ProfileName) =
         guard (fun () ->
             result {
                 let! _, path = target data name
                 do! check (File.Exists path) "Profile is unavailable."
                 File.Delete path
-                return name
+                return name.value
             })

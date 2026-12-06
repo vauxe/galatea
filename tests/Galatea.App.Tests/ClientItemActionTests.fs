@@ -60,7 +60,10 @@ let private focusActions (presentation: TestPresentation) key cancellation =
 let private withItemMenu source selected contextText code check =
     task {
         let initial = ClientState.create "/project" "draft"
-        let conversation = ClientState.conversation initial |> ConversationItems.put source
+
+        let conversation =
+            ClientState.conversation initial
+            |> ConversationState.updateTimeline (ConversationTimeline.put source)
 
         let conversation = (conversation |> ConversationState.bind ("session"))
 

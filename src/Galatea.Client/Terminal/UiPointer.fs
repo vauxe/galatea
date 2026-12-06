@@ -68,7 +68,7 @@ type internal UiPointer
     (
         presentation: TerminalPresentation<PresentedLayout>,
         prepare: unit -> Arranged,
-        bindingsFor: Arranged -> Bindings,
+        bind: UiViewState -> Arranged -> Bindings,
         interaction: unit -> UiInteractionState,
         updateInteraction: (UiInteractionState -> UiInteractionState) -> unit,
         updateFocus: (UiInteractionState -> UiInteractionState) -> unit,
@@ -79,8 +79,6 @@ type internal UiPointer
 
     let mutable lastClick: (int64 * struct (int * int) * PointerScope * ClickIdentity * int) option =
         None
-
-    let mutable selectionStyle = Style.withAttributes TextAttributes.Reverse
 
 
     let clearFrameSelection () =
@@ -167,7 +165,7 @@ type internal UiPointer
         node.Element.PointerHit
         |> Option.map (fun hit -> hit node.Bounds (event.Column - node.Bounds.X) (event.Row - node.Bounds.Y))
 
-    let clickTarget (event: MouseEvent) (view: UiViewState) binding (path: Arranged list) =
+    let clickTarget bindingsFor (event: MouseEvent) (view: UiViewState) binding (path: Arranged list) =
         path
         |> List.tryPick (fun node ->
             let target row =
@@ -253,6 +251,7 @@ type internal UiPointer
         count
 
     let stationary current event (displayed: PresentedLayout) (press: PointerPress) snapshot finish =
+        let bindingsFor = bind displayed.View
         let currentScope = scopeOf current
 
         if press.Scope = displayed.Scope && press.Scope = currentScope then
@@ -262,7 +261,7 @@ type internal UiPointer
                 | _ -> hitPath event displayed
 
             let resolve (binding: Bindings -> _) (target: ClickTarget) =
-                clickTarget event displayed.View binding path
+                clickTarget bindingsFor event displayed.View binding path
                 |> Option.filter (fun candidate ->
                     sameOwner target.Owner candidate.Owner
                     && target.Row = candidate.Row
@@ -341,6 +340,7 @@ type internal UiPointer
         match presentation.Displayed with
         | None -> ()
         | Some displayed ->
+            let bindingsFor = bind displayed.View
             let point = position event
             let moved (press: PointerPress) = point <> position press.Event
 
@@ -489,10 +489,12 @@ type internal UiPointer
                             Outside = outside
                             Click =
                                 click
-                                |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
+                                |> Option.bind (fun binding ->
+                                    clickTarget bindingsFor event displayed.View binding path)
                             DoubleClick =
                                 double
-                                |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
+                                |> Option.bind (fun binding ->
+                                    clickTarget bindingsFor event displayed.View binding path)
                         }
 
                     let owned =
@@ -530,7 +532,7 @@ type internal UiPointer
             |> Option.bind (fun displayed ->
                 hitPath mouse displayed
                 |> List.tryPick (fun node ->
-                    (bindingsFor node).HoverEnter
+                    (bind displayed.View node).HoverEnter
                     |> Option.map (fun enter -> (displayed.Scope, node.Element.Key), enter)))
 
         let key = Option.map fst target
@@ -558,9 +560,6 @@ type internal UiPointer
         pointer <- None
         clearFrameSelection ()
 
-    member _.SelectionStyle
-        with set value = selectionStyle <- value
-
     member _.Active =
         match pointer with
         | Some(Pending _ | OwnedDrag _ | FrameDrag _) -> true
@@ -569,7 +568,7 @@ type internal UiPointer
     member _.Move mouse = movePointer mouse
     member _.Dispatch event = mouseEvent event
 
-    member _.Highlight(root, buffer) =
+    member _.Highlight(root, buffer, selectionStyle) =
         cancelChangedScope (scopeOf root)
 
         match pointer with

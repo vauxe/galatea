@@ -39,7 +39,7 @@ module internal ConfigDetailPanel =
                             entry
                                 ("provider:" + name)
                                 name
-                                (provider.kind + " · " + status)
+                                (provider.kind.key + " · " + status)
                                 (SettingsDetail.Provider(Some name))
                     ]
                     "+ Add provider",
@@ -104,7 +104,7 @@ module internal ConfigDetailPanel =
         }
 
     let settings (frame: PanelRenderFrame) (local: ConfigDetailModel) =
-        let detail, settings = local.detail, local.settings
+        let detail, settings = local.detail, frame.state.conversationDefaults
         let view = ClientState.conversation frame.state
 
         match detail with

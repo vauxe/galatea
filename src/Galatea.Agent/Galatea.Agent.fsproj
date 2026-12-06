@@ -9,6 +9,7 @@
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
     <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
+    <Compile Include="../Shared/ContentLimits.fs" Link="ContentLimits.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="Permissions.fs" />
@@ -32,26 +33,21 @@
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
     <Compile Include="Classifier.fs" />
-    <Compile Include="HostState.fs" />
+    <Compile Include="Scheduling.fs" />
     <Compile Include="Loop.fs" />
     <Compile Include="SummaryRetention.fs" />
     <Compile Include="SessionQuery.fs" />
     <Compile Include="Recovery.fs" />
     <Compile Include="HostHistory.fs" />
+    <Compile Include="SessionCoordinator.fs" />
     <Compile Include="HostWorktrees.fs" />
     <Compile Include="ToolSearch.fs" />
     <Compile Include="HostTools.fs" />
     <Compile Include="GroupToolArguments.fs" />
     <Compile Include="HostModel.fs" />
     <Compile Include="HostTaskRunner.fs" />
-    <Compile Include="HostRuntime.fs" />
     <Compile Include="HostContext.fs" />
     <Compile Include="HostBuiltIns.fs" />
-    <Compile Include="HostCompaction.fs" />
-    <Compile Include="HostToolTurn.fs" />
-    <Compile Include="HostModelTurn.fs" />
-    <Compile Include="HostControl.fs" />
-    <Compile Include="HostQueries.fs" />
     <Compile Include="Host.fs" />
   </ItemGroup>
 

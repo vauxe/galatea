@@ -65,7 +65,160 @@ module internal SetupRosterView =
         |> Ui.fixedHeight height
         |> Ui.placed ((columns - width) / 2) ((rows - height) / 2)
 
-    let render (palette: TerminalPalette) dispatch (state: Model) form columns rows tileFrame =
+    let private feedback (palette: TerminalPalette) (state: Model) =
+        let confirm, notice =
+            match state.feedback with
+            | Some(Confirm text) -> Some(note palette.Accent text), []
+            | Some(Problem reason)
+            | Some(CopyProblem reason) -> None, [ note palette.Attention reason ]
+            | Some(Notice text) -> None, [ note palette.Muted text ]
+            | None -> None, []
+
+        let scanWarning =
+            match state.packDiagnostics with
+            | first :: rest ->
+                let more = if rest.IsEmpty then "" else $" (+%d{rest.Length} more)"
+                [ Ui.styled (color palette.Attention) ("Local pack scan: " + first + more) ]
+            | [] -> []
+
+        confirm, notice, scanWarning
+
+    let private rosterFooter
+        (palette: TerminalPalette)
+        dispatch
+        columns
+        (form: CompanionForm)
+        confirm
+        scanWarning
+        (downloading: Download option)
+        =
+        let btn id label msg =
+            Ui.button label (fun () -> dispatch msg) |> Ui.key (key id)
+
+        let toggle label value =
+            if columns >= 76 then
+                label + " ‹ " + value + " ›"
+            else
+                label + " ‹" + value + "›"
+
+        let controls =
+            Ui.flow
+                [
+                    btn "display" (toggle "Display" form.options.Display.Key) (Msg.ChangeDisplay 1)
+                    btn "color" (toggle "Color" form.options.Color.Key) Msg.ChangeColor
+                    btn "off" "Text only" (Msg.SelectCompanion CompanionMode.Off)
+                ]
+
+        let wallKeys =
+            "↑↓←→ / hover preview · Enter select · m display · c color · Esc skip"
+
+        let shortWallKeys = "↑↓←→ · Enter · m/c · Esc skip"
+
+        match downloading with
+        | Some job ->
+            Ui.vertical
+                [
+                    yield! Option.toList confirm
+                    if job.cancelling then
+                        note palette.Attention "Cancelling download…"
+                    else
+                        btn "cancel-download" "Cancel download" Msg.Escape
+                        |> Ui.bind (fun bindings -> bindings.HoverEnter <- Some(fun () -> dispatch (Msg.FocusTile 4)))
+                ]
+        | None ->
+            Ui.vertical
+                [
+                    yield! scanWarning
+                    controls
+                    match confirm with
+                    | Some message -> message
+                    | None ->
+                        Ui.styled
+                            (color palette.Muted)
+                            (if columns >= TextWidth.measure wallKeys then
+                                 wallKeys
+                             elif columns >= TextWidth.measure shortWallKeys then
+                                 shortWallKeys
+                             else
+                                 "Enter · Esc skip")
+                ]
+
+    let private pairingCaption (palette: TerminalPalette) (spec: PackReleaseSpec) =
+        let pairing =
+            match spec.Id with
+            | "claude" -> "Anthropic"
+            | "gpt" -> "OpenAI / ChatGPT"
+            | id ->
+                ProviderPresets.forCharacter id
+                |> Option.defaultValue ProviderPresets.compatible
+                |> _.label
+
+        Ui.spans
+            Wrap
+            [
+                [
+                    TerminalTheme.fieldLabelSpan palette "Pairs with "
+                    Ui.span pairing (color palette.Foreground)
+                ]
+            ]
+
+    let private highlighted data form index =
+        index = form.focus
+        && (form.activity = Idle
+            || (tiles[index] |> Option.exists (installed data >> Option.isSome)))
+
+    let private wallSlots columns height layout =
+        let across = if layout = Grid then 3 else 9
+        let down = 9 / across
+
+        let extent total count i =
+            (i + 1) * total / count - i * total / count
+
+        [
+            for y in 0 .. down - 1 ->
+                let h = extent height down y
+                [ for x in 0 .. across - 1 -> y * across + x, extent columns across x, h ]
+        ]
+
+    let private compactSlot palette columns height spec =
+        let width = columns - columns / 2 - 2
+        let caption = pairingCaption palette spec
+        width, height - 1 - UiMeasure.height caption width, caption
+
+    let gallerySlots data palette (state: Model) form columns rows =
+        let layout = geometry columns rows
+        let confirm, _, scanWarning = feedback palette state
+
+        let slots downloading =
+            let footer =
+                rosterFooter palette ignore columns form confirm scanWarning downloading
+
+            let height = rows - UiMeasure.height footer columns
+
+            match layout with
+            | Grid
+            | Strip ->
+                wallSlots columns height layout
+                |> List.collect id
+                |> List.choose (fun (index, width, height) ->
+                    tiles[index]
+                    |> Option.bind (installed data)
+                    |> Option.map (fun pack -> width - 2, height - 3, pack, not (highlighted data form index)))
+            | Compact when downloading.IsNone && columns >= 76 ->
+                [
+                    for spec in Option.toList (tiles |> List.tryItem form.focus |> Option.flatten) do
+                        for pack in Option.toList (installed data spec) do
+                            let width, height, _ = compactSlot palette columns height spec
+                            yield width, height, pack, false
+                ]
+            | Compact -> []
+
+        match form.activity with
+        | Idle when state.packScan.IsNone -> slots None
+        | Downloading job when state.packScan.IsNone && layout <> Compact -> slots (Some job)
+        | _ -> []
+
+    let render (data: Data) (palette: TerminalPalette) dispatch (state: Model) form columns rows tileFrame =
         let btn id label msg =
             Ui.button label (fun () -> dispatch msg) |> Ui.key (key id)
 
@@ -84,20 +237,7 @@ module internal SetupRosterView =
             else
                 short
 
-        let confirm, notice =
-            match state.feedback with
-            | Some(Confirm text) -> Some(note palette.Accent text), []
-            | Some(Problem reason)
-            | Some(CopyProblem reason) -> None, [ note palette.Attention reason ]
-            | Some(Notice text) -> None, [ note palette.Muted text ]
-            | None -> None, []
-
-        let scanWarning =
-            match state.packDiagnostics with
-            | first :: rest ->
-                let more = if rest.IsEmpty then "" else $" (+%d{rest.Length} more)"
-                [ Ui.styled (color palette.Attention) ("Local pack scan: " + first + more) ]
-            | [] -> []
+        let confirm, notice, scanWarning = feedback palette state
 
         let size (spec: PackReleaseSpec) = $"↓ {mib spec.Bytes:F1} MiB"
 
@@ -229,84 +369,15 @@ module internal SetupRosterView =
             let interactive = form.activity = Idle
             let active index = interactive && index = form.focus
 
-            let highlighted index =
-                index = form.focus
-                && (interactive
-                    || (tiles[index] |> Option.exists (installed state >> Option.isSome)))
-
-            let toggle label value =
-                if columns >= 76 then
-                    label + " ‹ " + value + " ›"
-                else
-                    label + " ‹" + value + "›"
-
-            let controls =
-                Ui.flow
-                    [
-                        btn "display" (toggle "Display" form.options.Display.Key) (Msg.ChangeDisplay 1)
-                        btn "color" (toggle "Color" form.options.Color.Key) Msg.ChangeColor
-                        btn "off" "Text only" (Msg.SelectCompanion CompanionMode.Off)
-                    ]
-
-            let wallKeys =
-                "↑↓←→ / hover preview · Enter select · m display · c color · Esc skip"
-
-            let shortWallKeys = "↑↓←→ · Enter · m/c · Esc skip"
+            let highlighted = highlighted data form
 
             let footer =
-                match downloading with
-                | Some job ->
-                    Ui.vertical
-                        [
-                            yield! Option.toList confirm
-                            if job.cancelling then
-                                note palette.Attention "Cancelling download…"
-                            else
-                                btn "cancel-download" "Cancel download" Msg.Escape
-                                |> Ui.bind (fun bindings ->
-                                    bindings.HoverEnter <- Some(fun () -> dispatch (Msg.FocusTile 4)))
-                        ]
-                | None ->
-                    Ui.vertical
-                        [
-                            yield! scanWarning
-                            controls
-                            match confirm with
-                            | Some message -> message
-                            | None ->
-                                Ui.styled
-                                    (color palette.Muted)
-                                    (if columns >= TextWidth.measure wallKeys then
-                                         wallKeys
-                                     elif columns >= TextWidth.measure shortWallKeys then
-                                         shortWallKeys
-                                     else
-                                         "Enter · Esc skip")
-                        ]
+                rosterFooter palette dispatch columns form confirm scanWarning downloading
 
             let height = rows - UiMeasure.height footer columns
 
-            let pairing (spec: PackReleaseSpec) =
-                match spec.Id with
-                | "claude" -> "Anthropic"
-                | "gpt" -> "OpenAI / ChatGPT"
-                | id ->
-                    ProviderPresets.forCharacter id
-                    |> Option.defaultValue ProviderPresets.compatible
-                    |> _.label
-
-            let pairingCaption spec =
-                Ui.spans
-                    Wrap
-                    [
-                        [
-                            TerminalTheme.fieldLabelSpan palette "Pairs with "
-                            Ui.span (pairing spec) (color palette.Foreground)
-                        ]
-                    ]
-
             let bytes job (spec: PackReleaseSpec) =
-                if (installed state spec).IsSome then
+                if (installed data spec).IsSome then
                     spec.Bytes
                 else
                     job.progress.TryFind spec.Id
@@ -316,12 +387,12 @@ module internal SetupRosterView =
 
             let badge index spec =
                 match downloading with
-                | Some _ when (installed state spec).IsSome -> "✓"
+                | Some _ when (installed data spec).IsSome -> "✓"
                 | _ when form.failures.ContainsKey spec.Id -> "! retry"
                 | Some job when job.active |> Map.exists (fun _ current -> current.Id = spec.Id) ->
                     $"↓ %d{percent (bytes job spec) spec.Bytes}%%"
                 | Some job when job.pending |> List.exists (fun release -> release.Id = spec.Id) -> "waiting…"
-                | _ when (installed state spec).IsNone -> size spec
+                | _ when (installed data spec).IsNone -> size spec
                 | _ when active index -> "◆ Ready"
                 | _ -> ""
 
@@ -335,7 +406,7 @@ module internal SetupRosterView =
                             | Batch _ -> None, CompanionReleaseCatalog.all
 
                         let completed =
-                            releases |> List.filter (installed state >> Option.isSome) |> List.length
+                            releases |> List.filter (installed data >> Option.isSome) |> List.length
 
                         [
                             Ui.styled
@@ -355,10 +426,10 @@ module internal SetupRosterView =
                     | None, Some spec ->
                         [
                             Ui.styled (bold palette.Accent) ("◆ " + tileName spec)
-                            pairingCaption spec
+                            pairingCaption palette spec
                             match form.failures.TryFind spec.Id with
                             | Some message -> Ui.wrapped message
-                            | None when (installed state spec).IsNone -> Ui.wrapped (size spec)
+                            | None when (installed data spec).IsNone -> Ui.wrapped (size spec)
                             | None -> ()
                         ]
                     | None, None ->
@@ -405,7 +476,7 @@ module internal SetupRosterView =
                 Ui.layers [ Ui.backdrop content; Ui.layer hit ]
 
             let art index width height spec =
-                installed state spec
+                installed data spec
                 |> Option.bind (fun pack -> tileFrame width height pack (not (highlighted index)))
                 |> Option.map (fun (image: TerminalFrame.Image) ->
                     Ui.canvas
@@ -450,19 +521,12 @@ module internal SetupRosterView =
                 match layout with
                 | Grid
                 | Strip ->
-                    let across = if layout = Grid then 3 else 9
-                    let down = 9 / across
-
-                    let extent total count i =
-                        (i + 1) * total / count - i * total / count
-
                     [
-                        for y in 0 .. down - 1 ->
-                            let h = extent height down y
+                        for row in wallSlots columns height layout do
+                            let _, _, h = List.head row
 
-                            [
-                                for x in 0 .. across - 1 -> tile (y * across + x) (extent columns across x) h
-                            ]
+                            row
+                            |> List.map (fun (index, w, h) -> tile index w h)
                             |> Ui.horizontal
                             |> Ui.fixedHeight h
                     ]
@@ -538,16 +602,10 @@ module internal SetupRosterView =
                     if columns >= 76 then
                         let preview =
                             match (tiles |> List.tryItem form.focus |> Option.flatten) with
-                            | Some spec when (installed state spec).IsSome ->
-                                let caption = pairingCaption spec
-                                let width = columns - w - 2
+                            | Some spec when (installed data spec).IsSome ->
+                                let width, artHeight, caption = compactSlot palette columns height spec
 
-                                Ui.vertical
-                                    [
-                                        art form.focus width (height - 1 - UiMeasure.height caption width) spec
-                                        |> Ui.fill
-                                        caption
-                                    ]
+                                Ui.vertical [ art form.focus width artHeight spec |> Ui.fill; caption ]
                                 |> Ui.pad 1 1 0 1
                             | _ -> dossier (columns - w - 2)
 

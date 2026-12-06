@@ -435,7 +435,7 @@ module internal WebFetchTool =
                 }
             source = ToolSource.Local "Galatea"
             kind = ToolKind.ReadWithoutWorkspace
-            inlineWait = fun _ -> timeout
+            inlineWait = fun _ -> ToolInlineWait.milliseconds (uint32 timeout.TotalMilliseconds)
             target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
             run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask
         }

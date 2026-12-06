@@ -47,14 +47,14 @@ module internal ProfileActions =
             saveProfile (Some name) panel state
         | DetailAction.OpenProfile name, PanelPage.Profiles { names = names } when List.contains name names ->
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Loading name))) state
-            |> profile (ProfileRequest.Get name)
+            |> profile (ProfileRequest.Get(ProfileName.create name))
         | DetailAction.StartProfileNamed(name, browse), PanelPage.Profiles { names = names } when
             List.contains name names
             ->
             if browse then
                 PanelPickers.openSetting (FormField.ProfileDirectory name) state
             else
-                startProfile name (conversation state).workdir state
+                startProfile name ((conversation state).Workdir(state.sessions)) state
         | DetailAction.ConfirmProfileDeleteNamed name, PanelPage.Profiles { names = names } when
             List.contains name names
             ->
@@ -66,10 +66,10 @@ module internal ProfileActions =
         | DetailAction.DeleteProfile,
           PanelPage.ProfileDetail {
                                       mode = ProfileDetail.ConfirmDelete name
-                                  } -> profile (ProfileRequest.Delete name) state
+                                  } -> profile (ProfileRequest.Delete(ProfileName.create name)) state
         | DetailAction.StartProfile browse, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
             if browse then
                 PanelPickers.openSetting (FormField.ProfileDirectory name) state
             else
-                startProfile name (conversation state).workdir state
+                startProfile name ((conversation state).Workdir(state.sessions)) state
         | _ -> state, []

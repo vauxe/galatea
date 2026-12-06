@@ -138,7 +138,7 @@ let tests =
                                     let firstRunning =
                                         TerminalClient.runWith
                                             first.Device
-                                            first.Attach
+                                            first.Attachments
                                             (fun _ -> Ok())
                                             (Path.GetTempPath())
                                             "shared"
@@ -148,7 +148,7 @@ let tests =
                                     let secondRunning =
                                         TerminalClient.runWith
                                             second.Device
-                                            second.Attach
+                                            second.Attachments
                                             (fun _ -> Ok())
                                             (Path.GetTempPath())
                                             "shared"
@@ -359,7 +359,7 @@ let tests =
                                     let running =
                                         TerminalClient.runWith
                                             presentation.Device
-                                            presentation.Attach
+                                            presentation.Attachments
                                             (fun _ -> Ok())
                                             (Path.GetTempPath())
                                             "reconnect"

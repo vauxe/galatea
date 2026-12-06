@@ -232,19 +232,28 @@ module internal ClientDrafts =
     let beginMessage (target: string) (id: string) (text: string) (origin: MessageOrigin) (state: ClientSnapshot) =
         let contextOnly = origin.shellDisplayId.IsSome
 
-        match state.conversations.TryFind target, messageReason target state with
-        | None, _ ->
+        let view = state.conversations.TryFind target
+
+        let workdir =
+            match view with
+            | Some view when view.session.IsNone && (view.Workdir(state.sessions)) <> "" ->
+                AbsolutePath.tryCreate (view.Workdir(state.sessions)) |> Result.map Some
+            | _ -> Ok None
+
+        match view, messageReason target state, workdir with
+        | None, _, _ ->
             { state with
                 feedback = localFeedback ClientOperation.Message "This chat is no longer available." state
             },
             []
-        | Some _, Some reason ->
+        | Some _, Some reason, _ ->
             { state with
                 feedback = localFeedback ClientOperation.Message reason state
             },
             []
-        | Some view, None when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) -> state, []
-        | Some _, None when
+        | Some view, None, _ when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) ->
+            state, []
+        | Some _, None, _ when
             int64 text.Length > ClientLimits.maxMessageUtf8Bytes
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
             ->
@@ -259,7 +268,7 @@ module internal ClientDrafts =
                         state
             },
             []
-        | Some _, None when
+        | Some _, None, _ when
             (state.pending
              |> Map.toSeq
              |> Seq.sumBy (fun (_, pending) ->
@@ -280,7 +289,16 @@ module internal ClientDrafts =
                         state
             },
             []
-        | Some view, None ->
+        | Some _, None, Error _ ->
+            { state with
+                feedback =
+                    localFeedback
+                        ClientOperation.Message
+                        "Enter an absolute working directory. Your draft was kept."
+                        state
+            },
+            []
+        | Some view, None, Ok workdir ->
             let creating =
                 state.pending
                 |> Map.exists (fun _ pending ->
@@ -299,7 +317,7 @@ module internal ClientDrafts =
                             MessageTarget.Selector(
                                 target,
                                 {
-                                    workdir = Some view.workdir |> Option.filter ((<>) "")
+                                    workdir = workdir
                                     provider = view.providerChoice.explicitValue
                                     model = view.modelChoice.explicitValue
                                     reasoning_effort = Change.ofOverride view.effortChoice.patch

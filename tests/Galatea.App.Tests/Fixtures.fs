@@ -2,6 +2,7 @@ module Galatea.App.Fixtures
 
 // Shared helpers for App host, tool, and provider tests.
 
+open Galatea.App.Tools
 open System
 open System.Diagnostics
 open System.IO
@@ -17,26 +18,30 @@ open Galatea.App.Backend
 open Galatea.Agent
 open Expecto
 
-let originFor (store: Store) parent =
-    parent
-    |> Option.map (fun id ->
-        (store.Session id).Value.head
-        |> Option.defaultWith (fun () ->
-            (store.Append(
-                id,
-                MessageBody.Assistant
-                    {
-                        model = "fixture"
-                        parts = []
-                        calls = []
-                        stop = StopReason.Natural
-                        usage = Usage.zero
-                        reasoning = None
-                        native = None
-                    },
-                DateTimeOffset.UtcNow
-            ))
-                .message.id))
+let lineageFor (store: Store) parent selector =
+    match parent with
+    | None -> SessionLineage.Root selector
+    | Some id ->
+        let origin =
+            (store.Session id).Value.head
+            |> Option.defaultWith (fun () ->
+                (store.Append(
+                    id,
+                    MessageBody.Assistant
+                        {
+                            model = "fixture"
+                            parts = []
+                            calls = []
+                            stop = StopReason.Natural
+                            usage = Usage.zero
+                            reasoning = None
+                            native = None
+                        },
+                    DateTimeOffset.UtcNow
+                ))
+                    .message.id)
+
+        SessionLineage.Child(id, origin)
 
 let listenHttp = LoopbackHttp.listenHttp
 
@@ -193,3 +198,13 @@ let internal startApp dataDirectory work arguments =
     info.RedirectStandardOutput <- true
     info.RedirectStandardError <- true
     Process.Start info |> Option.ofObj |> Option.get
+
+let internal fixedToolCatalog snapshot : ToolSet =
+    {
+        snapshot = fun () -> snapshot
+        getNotices = fun () -> []
+        fileTracker = FileTracker()
+        loadedMcp = fun () -> []
+        reload = fun _ _ _ -> Task.FromResult(Error "Live MCP and Skills reload is unavailable.")
+        close = fun () -> Task.CompletedTask
+    }

@@ -67,7 +67,7 @@ let private makeState (session: SessionDetail) (items: ClientItem list) =
     let baseState = ClientState.create workdir "main"
     let conversation = baseState.conversations["main"]
 
-    let itemMap = items |> List.map (fun item -> item.id, item) |> Map.ofList
+    let timeline = ConversationTimeline.mergeHistory items ConversationTimeline.Empty
 
     { baseState with
         connection = ConnectionState.Connected
@@ -77,7 +77,9 @@ let private makeState (session: SessionDetail) (items: ClientItem list) =
         conversations =
             baseState.conversations.Add(
                 "main",
-                ({ conversation with items = itemMap }
+                ({ conversation with
+                    timeline = timeline
+                 }
                  |> ConversationState.bind (session.session)
                  |> ConversationState.modelChoice (BindingChoice.Inherited(Some session.binding.model)))
             )
@@ -105,7 +107,7 @@ let private stubRenderer () =
         member _.ModelHeight = 10.f
 
         member _.Render(request, _) =
-            System.Threading.Tasks.Task.FromResult(new CellFrame(request.Columns, request.Rows))
+            System.Threading.Tasks.Task.FromResult(RenderedViewport.Frame(new CellFrame(request.Columns, request.Rows)))
 
         member _.Pan(_, _, _, _, state) = state
 
@@ -124,7 +126,7 @@ let private stubFocusControl () =
 
 let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
     let element =
-        avatar.RenderBackdrop(width, height, AvatarInteraction.create avatar.Options, ignore, palette)
+        avatar.RenderBackdrop(width, height, AvatarInteraction.initial, ignore, ignore, palette)
 
     let buffer = CellBuffer(width, height)
 
@@ -1244,23 +1246,30 @@ let tests =
                                     false
                                 |> Ui.fill
 
-                            let app = UiApp(presentation.Device, view)
+                            let layoutPrepared (bounds: string -> Rect option) =
+                                arranged <- (bounds "conversation").Value
 
-                            app.LayoutPrepared <-
-                                fun bounds ->
-                                    arranged <- (bounds "conversation").Value
+                                let readers = Map.ofList [ key, dirty ]
 
-                                    let readers = Map.ofList [ key, dirty ]
+                                current <-
+                                    current
+                                    |> ClientTransition.commitReaders readers
+                                    |> ClientPresentation.prepareReaderLayouts
+                                        (fun bounds reader ->
+                                            (ConversationView.layout false true bounds.Width bounds.Height reader)
+                                                .reader)
+                                        (Set.singleton key)
+                                        bounds
 
-                                    current <-
-                                        current
-                                        |> ClientTransition.commitReaders readers
-                                        |> ClientPresentation.prepareReaderLayouts
-                                            (fun bounds reader ->
-                                                (ConversationView.layout false true bounds.Width bounds.Height reader)
-                                                    .reader)
-                                            (Set.singleton key)
-                                            bounds
+                            let app =
+                                UiApp(
+                                    presentation.Device,
+                                    (fun () ->
+                                        { UiFrame.Plain(view ()) with
+                                            LayoutPrepared = layoutPrepared
+                                        }),
+                                    frameCommitted = presentation.CommitFrame
+                                )
 
                             presentation.Attach app
                             let running = app.RunAsync timeout.Token
@@ -1712,13 +1721,7 @@ let tests =
 
                             buffer
 
-                        for stage in
-                            [
-                                AvatarInteraction.create (
-                                    AvatarSettingFields.defaultsForModel (absolutePath "/test.pmx")
-                                )
-                                AvatarInteraction.createCompanion CompanionOptions.defaults
-                            ] do
+                        for stage in [ AvatarInteraction.initial; AvatarInteraction.initial ] do
                             let visible = render stage 37 false
 
                             Expect.exists

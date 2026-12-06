@@ -13,3 +13,9 @@ type AvailableModelState =
         | Ready models -> Some models
         | Loading(_, previous)
         | Failed(_, previous) -> previous
+
+type AvailableModelEntry =
+    {
+        definition: ProviderDto option
+        state: AvailableModelState
+    }

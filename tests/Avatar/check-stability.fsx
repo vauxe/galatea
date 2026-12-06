@@ -265,7 +265,9 @@ let checkBraille () =
                 20
             )
 
-        frame.Words.ToArray()
+        match frame with
+        | RenderedViewport.Frame cells -> cells.Words.ToArray()
+        | RenderedViewport.Unavailable -> failwith "Expected a renderable Braille viewport."
 
     let mask codepoint =
         if codepoint = 32u then 0u else codepoint - 0x2800u

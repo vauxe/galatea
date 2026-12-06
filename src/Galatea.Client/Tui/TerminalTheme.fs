@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open Galatea.App.Common
 open Galatea.Terminal
 
 /// Shared color roles on the native terminal canvas, adapting foregrounds to
@@ -888,21 +889,21 @@ module TerminalTheme =
     let foreground color = Style.foreground color
 
     let reasoningEffortStyle (palette: TerminalPalette) (effort: string) =
-        match effort.Trim().ToLowerInvariant() with
-        | "none" -> foreground palette.Muted
-        | "minimal" -> foreground palette.Accent
-        | "low" -> foreground palette.Literal
-        | "medium" -> foreground palette.Function
-        | "high" -> foreground palette.Attention
-        | "xhigh" ->
+        match ReasoningEffort.tryFind effort |> Option.map _.tier with
+        | Some EffortTier.None -> foreground palette.Muted
+        | Some EffortTier.Minimal -> foreground palette.Accent
+        | Some EffortTier.Low -> foreground palette.Literal
+        | Some EffortTier.Medium -> foreground palette.Function
+        | Some EffortTier.High -> foreground palette.Attention
+        | Some EffortTier.ExtraHigh ->
             let style = foreground palette.Number
 
             if palette.Number = palette.Attention then
                 style |> Style.withAttributes TextAttributes.Bold
             else
                 style
-        | "max" -> foreground palette.SecondaryAccent
-        | "ultra" -> foreground palette.Keyword |> Style.withAttributes TextAttributes.Bold
+        | Some EffortTier.Maximum -> foreground palette.SecondaryAccent
+        | Some EffortTier.Ultra -> foreground palette.Keyword |> Style.withAttributes TextAttributes.Bold
         | _ -> foreground palette.Foreground
 
     let fieldLabel (palette: TerminalPalette) =

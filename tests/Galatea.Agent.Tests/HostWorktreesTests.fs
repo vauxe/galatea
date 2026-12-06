@@ -15,7 +15,7 @@ module J = JsonOutput
 let worktreeReclamationTests =
     let owned (f: Fixture) =
         let wt =
-            acquireWorktree f.store (SessionId "writer") "/repo" CancellationToken.None
+            acquireWorktree f.store (SessionId "writer") "/repo" None CancellationToken.None
             |> _.Result
             |> Result.defaultWith failtest
 
@@ -36,7 +36,7 @@ let worktreeReclamationTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            applyWorktree =
+                            worktrees.apply =
                                 fun wt target ct ->
                                     task {
                                         calls.Enqueue wt.id
@@ -44,7 +44,7 @@ let worktreeReclamationTests =
                                         do! release.Task.WaitAsync(ct)
                                         return Ok target
                                     }
-                            reclaimWorktree = fun _ _ -> Task.FromResult(Error "cannot remove checkout")
+                            worktrees.reclaim = fun _ _ -> Task.FromResult(Error "cannot remove checkout")
                         })
 
                 let wt, owner = owned f
@@ -126,7 +126,7 @@ let worktreeReclamationTests =
                         { c with
                             rules = fun () -> rules
                             model = fun _ -> commandModel ignore
-                            applyWorktree =
+                            worktrees.apply =
                                 fun wt path _ ->
                                     applied.Enqueue(wt.id, path)
                                     Task.FromResult(if conflict then Error "conflict" else Ok "one file")
@@ -135,7 +135,7 @@ let worktreeReclamationTests =
                 let parent = createdIn f (settings PermissionMode.Bypass)
 
                 let! acquired =
-                    acquireWorktree f.store (SessionId "patch") "/work" CancellationToken.None
+                    acquireWorktree f.store (SessionId "patch") "/work" None CancellationToken.None
 
                 let wt = acquired |> Result.defaultWith failtest
 
@@ -147,10 +147,9 @@ let worktreeReclamationTests =
                         { parent.settings with
                             workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                         },
-                        Some parent.id,
+                        SessionLineage.Child(parent.id, origin.message.id),
                         None,
-                        f.config.clock (),
-                        origin = origin.message.id
+                        f.config.clock ()
                     )
                     |> Result.defaultWith failtest
 
@@ -243,7 +242,7 @@ let worktreeReclamationTests =
                     eventually
                         (fun () ->
                             f.store.UnfinishedTasks parent.id
-                            |> List.exists (fun t -> TaskState.isWaiting t.state))
+                            |> List.exists (fun t -> ActiveTaskState.isWaiting t.state))
                         "edit approval requested"
 
                 Expect.isEmpty applied "no edit before approval"
@@ -295,9 +294,9 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            maxActiveWorktrees = Some 2
-                            acquireWorktree =
-                                fun (SessionId id) dir ct ->
+                            worktrees.maxActive = Some 2
+                            worktrees.acquire =
+                                fun (SessionId id) dir lease ct ->
                                     task {
                                         let wt =
                                             {
@@ -307,7 +306,7 @@ let worktreeReclamationTests =
                                                 baseCommit = "base"
                                             }
 
-                                        store.ReserveWorktree(wt, c.clock ()) |> Result.defaultWith failtest
+                                        lease.Register(wt, c.clock ()) |> Result.defaultWith failtest
 
                                         if id = "first" then
                                             entered.SetResult()
@@ -344,10 +343,10 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            maxActiveWorktrees = Some 1
+                            worktrees.maxActive = Some 1
                             model = fun _ -> commandModel ignore
-                            acquireWorktree =
-                                fun (SessionId id) repo ct ->
+                            worktrees.acquire =
+                                fun (SessionId id) repo lease ct ->
                                     task {
                                         Interlocked.Increment(&calls) |> ignore
                                         entered.TrySetResult() |> ignore
@@ -362,7 +361,7 @@ let worktreeReclamationTests =
                                             }
 
                                         return
-                                            store.ReserveWorktree(wt, c.clock ())
+                                            lease.Register(wt, c.clock ())
                                             |> Result.bind (fun () -> store.ActivateWorktree(id, c.clock ()))
                                             |> Result.map (fun () -> wt)
                                     }
@@ -405,13 +404,13 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            maxActiveWorktrees = Some 1
+                            worktrees.maxActive = Some 1
                             model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
-                            acquireWorktree =
-                                fun id dir ct ->
+                            worktrees.acquire =
+                                fun id dir lease ct ->
                                     acquisitions.Enqueue id
-                                    acquireWorktree store id dir ct
-                            sealWorktree = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None })
+                                    acquireWorktree store id dir (Some lease) ct
+                            worktrees.seal = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None })
                         })
 
                 let reserve n =
@@ -425,7 +424,10 @@ let worktreeReclamationTests =
                             path = "/trees/" + id
                         }
 
-                    f.store.ReserveWorktree(wt, f.config.clock (), maxActive = 1)
+                    f.host.Runtime.ReserveCheckout(f.store, f.config.worktrees.maxActive)
+                    |> Result.bind (fun lease ->
+                        use lease = lease
+                        lease.Register(wt, f.config.clock ()))
                     |> Result.map (fun () -> wt)
 
                 let! attempts = [| for i in 1..12 -> Task.Run(fun () -> reserve i) |] |> Task.WhenAll
@@ -482,7 +484,7 @@ let worktreeReclamationTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            sealWorktree = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None })
+                            worktrees.seal = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None })
                         })
 
                 let wt, owner = owned f
@@ -525,7 +527,7 @@ let worktreeReclamationTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                sealWorktree =
+                                worktrees.seal =
                                     fun _ _ ->
                                         Task.FromResult(
                                             Ok
@@ -534,8 +536,8 @@ let worktreeReclamationTests =
                                                     diffSummary = Some "edit"
                                                 }
                                         )
-                                applyWorktree = fun _ _ _ -> Task.FromResult(Ok "applied")
-                                reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
+                                worktrees.apply = fun _ _ _ -> Task.FromResult(Ok "applied")
+                                worktrees.reclaim = fun _ _ -> Task.FromResult(Ok())
                                 publish =
                                     fun e ->
                                         match e with
@@ -584,8 +586,9 @@ let worktreeReclamationTests =
                     use f =
                         fixture (fun cfg ->
                             { cfg with
-                                sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = summary; clean = clean })
-                                reclaimWorktree =
+                                worktrees.seal =
+                                    fun _ _ -> Task.FromResult(Ok { diffSummary = summary; clean = clean })
+                                worktrees.reclaim =
                                     fun wt _ ->
                                         removals.Enqueue wt.id
                                         Task.FromResult(Ok())
@@ -730,6 +733,13 @@ let worktreeReclamationTests =
                     let! deleted = f.host.Delete(owner.id, false)
                     Expect.isOk deleted "delete removes the owner and audit row"
                     Expect.isNone (f.store.GetWorktree wt.id) "old registration deleted"
+
+                    for borrower in Option.toList reviewer do
+                        Expect.equal
+                            (f.store.Session borrower.id).Value.settings.workspace
+                            (Workspace.Dir(wt.path, WorkspaceAccess.ReadOnly))
+                            "the closed borrower retains its historical working directory"
+
                     Expect.isSome (f.store.GetWorktree reuse.id) "new registration preserved"
                     Expect.equal (List.ofSeq removals) [ wt.id ] "physical removal happened once"
                 }
@@ -746,8 +756,8 @@ let worktreeReclamationTests =
                 use f =
                     fixture (fun cfg ->
                         { cfg with
-                            sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = true })
-                            reclaimWorktree =
+                            worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = true })
+                            worktrees.reclaim =
                                 fun _ _ ->
                                     task {
                                         if Interlocked.Increment(&calls) = 1 then

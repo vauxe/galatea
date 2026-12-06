@@ -61,19 +61,21 @@ module internal PanelPickers =
 
         { panel with state = page }
 
-    let private supportsDetail (panel: ClientPanel) =
+    let private supportsDetail settings (panel: ClientPanel) =
         function
         | FormField.Detail field when panel.request.IsNone ->
             match panel.state with
             | PanelPage.SettingsDetail local ->
-                ConfigForms.fieldsFor local.settings (DetailForms.read panel) local.detail
+                ConfigForms.fieldsFor settings (DetailForms.read panel) local.detail
                 |> List.exists (fun item ->
                     item.id = field
                     && ConfigForms.visible local.detail (DetailForms.read panel) item.id)
             | _ -> false
         | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) when panel.request.IsNone ->
             match panel.state with
-            | PanelPage.GroupEditor(GroupDetail.Edit local) -> local.selectedPreset.IsSome
+            | PanelPage.GroupEditor(GroupDetail.Edit {
+                                                         mode = GroupEditorMode.Create creation
+                                                     }) -> creation.selectedPreset.IsSome
             | _ -> false
         | FormField.Group(GroupField.Member(index, GroupMemberField.Workdir)) when panel.request.IsNone ->
             match panel.state with
@@ -95,7 +97,7 @@ module internal PanelPickers =
         request (PathTravel.Open None) picker.start picker state
 
     let openSetting field (state: ClientSnapshot) =
-        let workdir = (ClientState.conversation state).workdir
+        let workdir = ((ClientState.conversation state).Workdir(state.sessions))
 
         let openPicker options current state =
             let picker = PathPicker.init options current workdir
@@ -150,7 +152,7 @@ module internal PanelPickers =
                    request = None
                } as origin),
           Some target,
-          (FormField.Detail _ | FormField.Group _) when supportsDetail origin field ->
+          (FormField.Detail _ | FormField.Group _) when supportsDetail state.conversationDefaults origin field ->
             openPicker target (ClientEditors.pageText origin field "") state
         | None, Some target, FormField.Session SettingField.Workdir -> openPicker target workdir state
         | Some { state = PanelPage.Settings _ }, Some _, FormField.Avatar AvatarSettingField.Model when
@@ -233,7 +235,7 @@ module internal PanelPickers =
                     applySetting (FormField.Session SettingField.Workdir)
                 | (parent, _) :: _ when parent.owner = active.owner && parent.owner = state.selected ->
                     let setDetail field =
-                        if supportsDetail parent field then
+                        if supportsDetail state.conversationDefaults parent field then
                             finish (fun next ->
                                 ClientPanelUpdate.update (PanelAction.SetFieldText(field, value)) next, [])
                         else

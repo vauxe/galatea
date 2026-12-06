@@ -35,8 +35,11 @@ let private existingTests =
                 <| fun () ->
                     let entry =
                         ((item "custom tool" ItemKind.Tool 1L ItemState.Returned "ok")
-                         |> ClientItem.toolIdentity (Some(ToolIdentity.ofName "custom"))
-                         |> ClientItem.diff (
+                         |> ClientViewTestFixture.editTool (fun tool ->
+                             { tool with
+                                 identity = ToolIdentity.ofName "custom"
+                             })
+                         |> ClientViewTestFixture.withToolDiff (
                              Some
                                  {
                                      text = "+```preview"
@@ -182,7 +185,10 @@ let private existingTests =
                             1L
                             ItemState.Returned
                             "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}"
-                        |> ClientItem.arguments (Some "{\"command\":\"git status\"}")
+                        |> ClientViewTestFixture.editTool (fun tool ->
+                            { tool with
+                                arguments = Some "{\"command\":\"git status\"}"
+                            })
 
                     let returned = ToolPresentation.detailText call
                     contains "git status" returned "arguments remain available"
@@ -260,7 +266,7 @@ module private Presentation =
                 <| fun () ->
                     let item =
                         tool "edit" "edit" "a.fs"
-                        |> ClientItem.diff (
+                        |> ClientViewTestFixture.withToolDiff (
                             Some
                                 {
                                     text = "--- a\n+++ b\n-old\n+new\n+next\n"

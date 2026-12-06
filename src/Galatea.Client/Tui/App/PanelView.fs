@@ -16,7 +16,7 @@ module internal PanelView =
 
         let activities =
             [
-                for id in Option.toList panel.requestId do
+                for id in Option.toList panel.request do
                     yield PanelWidgets.requestActivity state id
                 match panel.state with
                 | PanelPage.Settings _
@@ -145,7 +145,9 @@ module internal PanelView =
                 picker
             |> render
         | PanelPage.Tools local -> ToolsView.presentation frame width local |> render
-        | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state local |> render
+        | PanelPage.Status local ->
+            StatusPanel.view (context PanelMsg.Status) state panel.request.IsSome local
+            |> render
         | PanelPage.Rename local ->
             let session =
                 ClientState.selectedSession state
@@ -158,7 +160,7 @@ module internal PanelView =
             |> render
         | PanelPage.Leave -> Dialogs.Leave.view (context PanelMsg.Leave) |> render
         | PanelPage.Context local ->
-            ContextPanel.view (context PanelMsg.Context) state panel.requestId.IsSome local
+            ContextPanel.view (context PanelMsg.Context) state panel.request.IsSome local
             |> render
         | PanelPage.Call local ->
             CallPanel.view palette bodyWidth bodyHeight state panel dismiss read local
@@ -167,7 +169,7 @@ module internal PanelView =
         | PanelPage.Alerts -> AlertsPanel.view (context PanelMsg.Alerts) state panel dismiss read |> render
         | PanelPage.Rewind local -> Rewind.view (context PanelMsg.Rewind) state local |> render
         | PanelPage.Search local ->
-            Search.view (context PanelMsg.Search) panel.requestId.IsSome dismiss (ClientAction.Copy >> scoped) local
+            Search.view (context PanelMsg.Search) panel.request.IsSome dismiss (ClientAction.Copy >> scoped) local
             |> render
         | PanelPage.Btw local -> Dialogs.Btw.view local |> render
 

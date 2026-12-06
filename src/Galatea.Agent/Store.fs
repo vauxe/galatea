@@ -34,7 +34,7 @@ type internal SessionObservationMetadata =
     {
         session: Session
         lastActivityAt: DateTimeOffset
-        unfinishedTasks: TaskRecord list
+        unfinishedTasks: ActiveTaskRecord list
         todos: TodoItem list option
         indexedPreview: MessageId option
         queuedPreview: MessageId option
@@ -134,16 +134,6 @@ type internal SessionStaging(sessions: string) =
         member _.Dispose() =
             owned |> Option.iter (fun folder -> Directory.Delete(folder, true))
 
-type private CheckoutSlot() =
-    let mutable reserved = true
-
-    member _.IsReserved = reserved
-
-    member _.TryRelease() =
-        let wasReserved = reserved
-        reserved <- false
-        wasReserved
-
 /// Shared persistent storage for Sessions, messages, and tasks.
 type Store
     private
@@ -152,14 +142,14 @@ type Store
         writeConnection: SqliteConnection,
         readConnection: SqliteConnection,
         observationConnection: SqliteConnection,
-        held: Microsoft.Win32.SafeHandles.SafeFileHandle
+        held: Microsoft.Win32.SafeHandles.SafeFileHandle,
+        cancellation: CancellationToken
     ) =
-    let historyCursorKey = Security.Cryptography.RandomNumberGenerator.GetBytes 32
     let writeGate = Lock()
     let readGate = Lock()
     let observationGate = Lock()
     let historyGate = Lock()
-    let historyShutdown = new CancellationTokenSource()
+    let historyShutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
     let mutable historyClosed = false
     let historyAdmissions = new CountdownEvent(1)
     let historySlots = new SemaphoreSlim(2, 2)
@@ -177,11 +167,59 @@ type Store
                 .ToString()
         )
 
+    static let initializeConnection (connection: SqliteConnection) =
+        connection.CreateCollation(
+            "listing_ordinal",
+            Comparison<string>(fun left right -> String.CompareOrdinal(left, right))
+        )
+
+        connection.CreateFunction(
+            "workspace_overlaps",
+            Func<string | null, string, bool>(fun directory path ->
+                match directory with
+                | Null -> false
+                | NonNull directory -> StoreWorktrees.overlaps directory path),
+            true
+        )
+
+        connection.CreateFunction(
+            "listing_directory",
+            Func<string, string | null, bool>(fun target path ->
+                match path with
+                | Null -> false
+                | NonNull path -> Galatea.HostPaths.samePath target path)
+        )
+
+        let contains (needle: string) =
+            function
+            | Null -> false
+            | NonNull(text: string) -> text.Contains(needle, StringComparison.OrdinalIgnoreCase)
+
+        connection.CreateFunction(
+            "listing_contains",
+            Func<string | null, string, bool>(fun value needle -> contains needle value),
+            true
+        )
+
+        connection.CreateFunction(
+            "listing_search",
+            Func<string, string, string | null, string | null, string | null, string, bool>
+                (fun needle id title selector directory preview ->
+                    id.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    || contains needle title
+                    || contains needle selector
+                    || contains needle directory
+                    || (StoreJson.readParts preview |> Part.previewText)
+                        .Contains(needle, StringComparison.OrdinalIgnoreCase)),
+            true
+        )
+
     static let openReader directory =
         let connection = connect directory SqliteOpenMode.ReadOnly
 
         try
             connection.Open()
+            initializeConnection connection
             use pragmas = connection.CreateCommand()
 
             pragmas.CommandText <-
@@ -285,13 +323,13 @@ type Store
             match objects.TryFind name with
             | Some [ ("index", definition) ] when definition = sql -> ()
             | None when not required -> ()
-            | _ -> raise (InvalidDataException $"Missing or incompatible v1 index '{name}'.")
+            | _ -> raise (InvalidDataException $"Missing or incompatible v2 index '{name}'.")
 
         if not (Set.isSubset requiredColumns (tableColumns transaction)) then
-            raise (InvalidDataException "The database is missing a required v1 table or column definition.")
+            raise (InvalidDataException "The database is missing a required v2 table or column definition.")
 
         if foreignKeys transaction <> requiredForeignKeys then
-            raise (InvalidDataException "The database has incompatible v1 foreign key definitions.")
+            raise (InvalidDataException "The database has incompatible v2 foreign key definitions.")
 
         if
             query transaction "PRAGMA integrity_check(1)" [] (fun r -> r.GetString 0)
@@ -311,9 +349,9 @@ type Store
 
         scan $"SELECT {sessionColumns}, last_activity_at, needs_recovery FROM sessions" (fun rows ->
             let session = readSession rows
-            ofUnix (rows.GetInt64 14) |> ignore
+            ofUnix (rows.GetInt64 sessionColumnCount) |> ignore
 
-            if rows.GetBoolean 15 then
+            if rows.GetBoolean(sessionColumnCount + 1) then
                 recoveryPlan transaction session (fun _ _ -> ())
 
             if session.parent.IsSome && (not session.closed || session.autoClose) then
@@ -322,7 +360,7 @@ type Store
 
                 unreportedHead transaction session.id |> ignore)
 
-        scan $"SELECT {taskColumns} FROM tasks WHERE done=0" (readTask >> ignore)
+        scan $"SELECT {taskColumns} FROM tasks WHERE done=0" (readActiveTask >> ignore)
         scan "SELECT id FROM groups" (fun row -> GroupRows.get transaction (GroupId(row.GetString 0)) |> ignore)
         GroupRows.wakes transaction "1" [] |> ignore
         scan StoreWorktrees.select (StoreWorktrees.read >> ignore)
@@ -374,7 +412,7 @@ type Store
             && inspectDatabase immutable SqliteOpenMode.ReadOnly (fun tx ->
                 query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ])
         then
-            // A live v1 writer owns the WAL. Read its committed snapshot under SQLite locks.
+            // A live v2 writer owns the WAL. Read its committed snapshot under SQLite locks.
             inspectDatabase database SqliteOpenMode.ReadOnly validate
         else
             // Even mode=ro may create shared memory or need journal recovery. Keep those writes private.
@@ -415,19 +453,28 @@ type Store
 
             result)
 
-    // A checkout hook can await Git before registering its Creating row. Its logical call owns
-    // one slot until that registration commits or the hook exits without registering.
-    let checkoutSlot = AsyncLocal<CheckoutSlot option>()
-    let mutable unregisteredCheckouts = 0
+    let withTransientReader admit refused action =
+        let closed, admitted =
+            Galatea.Sync.withLock historyGate (fun () ->
+                if historyClosed then
+                    true, None
+                else
+                    let lease = admit ()
+                    lease |> Option.iter (fun _ -> historyAdmissions.AddCount())
+                    false, lease)
 
-    let releaseSlot (slot: CheckoutSlot) =
-        if slot.TryRelease() then
-            unregisteredCheckouts <- unregisteredCheckouts - 1
+        match admitted with
+        | None -> refused closed
+        | Some lease ->
+            try
+                action lease
+            finally
+                historyAdmissions.Signal() |> ignore
 
-    let registerWorktree action =
-        Galatea.Sync.withLock writeGate (fun () ->
-            writeResult action
-            |> Result.map (fun () -> checkoutSlot.Value |> Option.iter releaseSlot))
+    let readTransient action =
+        withTransientReader (fun () -> Some()) (fun _ -> raise (ObjectDisposedException(nameof Store))) (fun () ->
+            use connection = openReader directory
+            action connection)
 
     let hasQueuedIn transaction (SessionId id) requiringStep =
         query
@@ -528,7 +575,7 @@ type Store
                  + ", (SELECT group_id FROM group_members WHERE session_id=sessions.id) FROM sessions "
                  + predicate)
                 (("@parts", box inputPartsPath) :: parameters)
-                (fun r -> readSummaryRow r, text r 17 |> Option.map GroupId)
+                (fun r -> readSummaryRow r, text r (sessionColumnCount + 3) |> Option.map GroupId)
             |> readSummaries tx
 
         let ids =
@@ -631,57 +678,25 @@ type Store
                 [ "@owners", box (StoreJson.strings owners) ]
                 StoreWorktrees.read)
 
-    member internal _.ReserveCheckoutSlot(limit) =
-        Galatea.Sync.withLock writeGate (fun () ->
-            match limit with
-            | Some maximum when
-                transact writeGate writeConnection true StoreWorktrees.activeCount
-                + unregisteredCheckouts
-                >= maximum
-                ->
-                Error(StoreWorktrees.activeLimitError maximum)
-            | _ ->
-                let previous = checkoutSlot.Value
-                let slot = CheckoutSlot()
-                checkoutSlot.Value <- Some slot
-                unregisteredCheckouts <- unregisteredCheckouts + 1
-
-                Ok
-                    { new IDisposable with
-                        member _.Dispose() =
-                            match checkoutSlot.Value with
-                            | Some current when Object.ReferenceEquals(current, slot) -> checkoutSlot.Value <- previous
-                            | _ -> ()
-
-                            Galatea.Sync.withLock writeGate (fun () -> releaseSlot slot)
-                    })
-
     member _.RegisterWorktree(wt, owner, now) =
-        registerWorktree (fun tx -> StoreWorktrees.register tx wt owner now)
+        writeResult (fun tx -> StoreWorktrees.register tx wt owner now)
 
     member _.ActiveWorktreeCount() = read StoreWorktrees.activeCount
 
-    member _.ReserveWorktree(wt: WorktreeRef, now, ?maxActive: int) =
-        registerWorktree (fun tx ->
-            let overlaps (session: Session) =
-                match session.settings.workspace with
-                | Workspace.Dir(path, WorkspaceAccess.ReadWrite) when not session.closed ->
-                    StoreWorktrees.overlaps path wt.path
-                | _ -> false
+    member _.ReserveWorktree(wt: WorktreeRef, now) =
+        writeResult (fun tx ->
+            let overlaps =
+                query
+                    tx
+                    """SELECT 1 FROM sessions WHERE closed=0 AND workspace_access='read_write'
+                       AND workspace_overlaps(workspace_path,@path) LIMIT 1"""
+                    [ "@path", box wt.path ]
+                    ignore
 
-            let otherSlots =
-                unregisteredCheckouts
-                - (if checkoutSlot.Value |> Option.exists _.IsReserved then
-                       1
-                   else
-                       0)
-
-            match maxActive with
-            | Some limit when StoreWorktrees.activeCount tx + otherSlots >= limit ->
-                Error(StoreWorktrees.activeLimitError limit)
-            | _ when sessionsIn tx |> List.exists overlaps ->
-                Error "A writable directory overlaps the managed worktree."
-            | _ -> StoreWorktrees.register tx wt None now)
+            if overlaps.IsEmpty then
+                StoreWorktrees.register tx wt None now
+            else
+                Error "A writable directory overlaps the managed worktree.")
 
     member _.ActivateWorktree(id, now) =
         writeResult (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
@@ -765,13 +780,7 @@ type Store
             | _ -> Error "An unclaimed worktree with no open borrowers is required.")
 
     member _.RemoveReclaimedWorktree(id) =
-        write (fun tx ->
-            execute
-                tx
-                "DELETE FROM worktrees WHERE id=@id AND owner_session_id IS NULL AND state='reclaim_pending'"
-                [ "@id", box id ]
-                =
-                1)
+        write (fun tx -> StoreWorktrees.removeUnowned tx id)
 
     member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
 
@@ -780,55 +789,48 @@ type Store
     member internal _.QueryHistory(current: Session, sql, maxChars, cancellation: CancellationToken) =
         let clock = Diagnostics.Stopwatch.StartNew()
 
-        let admission =
-            Galatea.Sync.withLock historyGate (fun () ->
-                if historyClosed then
-                    None
-                else
-                    let source =
-                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, historyShutdown.Token)
+        withTransientReader
+            (fun () ->
+                let source =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellation, historyShutdown.Token)
 
-                    source.CancelAfter HistoryQuery.deadline
-                    historyAdmissions.AddCount()
-                    Some source)
+                source.CancelAfter HistoryQuery.deadline
+                Some source)
+            (fun _ -> Error "Store is closed.")
+            (fun source ->
+                use timeout = source
 
-        match admission with
-        | None -> Error "Store is closed."
-        | Some source ->
-            use timeout = source
+                let interrupted () =
+                    timeout.IsCancellationRequested || clock.Elapsed >= HistoryQuery.deadline
 
-            let interrupted () =
-                timeout.IsCancellationRequested || clock.Elapsed >= HistoryQuery.deadline
+                try
+                    let acquired =
+                        Interlocked.Increment(&queuedHistoryReaders) |> ignore
 
-            try
-                let acquired =
-                    Interlocked.Increment(&queuedHistoryReaders) |> ignore
+                        try
+                            historySlots.Wait(max TimeSpan.Zero (HistoryQuery.deadline - clock.Elapsed), timeout.Token)
+                        finally
+                            Interlocked.Decrement(&queuedHistoryReaders) |> ignore
 
-                    try
-                        historySlots.Wait(max TimeSpan.Zero (HistoryQuery.deadline - clock.Elapsed), timeout.Token)
-                    finally
-                        Interlocked.Decrement(&queuedHistoryReaders) |> ignore
-                        historyAdmissions.Signal() |> ignore
-
-                if acquired then
-                    try
-                        if interrupted () then
-                            Error "History query interrupted."
-                        else
-                            HistoryQuery.run
-                                (Path.Combine(directory, "galatea.sqlite"))
-                                current
-                                sql
-                                maxChars
-                                timeout.Token
-                                interrupted
-                                &activeHistoryQueries
-                    finally
-                        historySlots.Release() |> ignore
-                else
-                    Error "History query interrupted."
-            with :? OperationCanceledException when timeout.IsCancellationRequested ->
-                Error "History query interrupted."
+                    if acquired then
+                        try
+                            if interrupted () then
+                                Error "History query interrupted."
+                            else
+                                HistoryQuery.run
+                                    (Path.Combine(directory, "galatea.sqlite"))
+                                    current
+                                    sql
+                                    maxChars
+                                    timeout.Token
+                                    interrupted
+                                    &activeHistoryQueries
+                        finally
+                            historySlots.Release() |> ignore
+                    else
+                        Error "History query interrupted."
+                with :? OperationCanceledException when timeout.IsCancellationRequested ->
+                    Error "History query interrupted.")
 
     member _.Directory = directory
 
@@ -839,7 +841,10 @@ type Store
 
     /// Opens a store directory, creating it and its schema when absent.
     /// The store holds its directory lock until disposal.
-    static member Open(directory: string) =
+    static member Open(directory: string, ?cancellation: CancellationToken) =
+        let cancellation = defaultArg cancellation CancellationToken.None
+        cancellation.ThrowIfCancellationRequested()
+
         if Galatea.HostPaths.hasDatabase directory then
             preflight directory true
 
@@ -853,6 +858,7 @@ type Store
 
         try
             writeConnection.Open()
+            initializeConnection writeConnection
 
             do
                 use transaction = writeConnection.BeginTransaction(deferred = false)
@@ -884,7 +890,7 @@ type Store
                 let observationConnection = openReader directory
 
                 try
-                    new Store(directory, writeConnection, readConnection, observationConnection, held)
+                    new Store(directory, writeConnection, readConnection, observationConnection, held, cancellation)
                 with _ ->
                     observationConnection.Dispose()
                     reraise ()
@@ -904,23 +910,20 @@ type Store
     member this.CreateSession
         (
             settings: Settings,
-            parent: SessionId option,
+            lineage: SessionLineage,
             title: string option,
             now: DateTimeOffset,
             ?id: SessionId,
-            ?selector: string,
             ?budget: int64,
-            ?origin: MessageId,
             ?activatedTools: Set<string>
         ) =
         this.WriteTransaction(fun transaction ->
             let inherited =
-                if parent.IsSome then
-                    Set.empty
-                else
-                    Set.intersect settings.tools (defaultArg activatedTools Set.empty)
+                match lineage with
+                | SessionLineage.Child _ -> Set.empty
+                | SessionLineage.Root _ -> Set.intersect settings.tools (defaultArg activatedTools Set.empty)
 
-            createSession transaction settings parent title now id selector origin budget false inherited)
+            createSession transaction settings lineage title now id budget false inherited)
 
     member internal _.StageSession() =
         new SessionStaging(Path.Combine(directory, "sessions"))
@@ -932,7 +935,7 @@ type Store
         (settings, id, selector, title, budget, now, stage: SessionStaging, body, client, attached)
         =
         writeResult (fun tx ->
-            createSession tx settings None title now (Some id) (Some selector) None budget false Set.empty
+            createSession tx settings (SessionLineage.Root(Some selector)) title now (Some id) budget false Set.empty
             |> Result.map (fun session ->
                 let stored =
                     if attached then
@@ -956,12 +959,10 @@ type Store
             createSession
                 tx
                 settings
-                None
+                (SessionLineage.Root(Some selector))
                 title
                 now
                 (Some id)
-                (Some selector)
-                None
                 None
                 false
                 (Set.intersect settings.tools activated)
@@ -1038,12 +1039,10 @@ type Store
                 createSession
                     tx
                     settings
-                    (Some parent)
+                    (SessionLineage.Child(parent, origin))
                     None
                     now
                     (Some childId)
-                    None
-                    (Some origin)
                     None
                     autoClose
                     Set.empty
@@ -1152,16 +1151,17 @@ type Store
                         && (unfinishedTasksIn transaction session
                             |> List.exists (fun task ->
                                 match task.state with
-                                | TaskState.WaitingForPermission _
-                                | TaskState.Approved -> true
+                                | ActiveTaskState.WaitingForPermission _
+                                | ActiveTaskState.Approved -> true
                                 | _ -> false))
                     then
                         Error "Resolve the open permission prompts before changing the working directory."
                     else
                         execute
                             transaction
-                            "UPDATE sessions SET settings = @settings WHERE id = @id;"
-                            [ "@settings", box (StoreJson.encodeSettings next); "@id", box id ]
+                            "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access WHERE id=@id;"
+                            (workspaceParameters next.workspace
+                             @ [ "@settings", box (StoreJson.encodeSettings next); "@id", box id ])
                         |> ignore
 
                         Ok()))
@@ -1317,12 +1317,13 @@ type Store
                         if next <> current.settings || budget <> None then
                             execute
                                 transaction
-                                "UPDATE sessions SET settings = @settings, budget = COALESCE(@budget, budget) WHERE id = @id;"
-                                [
-                                    "@settings", box (StoreJson.encodeSettings next)
-                                    "@budget", optional budget
-                                    "@id", box id
-                                ]
+                                "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access, budget=coalesce(@budget,budget) WHERE id=@id;"
+                                (workspaceParameters next.workspace
+                                 @ [
+                                     "@settings", box (StoreJson.encodeSettings next)
+                                     "@budget", optional budget
+                                     "@id", box id
+                                 ])
                             |> ignore
 
                         let stored =
@@ -1454,9 +1455,6 @@ type Store
             sessionIn transaction id
             |> Option.map (fun session -> session, logIn transaction id, tasksIn transaction id))
 
-    member internal _.HistoryCursorTag(payload: byte array) =
-        Security.Cryptography.HMACSHA256.HashData(historyCursorKey, payload)
-
     member internal _.ReadConversation(id, after, position, around, pageSize, select, project, ?issuedCursor) =
         let page transaction =
             let issued = defaultArg issuedCursor false
@@ -1490,20 +1488,22 @@ type Store
         match select with
         | None -> read page
         | Some _ ->
-            let admitted =
-                Galatea.Sync.withLock historyGate (fun () -> not historyClosed && historySlots.Wait(0))
-
-            if not admitted then
-                Error "Conversation search is busy. Retry when an active history read completes."
-            else
-                try
-                    use connection = openReader directory
-                    use transaction = connection.BeginTransaction(deferred = true)
-                    let result = page transaction
-                    transaction.Commit()
-                    result
-                finally
-                    historySlots.Release() |> ignore
+            withTransientReader
+                (fun () -> if historySlots.Wait 0 then Some() else None)
+                (fun closed ->
+                    if closed then
+                        Error "Store is closed."
+                    else
+                        Error "Conversation search is busy. Retry when an active history read completes.")
+                (fun () ->
+                    try
+                        use connection = openReader directory
+                        use transaction = connection.BeginTransaction(deferred = true)
+                        let result = page transaction
+                        transaction.Commit()
+                        result
+                    finally
+                        historySlots.Release() |> ignore)
 
     member internal _.RewindInputs(SessionId id as session, head) =
         read (fun transaction ->
@@ -1554,7 +1554,10 @@ type Store
                 transaction
                 $"SELECT %s{sessionColumns}, last_activity_at, first_user_id FROM sessions WHERE id = @id;"
                 [ "@id", box id ]
-                (fun reader -> readSession reader, ofUnix (reader.GetInt64 14), text reader 15 |> Option.map MessageId)
+                (fun reader ->
+                    readSession reader,
+                    ofUnix (reader.GetInt64 sessionColumnCount),
+                    text reader (sessionColumnCount + 1) |> Option.map MessageId)
             |> List.tryHead
             |> Option.map (fun (session, lastActivity, indexedPreview) ->
                 let sameHead = cached |> Option.filter (fun entry -> entry.head = session.head)
@@ -1657,8 +1660,8 @@ type Store
                     tx
                     ($"SELECT {sessionColumns},last_activity_at,"
                      + """EXISTS(SELECT 1 FROM tasks WHERE session_id=sessions.id AND done=0),
-                          EXISTS(SELECT 1 FROM tasks WHERE session_id=sessions.id AND done=0
-                              AND (state=@answer OR json_type(state,'$.WaitingForPermission') IS NOT NULL))
+                          (SELECT id FROM tasks WHERE session_id=sessions.id AND done=0
+                              AND (state=@answer OR json_type(state,'$.WaitingForPermission') IS NOT NULL) LIMIT 1)
                           FROM sessions WHERE closed=0 AND (root_id, CASE WHEN parent_id IS NULL THEN '' ELSE id END) >= (@root,@child)
                           ORDER BY root_id, CASE WHEN parent_id IS NULL THEN '' ELSE id END LIMIT @limit""")
                     [
@@ -1666,9 +1669,13 @@ type Store
                         "@child", box (if root = firstSession then "" else firstSession)
                         // One lookahead plus room for a resumed Session whose remaining tasks have settled.
                         "@limit", box (size + 2)
-                        "@answer", box (StoreJson.encodeTaskState TaskState.WaitingForAnswer)
+                        "@answer", box (StoreJson.encodeTaskState (TaskState.Active ActiveTaskState.WaitingForAnswer))
                     ]
-                    (fun r -> readSession r, r.GetInt64 14, r.GetBoolean 15, r.GetBoolean 16)
+                    (fun r ->
+                        readSession r,
+                        r.GetInt64 sessionColumnCount,
+                        r.GetBoolean(sessionColumnCount + 1),
+                        text r (sessionColumnCount + 2) |> Option.map TaskId)
 
             let rec collect remaining kept rows =
                 match rows with
@@ -1686,7 +1693,7 @@ type Store
                                 (fun r ->
                                     r.GetString 0,
                                     r.GetString 1,
-                                    StoreJson.decodeTaskState (r.GetString 2),
+                                    StoreJson.decodeActiveTaskState (r.GetString 2),
                                     integer r 3 |> Option.map ofUnix)
                         else
                             []
@@ -1717,28 +1724,26 @@ type Store
     member internal _.LatestStandaloneRoot(matchesDirectory, cancellation: CancellationToken) =
         // The directory comparison can touch the filesystem. Its reader never holds the Store's shared read gate.
         cancellation.ThrowIfCancellationRequested()
-        use connection = openReader directory
-        use command = connection.CreateCommand()
 
-        command.CommandText <-
-            """SELECT id, settings FROM sessions
-               WHERE closed=0 AND parent_id IS NULL
-                   AND NOT EXISTS(SELECT 1 FROM group_members WHERE session_id=sessions.id)
-               ORDER BY last_activity_at DESC, id"""
+        readTransient (fun connection ->
+            use command = connection.CreateCommand()
 
-        use rows = command.ExecuteReader()
-        let mutable selected = None
+            command.CommandText <-
+                $"""SELECT id, {workspaceDirectory} FROM sessions
+                   WHERE closed=0 AND parent_id IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM group_members WHERE session_id=sessions.id)
+                   ORDER BY last_activity_at DESC, id"""
 
-        while selected.IsNone && rows.Read() do
-            cancellation.ThrowIfCancellationRequested()
+            use rows = command.ExecuteReader()
+            let mutable selected = None
 
-            if
-                (StoreJson.decodeSettings (rows.GetString 1)).directory
-                |> Option.exists matchesDirectory
-            then
-                selected <- Some(SessionId(rows.GetString 0))
+            while selected.IsNone && rows.Read() do
+                cancellation.ThrowIfCancellationRequested()
 
-        selected
+                if text rows 1 |> Option.exists matchesDirectory then
+                    selected <- Some(SessionId(rows.GetString 0))
+
+            selected)
 
     member internal _.ListingPage
         (
@@ -1748,7 +1753,6 @@ type Store
             sessionId: string option,
             directoryFilter: string option,
             search: string option,
-            matchesText,
             cursor,
             size
         ) =
@@ -1764,7 +1768,8 @@ type Store
                         | None -> ()
                     ]
                     (fun r ->
-                        SessionId(r.GetString 0), (TaskId(r.GetString 1), StoreJson.decodeTaskState (r.GetString 2)))
+                        SessionId(r.GetString 0),
+                        (TaskId(r.GetString 1), StoreJson.decodeActiveTaskState (r.GetString 2)))
                 |> List.groupBy fst
                 |> List.map (fun (id, rows) -> id, List.map snd rows)
                 |> Map.ofList
@@ -1790,37 +1795,6 @@ type Store
                 || not (query tx "SELECT 1 FROM sessions WHERE id GLOB '*[𐀀-􏿿]*' LIMIT 1" [] ignore).IsEmpty
 
             let order = if ordinal then "id COLLATE listing_ordinal" else "id"
-
-            if ordinal then
-                readConnection.CreateCollation(
-                    "listing_ordinal",
-                    Comparison<string>(fun left right -> String.CompareOrdinal(left, right))
-                )
-
-            if directoryFilter.IsSome then
-                readConnection.CreateFunction(
-                    "listing_directory",
-                    Func<string, string, bool>(fun path settings ->
-                        (StoreJson.decodeSettings settings).directory
-                        |> Option.exists (Galatea.HostPaths.samePath path))
-                )
-
-            if search.IsSome then
-                readConnection.CreateFunction(
-                    "listing_search",
-                    Func<string, string, string, string, string, string, bool>
-                        (fun needle id title selector settings preview ->
-                            matchesText
-                                needle
-                                id
-                                title
-                                selector
-                                (StoreJson.decodeSettings settings).directory
-                                (if String.IsNullOrEmpty preview then
-                                     None
-                                 else
-                                     Some(StoreJson.readParts preview)))
-                )
 
             let selected = ResizeArray<string>()
 
@@ -1874,11 +1848,9 @@ type Store
                                                 else
                                                     "sessions.id=candidate.value"
                                             if directoryFilter.IsSome then
-                                                "listing_directory(@directory,settings)"
+                                                $"listing_directory(@directory,{workspaceDirectory})"
                                             if search.IsSome then
-                                                "listing_search(@search,sessions.id,coalesce(title,''),coalesce(selector,sessions.id),settings,coalesce("
-                                                + previewColumn
-                                                + ",''))"
+                                                $"listing_search(@search,sessions.id,title,selector,{workspaceDirectory},coalesce({previewColumn},'[]'))"
                                         ]
 
                                     let source =
@@ -1982,38 +1954,37 @@ type Store
 
     member internal _.PreviewHistory(current: Session) =
         // Archive scans should not make a caller holding the host gate wait for the store's shared reader.
-        use reader = connect directory SqliteOpenMode.ReadOnly
-        reader.Open()
-        use transaction = reader.BeginTransaction(deferred = true)
+        readTransient (fun reader ->
+            use transaction = reader.BeginTransaction(deferred = true)
 
-        let path = pathIn transaction current.id current.head false false
+            let path = pathIn transaction current.id current.head false false
 
-        let audit =
-            query
-                transaction
-                (branch
-                 + """ SELECT b.kind, b.id,
-                            CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantModel) END,
-                            CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantUsage) END
-                       FROM branch b CROSS JOIN messages m ON m.id = b.id
-                       WHERE b.kind IN ('summary', 'assistant') ORDER BY b.depth DESC;""")
-                ([
-                    "@assistantModel", box StorePath.assistantModel
-                    "@assistantUsage", box StorePath.assistantUsage
-                 ]
-                 @ branchParameters current.id current.head true false)
-                (fun row ->
-                    if row.GetString 0 = "summary" then
-                        CacheAuditEntry.Summary
-                    else
-                        CacheAuditEntry.Assistant(
-                            MessageId(row.GetString 1),
-                            row.GetString 2,
-                            StoreJson.decodeUsage (row.GetString 3)
-                        ))
+            let audit =
+                query
+                    transaction
+                    (branch
+                     + """ SELECT b.kind, b.id,
+                                CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantModel) END,
+                                CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantUsage) END
+                           FROM branch b CROSS JOIN messages m ON m.id = b.id
+                           WHERE b.kind IN ('summary', 'assistant') ORDER BY b.depth DESC;""")
+                    ([
+                        "@assistantModel", box StorePath.assistantModel
+                        "@assistantUsage", box StorePath.assistantUsage
+                     ]
+                     @ branchParameters current.id current.head true false)
+                    (fun row ->
+                        if row.GetString 0 = "summary" then
+                            CacheAuditEntry.Summary
+                        else
+                            CacheAuditEntry.Assistant(
+                                MessageId(row.GetString 1),
+                                row.GetString 2,
+                                StoreJson.decodeUsage (row.GetString 3)
+                            ))
 
-        transaction.Commit()
-        path, audit
+            transaction.Commit()
+            path, audit)
 
     member internal _.ActivePath(session) =
         read (fun transaction ->
@@ -2090,16 +2061,6 @@ type Store
 
             execute
                 transaction
-                """DELETE FROM worktrees WHERE state IN ('reclaim_pending', 'reclaimed')
-                                   AND id IN (SELECT value FROM json_each(@reclaimed)) AND owner_session_id IN (SELECT value FROM json_each(@ids))"""
-                [
-                    "@reclaimed", box (StoreJson.strings (defaultArg reclaimed []))
-                    "@ids", box json
-                ]
-            |> ignore
-
-            execute
-                transaction
                 """DELETE FROM messages_fts WHERE rowid IN
                    (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
                 [ "@ids", box json ]
@@ -2115,6 +2076,9 @@ type Store
             for child in removed do
                 execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
                 |> ignore
+
+            for tree in defaultArg reclaimed [] do
+                StoreWorktrees.removeUnowned transaction tree |> ignore
 
             List.rev removed |> List.map SessionId)
 
@@ -2148,11 +2112,9 @@ type Store
 
             if close then
                 historyShutdown.Cancel()
-                // Wait for queued callers to leave Wait before draining permits held by private readers.
+                // Readers close their connections and release their permits before leaving the drain.
                 historyAdmissions.Signal() |> ignore
                 historyAdmissions.Wait()
-                historySlots.Wait()
-                historySlots.Wait()
                 historyAdmissions.Dispose()
                 historySlots.Dispose()
                 historyShutdown.Dispose()

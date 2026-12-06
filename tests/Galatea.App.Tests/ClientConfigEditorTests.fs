@@ -145,7 +145,11 @@ let private formTests =
 
                 for delta, expected in [ -1, "high"; 1, "low" ] do
                     let stepped, _ = SettingsActions.actStepSetting field delta refreshed
-                    Expect.equal (ClientState.conversation stepped).effort (Some expected) "step into the valid list"
+
+                    Expect.equal
+                        ((ClientState.conversation stepped).Effort(stepped.sessions))
+                        (Some expected)
+                        "step into the valid list"
 
                 for model, label, expectedTone in
                     [
@@ -355,7 +359,7 @@ let private formTests =
                     let view = ClientState.conversation current
 
                     Expect.equal
-                        (view.model, view.effort)
+                        (view.Model(current.sessions), view.Effort(current.sessions))
                         (Some model.slug, Some "high")
                         "Enter applies the highlighted model and chosen tier"
 
@@ -488,7 +492,7 @@ let private formTests =
                 let sessionState =
                     withSession bound
                     |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                    |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                    |> QueryResponseFixtures.configured settings
 
                 let draft =
                     config ()
@@ -633,7 +637,7 @@ let private formTests =
                         if target = SettingsDetail.TokenBudget then
                             session ()
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> QueryResponseFixtures.configured settings
                         else
                             config ()
 
@@ -703,7 +707,7 @@ let private formTests =
 
                             withSession root
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> QueryResponseFixtures.configured settings
                         else
                             config ()
 
@@ -1116,7 +1120,7 @@ let private runtimeTest =
                         (Some edit)
                         None
                         terminal.Device
-                        terminal.Attach
+                        terminal.Attachments
                         (fun _ -> Ok())
                         root
                         "draft"

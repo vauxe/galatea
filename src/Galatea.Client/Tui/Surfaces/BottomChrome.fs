@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open System
 open System.Text
 open Galatea.Protocol
+open Galatea.App.Common
 open Galatea.Terminal
 
 type FooterAction =
@@ -90,14 +91,14 @@ module BottomChrome =
         let modelText =
             match session with
             | Some value -> Some value.binding.model
-            | None -> conversation.model
+            | None -> (conversation.Model(state.sessions))
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
             |> Option.map (singleLine >> ClientChrome.abbreviate (min 18 (max 8 (columns / 4))))
 
         let effort =
             match session with
             | Some value -> value.binding.reasoning_effort
-            | None -> conversation.effort
+            | None -> (conversation.Effort(state.sessions))
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
         let sessionBadge =
@@ -173,11 +174,7 @@ module BottomChrome =
                         let labels =
                             [
                                 ClientChrome.abbreviate 16 (singleLine rawEffort)
-                                match rawEffort.Trim().ToLowerInvariant() with
-                                | "minimal" -> "min"
-                                | "medium" -> "med"
-                                | "xhigh" -> "xh"
-                                | _ -> ()
+                                yield! ReasoningEffort.tryFind rawEffort |> Option.bind _.shortLabel |> Option.toList
                             ]
 
                         1, TerminalTheme.reasoningEffortStyle palette rawEffort, labels, None
@@ -706,11 +703,11 @@ module BottomChrome =
                             for item in items do
                                 let mark, color =
                                     match item.status with
-                                    | "in_progress" -> "▸", palette.Accent
-                                    | "done" -> "✓", palette.Muted
-                                    | "skipped" -> "–", palette.Muted
-                                    | "failed" -> "✗", palette.Error
-                                    | _ -> "○", palette.Foreground
+                                    | TodoStatus.InProgress -> "▸", palette.Accent
+                                    | TodoStatus.Done -> "✓", palette.Muted
+                                    | TodoStatus.Skipped -> "–", palette.Muted
+                                    | TodoStatus.Failed -> "✗", palette.Error
+                                    | TodoStatus.Pending -> "○", palette.Foreground
 
                                 let prefix = "  " + mark + " "
 
@@ -882,7 +879,9 @@ module BottomChrome =
 
                     let label =
                         "! Shell · "
-                        + ClientChrome.directory (max 1 (min 28 (remaining - 10))) conversation.workdir
+                        + ClientChrome.directory
+                            (max 1 (min 28 (remaining - 10)))
+                            (conversation.Workdir(snapshot.sessions))
 
                     let style = TerminalTheme.foreground palette.Attention
 

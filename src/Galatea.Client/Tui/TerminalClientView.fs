@@ -201,6 +201,7 @@ module internal TerminalClientView =
                 columns
                 lines
                 inputs.renderAvatar
+                snapshot.stageDisplay
                 snapshot.interaction.avatar
                 (frost inputs.palette snapshot.preferences)
 
@@ -225,7 +226,7 @@ module internal TerminalClientView =
 
         let element =
             match snapshot.interaction.avatar with
-            | Some { uiHidden = true; display = stage } ->
+            | Some { uiHidden = true } ->
                 Stage.render
                     inputs.palette
                     dispatch
@@ -235,7 +236,7 @@ module internal TerminalClientView =
                     lines
                     backdrop
                     (frost inputs.palette snapshot.preferences)
-                    stage
+                    snapshot.stageDisplay
                     snapshot
             | _ ->
                 Ui.layers

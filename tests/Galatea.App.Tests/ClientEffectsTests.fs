@@ -38,9 +38,12 @@ let tests =
                             emit (ClientEvent.Act(ClientAction.Progress "failure"))
                             Expect.equal committed "first" "a synchronous failure cannot reenter the current event"
                             observed.Add "second effect"
+
+                        true
                     | _ -> failtest "unexpected event"
 
-                emit <- TerminalClient.eventHandler (fun () -> true) handle (fun () -> observed.Add "frame")
+                emit <- ClientRuntime.eventHandler (fun () -> true) handle (fun () -> observed.Add "frame")
+
                 emit (ClientEvent.Act(ClientAction.Progress "first"))
 
                 Expect.sequenceEqual
@@ -55,7 +58,9 @@ let tests =
 
                 let handle =
                     function
-                    | ClientEvent.Act(ClientAction.Progress name) -> observed.Add name
+                    | ClientEvent.Act(ClientAction.Progress name) ->
+                        observed.Add name
+                        true
                     | _ -> failtest "unexpected event"
 
                 let publish () =
@@ -63,7 +68,8 @@ let tests =
                         emit (ClientEvent.Act(ClientAction.Progress "published"))
                         Expect.equal observed.Count 1 "publication finishes before its callback commits"
 
-                emit <- TerminalClient.eventHandler (fun () -> true) handle publish
+                emit <- ClientRuntime.eventHandler (fun () -> true) handle publish
+
                 emit (ClientEvent.Act(ClientAction.Progress "first"))
                 Expect.sequenceEqual observed [ "first"; "published" ] "both events commit"
 
@@ -79,9 +85,11 @@ let tests =
                         observed.Add name
                         emit (ClientEvent.Act(ClientAction.Progress "queued"))
                         running <- false
+                        true
                     | _ -> failtest "unexpected event"
 
-                emit <- TerminalClient.eventHandler (fun () -> running) handle ignore
+                emit <- ClientRuntime.eventHandler (fun () -> running) handle ignore
+
                 emit (ClientEvent.Act(ClientAction.Progress "stop"))
                 emit (ClientEvent.Act(ClientAction.Progress "late"))
                 Expect.sequenceEqual observed [ "stop" ] "shutdown prevents further commits"

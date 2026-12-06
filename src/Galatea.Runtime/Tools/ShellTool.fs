@@ -477,8 +477,8 @@ module ShellTool =
             inlineWait =
                 fun arguments ->
                     match parse (allowUnsandboxed ()) shellAccess arguments with
-                    | Ok request when request.background -> TimeSpan.Zero
-                    | _ -> TimeSpan.FromSeconds 3.
+                    | Ok request when request.background -> ToolInlineWait.Background
+                    | _ -> ToolInlineWait.milliseconds 3000u
             target = fun _ arguments -> target (allowUnsandboxed ()) shellAccess arguments
             run =
                 fun context arguments cancellation ->

@@ -158,7 +158,7 @@ let private existingTests =
                         collection.state
                         (PanelPage.SettingsDetail(
                             ConfigDetailModel
-                                .Create(SettingsDetail.Collection SettingsCollection.Providers, Some renamed)
+                                .Create(SettingsDetail.Collection SettingsCollection.Providers, None)
                                 .Select
                                 "provider:primary"
                         ))
@@ -219,7 +219,7 @@ let private existingTests =
                         let host =
                             ClientSettings.State(directory, Config.parse initial |> Fixtures.requireOk "config")
 
-                        let snapshot = host.Get None |> Fixtures.requireOk "settings"
+                        let snapshot = host.Get(None, []) |> Fixtures.requireOk "settings"
 
                         let openProvider =
                             openDetail (SettingsDetail.Collection SettingsCollection.Providers)
@@ -231,7 +231,7 @@ let private existingTests =
                         Expect.isSome refused.panel.Value.notice "the form shows an inline refusal"
 
                         let saving, (id, version, patch) = refused |> field keyEnv "" |> save
-                        let updated = host.Update(version, patch) |> Fixtures.requireOk "save"
+                        let updated = host.Update(version, patch, []) |> Fixtures.requireOk "save"
 
                         let returned, _ =
                             receive (ServerFrame.Reply(HostReply.Settings(id, updated))) saving
@@ -313,13 +313,7 @@ let private existingTests =
 
                     Expect.equal
                         added.config.providers.Value["subscriber"]
-                        {
-                            kind = "chatgpt"
-                            key_env = None
-                            base_url = None
-                            key_file = None
-                            auth_file = Some "/work/auth.json"
-                        }
+                        (ProviderDto.ChatGpt(Some "/work/auth.json"))
                         "ChatGPT saves only its own credentials fields"
 
                     let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, added))) saving
@@ -352,7 +346,7 @@ let private existingTests =
                         returned.panel.Value.state
                         (PanelPage.SettingsDetail(
                             ConfigDetailModel
-                                .Create(SettingsDetail.Collection SettingsCollection.Providers, Some deleted)
+                                .Create(SettingsDetail.Collection SettingsCollection.Providers, None)
                                 .Select
                                 "provider:primary"
                         ))
@@ -440,29 +434,10 @@ let private existingTests =
                     let providers =
                         [
                             "openai",
-                            {
-                                kind = "openai"
-                                base_url = None
-                                key_env = Some "OPENAI_API_KEY"
-                                key_file = None
-                                auth_file = None
-                            }
-                            "chatgpt",
-                            {
-                                kind = "chatgpt"
-                                base_url = None
-                                key_env = None
-                                key_file = None
-                                auth_file = None
-                            }
+                            SettingsFixtures.provider ProviderKind.OpenAi None (Some "OPENAI_API_KEY") None None
+                            "chatgpt", ProviderDto.ChatGpt None
                             "anthropic",
-                            {
-                                kind = "anthropic"
-                                base_url = None
-                                key_env = Some "ANTHROPIC_API_KEY"
-                                key_file = None
-                                auth_file = None
-                            }
+                            SettingsFixtures.provider ProviderKind.Anthropic None (Some "ANTHROPIC_API_KEY") None None
                         ]
                         |> Map.ofList
 
@@ -480,7 +455,7 @@ let private existingTests =
                                     section (
                                         Some
                                             { selected with
-                                                reasoning_summary = Some "detailed"
+                                                reasoning_summary = Some ReasoningSummary.Detailed
                                             }
                                     )
                                 ]
@@ -514,7 +489,7 @@ let private existingTests =
                 <| fun () ->
                     let initial =
                         { ConfigForms.emptyPermissions with
-                            mode = Some "ask"
+                            mode = Some SessionPermissionMode.Ask
                             allow_unsandboxed = Some false
                             deny = Some [ "shell(rm *)" ]
                         }
@@ -614,13 +589,8 @@ let private existingTests =
                     for kind, auth in
                         [
                             "none", None
-                            "env", Some { env = Some "TOKEN"; file = None }
-                            "file",
-                            Some
-                                {
-                                    env = None
-                                    file = Some "/work/token"
-                                }
+                            "env", Some(CredentialSource.Environment "TOKEN")
+                            "file", Some(CredentialSource.File "/work/token")
                         ] do
                         let _, (_, _, patch) =
                             collection
@@ -640,15 +610,7 @@ let private existingTests =
 
                         Expect.equal
                             mount
-                            {
-                                prefix = "local"
-                                required = Some true
-                                auth = auth
-                                command = None
-                                args = None
-                                env = None
-                                url = Some "https://example.test/mcp"
-                            }
+                            (McpMountDto.Http("local", Some true, "https://example.test/mcp", auth))
                             "HTTP sends one authentication shape and no stdio fields"
 
                     let saving, effects =
@@ -671,29 +633,22 @@ let private existingTests =
                     Expect.equal
                         returned.panel.Value.state
                         (PanelPage.SettingsDetail(
-                            ConfigDetailModel
-                                .Create(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared)
-                                .Select
+                            ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Mcp, None).Select
                                 "add"
                         ))
                         "delete returns to the refreshed mount list"
 
                 testCase "deleting the last of two MCP mounts selects the previous mount"
                 <| fun () ->
-                    let mount =
-                        {
-                            prefix = "first"
-                            command = Some "/work/server"
-                            args = None
-                            env = None
-                            url = None
-                            auth = None
-                            required = None
-                        }
+                    let mount = McpMountDto.Stdio("first", None, "/work/server", None, None)
 
                     let snapshot =
                         snapshotWith
-                            [ ConfigurationSection.Mcp(Some [ mount; { mount with prefix = "last" } ]) ]
+                            [
+                                ConfigurationSection.Mcp(
+                                    Some [ mount; McpMountDto.Stdio("last", None, "/work/server", None, None) ]
+                                )
+                            ]
                             example
 
                     let saving, effects =
@@ -831,7 +786,7 @@ let private existingTests =
                             returned.panel.Value.state
                             (PanelPage.SettingsDetail(
                                 ConfigDetailModel
-                                    .Create(SettingsDetail.Collection SettingsCollection.Hooks, Some moved)
+                                    .Create(SettingsDetail.Collection SettingsCollection.Hooks, None)
                                     .Select(group.key + ":0")
                             ))
                             "move returns to the refreshed hook list"
@@ -857,16 +812,7 @@ let private existingTests =
                 <| fun () ->
                     let group = HookGroup.Stop
 
-                    let mount =
-                        {
-                            prefix = "local"
-                            required = None
-                            auth = None
-                            command = Some "server"
-                            args = None
-                            env = None
-                            url = None
-                        }
+                    let mount = McpMountDto.Stdio("local", None, "server", None, None)
 
                     let hook =
                         {
@@ -961,7 +907,7 @@ let private existingTests =
                     let refreshed, _ =
                         receive (ServerFrame.Reply(HostReply.Settings(id, updated))) reconnecting
 
-                    Expect.equal refreshed.panel.Value.settings (Some updated) "the active collection shows the refresh"
+                    Expect.equal refreshed.conversationDefaults (Some updated) "the active collection shows the refresh"
 
                     let _, effects =
                         refreshed
@@ -1039,15 +985,7 @@ let private existingTests =
                     let loaded, _ =
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Capabilities(
-                                    id,
-                                    {
-                                        session_id = None
-                                        entries = entries
-                                        cursor = None
-                                        inherited_tools = Some [ "probe"; "run" ]
-                                    }
-                                )
+                                HostReply.Capabilities(id, CapabilityPage.Draft(entries, None, Some [ "probe"; "run" ]))
                             ))
                             browsing
 
@@ -1086,7 +1024,7 @@ let private existingTests =
                         Expect.equal
                             setup
                             { SessionSetup.empty with
-                                workdir = Some "/work"
+                                workdir = Some(AbsolutePath.create "/work")
                                 profile = Some "reviewer"
                                 raw_prompt = Some true
                                 instructions = Some instructions
@@ -1119,15 +1057,7 @@ let private existingTests =
 
                     let page id baseline =
                         ServerFrame.Reply(
-                            HostReply.Capabilities(
-                                id,
-                                {
-                                    session_id = None
-                                    entries = [ entry ]
-                                    cursor = Some "1"
-                                    inherited_tools = baseline
-                                }
-                            )
+                            HostReply.Capabilities(id, CapabilityPage.Draft([ entry ], Some "1", baseline))
                         )
 
                     let opened, effects =
@@ -1257,15 +1187,7 @@ let private existingTests =
 
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Capabilities(
-                                    id,
-                                    {
-                                        session_id = None
-                                        entries = entries
-                                        cursor = None
-                                        inherited_tools = inherited
-                                    }
-                                )
+                                HostReply.Capabilities(id, CapabilityPage.Draft(entries, None, inherited))
                             ))
                             state
 
@@ -1343,17 +1265,7 @@ let private existingTests =
 
                     let loaded, _ =
                         receive
-                            (ServerFrame.Reply(
-                                HostReply.Capabilities(
-                                    id,
-                                    {
-                                        session_id = None
-                                        entries = [ entry ]
-                                        cursor = None
-                                        inherited_tools = None
-                                    }
-                                )
-                            ))
+                            (ServerFrame.Reply(HostReply.Capabilities(id, CapabilityPage.Draft([ entry ], None, None))))
                             opened
 
                     let refused = apply (ClientAction.ToggleTool "probe") loaded
@@ -1427,7 +1339,7 @@ let private existingTests =
                     let created, _ = ClientTransition.update 0L chosen picker
                     let draft = ClientState.conversation created
                     Expect.notEqual created.selected active.selected "the selected folder starts a new draft"
-                    Expect.equal draft.workdir "/alternate" "uses the chosen workdir"
+                    Expect.equal (draft.Workdir(created.sessions)) "/alternate" "uses the chosen workdir"
                     Expect.equal draft.setup.profile (Some "reviewer") "preserves the originating profile"
 
                     Expect.equal
@@ -1507,7 +1419,7 @@ let private existingTests =
                             initial
 
                     Expect.equal
-                        (ClientState.conversation running).provider
+                        ((ClientState.conversation running).Provider(running.sessions))
                         (Some "openai")
                         "the host has pinned a provider"
 
@@ -1616,6 +1528,75 @@ let private existingTests =
                     Expect.isEmpty recovered.feedback.conditions "the preceding refusal is resolved"
                     Expect.equal recovered.notice (Some "Deleted 2 session(s).") "the success notice is visible"
 
+                testCase "removing a background subtree drops director items and the Group return to its member"
+                <| fun () ->
+                    let root = session "root" None "root" SessionRunState.Closed
+                    let child = session "child" (Some "root") "root" SessionRunState.Waiting
+                    let initial = ClientState.create "/work" "draft"
+
+                    let item =
+                        ClientConversations.item
+                            "deleted-output"
+                            ItemKind.Assistant
+                            "Assistant"
+                            "old"
+                            ClientItemSource.Local
+                            ItemState.Streaming
+
+                    let entries = Map.ofList [ item.id, item ]
+
+                    let state =
+                        { initial with
+                            sessions = QueryResponseFixtures.cached [ root.session, root; child.session, child ]
+                            groupReturn =
+                                Some
+                                    {
+                                        groupId = "team"
+                                        session = child.session
+                                        bookmark = (initial.interaction.reader (ReaderKey.Group "team")).Bookmark()
+                                    }
+                            director =
+                                { DirectorSignals.empty with
+                                    session = Some child.session
+                                    items = DirectorItems.observe entries None DirectorItems.empty
+                                }
+                        }
+
+                    let next, _ =
+                        receive (ServerFrame.Event(HostEvent.SessionRemoved root.session)) state
+
+                    Expect.equal next.selected initial.selected "unrelated draft remains selected"
+                    Expect.isEmpty next.director.items.entries "the removed subtree releases director entries"
+                    Expect.isNone next.groupReturn "the bookmarked member was removed"
+                    Expect.isEmpty next.sessions.detailedIds "the subtree releases its detail index"
+                    Expect.isEmpty next.attention "attention derives from retained session details"
+
+                testCase "closing a Session page evicts a detail without any remaining reference"
+                <| fun () ->
+                    let id = "viewed"
+                    let details = session id None id SessionRunState.Closed
+                    let initial = ClientState.create "/work" "draft"
+
+                    let index =
+                        initial.sessions.observe DetailSource.Read details
+                        |> fun index -> index.list (listed details)
+
+                    let page = SessionPage.create [ listed details ] None
+                    let browser = HubModel.accept SessionsQuery.empty page index HubModel.Empty
+
+                    let opened =
+                        { initial with sessions = index }
+                        |> PanelRouter.openPanel (PanelPage.Hub browser)
+
+                    let next, _ = act ClientAction.ClosePanel opened
+
+                    Expect.isNone (next.sessions.detail id) "closing the last page releases the detail"
+                    Expect.isFalse (next.sessions.detailedIds.Contains id) "closing the page releases the detail id"
+
+                    Expect.isFalse
+                        (next.sessions.entries.ContainsKey id)
+                        "closing the page releases the directory entry"
+
                 testCase "closed deletion escalates through confirmation and evicts the selected subtree"
                 <| fun () ->
                     let root = session "root" None "root" SessionRunState.Closed
@@ -1627,13 +1608,16 @@ let private existingTests =
                         { start with
                             sessions = QueryResponseFixtures.cached [ "root", root; "child", child; "other", survivor ]
                             records = Map.ofList [ "child", SessionRecords.empty ]
-                            attention = Set.singleton "child"
                         }
                         |> ClientConversations.change "draft" (fun view ->
                             ({ view with
                                 shellRunning = Some "local-shell"
                              }
                              |> ConversationState.bind ("child")))
+
+                    let start =
+                        start
+                        |> ClientConversations.change survivor.session (ConversationState.bind survivor.session)
 
                     let loading, effects = act (ClientAction.OpenPanel PanelKind.Hub) start
 

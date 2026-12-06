@@ -240,12 +240,12 @@ module McpToolAdapters =
                         :> Task
 
                     StreamClientTransport(input, output) :> IClientTransport, release, Stdio child
-                | McpMountTransport.Http(maximum, url) ->
+                | McpMountTransport.Http(maximum, url, auth) ->
                     let endpoint = Uri url
 
                     let inner = HttpPool.CreateHandler()
 
-                    let handler = new ResponseHandler(maximum, endpoint, options.auth, inner)
+                    let handler = new ResponseHandler(maximum, endpoint, auth, inner)
                     let http = new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
 
                     let settings =
@@ -391,7 +391,7 @@ module McpToolAdapters =
     let private responseLimit =
         function
         | McpMountTransport.Stdio(maximum, _, _, _)
-        | McpMountTransport.Http(maximum, _) -> maximum
+        | McpMountTransport.Http(maximum, _, _) -> maximum
 
     let private describe (content: ContentBlock) =
         match content with
@@ -470,7 +470,7 @@ module McpToolAdapters =
             spec = spec
             source = ToolSource.External(options.prefix, "MCP (" + options.prefix + ")")
             kind = ToolKind.External
-            inlineWait = fun _ -> TimeSpan.FromSeconds 30.
+            inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target = fun _ _ -> Ok Target.Nothing
             run =
                 fun context arguments cancellation ->

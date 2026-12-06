@@ -203,6 +203,77 @@ module internal UnixFileStatus =
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int openat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
 
+    // Darwin ARM64 places variadic arguments on the stack after the eight register slots.
+    let private appleArm64 =
+        OperatingSystem.IsMacOS()
+        && RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+
+    [<DllImport("libc", EntryPoint = "open", ExactSpelling = true, SetLastError = true)>]
+    extern int private openFixed([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int flags, int mode)
+
+    [<DllImport("libc", EntryPoint = "open", ExactSpelling = true, SetLastError = true)>]
+    extern int private openArm64(
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string path,
+        int flags,
+        nativeint x2,
+        nativeint x3,
+        nativeint x4,
+        nativeint x5,
+        nativeint x6,
+        nativeint x7,
+        nativeint mode
+    )
+
+    let openCreate path flags (mode: int) =
+        if appleArm64 then
+            openArm64 (path, flags, 0n, 0n, 0n, 0n, 0n, 0n, nativeint mode)
+        else
+            openFixed (path, flags, mode)
+
+    [<DllImport("libc", EntryPoint = "openat", ExactSpelling = true, SetLastError = true)>]
+    extern int private openAtFixed(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags, int mode)
+
+    [<DllImport("libc", EntryPoint = "openat", ExactSpelling = true, SetLastError = true)>]
+    extern int private openAtArm64(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        int flags,
+        nativeint x3,
+        nativeint x4,
+        nativeint x5,
+        nativeint x6,
+        nativeint x7,
+        nativeint mode
+    )
+
+    let openAtCreate parent name flags (mode: int) =
+        if appleArm64 then
+            openAtArm64 (parent, name, flags, 0n, 0n, 0n, 0n, 0n, nativeint mode)
+        else
+            openAtFixed (parent, name, flags, mode)
+
+    [<DllImport("libc", EntryPoint = "fcntl", ExactSpelling = true, SetLastError = true)>]
+    extern int private fcntlFixed(int fd, int command, int argument)
+
+    [<DllImport("libc", EntryPoint = "fcntl", ExactSpelling = true, SetLastError = true)>]
+    extern int private fcntlArm64(
+        int fd,
+        int command,
+        nativeint x2,
+        nativeint x3,
+        nativeint x4,
+        nativeint x5,
+        nativeint x6,
+        nativeint x7,
+        nativeint argument
+    )
+
+    let private fcntl fd command (argument: int) =
+        if appleArm64 then
+            fcntlArm64 (fd, command, 0n, 0n, 0n, 0n, 0n, 0n, nativeint argument)
+        else
+            fcntlFixed (fd, command, argument)
+
     [<DllImport("libc", SetLastError = true)>]
     extern int private flock(SafeFileHandle descriptor, int operation)
 
@@ -215,6 +286,9 @@ module internal UnixFileStatus =
 
     type OpenFlags =
         {
+            writeOnly: int
+            create: int
+            exclusive: int
             nonBlock: int
             noFollow: int
             directory: int
@@ -230,6 +304,9 @@ module internal UnixFileStatus =
     let openFlags () =
         if OperatingSystem.IsMacOS() then
             {
+                writeOnly = 1
+                create = 0x200
+                exclusive = 0x800
                 nonBlock = 0x4
                 noFollow = 0x100
                 directory = 0x100000
@@ -246,6 +323,9 @@ module internal UnixFileStatus =
                 | _ -> raise (PlatformNotSupportedException "unsupported Linux file-open flags")
 
             {
+                writeOnly = 1
+                create = 0x40
+                exclusive = 0x80
                 nonBlock = 0x800
                 noFollow = noFollow
                 directory = directory
@@ -254,6 +334,18 @@ module internal UnixFileStatus =
             }
         else
             raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
+
+    let statusFlags fd = fcntl fd 3 0 // F_GETFL
+
+    let setNonBlocking fd enabled =
+        let current = statusFlags fd
+
+        if current < 0 then
+            -1
+        else
+            let flag = (openFlags ()).nonBlock
+            let updated = if enabled then current ||| flag else current &&& ~~~flag
+            if updated = current then 0 else fcntl fd 4 updated // F_SETFL
 
     let withDescriptor (handle: SafeFileHandle) action =
         let mutable added = false
@@ -378,21 +470,19 @@ module internal UnixFileStatus =
             lockHandle (Path.GetFileName path) mode handle (fun _ -> true)
             |> Result.defaultWith (lockException >> raise))
 
-    // The runtime shim supplies open(2)'s variadic mode argument on both Darwin and Linux.
-    [<DllImport("System.Native", SetLastError = true)>]
-    extern nativeint private SystemNative_Open(string path, int flags, int mode)
-
     let matchesEntry handle path =
         withDescriptor handle (fun fd -> inspect fd "" = entry path)
 
     let private claimLock (path: string) mode createNew =
         let name = Path.GetFileName path
         let validate handle = matchesEntry handle path
-        // PAL_O_RDONLY | PAL_O_CLOEXEC | PAL_O_CREAT | PAL_O_EXCL | PAL_O_NOFOLLOW
-        let fd = SystemNative_Open(path, 0x10 ||| 0x20 ||| 0x40 ||| 0x200, 0o600)
+        let flags = openFlags ()
 
-        if fd <> -1n then
-            lockHandle name mode (new SafeFileHandle(fd, true)) validate
+        let fd =
+            openCreate path (flags.closeOnExec ||| flags.create ||| flags.exclusive ||| flags.noFollow) 0o600
+
+        if fd >= 0 then
+            lockHandle name mode (new SafeFileHandle(nativeint fd, true)) validate
         else
             match Marshal.GetLastPInvokeError() with
             | 17 when not createNew ->

@@ -98,7 +98,10 @@ let discoveryTests =
                             toolSnapshot = fun () -> ToolSnapshot.defaults catalog
                         })
 
-                let runtime = HostRuntime(fun _ e -> failtest e.Message)
+                let runtime =
+                    SessionCoordinator (function
+                        | Event.SessionFault(_, message) -> failtest message
+                        | _ -> ())
 
                 let root =
                     createdIn
@@ -124,7 +127,7 @@ let discoveryTests =
                             failtest "ranker never released the scheduling gate"
 
                 let search =
-                    Task.Run(fun () ->
+                    dedicated (fun () ->
                         HostBuiltIns.search
                             runtime
                             f.store
@@ -200,8 +203,8 @@ let discoveryTests =
                         { c with
                             toolSnapshot = fun () -> ToolSnapshot.defaults (local :: adapters)
                             instructions =
-                                fun _ tools ->
-                                    if tools.Contains BuiltInTool.ToolSearch then
+                                fun key ->
+                                    if key.offeredTools.Contains BuiltInTool.ToolSearch then
                                         prefix + " search"
                                     else
                                         prefix
@@ -383,7 +386,7 @@ let discoveryTests =
 
                 f.CloseStore()
                 use reopened = Store.Open f.directory
-                use host = new Host(reopened, f.config)
+                use host = HostTestSupport.recoverHost (reopened, f.config)
                 let preview () = host.PreviewRequest(s.id).Value
 
                 Expect.equal
@@ -396,6 +399,7 @@ let discoveryTests =
                         adapters |> List.partition (fun a -> Set.contains a.spec.name names)
 
                     host.ReplaceToolSnapshot(removed |> List.map _.spec, fun () -> adapters <- remaining)
+                    |> fst
 
                 f.model.Reply(fun _ -> turn "ready" [])
                 host.Send(s.id, [ Part.Text "resume" ]) |> Result.defaultWith failtest |> ignore

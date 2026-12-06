@@ -61,7 +61,13 @@ module internal StageController =
             cancellation: CancellationToken
         ) =
         let act action = post (ClientEvent.Act action)
-        let mutable avatar: (AvatarView * AvatarOptions) option = None
+        let mutable avatar: AvatarView option = None
+        let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
+
+        let poke () =
+            director.Poke()
+            invalidate ()
+
         let mutable terminalCapabilities: TerminalCapabilities option = None
         let retirements = ResizeArray<Task>()
 
@@ -77,13 +83,7 @@ module internal StageController =
             preferencesPath
             |> Option.map (fun path -> Path.Combine(Path.GetDirectoryName path |> nonNull, "companions"))
 
-        let companion =
-            new CompanionView(
-                companionsDirectory,
-                invalidate,
-                discoverOnCreate = false,
-                ?glyphAtlas = companionGlyphAtlas
-            )
+        let companion = new CompanionView(invalidate, ?glyphAtlas = companionGlyphAtlas)
 
         let mutable companionDiscoveryProgress: ClientProgress option = None
 
@@ -131,9 +131,6 @@ module internal StageController =
                              })
             | _ -> ()
 
-        let stagePalette backdropActive =
-            if backdropActive then lifted.Value else palette
-
         let framePalette (state: ClientSnapshot) =
             let struct (columns, lines) = device.Size
 
@@ -142,15 +139,14 @@ module internal StageController =
                     state.interaction.avatar.IsSome
                     && TerminalLayout.pmxBackdropActive columns lines
                 else
-                    state.interaction.avatar
-                    |> Option.exists (fun interaction -> companion.CanRenderBackdrop(columns, lines, interaction))
+                    companion.CanRenderBackdrop(columns, lines)
 
-            stagePalette backdropActive
+            if backdropActive then lifted.Value else palette
 
         let takeAvatar () =
             let current = avatar
             avatar <- None
-            current |> Option.map fst
+            current
 
         let clearAvatar () =
             takeAvatar ()
@@ -168,47 +164,20 @@ module internal StageController =
 
                 trackRetirement running)
 
-        let publishWorkspace (state: ClientSnapshot) =
-            refreshPalette state.customThemes (ClientState.displayedTheme state)
+        let publishWorkspace (state: ClientSnapshot) performance =
+            let struct (columns, lines) = device.Size
 
-            match avatar, state.interaction.avatar with
-            | Some(value, _), Some interaction ->
-                let struct (columns, lines) = device.Size
-
-                value.Publish(columns, lines, interaction, state, framePalette state, scrimsFollow = true)
-            | _ -> ()
-
-            let resolved = companion.Resolve state |> Option.map _.Id
-
-            if state.companionCharacter <> resolved then
-                post (ClientEvent.CompanionResolved resolved)
-
-            match state.interaction.avatar with
-            | Some stage when not stage.uiHidden ->
-                match stage.display with
-                | StageDisplay.Pmx _ when avatar.IsNone -> act ClientAction.ClearStage
-                | StageDisplay.Companion _ when resolved.IsNone -> act ClientAction.ClearStage
-                | _ -> ()
-            | _ -> ()
-
-            if state.preferences.avatar.IsSome then
-                companion.RequestGallery([])
+            match avatar, state.interaction.avatar, state.preferences.avatar, state.stageDisplay with
+            | Some view, Some interaction, Some options, StageDisplay.Pmx(mode, _) ->
                 companion.Suspend()
-            else
-                if resolved.IsSome && state.interaction.avatar.IsNone then
-                    act (ClientAction.EnableCompanion state.preferences.companion)
+                view.Publish(columns, lines, interaction, mode, options.Color, performance, framePalette state, true)
+            | _, Some _, None, _ ->
+                let pack = DirectorInput.resolveCompanion state |> Option.filter companion.IsHealthy
 
-                match state.interaction.avatar with
-                | Some interaction ->
-                    let struct (columns, lines) = device.Size
-                    companion.Publish(columns, lines, interaction, state, stagePalette true)
-                | None ->
-                    companion.RequestGallery([])
-                    companion.Suspend()
+                companion.Publish(columns, lines, state.preferences.companion, pack, lifted.Value, false, performance)
+            | _ -> companion.Suspend()
 
-        let publish state =
-            if state.setup.IsNone then
-                publishWorkspace state
+            companion.RequestGallery []
 
         let themeDirectory = VsCodeTheme.directory preferencesPath
 
@@ -227,118 +196,84 @@ module internal StageController =
                     |> Option.map (CompanionCatalog.discover cancellation)
                     |> Option.defaultValue ([], [])),
                 enqueue,
-                (fun catalog ->
-                    companion.SetPacks catalog
-                    post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))),
+                (fun (packs, problems) ->
+                    companion.ObserveCatalog(packs, problems)
+                    post (ClientEvent.CompanionPacksDiscovered packs)),
                 cancellation
             )
 
         let applyAvatar (nextOptions: AvatarOptions option) =
-            match nextOptions with
-            | None -> clearAvatar ()
-            | Some options ->
-                match avatar with
-                | Some(view, current) when current.Model = options.Model ->
-                    avatar <- Some(view, options)
-                    act (ClientAction.Avatar(AvatarAction.ApplyOptions(current, options, terminalCapabilities)))
-                | _ ->
+            match nextOptions, avatar with
+            | Some options, Some view when view.Options.Model = options.Model -> ()
+            | None, _ -> clearAvatar ()
+            | Some options, _ ->
+                clearAvatar ()
+
+                try
+                    let view = createAvatar options invalidate
+                    avatar <- Some view
+                    terminalCapabilities |> Option.iter view.ConfigureTerminal
+                    view.Start()
+                // boundary: An optional renderer failure leaves the client running.
+                with error ->
                     clearAvatar ()
+                    act (ClientAction.AvatarNotice("Avatar disabled: " + error.Message))
 
-                    let created =
-                        try
-                            Some(createAvatar options invalidate)
-                        // boundary: Optional avatar initialization failure disables presentation without ending the client.
-                        with error ->
-                            act (ClientAction.DisableAvatar("Avatar disabled: " + error.Message))
-                            None
+        let setupPalette (state: ClientSnapshot) (wizard: SetupWizard.Model) =
+            let preview = SetupWizard.preview state.setupData wizard
 
-                    created
-                    |> Option.iter (fun view ->
-                        let options = view.Options
-                        avatar <- Some(view, options)
-                        terminalCapabilities |> Option.iter view.ConfigureTerminal
-                        act (ClientAction.EnableAvatar options)
+            let active =
+                match wizard.step with
+                | SetupWizard.Companion _ -> SetupWizard.hasRelease state.setupData
+                | _ ->
+                    let struct (columns, rows) = device.Size
 
-                        terminalCapabilities
-                        |> Option.iter (fun caps ->
-                            act (ClientAction.Avatar(AvatarInteraction.configureGraphics options caps)))
+                    let layout = SetupWizardView.layout columns rows true
 
-                        view.Start())
+                    match SetupWizardView.viewport columns rows layout, preview with
+                    | Some(width, height), Some(options, pack) -> companion.CanPreview(width, height, options, pack)
+                    | _ -> false
 
-        member _.Reload() = companionDiscovery.Reload()
+            if active then
+                { lifted.Value with
+                    Background = palette.Background
+                }
+            else
+                palette
+
+        member _.Reload() =
+            companionsDirectory |> Option.iter (fun _ -> companionDiscovery.Reload())
+
         member _.ReloadThemes() = themeDiscovery.Reload()
-
-        member _.Publish(state) = publish state
 
         member _.ApplyAvatar(options) = applyAvatar options
 
-        member _.RefreshAvatarOptions(options) =
-            avatar <- avatar |> Option.map (fun (view, _) -> view, options)
-
         member _.Pan(state: ClientSnapshot, width, height, dx, dy) =
             match avatar, state.interaction.avatar with
-            | Some(view, _), Some interaction ->
+            | Some view, Some interaction ->
                 let camera = AvatarInteraction.applyToScene interaction Scene.initial
                 act (ClientAction.Avatar(AvatarAction.SetPan(view.Pan(width, height, dx, dy, camera))))
             | _ -> ()
 
-        member _.ConfigureTerminal(state, capabilities) =
-            let graphicsChanged =
-                terminalCapabilities
-                |> Option.forall (fun previous -> AvatarInteraction.graphicsCapabilitiesChanged previous capabilities)
-
+        member _.ConfigureTerminal(capabilities) =
             terminalCapabilities <- Some capabilities
-            refreshPalette state.customThemes (ClientState.displayedTheme state)
             companion.ConfigureTerminal capabilities
+            avatar |> Option.iter (fun view -> view.ConfigureTerminal capabilities)
 
-            match avatar with
-            | Some(value, opts) ->
-                value.ConfigureTerminal capabilities
+        member _.PrepareSetup(dispatch, state, wizard) =
+            let struct (columns, rows) = device.Size
+            let current = setupPalette state wizard
 
-                if graphicsChanged then
-                    act (ClientAction.Avatar(AvatarInteraction.configureGraphics opts capabilities))
-            | None -> ()
+            current, SetupWizardRunner.view columns rows current companion dispatch state wizard
 
-            TerminalTheme.theme (framePalette state)
-
-        member _.PrepareSetup(drawing, dispatch, state, (wizard: SetupWizard.Model)) =
-            refreshPalette state.customThemes wizard.preferences.theme
-            let preview = SetupWizard.preview wizard
-
-            if drawing then
-                preview |> Option.iter (snd >> companion.IncludeInstalled)
-
-            let active =
-                match wizard.step with
-                | SetupWizard.Companion _ -> SetupWizard.hasRelease wizard
-                | _ ->
-                    let struct (columns, rows) = device.Size
-
-                    preview
-                    |> Option.exists (fun (options, pack) -> companion.CanPreview(columns, rows, options, pack))
-
-            let current =
-                if active then
-                    { lifted.Value with
-                        Background = palette.Background
-                    }
-                else
-                    palette
-
-            current, SetupWizardRunner.view device.Size current companion drawing dispatch state wizard
-
-        member _.PrepareFrame(state: ClientSnapshot, drawing) =
-            refreshPalette state.customThemes (ClientState.displayedTheme state)
+        member _.PrepareFrame(state: ClientSnapshot) =
             let struct (columns, lines) = device.Size
             let stagePalette = framePalette state
 
             let companionBackdrop =
                 match state.preferences.avatar, state.interaction.avatar with
                 | None, Some interaction ->
-                    (if drawing then
-                         companion.RenderBackdrop(columns, lines, interaction, act, stagePalette)
-                     else
-                         companion.LayoutBackdrop(columns, lines, interaction, act))
+                    companion.RenderBackdrop(columns, lines, interaction, act, poke, stagePalette)
                     |> Option.map (fun backdrop -> backdrop, companion.RenderDiagnostics(interaction, stagePalette))
                 | _ -> None
 
@@ -350,9 +285,9 @@ module internal StageController =
 
             let renderAvatar =
                 avatar
-                |> Option.map (fun (view, _) width height interaction ->
+                |> Option.map (fun view width height interaction ->
                     Some(
-                        view.RenderBackdrop(width, height, interaction, act, framePalette),
+                        view.RenderBackdrop(width, height, interaction, act, director.NotifyUserActivity, framePalette),
                         view.RenderDiagnostics(interaction, framePalette)
                     ))
                 |> Option.orElseWith (fun () -> companionBackdrop |> Option.map (fun backdrop _ _ _ -> Some backdrop))
@@ -364,11 +299,13 @@ module internal StageController =
 
             let nextCompanionCharacter =
                 match state.preferences.avatar, state.interaction.avatar with
-                | None,
-                  Some {
-                           uiHidden = true
-                           display = StageDisplay.Companion _
-                       } -> companion.NextCharacter state
+                | None, Some { uiHidden = true } ->
+                    let resolved =
+                        DirectorInput.resolveCompanion state
+                        |> Option.filter companion.IsHealthy
+                        |> Option.map _.Id
+
+                    companion.NextCharacter(state.preferences.companion.Mode, resolved, state.companionPacks)
                 | _ -> None
 
             let terminalLink =
@@ -379,27 +316,45 @@ module internal StageController =
 
             framePalette, terminalLink, companionDisplays, nextCompanionCharacter, renderAvatar
 
-        member _.NotifyUserActivity() =
-            avatar |> Option.iter (fun (view, _) -> view.NotifyUserActivity())
-            companion.NotifyUserActivity()
+        member _.NotifyUserActivity() = director.NotifyUserActivity()
 
         member _.FrameDrawn(cells: CellBuffer) =
             avatar
-            |> Option.iter (fun (view, _) -> view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims))
+            |> Option.iter (fun view -> view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims))
 
         member _.FrameCompleted(timing) =
-            avatar |> Option.iter (fun (value, _) -> value.FrameCompleted timing)
+            avatar |> Option.iter (fun view -> view.FrameCompleted timing)
 
         member _.BeforeFrame(state) =
-            publish state
+            let theme =
+                if state.setup.IsSome then
+                    state.preferences.theme
+                else
+                    ClientState.displayedTheme state
+
+            refreshPalette state.customThemes theme
+            let performance = director.Publish(DirectorInput.project state)
+            let companionNotice = companion.BeforeFrame()
+
+            match state.setup with
+            | None -> publishWorkspace state performance
+            | Some wizard ->
+                let current = setupPalette state wizard
+                let struct (columns, rows) = device.Size
+                SetupWizardRunner.prepare columns rows current companion performance state wizard
 
             avatar
-            |> Option.bind (fun (value, _) -> value.BeforeFrame())
+            |> Option.bind (fun view -> view.BeforeFrame())
             |> Option.iter (fun problem ->
                 clearAvatar ()
-                act (ClientAction.DisableAvatar problem))
+                act (ClientAction.AvatarNotice problem))
 
-            companion.BeforeFrame() |> Option.iter (ClientAction.AvatarNotice >> act)
+            companionNotice
+            |> Option.iter (fun notice ->
+                if state.setup.IsSome then
+                    post (ClientEvent.Setup(SetupWizard.Msg.OperationNotice notice))
+                else
+                    act (ClientAction.AvatarNotice notice))
 
         member _.UpdateFeedback(feedback) =
             match companion.TakeDiscoveryWarningChange() with

@@ -4,7 +4,7 @@ open System
 open System.Text.Json
 
 /// A task record. `output` names the file its output streams to, relative to the Session directory.
-type TaskRecord =
+type TaskRecord<'State> =
     {
         id: TaskId
         session: SessionId
@@ -12,12 +12,75 @@ type TaskRecord =
         callId: string
         name: string
         arguments: string
-        state: TaskState
+        state: 'State
         facts: TaskFacts option
         output: FileRef
         startedAt: DateTimeOffset option
         finishedAt: DateTimeOffset option
     }
+
+type TaskRecord = TaskRecord<TaskState>
+type ActiveTaskRecord = TaskRecord<ActiveTaskState>
+
+module internal TaskRecord =
+    let private mapState change (task: TaskRecord<_>) : TaskRecord<_> =
+        {
+            id = task.id
+            session = task.session
+            turn = task.turn
+            callId = task.callId
+            name = task.name
+            arguments = task.arguments
+            state = change task.state
+            facts = task.facts
+            output = task.output
+            startedAt = task.startedAt
+            finishedAt = task.finishedAt
+        }
+
+    let toTask task = mapState TaskState.Active task
+
+    let tryActive (task: TaskRecord) : ActiveTaskRecord option =
+        match task.state with
+        | TaskState.Active state -> Some(mapState (fun _ -> state) task)
+        | TaskState.Done _ -> None
+
+/// Display state derived from the Session, its tasks, and its loop. It is never stored.
+[<RequireQualifiedAccess>]
+type SessionState =
+    | Idle
+    | Running
+    | WaitingForUser of TaskId list
+    | Closed
+
+
+module SessionState =
+    let internal fromActivity closed running waiting =
+        if closed then
+            SessionState.Closed
+        elif not (List.isEmpty waiting) then
+            SessionState.WaitingForUser waiting
+        elif running then
+            SessionState.Running
+        else
+            SessionState.Idle
+
+    let internal fromTasks closed stepping (tasks: (TaskId * ActiveTaskState) list) =
+        let waiting =
+            tasks
+            |> List.choose (fun (id, state) -> if ActiveTaskState.isWaiting state then Some id else None)
+
+        let active =
+            tasks
+            |> List.exists (fun (_, state) ->
+                state = ActiveTaskState.Running
+                || state = ActiveTaskState.Pending
+                || state = ActiveTaskState.Approved)
+
+        fromActivity closed (active || stepping) waiting
+
+    let derive (session: Session) (tasks: ActiveTaskRecord list) stepping =
+        fromTasks session.closed stepping (tasks |> List.map (fun task -> task.id, task.state))
 
 /// What recovery does for one Session.
 type RecoveryPlan =
@@ -45,7 +108,7 @@ type SessionSummaryRecord =
         session: Session
         firstUserParts: Part list option
         lastActivityAt: DateTimeOffset
-        unfinishedTasks: TaskRecord list
+        unfinishedTasks: ActiveTaskRecord list
         todos: TodoItem list option
     }
 

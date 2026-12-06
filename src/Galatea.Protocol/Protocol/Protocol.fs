@@ -10,7 +10,7 @@ open Galatea.App.Common.ResultWorkflow
 
 type SessionSetup =
     {
-        workdir: string option
+        workdir: AbsolutePath option
         provider: string option
         model: string option
         reasoning_effort: Change<string>
@@ -42,13 +42,6 @@ module SessionSetup =
             let! _ = RequestChecks.instructions instructions
             let! _ = traverseOption (RequestChecks.profileName "$.profile") profile
             do! RequestChecks.toolNames "$.tools" tools
-        }
-
-    let validate setup =
-        result {
-            do! RequestChecks.modelOptions setup.provider setup.model (Change.apply None setup.reasoning_effort)
-            do! validateDetails setup.instructions setup.profile setup.tools
-            do! check (setup.max_budget |> Option.forall (fun limit -> limit > 0L)) "$.max_budget must be positive."
         }
 
 /// Where a message goes. A selector names a root Session; a new Session needs a working directory.
@@ -102,7 +95,7 @@ type Request =
     | QuitAgent of id: string
     | Message of Message
     | GetSession of id: string * target: string
-    | ContinueSession of id: string * workdir: string
+    | ContinueSession of id: string * workdir: AbsolutePath
     | Sessions of id: string * query: SessionsQuery
     | Control of id: string * request: ControlRequest
     | Settings of id: string * request: SettingsRequest
@@ -314,7 +307,9 @@ module Response =
             preview.preview_at_current_head.session = session
         | ServerFrame.Reply(HostReply.Group(_, GroupReply.History page)) -> GroupHistory.advances 0L page
         | ServerFrame.Event(HostEvent.GroupMessage(group, session, handle, row)) ->
-            row.group_id = group && row.session_id = session && row.handle = handle
+            row.group_id = group
+            && row.sender.sessionId = session
+            && row.sender.handle = handle
         | _ -> true
 
     let mismatch =
@@ -356,7 +351,8 @@ module Response =
             | Request.HostStatus _, ServerFrame.Reply(HostReply.HostStatus _)
             | Request.QuitAgent _, ServerFrame.Reply(HostReply.Quitting _) -> true
             | Request.Settings(_, SettingsRequest.AvailableModels provider),
-              ServerFrame.Reply(HostReply.AvailableModels(_, reply)) -> provider = reply.provider
+              ServerFrame.Reply(HostReply.AvailableModels(_, reply)) ->
+                Option.map (fun (name: ProviderName) -> name.value) provider = reply.provider
             | Request.Btw(_, session, _), ServerFrame.Reply(HostReply.Btw(_, target, _)) -> target = session
             | Request.ReadHistory(_, req), ServerFrame.Reply(HostReply.History(_, session, reply)) ->
                 req.session = session && HistoryReply.matches req.view reply

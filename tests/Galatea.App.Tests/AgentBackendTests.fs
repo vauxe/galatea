@@ -18,6 +18,8 @@ open Galatea.App.Backend
 open Galatea.App.Tools
 open Galatea.App.Transport
 
+let private cursorTag = BackendProjection.historyCursorTag ()
+
 let private within = TimeSpan.FromSeconds 10.
 
 let private properties =
@@ -72,6 +74,7 @@ let private context: ProjectionContext =
         subject = fun _ arguments -> Some arguments
         toolKind = fun _ -> None
         suggest = fun _ _ _ -> None
+        providerName = fun _ -> None
         contextWindow = fun _ -> 1000L
         worktree = None
     }
@@ -134,7 +137,7 @@ let private observe state (view: SessionView) =
                         | MessageBody.Input(Source.User, parts) -> Some parts
                         | _ -> None)
                 lastActivityAt = view.session.createdAt
-                unfinishedTasks = view.tasks
+                unfinishedTasks = List.choose TaskRecord.tryActive view.tasks
                 todos = None
             }
         estimatedTokens = Context.estimate None (Context.build view.session.settings "" [] (activePath view))
@@ -472,7 +475,7 @@ let private projectionTests =
                         callId = call.id
                         name = call.name
                         arguments = call.arguments
-                        state = TaskState.Running
+                        state = (TaskState.Active ActiveTaskState.Running)
                         output = FileRef "tasks/output"
                         facts = None
                         startedAt = Some at
@@ -544,7 +547,7 @@ let private projectionTests =
                 | other -> failtestf "expected a background task input, got %O" other
 
                 Expect.equal
-                    (BackendProjection.fieldText (Some(stored, None)) None (RecordField.Part 0))
+                    (BackendProjection.fieldText (Some(stored, None)) None (RecordField.part 0))
                     (Ok(FieldText.Stored reference))
                     "paging reads the same stored file"
 
@@ -878,7 +881,7 @@ let private projectionTests =
 
             testCase "a Plan MCP approval offers only one-time approval"
             <| fun () ->
-                let task: TaskRecord =
+                let task: ActiveTaskRecord =
                     {
                         id = TaskId "waiting"
                         session = session.id
@@ -886,7 +889,7 @@ let private projectionTests =
                         callId = "approval"
                         name = "mcp__fixture__echo"
                         arguments = "{}"
-                        state = TaskState.WaitingForPermission(Some "/reviewed")
+                        state = ActiveTaskState.WaitingForPermission(Some "/reviewed")
                         output = FileRef "tasks/waiting.txt"
                         facts = None
                         startedAt = None
@@ -941,7 +944,7 @@ let private projectionTests =
 
             testCase "host shell warnings survive long arguments, live delivery and reattachment"
             <| fun () ->
-                let task: TaskRecord =
+                let task: ActiveTaskRecord =
                     {
                         id = TaskId "waiting"
                         session = session.id
@@ -952,7 +955,7 @@ let private projectionTests =
                             """{"command":"echo """
                             + String.replicate 26_000 "x"
                             + """","description":"inspect the host","unsandboxed":true}"""
-                        state = TaskState.WaitingForPermission(Some "/reviewed")
+                        state = ActiveTaskState.WaitingForPermission(Some "/reviewed")
                         output = FileRef "tasks/waiting.txt"
                         facts = None
                         startedAt = None
@@ -965,7 +968,9 @@ let private projectionTests =
                     }
 
                 let observed =
-                    { linear [] with tasks = [ task ] }
+                    { linear [] with
+                        tasks = [ TaskRecord.toTask task ]
+                    }
                     |> observe (SessionState.WaitingForUser [ task.id ])
 
                 let attached = (observed.Snapshot projection).question.Value
@@ -974,7 +979,7 @@ let private projectionTests =
                     Presentation.event
                         projection
                         (fun _ -> None)
-                        (Event.PermissionRequested task)
+                        (Event.PermissionRequested(TaskRecord.toTask task))
                         (Some observed)
                         Presentation.empty
 
@@ -1026,7 +1031,7 @@ let private projectionTests =
                         callId = "approval"
                         name = "run"
                         arguments = arguments
-                        state = TaskState.WaitingForPermission(Some "/reviewed")
+                        state = (TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/reviewed")))
                         output = FileRef "tasks/waiting.txt"
                         facts = None
                         startedAt = None
@@ -1158,7 +1163,8 @@ let private projectionTests =
                         use store = Store.Open directory
 
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let append text = store.Append(root.id, user text, at)
                         let first = append "one"
@@ -1166,7 +1172,7 @@ let private projectionTests =
                         let tip = append "three"
 
                         let read query =
-                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            BackendProjection.readPage cursorTag store context (fun _ -> None) root.id query
 
                         let newest () =
                             read (conversation 1) |> Result.defaultWith (snd >> failtest)
@@ -1226,7 +1232,8 @@ let private projectionTests =
                         use store = Store.Open directory
 
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let append body = store.Append(root.id, body, at)
                         let first = append (user "older")
@@ -1251,7 +1258,7 @@ let private projectionTests =
                         let newest = append (turn "newer" [])
 
                         let read query =
-                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            BackendProjection.readPage cursorTag store context (fun _ -> None) root.id query
 
                         let ids (page: ConversationPage) = page.messages |> List.map _.id
 
@@ -1319,7 +1326,8 @@ let private projectionTests =
                     use store = Store.Open directory
 
                     let root =
-                        store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                        store.CreateSession(settings, SessionLineage.Root None, None, at)
+                        |> Result.defaultWith failtest
 
                     let append body = store.Append(root.id, body, at)
 
@@ -1349,14 +1357,23 @@ let private projectionTests =
                         }
 
                     let read source query =
-                        BackendProjection.readPage source context (fun _ -> None) root.id query
+                        BackendProjection.readPage
+                            (if obj.ReferenceEquals(store, source) then
+                                 cursorTag
+                             else
+                                 BackendProjection.historyCursorTag ())
+                            source
+                            context
+                            (fun _ -> None)
+                            root.id
+                            query
                         |> Result.defaultWith (snd >> failtest)
 
                     let first = read store query
                     Expect.isSome first.cursor "byte budget shortened the page"
 
                     let cursor = first.cursor.Value
-                    let decode = BackendProjection.decodeCursor store.HistoryCursorTag
+                    let decode = BackendProjection.decodeCursor cursorTag
                     Expect.isError (decode (cursor.Split('.', 2)[0])) "cursor requires a tag"
                     let decoded, _ = decode cursor |> Result.defaultWith (snd >> failtest)
 
@@ -1383,7 +1400,8 @@ let private projectionTests =
                         use store = Store.Open directory
 
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let first = store.Append(root.id, user "visible", at)
 
@@ -1411,7 +1429,7 @@ let private projectionTests =
                         |> ignore
 
                         let read query =
-                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            BackendProjection.readPage cursorTag store context (fun _ -> None) root.id query
                             |> Result.defaultWith (snd >> failtest)
 
                         let page = read (conversation 1)
@@ -1446,7 +1464,8 @@ let private projectionTests =
                     use store = Store.Open directory
 
                     let root =
-                        store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                        store.CreateSession(settings, SessionLineage.Root None, None, at)
+                        |> Result.defaultWith failtest
 
                     let after = store.Append(root.id, user "anchor", at).sequence
 
@@ -1469,6 +1488,7 @@ let private projectionTests =
                         try
                             let page =
                                 BackendProjection.readPage
+                                    cursorTag
                                     store
                                     context
                                     (fun _ -> None)
@@ -1507,7 +1527,8 @@ let private projectionTests =
                         use store = Store.Open directory
 
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let append body = store.Append(root.id, body, at)
 
@@ -1549,7 +1570,7 @@ let private projectionTests =
                         let ids (page: ConversationPage) = page.messages |> List.map _.id
 
                         let read query =
-                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            BackendProjection.readPage cursorTag store context (fun _ -> None) root.id query
                             |> Result.defaultWith (snd >> failtest)
 
                         let search =
@@ -1638,7 +1659,8 @@ let private projectionTests =
                         use store = Store.Open directory
 
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let append body = store.Append(root.id, body, at)
 
@@ -1668,7 +1690,7 @@ let private projectionTests =
                             }
 
                         let read query =
-                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            BackendProjection.readPage cursorTag store context (fun _ -> None) root.id query
                             |> Result.defaultWith (snd >> failtest)
 
                         let first = read search
@@ -1851,7 +1873,7 @@ let private tool name kind (target: string -> Target) =
             }
         source = ToolSource.Local "Test adapter"
         kind = kind
-        inlineWait = fun _ -> TimeSpan.FromSeconds 5.
+        inlineWait = fun _ -> ToolInlineWait.milliseconds 5000u
         target = fun _ arguments -> Ok(target arguments)
         run =
             fun _ arguments _ ->
@@ -1941,7 +1963,7 @@ let private message id selector workdir text =
                 MessageTarget.Selector(
                     selector,
                     { SessionSetup.empty with
-                        workdir = Some workdir
+                        workdir = Some(AbsolutePath.create workdir)
                     }
                 )
             text = text
@@ -2011,11 +2033,9 @@ let private backendWithWorkspace configure directory workdir (model: FakeModel) 
                 {
                     model = fun _ _ -> model.Adapter
                     availableModels = fun _ _ -> Task.FromResult(Ok [])
-                    toolSnapshot = { adapters = tools; shell = None }
+                    tools = Fixtures.fixedToolCatalog { adapters = tools; shell = None }
                     stop = HookRunner.stop config.hooks
-                    liveTools = None
-                    fileTracker = FileTracker()
-                    notices = []
+
                     close = fun () -> Task.CompletedTask
                 }
                 |> configure
@@ -2055,11 +2075,11 @@ let private todoJourney =
                     [
                         {
                             title = "Store state"
-                            status = "done"
+                            status = Galatea.Protocol.TodoStatus.Done
                         }
                         {
                             title = "Show progress"
-                            status = "in_progress"
+                            status = Galatea.Protocol.TodoStatus.InProgress
                         }
                     ]
 
@@ -2067,7 +2087,7 @@ let private todoJourney =
                     [
                         {
                             title = "Verify restart"
-                            status = "pending"
+                            status = Galatea.Protocol.TodoStatus.Pending
                         }
                     ]
 
@@ -2080,7 +2100,7 @@ let private todoJourney =
                                 name = "todo"
                                 arguments =
                                     items
-                                    |> List.map (fun item -> item.title, item.status)
+                                    |> List.map (fun item -> item.title, item.status.key)
                                     |> JsonOutput.todoArguments
                             }
                         ]
@@ -2545,11 +2565,13 @@ let private e2eTests =
                         backendWith
                             (fun services ->
                                 { services with
-                                    toolSnapshot =
-                                        { services.toolSnapshot with
-                                            adapters =
-                                                FileTools.write (FileTracker()) :: services.toolSnapshot.adapters
-                                        }
+                                    tools =
+                                        Fixtures.fixedToolCatalog
+                                            { services.tools.snapshot () with
+                                                adapters =
+                                                    FileTools.write (FileTracker())
+                                                    :: (services.tools.snapshot ()).adapters
+                                            }
                                 })
                             directory
                             model
@@ -2655,7 +2677,7 @@ let private e2eTests =
                                         view =
                                             HistoryReadView.RecordText(
                                                 RecordId.create input,
-                                                RecordField.Part 1,
+                                                RecordField.part 1,
                                                 {
                                                     offset = offset
                                                     maximumBytes = maximumBytes
@@ -2984,7 +3006,7 @@ let private e2eTests =
                         let next = (store.Session(SessionId fresh)).Value.settings
 
                         let profile settings =
-                            (Config.sessionModel settings |> Result.defaultWith failtest).Value
+                            (Config.ModelBindings().Read settings |> Result.defaultWith failtest).Value
 
                         Expect.equal
                             (previous.model, previous.effort, previous.mode)
@@ -3095,7 +3117,8 @@ let private e2eTests =
                                         |> List.find (fun request -> request.settings.model = "review-v1")
 
                                     let resolved =
-                                        (Config.sessionModel review.settings |> Result.defaultWith failtest).Value
+                                        (Config.ModelBindings().Read review.settings |> Result.defaultWith failtest)
+                                            .Value
 
                                     Expect.equal resolved.provider "small" "review resolved across provider dialects"
                                     Expect.equal resolved.maxOutputTokens 512L "review limit"
@@ -3122,7 +3145,7 @@ let private e2eTests =
                                                         ConfigurationSection.Permissions(
                                                             Some
                                                                 {
-                                                                    mode = Some "ask"
+                                                                    mode = Some SessionPermissionMode.Ask
                                                                     allow_unsandboxed = None
                                                                     allow = None
                                                                     ask = None
@@ -3187,7 +3210,7 @@ let private e2eTests =
                                         "fallback uses the provider default review effort"
 
                                     Expect.equal
-                                        (Config.sessionModel review.settings |> Result.defaultWith failtest)
+                                        (Config.ModelBindings().Read review.settings |> Result.defaultWith failtest)
                                             .Value.provider
                                         "main"
                                         "fallback uses bound provider"
@@ -3214,7 +3237,7 @@ let private e2eTests =
                                         "clients can see the active provider"
 
                                     let resolved =
-                                        (Config.sessionModel (List.last model.Requests).settings
+                                        (Config.ModelBindings().Read (List.last model.Requests).settings
                                          |> Result.defaultWith failtest)
                                             .Value
 
@@ -3238,7 +3261,7 @@ let private e2eTests =
                                     let! _ = client.Idle(session, position + 1L)
 
                                     let profile =
-                                        Config.sessionModel (List.last model.Requests).settings
+                                        Config.ModelBindings().Read (List.last model.Requests).settings
                                         |> Result.defaultWith failtest
 
                                     Expect.equal
@@ -3258,7 +3281,7 @@ let private e2eTests =
                                                         MessageTarget.Selector(
                                                             "explicit",
                                                             { SessionSetup.empty with
-                                                                workdir = Some workdir
+                                                                workdir = Some(AbsolutePath.create workdir)
                                                                 provider = Some "small"
                                                                 model = Some "custom"
                                                             }
@@ -3310,7 +3333,7 @@ let private e2eTests =
                                                 MessageTarget.Selector(
                                                     "main",
                                                     { SessionSetup.empty with
-                                                        workdir = Some workdir
+                                                        workdir = Some(AbsolutePath.create workdir)
                                                         instructions = Some supplemental
                                                     }
                                                 )
@@ -3332,7 +3355,7 @@ let private e2eTests =
                                                 MessageTarget.Selector(
                                                     "main",
                                                     { SessionSetup.empty with
-                                                        workdir = Some workdir
+                                                        workdir = Some(AbsolutePath.create workdir)
                                                         instructions = Some "different"
                                                     }
                                                 )
@@ -3569,7 +3592,7 @@ let private e2eTests =
                                     MessageTarget.Selector(
                                         "main",
                                         { SessionSetup.empty with
-                                            workdir = Some workdir
+                                            workdir = Some(AbsolutePath.create workdir)
                                         }
                                     )
                                 text = "命令"
@@ -3616,6 +3639,85 @@ let private e2eTests =
                         | other -> failtestf "expected history, got %O" other
                     })
 
+            testCaseTask "a config file reload exposes unsandboxed to a new Session immediately"
+            <| fun () ->
+                Fixtures.withDirectory "shell-policy-reload" (fun directory ->
+                    task {
+                        AgentDirectory.initialize directory
+                        let path = Config.configurationPath directory
+                        File.WriteAllText(path, """{"permissions":{"allow_unsandboxed":false}}""")
+
+                        let model = FakeModel()
+                        model.Reply("before", [])
+                        model.Reply("after", [])
+                        let mutable current = None
+
+                        let factory: ServiceFactory =
+                            fun root settings cancellation ->
+                                task {
+                                    current <- Some settings
+                                    let! services = Composition.services root settings cancellation
+
+                                    return
+                                        services
+                                        |> Result.map (fun services ->
+                                            { services with
+                                                model = fun _ _ -> model.Adapter
+                                            })
+                                }
+
+                        let! outcome =
+                            TestAgentBackend.withClient
+                                factory
+                                directory
+                                (fun connection cancellation ->
+                                    task {
+                                        let client = Client connection
+
+                                        let shellSchema selector expected =
+                                            task {
+                                                let! receipt =
+                                                    client.Ask(
+                                                        message ("input-" + selector) selector directory "fixture"
+                                                    )
+
+                                                acceptedOf receipt |> ignore
+
+                                                do!
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "model receives the new Session tools"
+                                                        (fun () -> model.Requests.Length = expected)
+
+                                                return
+                                                    model.Requests
+                                                    |> List.last
+                                                    |> _.tools
+                                                    |> List.find (fun tool -> tool.name = "shell")
+                                                    |> _.schema
+                                            }
+
+                                        let! before = shellSchema "before" 1
+                                        Expect.isFalse (before.Contains "unsandboxed") "disabled at startup"
+
+                                        File.WriteAllText(path, """{"permissions":{"allow_unsandboxed":true}}""")
+                                        (Option.get current).Reload() |> Result.defaultWith failtest |> ignore
+
+                                        let! after = shellSchema "after" 2
+                                        let schema = JsonElement.Parse after
+
+                                        Expect.isTrue
+                                            (schema.GetProperty("properties").TryGetProperty("unsandboxed") |> fst)
+                                            "schema exposes the reloaded policy"
+
+                                        cancellation.ThrowIfCancellationRequested()
+                                        return Ok()
+                                    })
+                                CancellationToken.None
+
+                        outcome |> Result.defaultWith failtest
+                    })
+
             testCaseTask "the draft catalog reuses the root tools and profile without creating a Session"
             <| fun () ->
                 let model = FakeModel()
@@ -3627,7 +3729,7 @@ let private e2eTests =
                     }
 
                 let configure (services: Services) =
-                    let snapshot = services.toolSnapshot
+                    let snapshot = (services.tools.snapshot ())
 
                     let adapters =
                         [
@@ -3636,10 +3738,11 @@ let private e2eTests =
                         ]
 
                     { services with
-                        toolSnapshot =
-                            { snapshot with
-                                adapters = adapters @ snapshot.adapters
-                            }
+                        tools =
+                            Fixtures.fixedToolCatalog
+                                { snapshot with
+                                    adapters = adapters @ snapshot.adapters
+                                }
                     }
 
                 Fixtures.withDirectory "draft-tool-catalog" (fun directory ->
@@ -3836,7 +3939,7 @@ let private e2eTests =
                                 }
 
                             let create parent =
-                                store.CreateSession(bound, parent, None, at, ?origin = Fixtures.originFor store parent)
+                                store.CreateSession(bound, Fixtures.lineageFor store parent None, None, at)
                                 |> Result.defaultWith failtest
 
                             let root = create None
@@ -3944,13 +4047,7 @@ let private e2eTests =
                             use store = Store.Open(Config.storeDirectory directory)
 
                             let create parent =
-                                store.CreateSession(
-                                    selected,
-                                    parent,
-                                    None,
-                                    at,
-                                    ?origin = Fixtures.originFor store parent
-                                )
+                                store.CreateSession(selected, Fixtures.lineageFor store parent None, None, at)
                                 |> Result.defaultWith failtest
 
                             let root = create None
@@ -4270,10 +4367,11 @@ let private e2eTests =
                     backendWith
                         (fun services ->
                             { services with
-                                toolSnapshot =
-                                    { services.toolSnapshot with
-                                        adapters = [ run ]
-                                    }
+                                tools =
+                                    Fixtures.fixedToolCatalog
+                                        { services.tools.snapshot () with
+                                            adapters = [ run ]
+                                        }
                             })
                         directory
                         model
@@ -4302,7 +4400,7 @@ let private e2eTests =
                                             ControlRequest.Bind(
                                                 session,
                                                 { BindingRequest.empty with
-                                                    workdir = Some alternate
+                                                    workdir = Some(AbsolutePath.create alternate)
                                                 }
                                             )
                                         )
@@ -4583,30 +4681,38 @@ let private e2eTests =
 
                         let configure (services: Services) =
                             { services with
-                                toolSnapshot =
-                                    { services.toolSnapshot with
-                                        adapters =
-                                            services.toolSnapshot.adapters
-                                            |> List.map (fun tool ->
-                                                if tool.spec.name = "probe" then
-                                                    { tool with
-                                                        inlineWait = fun _ -> TimeSpan.Zero
-                                                        run =
-                                                            fun _ _ cancellation ->
-                                                                task {
-                                                                    try
-                                                                        started.SetResult cancellation
-                                                                        do! Task.Delay(Timeout.Infinite, cancellation)
+                                tools =
+                                    Fixtures.fixedToolCatalog
+                                        { services.tools.snapshot () with
+                                            adapters =
+                                                (services.tools.snapshot ()).adapters
+                                                |> List.map (fun tool ->
+                                                    if tool.spec.name = "probe" then
+                                                        { tool with
+                                                            inlineWait = fun _ -> ToolInlineWait.Background
+                                                            run =
+                                                                fun _ _ cancellation ->
+                                                                    task {
+                                                                        try
+                                                                            started.SetResult cancellation
 
-                                                                        return
-                                                                            ToolResult.ofOutcome (Outcome.Returned [])
-                                                                    finally
-                                                                        ended.SetResult()
-                                                                }
-                                                    }
-                                                else
-                                                    tool)
-                                    }
+                                                                            do!
+                                                                                Task.Delay(
+                                                                                    Timeout.Infinite,
+                                                                                    cancellation
+                                                                                )
+
+                                                                            return
+                                                                                ToolResult.ofOutcome (
+                                                                                    Outcome.Returned []
+                                                                                )
+                                                                        finally
+                                                                            ended.SetResult()
+                                                                    }
+                                                        }
+                                                    else
+                                                        tool)
+                                        }
                             }
 
                         do!
@@ -4779,7 +4885,12 @@ let private e2eTests =
                     backendWith
                         (fun services ->
                             { services with
-                                notices = [ ""; "Optional MCP tool did not start."; "A Skill did not load." ]
+                                tools =
+                                    { services.tools with
+                                        getNotices =
+                                            fun () ->
+                                                [ ""; "Optional MCP tool did not start."; "A Skill did not load." ]
+                                    }
                             })
                         directory
                         model
@@ -4976,11 +5087,13 @@ let private e2eTests =
                     backendWithWorkspace
                         (fun services ->
                             { services with
-                                toolSnapshot =
-                                    { services.toolSnapshot with
-                                        adapters =
-                                            FileTools.write services.fileTracker :: services.toolSnapshot.adapters
-                                    }
+                                tools =
+                                    Fixtures.fixedToolCatalog
+                                        { services.tools.snapshot () with
+                                            adapters =
+                                                FileTools.write services.tools.fileTracker
+                                                :: (services.tools.snapshot ()).adapters
+                                        }
                             })
                         (Path.Combine(directory, "state"))
                         (Path.Combine(directory, "work"))
@@ -5096,7 +5209,7 @@ let private summaryTests =
                         }
 
                     let create name parent =
-                        store.CreateSession(settings, parent, Some name, at, ?origin = Fixtures.originFor store parent)
+                        store.CreateSession(settings, Fixtures.lineageFor store parent None, Some name, at)
                         |> Result.defaultWith failtest
 
                     let append (session: Session) seconds body =
@@ -5111,7 +5224,7 @@ let private summaryTests =
                     let selector = "saved-selector"
 
                     let multi =
-                        store.CreateSession(settings, None, Some "Multi-turn", at, selector = selector)
+                        store.CreateSession(settings, SessionLineage.Root(Some selector), Some "Multi-turn", at)
                         |> Result.defaultWith failtest
 
                     append multi 1. (user "first turn") |> ignore
@@ -5178,25 +5291,25 @@ let private summaryTests =
 
                         append session 4. (MessageBody.Result(call.id, reply)) |> ignore
 
-                    use transport = SocketInput.create directory HostLimits.maxClients ignore
+                    use transport =
+                        SocketInput.create directory HostLimits.maxClients ignore CancellationToken.None
 
                     let services: Services =
                         {
                             model = fun _ _ -> FakeModel().Adapter
                             availableModels = fun _ _ -> Task.FromResult(Ok [])
-                            toolSnapshot =
-                                {
-                                    adapters =
-                                        [
-                                            tool "run" ToolKind.External (fun command ->
-                                                Target.Command(CommandScope.OfflineSandbox, command))
-                                        ]
-                                    shell = None
-                                }
+                            tools =
+                                Fixtures.fixedToolCatalog
+                                    {
+                                        adapters =
+                                            [
+                                                tool "run" ToolKind.External (fun command ->
+                                                    Target.Command(CommandScope.OfflineSandbox, command))
+                                            ]
+                                        shell = None
+                                    }
                             stop = HookRunner.stop config.hooks
-                            liveTools = None
-                            fileTracker = FileTracker()
-                            notices = []
+
                             close = fun () -> Task.CompletedTask
                         }
 
@@ -5224,18 +5337,14 @@ let private summaryTests =
                              sql.Contains("FROM sessions WHERE closed=0", StringComparison.OrdinalIgnoreCase)))
                         "startup does not project every open Session"
 
-                    service.WithSessionDetail(
-                        BackendProjection.sessionText closed.id,
-                        fun detail ->
-                            let detail = detail |> Option.get
+                    let id = BackendProjection.sessionText closed.id
 
-                            Expect.equal
-                                detail.session
-                                (BackendProjection.sessionText closed.id)
-                                "subscription observes the selected Session"
+                    let _, detail =
+                        service.SubscribeSession (Request.SubscribeSession("probe", id)) (Some id)
 
-                            Expect.isSome detail.context.estimated_tokens "subscription loads context on demand"
-                    )
+                    let detail = Option.get detail
+                    Expect.equal detail.session id "subscription observes the selected Session"
+                    Expect.isSome detail.context.estimated_tokens "subscription loads context on demand"
 
                     let runtime = service.Host.Runtime
 
@@ -5254,7 +5363,7 @@ let private summaryTests =
                             store.UpdateSession(running.id, fun s -> { s with title = Some "Running now" })
                             |> ignore
 
-                            runtime.Transition(HostState.tryBegin running.id) |> ignore
+                            runtime.TryStart(running.id, false) |> ignore
 
                     try
                         let query =
@@ -5276,16 +5385,22 @@ let private summaryTests =
                             SessionRunState.Running
                             "the next page observes the new state"
                     finally
-                        runtime.Transition(HostState.loopEnded running.id) |> ignore
+                        runtime.EndStep(running.id, true, false) |> ignore
 
                     let askArguments =
                         """{"question":"Authorize this suggestion?","options":["Deny","Approve once"]}"""
 
                     addTask permission "probe" "file" (TaskState.Done(Outcome.Returned []))
-                    addTask permission "run" "make" (TaskState.WaitingForPermission(Some directory))
-                    addTask permission "ask_user" askArguments TaskState.WaitingForAnswer
-                    addTask ask "ask_user" askArguments TaskState.WaitingForAnswer
-                    addTask running "probe" "file" TaskState.Running
+
+                    addTask
+                        permission
+                        "run"
+                        "make"
+                        ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some directory))))
+
+                    addTask permission "ask_user" askArguments (TaskState.Active ActiveTaskState.WaitingForAnswer)
+                    addTask ask "ask_user" askArguments (TaskState.Active ActiveTaskState.WaitingForAnswer)
+                    addTask running "probe" "file" (TaskState.Active ActiveTaskState.Running)
 
                     for changed in [ permission; ask; running ] do
                         service.PublishSession changed.id
@@ -5311,13 +5426,13 @@ let private summaryTests =
                             }
 
                         let worker =
-                            store.CreateSession(workerSettings, None, Some "batch-worker", at)
+                            store.CreateSession(workerSettings, SessionLineage.Root None, Some "batch-worker", at)
                             |> Result.defaultWith failtest
 
                         let others =
                             [
                                 for i in 2..count ->
-                                    store.CreateSession(settings, None, Some $"batch-{i}", at)
+                                    store.CreateSession(settings, SessionLineage.Root None, Some $"batch-{i}", at)
                                     |> Result.defaultWith failtest
                                     |> _.id
                             ]
@@ -5336,7 +5451,11 @@ let private summaryTests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        addTask worker "run" "make" (TaskState.WaitingForPermission(Some tree.path))
+                        addTask
+                            worker
+                            "run"
+                            "make"
+                            ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some tree.path))))
 
                         let list query =
                             match
@@ -5419,7 +5538,7 @@ let private summaryTests =
 
                     for key in keys do
                         let row =
-                            store.CreateSession(settings, None, None, tied, id = SessionId key)
+                            store.CreateSession(settings, SessionLineage.Root None, None, tied, id = SessionId key)
                             |> Result.defaultWith failtest
 
                         if int (key.Substring 4) % 2 = 0 then
@@ -5499,7 +5618,7 @@ let private summaryTests =
                     let unicode = [ "tie-𐀀"; "tie-"; "tie-z" ]
 
                     for key in unicode do
-                        store.CreateSession(settings, None, None, tied, id = SessionId key)
+                        store.CreateSession(settings, SessionLineage.Root None, None, tied, id = SessionId key)
                         |> Result.defaultWith failtest
                         |> ignore
 
@@ -5524,7 +5643,7 @@ let private summaryTests =
                         store.DeleteRows(SessionId key, at) |> ignore
 
                     let observed =
-                        store.CreateSession(settings, None, Some "observation", at)
+                        store.CreateSession(settings, SessionLineage.Root None, Some "observation", at)
                         |> Result.defaultWith failtest
 
                     let counts =
@@ -5568,7 +5687,7 @@ let private summaryTests =
 
                         let start = DateTimeOffset.FromUnixTimeMilliseconds(int64 stamp)
 
-                        store.CreateSession(settings, None, Some "keyset-run", start, id = id)
+                        store.CreateSession(settings, SessionLineage.Root None, Some "keyset-run", start, id = id)
                         |> Result.defaultWith failtest
 
                     let seeded = [ for i in 0..34 -> seed i ]
@@ -5597,7 +5716,7 @@ let private summaryTests =
 
                     store.CreateSession(
                         settings,
-                        None,
+                        SessionLineage.Root None,
                         Some "keyset-run",
                         DateTimeOffset.UnixEpoch,
                         id = seeded.Head.id
@@ -5618,7 +5737,7 @@ let private summaryTests =
                             { settings with
                                 workspace = Workspace.Dir(directory + "/WANTED", WorkspaceAccess.ReadWrite)
                             },
-                            None,
+                            SessionLineage.Root None,
                             Some(String('x', 600) + "needle"),
                             at
                         )
@@ -5785,7 +5904,10 @@ let private configTests =
                         File.WriteAllText(configPath, original)
                         let config = Config.parse original |> Result.defaultWith failtest
                         use store = Store.Open(Config.storeDirectory directory)
-                        use transport = SocketInput.create directory HostLimits.maxClients ignore
+
+                        use transport =
+                            SocketInput.create directory HostLimits.maxClients ignore CancellationToken.None
+
                         use resume = new ManualResetEventSlim()
 
                         let suggesting =
@@ -5804,11 +5926,9 @@ let private configTests =
                             {
                                 model = fun _ _ -> FakeModel().Adapter
                                 availableModels = fun _ _ -> Task.FromResult(Ok [])
-                                toolSnapshot = { adapters = [ run ]; shell = None }
+                                tools = Fixtures.fixedToolCatalog { adapters = [ run ]; shell = None }
                                 stop = HookRunner.stop config.hooks
-                                liveTools = None
-                                fileTracker = FileTracker()
-                                notices = []
+
                                 close = fun () -> Task.CompletedTask
                             }
 
@@ -5838,7 +5958,7 @@ let private configTests =
                             store.CreateTask(
                                 current.id,
                                 call,
-                                TaskState.WaitingForPermission current.settings.directory,
+                                (TaskState.Active(ActiveTaskState.WaitingForPermission current.settings.directory)),
                                 turn = issuing
                             )
 
@@ -5932,7 +6052,7 @@ let private configTests =
                     )
 
                     let snapshot =
-                        ClientSettings.State(directory, effective).Get(Some workdir)
+                        ClientSettings.State(directory, effective).Get(Some workdir, [])
                         |> Result.defaultWith failtest
 
                     Expect.equal
@@ -6488,24 +6608,16 @@ let private hostStatusTests =
                             use store = Store.Open storeDirectory
 
                             let create parent selector =
-                                store.CreateSession(
-                                    settings,
-                                    parent,
-                                    None,
-                                    at,
-                                    ?selector = selector,
-                                    ?origin = Fixtures.originFor store parent
-                                )
+                                store.CreateSession(settings, Fixtures.lineageFor store parent selector, None, at)
                                 |> Result.defaultWith failtest
 
                             let root =
                                 store.CreateSession(
                                     settings,
-                                    None,
+                                    SessionLineage.Root(Some "archive"),
                                     Some "Archive",
                                     at,
-                                    id = Selectors.session "archive",
-                                    selector = "archive"
+                                    id = Selectors.session "archive"
                                 )
                                 |> Result.defaultWith failtest
 
@@ -6601,7 +6713,7 @@ let private hostStatusTests =
 
                         let configure (services: Services) =
                             let probe =
-                                services.toolSnapshot.adapters
+                                (services.tools.snapshot ()).adapters
                                 |> List.find (fun tool -> tool.spec.name = "probe")
 
                             let probe =
@@ -6624,11 +6736,10 @@ let private hostStatusTests =
 
                             { services with
                                 model = fun _ _ -> model
-                                toolSnapshot =
-                                    { services.toolSnapshot with
-                                        adapters = [ probe ]
+                                tools =
+                                    { Fixtures.fixedToolCatalog (ToolSnapshot.defaults [ probe ]) with
+                                        fileTracker = tracker
                                     }
-                                fileTracker = tracker
                             }
 
                         do!
@@ -6799,182 +6910,249 @@ let private asyncDeletionTests =
     testList
         "asynchronous session deletion/integration"
         [
-            testCaseTask "force deletion removes Group membership while waiting and after a stopping timeout"
-            <| fun () ->
-                Fixtures.withDirectory "async-delete" (fun directory ->
-                    task {
-                        let config = Config.parse "{}" |> Result.defaultWith failtest
-                        use store = Store.Open(Config.storeDirectory directory)
-                        use transport = SocketInput.create directory HostLimits.maxClients ignore
-                        let model = FakeModel()
+            for inGroup, name in
+                [
+                    true, "force deletion removes Group membership while waiting and after a stopping timeout"
+                    false, "a deleting child leaves sibling and parent controls live"
+                ] do
+                testCaseTask name
+                <| fun () ->
+                    Fixtures.withDirectory "async-delete" (fun directory ->
+                        task {
+                            let config = Config.parse "{}" |> Result.defaultWith failtest
+                            use store = Store.Open(Config.storeDirectory directory)
 
-                        let release =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            use transport =
+                                SocketInput.create directory HostLimits.maxClients ignore CancellationToken.None
 
-                        let cancelling =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let model = FakeModel()
 
-                        let entered =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let release =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        let slow =
-                            { tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(directory, "probe.txt"))) with
-                                run =
-                                    fun _ _ cancellation ->
-                                        task {
-                                            use _registration =
-                                                cancellation.Register(fun () -> cancelling.TrySetResult() |> ignore)
+                            let cancelling =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                            entered.SetResult()
-                                            do! release.Task
-                                            return ToolResult.ofOutcome (Outcome.Cancelled)
-                                        }
-                            }
+                            let entered =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        let services: Services =
-                            {
-                                model = fun _ _ -> model.Adapter
-                                availableModels = fun _ _ -> Task.FromResult(Ok [])
-                                toolSnapshot = { adapters = [ slow ]; shell = None }
-                                stop = HookRunner.stop config.hooks
-                                liveTools = None
-                                fileTracker = FileTracker()
-                                notices = []
-                                close = fun () -> Task.CompletedTask
-                            }
+                            let slow =
+                                { tool "probe" ToolKind.Read (fun _ ->
+                                      Target.Path(Path.Combine(directory, "probe.txt"))) with
+                                    run =
+                                        fun _ _ cancellation ->
+                                            task {
+                                                use _registration =
+                                                    cancellation.Register(fun () ->
+                                                        cancelling.TrySetResult() |> ignore)
 
-                        use! service =
-                            AgentService.Open(
-                                directory,
-                                ClientSettings.State(directory, config),
-                                store,
-                                transport,
-                                services,
-                                CancellationToken.None
+                                                entered.SetResult()
+                                                do! release.Task
+                                                return ToolResult.ofOutcome (Outcome.Cancelled)
+                                            }
+                                }
+
+                            let services: Services =
+                                {
+                                    model = fun _ _ -> model.Adapter
+                                    availableModels = fun _ _ -> Task.FromResult(Ok [])
+                                    tools = Fixtures.fixedToolCatalog { adapters = [ slow ]; shell = None }
+                                    stop = HookRunner.stop config.hooks
+
+                                    close = fun () -> Task.CompletedTask
+                                }
+
+                            use! service =
+                                AgentService.Open(
+                                    directory,
+                                    ClientSettings.State(directory, config),
+                                    store,
+                                    transport,
+                                    services,
+                                    CancellationToken.None
+                                )
+
+                            let create () =
+                                service.Host.CreateSession
+                                    { settings with
+                                        workspace =
+                                            Galatea.Agent.Workspace.Dir(
+                                                directory,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            )
+                                        profile = None
+                                        rawPrompt = false
+                                        tools = set [ "probe" ]
+                                    }
+                                |> Result.defaultWith failtest
+
+                            let root = create ()
+
+                            let deleting, unrelated =
+                                if inGroup then
+                                    root, create ()
+                                else
+                                    let at = DateTimeOffset.UtcNow
+                                    let origin = store.Append(root.id, MessageBody.Notice "delegation", at).message.id
+
+                                    let child () =
+                                        store.CreateSession(
+                                            root.settings,
+                                            SessionLineage.Child(root.id, origin),
+                                            None,
+                                            at
+                                        )
+                                        |> Result.defaultWith failtest
+
+                                    child (), child ()
+
+                            let target = BackendProjection.sessionText deleting.id
+
+                            let request id request =
+                                AgentRequests.handle service (Request.Group(id, request)) CancellationToken.None
+
+                            let! group =
+                                task {
+                                    if inGroup then
+                                        let! created =
+                                            request
+                                                "create"
+                                                (GroupRequest.Create(
+                                                    "Work",
+                                                    [ GroupMemberSpec.ExistingSession(target, Some "worker", false) ]
+                                                ))
+
+                                        match created with
+                                        | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id))) ->
+                                            Expect.equal (store.GroupOf deleting.id) (Some(GroupId id)) "worker joined"
+                                            return Some id
+                                        | other -> return failtestf "Expected created Group, got %O" other
+                                    else
+                                        return None
+                                }
+
+                            let checkMembership id =
+                                task {
+                                    for group in Option.toList group do
+                                        match! request id (GroupRequest.Subscribe(Some group)) with
+                                        | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some snapshot)))) ->
+                                            Expect.exists
+                                                snapshot.members
+                                                (fun m ->
+                                                    m.session_id = target && m.state = Some SessionRunState.Closed)
+                                                "closed member cannot be woken before deletion finishes"
+                                        | other -> failtestf "Expected Group, got %O" other
+                                }
+
+                            model.Reply(
+                                "running",
+                                [
+                                    {
+                                        id = "probe"
+                                        name = "probe"
+                                        arguments = "{}"
+                                    }
+                                ]
                             )
 
-                        let create () =
-                            service.Host.CreateSession
-                                { settings with
-                                    workspace =
-                                        Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                                    profile = None
-                                    rawPrompt = false
-                                    tools = set [ "probe" ]
-                                }
-                            |> Result.defaultWith failtest
+                            match group with
+                            | Some id ->
+                                service.Host.PostGroupMessage(
+                                    GroupId id,
+                                    "start",
+                                    Galatea.Agent.GroupDispatch.All Galatea.Agent.GroupOrder.Parallel
+                                )
+                                |> Result.defaultWith failtest
+                                |> ignore
+                            | None ->
+                                service.Host.Send(deleting.id, [ Part.Text "start" ])
+                                |> Result.defaultWith failtest
+                                |> ignore
 
-                        let deleting, unrelated = create (), create ()
-                        let target = BackendProjection.sessionText deleting.id
+                            let! _ = entered.Task.WaitAsync within
 
-                        let request id request =
-                            AgentRequests.handle service (Request.Group(id, request)) CancellationToken.None
+                            let stopping = service.DeleteSession(target, true)
 
-                        let! created =
-                            request
-                                "create"
-                                (GroupRequest.Create(
-                                    "Work",
+                            try
+                                do! cancelling.Task.WaitAsync within
+                                Expect.isFalse stopping.IsCompleted "deletion awaits the cancelled work"
 
-                                    [ GroupMemberSpec.ExistingSession(target, Some "worker", false) ]
-                                ))
+                                Expect.isTrue
+                                    (store.Session(deleting.id).Value.closed)
+                                    "the subtree is closed before waiting"
 
-                        let group =
-                            match created with
-                            | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id))) ->
-                                Expect.equal (store.GroupOf deleting.id) (Some(GroupId id)) "worker joined"
-                                id
-                            | other -> failtestf "Expected created Group, got %O" other
+                                do! checkMembership "during"
 
-                        let checkMembership id =
-                            task {
-                                match! request id (GroupRequest.Subscribe(Some group)) with
-                                | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some snapshot)))) ->
-                                    Expect.exists
-                                        snapshot.members
-                                        (fun m -> m.session_id = target && m.state = Some SessionRunState.Closed)
-                                        "closed member cannot be woken before deletion finishes"
-                                | other -> failtestf "Expected Group, got %O" other
-                            }
-
-                        model.Reply(
-                            "running",
-                            [
-                                {
-                                    id = "probe"
-                                    name = "probe"
-                                    arguments = "{}"
-                                }
-                            ]
-                        )
-
-                        service.Host.PostGroupMessage(
-                            GroupId group,
-                            "start",
-                            Galatea.Agent.GroupDispatch.All Galatea.Agent.GroupOrder.Parallel
-                        )
-                        |> Result.defaultWith failtest
-                        |> ignore
-
-                        let! _ = entered.Task.WaitAsync within
-
-                        let stopping = service.DeleteSession(target, true)
-
-                        try
-                            do! cancelling.Task.WaitAsync within
-                            Expect.isFalse stopping.IsCompleted "deletion awaits the cancelled work"
-
-                            Expect.isTrue
-                                (store.Session(deleting.id).Value.closed)
-                                "the subtree is closed before waiting"
-
-                            do! checkMembership "during"
-
-                            Expect.isError
-                                (service.Host.SendContext(
-                                    deleting.id,
-                                    Source.System "user-shell",
-                                    [ Part.Text "blocked" ]
-                                ))
-                                "the closed Session rejects sends"
-
-                            let! admitted =
-                                service
-                                    .ChangeSessions(
-                                        [ unrelated.id ],
-                                        fun () ->
-                                            service.Host.SendContext(
-                                                unrelated.id,
-                                                Source.System "user-shell",
-                                                [ Part.Text "unrelated input" ]
+                                if not inGroup then
+                                    let stop name session =
+                                        let request =
+                                            Request.Control(
+                                                name,
+                                                ControlRequest.Cancel(BackendProjection.sessionText session.id, None)
                                             )
-                                    )
-                                    .WaitAsync(TimeSpan.FromSeconds 2.)
 
-                            Expect.isOk admitted "another Session can take the shared lock and accept input"
-                            let! duplicate = service.DeleteSession(target, true)
+                                        (AgentRequests.handle service request CancellationToken.None)
+                                            .WaitAsync(TimeSpan.FromSeconds 2.)
 
-                            Expect.equal
-                                duplicate
-                                (Error DeleteSessionError.Stopping)
-                                "overlapping deletion cannot remove a reused ID"
+                                    let! siblingStop = stop "stop-sibling" unrelated
+                                    let! parentStop = stop "stop-parent" root
+                                    Expect.isOk siblingStop "the sibling can stop while deletion waits"
+                                    Expect.isOk parentStop "the parent can stop while deletion waits"
 
-                            let! timedOut = stopping.WaitAsync within
+                                Expect.isError
+                                    (service.Host.SendContext(
+                                        deleting.id,
+                                        Source.System "user-shell",
+                                        [ Part.Text "blocked" ]
+                                    ))
+                                    "the closed Session rejects sends"
 
-                            Expect.equal
-                                timedOut
-                                (Error DeleteSessionError.Stopping)
-                                "blocked work outlives the idle wait"
+                                let! admitted =
+                                    service
+                                        .ChangeSessions(
+                                            [ unrelated.id ],
+                                            fun () ->
+                                                service.Host.SendContext(
+                                                    unrelated.id,
+                                                    Source.System "user-shell",
+                                                    [ Part.Text "unrelated input" ]
+                                                )
+                                        )
+                                        .WaitAsync(TimeSpan.FromSeconds 2.)
 
-                            Expect.isSome (store.Session deleting.id) "the closed row remains available for retry"
-                            do! checkMembership "after"
-                        finally
-                            release.TrySetResult() |> ignore
+                                Expect.isOk admitted "another Session can take the shared lock and accept input"
+                                let! duplicate = service.DeleteSession(target, true)
 
-                        let! removed = service.DeleteSession(target, true)
-                        Expect.equal removed (Ok(deleting.id, 1)) "work is joined before the record is removed"
-                        Expect.isSome (store.Session unrelated.id) "the unrelated Session remains"
-                    })
+                                Expect.equal
+                                    duplicate
+                                    (Error DeleteSessionError.Stopping)
+                                    "overlapping deletion cannot remove a reused ID"
+
+                                if inGroup then
+                                    let! timedOut = stopping.WaitAsync within
+
+                                    Expect.equal
+                                        timedOut
+                                        (Error DeleteSessionError.Stopping)
+                                        "blocked work outlives the idle wait"
+
+                                    Expect.isSome
+                                        (store.Session deleting.id)
+                                        "the closed row remains available for retry"
+
+                                    do! checkMembership "after"
+                            finally
+                                release.TrySetResult() |> ignore
+
+                            let! removed =
+                                if inGroup then
+                                    service.DeleteSession(target, true)
+                                else
+                                    stopping
+
+                            Expect.equal removed (Ok(deleting.id, 1)) "work is joined before the record is removed"
+                            Expect.isSome (store.Session unrelated.id) "the unrelated Session remains"
+                        })
         ]
 
 let private skillRetentionTests =
@@ -7414,11 +7592,10 @@ let private subscriptionTests =
                                         workspace =
                                             Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
                                     },
-                                    None,
+                                    SessionLineage.Root(Some selector),
                                     None,
                                     at,
-                                    id = Selectors.session selector,
-                                    selector = selector
+                                    id = Selectors.session selector
                                 )
                                 |> Result.defaultWith failtest
 
@@ -7437,19 +7614,18 @@ let private subscriptionTests =
                                     {
                                         model = fun _ _ -> model.Adapter
                                         availableModels = fun _ _ -> Task.FromResult(Ok [])
-                                        toolSnapshot =
-                                            {
-                                                adapters =
-                                                    [
-                                                        tool "probe" ToolKind.Read (fun _ ->
-                                                            Target.Path(Path.Combine(root, "file")))
-                                                    ]
-                                                shell = None
-                                            }
+                                        tools =
+                                            Fixtures.fixedToolCatalog
+                                                {
+                                                    adapters =
+                                                        [
+                                                            tool "probe" ToolKind.Read (fun _ ->
+                                                                Target.Path(Path.Combine(root, "file")))
+                                                        ]
+                                                    shell = None
+                                                }
                                         stop = HookRunner.stop config.hooks
-                                        liveTools = None
-                                        fileTracker = FileTracker()
-                                        notices = []
+
                                         close = fun () -> Task.CompletedTask
                                     }
                                 |> Task.FromResult
@@ -7774,12 +7950,20 @@ let private shellHostTests =
     testList
         "host shell/e2e"
         [
-            for operation in [ "update"; "reload" ] do
+            for operation in [ "update"; "reload"; "read" ] do
                 testCaseTask (operation + " refreshes the live shell, frozen instructions and input anchor")
                 <| fun () ->
                     let model = FakeModel()
 
-                    withShellHost model "{}" (fun data work client ->
+                    let initiallyEnabled = operation <> "read"
+
+                    let startup =
+                        if initiallyEnabled then
+                            "{}"
+                        else
+                            """{"permissions":{"allow_unsandboxed":false}}"""
+
+                    withShellHost model startup (fun data work client ->
                         task {
                             let guide = Path.Combine(work, "AGENTS.md")
                             File.WriteAllText(guide, "initial fixture instructions")
@@ -7813,7 +7997,7 @@ let private shellHostTests =
                                 use schema = JsonDocument.Parse (spec: ToolSpec).schema
                                 schema.RootElement.GetProperty("properties").TryGetProperty "unsandboxed" |> fst
 
-                            Expect.isTrue (offered (shell model.Requests.Head)) "enabled initially"
+                            Expect.equal (offered (shell model.Requests.Head)) initiallyEnabled "initial shell schema"
 
                             if operation = "update" then
                                 File.WriteAllText(
@@ -7831,7 +8015,7 @@ let private shellHostTests =
                                 let! _ = updateShellPolicy client true []
                                 ()
 
-                            for enabled in [ false; true ] do
+                            for enabled in [ not initiallyEnabled; initiallyEnabled ] do
                                 let! frozen = preview ()
 
                                 Expect.isTrue
@@ -7869,13 +8053,18 @@ let private shellHostTests =
                                         )
                                     )
 
-                                    match!
-                                        client.Ask(
-                                            Request.Settings("reload-" + string enabled, SettingsRequest.Reload)
-                                        )
-                                    with
-                                    | ServerFrame.Reply(HostReply.Settings _) -> ()
-                                    | other -> failtestf "reload failed: %O" other
+                                    let request =
+                                        if operation = "read" then
+                                            SettingsRequest.Get None
+                                        else
+                                            SettingsRequest.Reload
+
+                                    let! settings = shellHostSettings client request
+
+                                    Expect.equal
+                                        settings.config.permissions.Value.allow_unsandboxed
+                                        (Some enabled)
+                                        "external edit observed"
 
                                 let! _ =
                                     client.WaitFor(
@@ -7935,6 +8124,22 @@ let private shellHostTests =
                                     Expect.isTrue tool.selected "shell stays selected"
                                 | other -> failtestf "expected capabilities, got %O" other
 
+                                if operation = "read" then
+                                    let! reloaded = shellHostSettings client SettingsRequest.Reload
+                                    let! saved = updateShellPolicy client enabled []
+
+                                    Expect.equal
+                                        saved.config.permissions
+                                        reloaded.config.permissions
+                                        "reload and update agree with the first read"
+
+                                    let! resulting = preview ()
+
+                                    Expect.equal
+                                        (resulting.tools |> List.find (fun tool -> tool.label = "shell")).schema.sha256
+                                        previewShell.schema.sha256
+                                        "reload and update keep the shell schema in sync"
+
                                 model.Reply("done", [])
                                 let! receipt = client.Ask(toSession ("next-" + string enabled) session "continue")
                                 let _, _, sequence = acceptedOf receipt
@@ -7959,6 +8164,8 @@ let private shellHostTests =
                                     "preview matches model instructions"
 
                                 Expect.stringContains request.instructions marker "new guide is frozen"
+
+
                         })
 
             testCaseTask "failed required MCP updates and reloads still refresh the root shell and frozen instructions"
@@ -7992,16 +8199,7 @@ let private shellHostTests =
                         let! session =
                             checkTurn (message "first" "main" work "hello") true "initial instructions"
 
-                        let broken =
-                            {
-                                prefix = "broken"
-                                required = Some true
-                                command = Some "/bin/false"
-                                args = None
-                                auth = None
-                                env = None
-                                url = None
-                            }
+                        let broken = McpMountDto.Stdio("broken", Some true, "/bin/false", None, None)
 
                         File.WriteAllText(guide, "after failed update")
 
@@ -8232,7 +8430,7 @@ let private planModeTests =
 
                                     let setup =
                                         { SessionSetup.empty with
-                                            workdir = Some workdir
+                                            workdir = Some(AbsolutePath.create workdir)
                                             permission_mode = Some SessionPermissionMode.Plan
                                         }
 
@@ -8472,18 +8670,19 @@ let private batchStorageTests =
                 File.WriteAllText(Path.Combine(directory, "config.json"), "{}")
                 let config = Config.parse "{}" |> Result.defaultWith failtest
                 use store = Store.Open(Config.storeDirectory directory)
-                use transport = SocketInput.create directory HostLimits.maxClients ignore
+
+                use transport =
+                    SocketInput.create directory HostLimits.maxClients ignore CancellationToken.None
+
                 let model = FakeModel()
 
                 let services: Services =
                     {
                         model = fun _ _ -> model.Adapter
                         availableModels = fun _ _ -> Task.FromResult(Ok [])
-                        toolSnapshot = { adapters = []; shell = None }
+                        tools = Fixtures.fixedToolCatalog { adapters = []; shell = None }
                         stop = HookRunner.stop config.hooks
-                        liveTools = None
-                        fileTracker = FileTracker()
-                        notices = []
+
                         close = fun () -> Task.CompletedTask
                     }
 
@@ -8520,7 +8719,7 @@ let private batchStorageTests =
                                 { settings with
                                     workspace = Workspace.Dir(path, WorkspaceAccess.ReadWrite)
                                 },
-                                None,
+                                SessionLineage.Root None,
                                 Some title,
                                 at.AddSeconds offset
                             )
@@ -8541,7 +8740,7 @@ let private batchStorageTests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        let! reply = send (Request.ContinueSession("continue", work))
+                        let! reply = send (Request.ContinueSession("continue", AbsolutePath.create work))
 
                         match reply with
                         | ServerFrame.Reply(HostReply.SessionDetail("continue", detail)) ->
@@ -8681,7 +8880,7 @@ let private batchStorageTests =
                                             MessageTarget.Selector(
                                                 "fresh-idle",
                                                 { SessionSetup.empty with
-                                                    workdir = Some directory
+                                                    workdir = Some(AbsolutePath.create directory)
                                                 }
                                             )
                                     }
@@ -8756,7 +8955,7 @@ let private batchStorageTests =
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
                                 },
-                                None,
+                                SessionLineage.Root None,
                                 None,
                                 at
                             )
@@ -8829,7 +9028,15 @@ let private batchStorageTests =
                             MessageBody.Result("finished", TaskReply.Finished(Outcome.Returned [ Part.Text "done" ]))
 
                         store.Append(source.id, recorded, at) |> ignore
-                        let task = store.CreateTask(source.id, call, TaskState.Running, issued.message.id)
+
+                        let task =
+                            store.CreateTask(
+                                source.id,
+                                call,
+                                (TaskState.Active ActiveTaskState.Running),
+                                issued.message.id
+                            )
+
                         let queued = user "follow up"
                         store.Queue(source.id, queued, at) |> Result.defaultWith failtest |> ignore
 
@@ -8854,7 +9061,11 @@ let private batchStorageTests =
                         | other -> failtestf "Unexpected fork history %O" other
 
                         Expect.isEmpty (store.Tasks(SessionId target)) "the fork never owns the original task"
-                        Expect.equal (store.Task task.id).Value.state TaskState.Running "source work continues"
+
+                        Expect.equal
+                            (store.Task task.id).Value.state
+                            (TaskState.Active ActiveTaskState.Running)
+                            "source work continues"
                     })
 
             testCaseTask "a malformed session listing cursor correlates an invalid request"
@@ -8880,16 +9091,11 @@ let private batchStorageTests =
                 withService "retry-delete" (fun _ store _ send ->
                     task {
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let child () =
-                            store.CreateSession(
-                                settings,
-                                Some root.id,
-                                None,
-                                at,
-                                ?origin = Fixtures.originFor store (Some root.id)
-                            )
+                            store.CreateSession(settings, Fixtures.lineageFor store (Some root.id) None, None, at)
                             |> Result.defaultWith failtest
 
                         let busy, sibling = child (), child ()
@@ -8950,7 +9156,8 @@ let private batchStorageTests =
                 withService "child-preview" (fun _ store service _ ->
                     task {
                         let root =
-                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
 
                         let opening = store.Append(root.id, user "root prompt", at)
 
@@ -8984,7 +9191,7 @@ let private batchStorageTests =
                     task {
                         let setup =
                             { SessionSetup.empty with
-                                workdir = Some directory
+                                workdir = Some(AbsolutePath.create directory)
                                 raw_prompt = Some true
                             }
 
@@ -9042,7 +9249,7 @@ let private batchStorageTests =
                                         MessageTarget.Selector(
                                             selector,
                                             { SessionSetup.empty with
-                                                workdir = Some directory
+                                                workdir = Some(AbsolutePath.create directory)
                                                 raw_prompt = Some true
                                             }
                                         )
@@ -9077,11 +9284,12 @@ let private batchStorageTests =
                             (Directory.Exists(store.SessionDirectory createdId))
                             "the staged attachment and directory were removed"
 
-                        service.WithSessionDetail(
-                            BackendProjection.sessionText createdId,
-                            fun detail ->
-                                Expect.isNone detail "the provisional root cannot supply a subscription baseline"
-                        )
+                        let id = BackendProjection.sessionText createdId
+
+                        let _, detail =
+                            service.SubscribeSession (Request.SubscribeSession("probe", id)) (Some id)
+
+                        Expect.isNone detail "the provisional root cannot supply a subscription baseline"
 
                         let existing =
                             store.CreateSession(
@@ -9089,7 +9297,7 @@ let private batchStorageTests =
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
                                 },
-                                None,
+                                SessionLineage.Root None,
                                 None,
                                 at
                             )

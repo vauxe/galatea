@@ -200,6 +200,21 @@ let tests =
 
                 Expect.isEmpty violations "forbidden source references"
 
+            testCase "terminal has no references to protocol, application, avatar, or TUI types"
+            <| fun () ->
+                let path = Path.Combine(AppContext.BaseDirectory, "Galatea.Client.dll")
+                Expect.isEmpty (TerminalIsolationGate.violationsInFile path) path
+
+            testCase "native module and terminal dependencies are attributed to the importing code"
+            <| fun () ->
+                let path = Path.Combine(AppContext.BaseDirectory, "Galatea.App.Tests.dll")
+                let terminal = TerminalIsolationGate.violationsInFile path
+                Expect.contains terminal "Fixture -> Galatea.Protocol" "external signature dependency"
+                Expect.contains terminal "Fixture -> Galatea.Tui" "same-assembly IL dependency"
+                let native = NativeImportGate.violationsInFile path
+                Expect.contains native "System.Native" "forbidden ModuleRef"
+                Expect.contains native "test_private_import" "forbidden ImplMap"
+
             for project in [ "Agent"; "Protocol"; "Client"; "Runtime"; "App" ] do
                 testCase project
                 <| fun () ->
@@ -243,4 +258,5 @@ let tests =
                         ]
 
                     Expect.isEmpty forbidden path
+                    Expect.isEmpty (NativeImportGate.violationsInFile path) path
         ]

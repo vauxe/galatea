@@ -39,7 +39,7 @@ provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
-agent/galatea.sqlite         # unified SQLite WAL v1 store (Sessions, messages, tasks, worktrees, Groups)
+agent/galatea.sqlite         # unified SQLite WAL v2 store (Sessions, messages, tasks, worktrees, Groups)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
@@ -346,7 +346,7 @@ Pass an absolute registration path to manage another account. Without a path, th
 
 ## Store and backup
 
-Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 1; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
+Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 2; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.

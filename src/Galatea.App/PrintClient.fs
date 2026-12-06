@@ -133,7 +133,7 @@ module internal PrintClient =
             | SessionSelection.ContinueWorkdir workdir ->
                 match! send (Request.ContinueSession(CliRequest.id (), workdir)) with
                 | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) ->
-                    return SessionDetail.verifyContinuation workdir (Some detail) |> Result.map Some
+                    return SessionDetail.verifyContinuation workdir.value (Some detail) |> Result.map Some
                 | Ok _ -> return Error "The host did not return the selected Session."
                 | Error reason -> return Error reason
             | SessionSelection.Resume selector ->

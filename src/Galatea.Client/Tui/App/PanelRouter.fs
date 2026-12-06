@@ -47,7 +47,7 @@ module internal PanelRouter =
         | PanelKind.Search -> Some(PanelPage.Search(SearchState.init ()))
         | PanelKind.Settings -> Some(PanelPage.Settings SettingsModel.Empty)
         | PanelKind.Profiles -> Some(PanelPage.Profiles(ProfilesModel.Create []))
-        | PanelKind.ModelPicker -> Some(PanelPage.ModelPicker(ModelPickerModel.Create None))
+        | PanelKind.ModelPicker -> Some(PanelPage.ModelPicker(ModelPickerModel.Empty))
         | PanelKind.Tools -> Some(PanelPage.Tools ToolsModel.Empty)
         | PanelKind.Hub -> Some(PanelPage.Hub HubModel.Empty)
         | PanelKind.Question -> Some(PanelPage.Question(QuestionModel.Private(None, None)))
@@ -110,7 +110,7 @@ module internal PanelRouter =
             { setView remaining state with
                 panelStack = PanelStack.create None state.coveredPanels
                 pending =
-                    match panel.requestId with
+                    match panel.request with
                     | Some id -> state.pending |> Map.change id (Option.map retire)
                     | None -> state.pending
             },
@@ -377,7 +377,7 @@ module internal PanelRouter =
     let matchesRequest (pending: PendingRequest) id (panel: ClientPanel) =
         pending.panelScope = Some panel.scope
         && panel.owner = pending.target
-        && panel.requestId = Some id
+        && panel.request = Some id
 
     let reply pending id transform state =
         map
@@ -462,13 +462,9 @@ module internal PanelRouter =
             reduceList PanelPage.SettingsDetail PanelOutcome.ConfigDetail local (local.Select) input
         | PanelPage.Profiles local, PanelMsg.Profiles input ->
             reduceList PanelPage.Profiles PanelOutcome.Profiles local (local.Select) input
-        | PanelPage.ModelPicker local, PanelMsg.ModelPicker input ->
-            reduceList
-                PanelPage.ModelPicker
-                PanelOutcome.ModelPicker
-                local
-                (fun value -> ModelPickerModel.select value local)
-                input
+        | PanelPage.ModelPicker local, PanelMsg.SelectModel value ->
+            PanelPage.ModelPicker(ModelPickerModel.select value local), PanelOutcome.Stay
+        | PanelPage.ModelPicker _, PanelMsg.ModelPicker action -> page, PanelOutcome.ModelPicker action
         | PanelPage.Tools local, PanelMsg.Tools input ->
             reduceList PanelPage.Tools PanelOutcome.Tools local (local.Select) input
         | PanelPage.ProfileDetail _, PanelMsg.Profiles(ListInput.Invoke action) -> page, PanelOutcome.Profiles action
@@ -528,7 +524,7 @@ module internal PanelRouter =
                 }
 
             let next =
-                match panel.state, page, panel.requestId with
+                match panel.state, page, panel.request with
                 | PanelPage.Rewind before, PanelPage.Rewind after, Some id when
                     before.selectedPrompt <> after.selectedPrompt
                     ->
@@ -567,6 +563,7 @@ module internal PanelRouter =
 
                 { panel with
                     state = PanelPage.Status next
+                    request = None
                 },
                 outcome
             | _ -> panel, PanelOutcome.Stay

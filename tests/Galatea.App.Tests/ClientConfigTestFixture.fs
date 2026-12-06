@@ -55,10 +55,7 @@ let initial () =
 let config () =
     initial ()
     |> apply (ClientAction.OpenPanel PanelKind.Settings)
-    |> PanelRouter.update (fun panel ->
-        { ClientPanel.acceptSettings settings panel with
-            request = None
-        })
+    |> PanelRouter.update (fun panel -> { panel with request = None })
 
 let withSession (snapshot: SessionDetail) =
     { ClientState.create "/project" snapshot.session with
@@ -73,10 +70,7 @@ let session () =
 let openPicker state =
     state
     |> apply ClientAction.OpenModelSettings
-    |> PanelRouter.update (fun panel ->
-        { ClientPanel.acceptSettings settings panel with
-            request = None
-        })
+    |> PanelRouter.update (fun panel -> { panel with request = None })
 
 let detail target state =
     apply (ClientAction.Detail(DetailAction.Open target)) state
@@ -196,7 +190,7 @@ let configure (node: Arranged) =
         UiDefaults.bind
             (fun () -> node.Element)
             (fun () -> UiInteractionState.Empty)
-            (fun () -> UiViewState.Empty)
+            UiViewState.Empty
             ignore
             node
             bindings
@@ -212,8 +206,7 @@ let rec actionsOnly action =
     | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail(ListInput.Invoke message))
     | ClientAction.PanelMessage(_, PanelMsg.Profiles(ListInput.Invoke message)) -> [ ClientAction.Detail message ]
     | ClientAction.PanelMessage(_, PanelMsg.BackdropDim message) -> [ PanelCommands.backdropDim message ]
-    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker(ListInput.Invoke message)) ->
-        [ PanelCommands.modelPicker message ]
+    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker message) -> [ PanelCommands.modelPicker message ]
     | ClientAction.PanelMessage(_, PanelMsg.Tools(ListInput.Invoke message)) -> [ PanelCommands.tools message ]
     | action -> [ action ]
 

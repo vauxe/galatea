@@ -38,6 +38,7 @@ type internal ProjectionContext =
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: Session * string option -> string -> string -> string list option
+        providerName: Settings -> string option
         contextWindow: Session -> int64
     }
 
@@ -173,15 +174,7 @@ module internal BackendProjection =
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
 
-    let textOf parts =
-        parts
-        |> List.choose (function
-            | Part.Text text -> Some text
-            | Part.TodoList items -> Some(TodoItem.confirmation items)
-            | Part.Saved(_, preview) -> Some preview
-            | Part.Image _
-            | Part.Diff _ -> None)
-        |> String.concat ""
+    let textOf = Part.displayText
 
     let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
@@ -226,7 +219,13 @@ module internal BackendProjection =
     let private todoSnapshot (item: TodoItem) : TodoItemSnapshot =
         {
             title = item.title
-            status = TodoStatus.key item.status
+            status =
+                match item.status with
+                | Galatea.Agent.TodoStatus.Pending -> Galatea.Protocol.TodoStatus.Pending
+                | Galatea.Agent.TodoStatus.InProgress -> Galatea.Protocol.TodoStatus.InProgress
+                | Galatea.Agent.TodoStatus.Done -> Galatea.Protocol.TodoStatus.Done
+                | Galatea.Agent.TodoStatus.Skipped -> Galatea.Protocol.TodoStatus.Skipped
+                | Galatea.Agent.TodoStatus.Failed -> Galatea.Protocol.TodoStatus.Failed
         }
 
     let private todoSummary =
@@ -365,10 +364,11 @@ module internal BackendProjection =
     let taskRecord (context: ProjectionContext) (task: TaskRecord) : TaskSnapshot =
         let state, outcome =
             match task.state with
-            | (TaskState.Pending | TaskState.Approved) -> TaskRunState.Pending, None
-            | TaskState.WaitingForPermission _
-            | TaskState.WaitingForAnswer -> TaskRunState.Waiting, None
-            | TaskState.Running -> TaskRunState.Running, None
+            | ((TaskState.Active ActiveTaskState.Pending) | (TaskState.Active ActiveTaskState.Approved)) ->
+                TaskRunState.Pending, None
+            | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
+            | (TaskState.Active ActiveTaskState.WaitingForAnswer) -> TaskRunState.Waiting, None
+            | (TaskState.Active ActiveTaskState.Running) -> TaskRunState.Running, None
             | TaskState.Done outcome -> TaskRunState.Done(outcomeRecord outcome), Some outcome
 
         {
@@ -387,9 +387,9 @@ module internal BackendProjection =
         }
 
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
-    let questionId (task: TaskRecord) = callKey task.turn task.callId
+    let questionId (task: TaskRecord<_>) = callKey task.turn task.callId
 
-    let private hostCommand (task: TaskRecord) =
+    let private hostCommand (task: TaskRecord<_>) =
         if task.name <> "shell" then
             None
         else
@@ -400,7 +400,7 @@ module internal BackendProjection =
                 | Ok(Some true) -> Some root
                 | _ -> None)
 
-    let private suggestedRules context (session: Session) (task: TaskRecord) directory =
+    let private suggestedRules context (session: Session) (task: TaskRecord<_>) directory =
         if
             session.settings.mode = PermissionMode.Plan
             && context.toolKind task.name = Some ToolKind.External
@@ -415,9 +415,9 @@ module internal BackendProjection =
         else
             suggestedRules context session task directory
 
-    let question context (session: Session) (task: TaskRecord) : QuestionSnapshot option =
+    let question context (session: Session) (task: ActiveTaskRecord) : QuestionSnapshot option =
         match task.state with
-        | TaskState.WaitingForAnswer ->
+        | ActiveTaskState.WaitingForAnswer ->
             Loop.askUser task.arguments
             |> Result.toOption
             |> Option.map (fun (text, options) ->
@@ -427,7 +427,7 @@ module internal BackendProjection =
                     text = text
                     options = options
                 })
-        | TaskState.WaitingForPermission directory ->
+        | ActiveTaskState.WaitingForPermission directory ->
             let text, rules =
                 match hostCommand task with
                 | Some root ->
@@ -482,20 +482,16 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ -> SessionRunState.Waiting
         | SessionState.Closed -> SessionRunState.Closed
 
-    let previewText parts = (textOf parts).ReplaceLineEndings " "
+    let previewText = Part.previewText
 
     let preview firstUserParts =
         firstUserParts
         |> Option.map (fun parts -> fst (capped 256L (previewText parts)))
         |> Option.defaultValue ""
 
-    let binding (settings: Settings) : BindingSnapshot =
+    let binding provider (settings: Settings) : BindingSnapshot =
         {
-            provider =
-                Config.sessionModel settings
-                |> Result.toOption
-                |> Option.flatten
-                |> Option.map _.provider
+            provider = provider
             model = settings.model
             reasoning_effort = settings.effort
             tools = Set.difference settings.tools Host.AutomaticToolNames |> Set.toList
@@ -515,6 +511,7 @@ module internal BackendProjection =
         group
         worktree
         window
+        provider
         question
         (state: SessionState)
         stepping
@@ -570,7 +567,7 @@ module internal BackendProjection =
                 summary.todos
                 |> Option.filter (List.isEmpty >> not)
                 |> Option.map (List.map todoSnapshot)
-            binding = binding session.settings
+            binding = binding provider session.settings
             budget_limit = session.budget
             tokens_charged = Usage.spent session.spent
             context =
@@ -587,6 +584,7 @@ module internal BackendProjection =
                 context.group
                 context.worktree
                 (context.contextWindow summary.session)
+                (context.providerName summary.session.settings)
                 (summary.unfinishedTasks |> List.tryPick (question context summary.session))
                 state
                 stepping
@@ -600,12 +598,12 @@ module internal BackendProjection =
         }
 
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
-    let activity (state: SessionState) (tasks: TaskRecord list) =
+    let activity (state: SessionState) (tasks: ActiveTaskRecord list) =
         match state with
         | SessionState.WaitingForUser _ ->
             let names =
                 tasks
-                |> List.filter (fun task -> TaskState.isWaiting task.state)
+                |> List.filter (fun task -> ActiveTaskState.isWaiting task.state)
                 |> List.map _.name
                 |> List.distinct
                 |> String.concat ", "
@@ -804,9 +802,13 @@ module internal BackendProjection =
 
         build query.pageSize
 
-    let readPage (store: Store) context fileLength session (query: ConversationQuery) =
+    let historyCursorTag () =
+        let key = Security.Cryptography.RandomNumberGenerator.GetBytes 32
+        fun (payload: byte array) -> Security.Cryptography.HMACSHA256.HashData(key, payload)
+
+    let readPage tag (store: Store) context fileLength session (query: ConversationQuery) =
         result {
-            let! decoded = query.cursor |> traverseOption (decodeCursor store.HistoryCursorTag)
+            let! decoded = query.cursor |> traverseOption (decodeCursor tag)
             let cursor = decoded |> Option.map fst
             let after = defaultArg query.after 0L
 
@@ -836,7 +838,7 @@ module internal BackendProjection =
                     query.around |> Option.map (fun record -> MessageId record.value),
                     query.pageSize,
                     query.query |> Option.map matchesSearch,
-                    projectPage store.HistoryCursorTag context fileLength session query,
+                    projectPage tag context fileLength session query,
                     issuedCursor = (decoded |> Option.exists snd)
                 )
                 |> Result.mapError (fun reason -> ProblemCode.Refused, reason)
@@ -886,7 +888,7 @@ module internal BackendProjection =
                 return FieldText.Inline(compactionPrefix + string<int64> stored.sequence + ".\n\n" + text)
             | RecordField.Text, None, MessageBody.Notice text -> return FieldText.Inline text
             | RecordField.Part index, None, _ ->
-                match messageParts stored.message |> List.tryItem index with
+                match messageParts stored.message |> List.tryItem index.value with
                 | Some(Part.Text text) -> return FieldText.Inline text
                 | Some(Part.TodoList items) -> return FieldText.Inline(TodoItem.confirmation items)
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference

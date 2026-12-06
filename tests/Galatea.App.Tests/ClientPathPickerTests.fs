@@ -351,7 +351,7 @@ let private existingTests =
                         |> reply (Ok(PathPickerReadResult.Selected folder))
 
                     Expect.equal
-                        (ClientState.conversation selected).workdir
+                        ((ClientState.conversation selected).Workdir(selected.sessions))
                         folder
                         "working directory goes through Session binding"
 
@@ -703,7 +703,7 @@ let private existingTests =
                         let running =
                             TerminalClient.runWith
                                 presentation.Device
-                                presentation.Attach
+                                presentation.Attachments
                                 (fun _ -> Ok())
                                 directory
                                 "main"

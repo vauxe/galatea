@@ -129,7 +129,7 @@ let private notes =
         "Message fingerprints cover effective payload metadata, including file references. Media sizes use file lengths when available."
     ]
 
-let page fileLength offset (preview: RequestPreview) =
+let page provider fileLength offset (preview: RequestPreview) =
     let current = preview.session
     let request = preview.request
     let tools = List.map tool request.tools
@@ -139,11 +139,7 @@ let page fileLength offset (preview: RequestPreview) =
             session = BackendProjection.sessionText current.id
             head = Option.map BackendProjection.messageText current.head
             model = current.settings.model
-            provider =
-                Config.sessionModel current.settings
-                |> Result.toOption
-                |> Option.flatten
-                |> Option.map _.provider
+            provider = provider current.settings
             permission_mode = PermissionModes.ofCore current.settings.mode
             summary_boundary = Option.map BackendProjection.messageText preview.summaryBoundary
             prefix_frozen = preview.frozen

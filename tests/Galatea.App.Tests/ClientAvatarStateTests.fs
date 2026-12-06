@@ -455,7 +455,7 @@ let private bridgeTests =
                 Expect.equal
                     (DirectorInput.activeCharacterHint
                         { snapshot with
-                            sessions = SessionIndex.Empty
+                            sessions = QueryResponseFixtures.cached [ "main", session false ]
                         })
                     (Some "deepseek-reasoner", Some "test")
                     "conversation fallback"
@@ -491,7 +491,9 @@ let private bridgeTests =
                     ClientConversations.change
                         "claude"
                         (fun view ->
-                            ConversationItems.put (item "a" ItemKind.Assistant ItemState.Complete "done" None) view)
+                            ConversationState.updateTimeline
+                                (ConversationTimeline.put (item "a" ItemKind.Assistant ItemState.Complete "done" None))
+                                view)
                         finished
 
                 let completion, _ = observe 4. finished tracker
@@ -627,7 +629,7 @@ let private outcomeTests =
                                     }
                                 ]
                     }
-                    |> ClientConversations.change "main" ConversationState.unbind
+                    |> ClientConversations.change "main" (fun _ -> ClientConversations.fresh "/tmp")
 
                 let _, tracker = observe 0. (snapshot true) AvatarDirectorFixture.initial
                 let _, tracker = observe 1. (snapshot false) tracker
@@ -749,10 +751,7 @@ let private outcomeTests =
                                         group_id = "group"
                                         seq = 1L
                                         id = "post"
-                                        sender_kind = GroupActorKind.User
-
-                                        session_id = None
-                                        handle = "You"
+                                        sender = GroupSender.User
                                         content = "hello"
                                         created_at = 0L
                                     }

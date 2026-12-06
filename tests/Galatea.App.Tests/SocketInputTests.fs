@@ -114,7 +114,8 @@ let private handlers instance request =
         request = request
         failed = ignore
         stop = ignore
-        withSessionDetail = fun (_, register) -> register None
+        sessionSnapshot = fun _ target -> target, None
+        groupSnapshot = fun _ -> Ok None
         snapshots = fun () -> [ greeting instance ]
     }
 
@@ -141,57 +142,54 @@ let private subscriptionHandoff () =
                         group_id = group
                         seq = 1L
                         id = "post"
-                        sender_kind = Galatea.Protocol.GroupActorKind.User
-
-                        session_id = None
-                        handle = "user"
+                        sender = GroupSender.User
                         content = "during handoff"
                         created_at = 0L
                     }
 
-                ServerFrame.Event(HostEvent.GroupMessage(group, None, "user", message))
+                ServerFrame.Event(
+                    HostEvent.GroupMessage(group, message.sender.sessionId, message.sender.handle, message)
+                )
 
-            use transport = SocketInput.create directory 1 ignore
+            use transport = SocketInput.create directory 1 ignore stop.Token
 
-            let handle request cancellation =
-                task {
-                    match request with
-                    | Request.Group(id, GroupRequest.Subscribe(Some group)) when group <> "missing" ->
-                        let captured = snapshot group
+            let updates = ResizeArray<Task>()
 
-                        do!
-                            Task.Run(
-                                Action(fun () ->
-                                    transport.Publish(posted group)
+            let groupSnapshot =
+                function
+                | Some group when group <> "missing" ->
+                    let captured = snapshot group
+                    use attempting = new ManualResetEventSlim()
 
-                                    transport.Publish(
-                                        ServerFrame.Event(
-                                            HostEvent.GroupUpdated
-                                                { captured with
-                                                    title = "updated"
-                                                    latest_seq = 1L
-                                                }
-                                        )
-                                    )
+                    updates.Add(
+                        Task.Run(fun () ->
+                            attempting.Set()
+                            transport.Publish(posted group)
 
-                                    transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted group))),
-                                cancellation
+                            transport.Publish(
+                                ServerFrame.Event(
+                                    HostEvent.GroupUpdated
+                                        { captured with
+                                            title = "updated"
+                                            latest_seq = 1L
+                                        }
+                                )
                             )
 
-                        return ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some captured)))
-                    | Request.Group(id, GroupRequest.Subscribe None) ->
-                        return ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed None))
-                    | _ ->
-                        return
-                            ServerFrame.Problem
-                                {
-                                    owner = ProblemOwner.Request(Request.id request)
-                                    code = ProblemCode.Refused
-                                    text = "missing Group"
-                                }
-                }
+                            transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted group)))
+                    )
 
-            let running = transport.Run(handlers transport.Instance handle, stop.Token)
+                    attempting.Wait(stop.Token)
+                    Ok(Some captured)
+                | None -> Ok None
+                | Some _ -> Error "missing Group"
+
+            let running =
+                transport.Run(
+                    { handlers transport.Instance (fun _ _ -> failtest "unexpected request") with
+                        groupSnapshot = groupSnapshot
+                    }
+                )
 
             try
                 let! path = ready directory running
@@ -265,6 +263,7 @@ let private subscriptionHandoff () =
                         "unsubscribed workspaces invalidate deleted groups"
 
 
+                do! Task.WhenAll(updates)
                 do! client.Close()
             finally
                 stop.Cancel()
@@ -277,9 +276,7 @@ let private integration =
     testList
         "socket input/integration"
         [
-            testCaseTask
-                "socket Group posts during snapshot handoff are delivered without holding the publication lock"
-                subscriptionHandoff
+            testCaseTask "socket Group posts racing a snapshot follow the subscription reply" subscriptionHandoff
             testCaseTask "socket publication atomically replaces a stale path with a private listener" (fun () ->
                 withDirectory "socket-publication-" (fun directory ->
                     task {
@@ -329,11 +326,10 @@ let private integration =
                             if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                 failtest "the socket observer did not release the ready callback"
 
-                        use transport = SocketInput.create directory 4 ready
+                        use transport = SocketInput.create directory 4 ready stop.Token
                         let handler = handlers transport.Instance (fun _ _ -> failtest "unexpected request")
 
-                        let server =
-                            Task.Run<Result<unit, string>>(fun () -> transport.Run(handler, stop.Token))
+                        let server = Task.Run<Result<unit, string>>(fun () -> transport.Run(handler))
 
                         do!
                             withAsyncCleanup
@@ -464,7 +460,7 @@ let private integration =
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                        use transport = SocketInput.create directory 1 ignore
+                        use transport = SocketInput.create directory 1 ignore stop.Token
                         use store = Store.Open(Config.storeDirectory directory)
                         let configuration = ClientSettings.State(directory, Config.parse "{}" |> ok)
 
@@ -483,7 +479,13 @@ let private integration =
                             }
 
                         let session =
-                            store.CreateSession(settings, None, Some "before", DateTimeOffset.UtcNow) |> ok
+                            store.CreateSession(
+                                settings,
+                                SessionLineage.Root None,
+                                Some "before",
+                                DateTimeOffset.UtcNow
+                            )
+                            |> ok
 
                         let id = BackendProjection.sessionText session.id
 
@@ -491,11 +493,9 @@ let private integration =
                             {
                                 model = fun _ _ -> failtest "Rename never invokes the model."
                                 availableModels = fun _ _ -> Task.FromResult(Ok [])
-                                toolSnapshot = { adapters = []; shell = None }
+                                tools = Fixtures.fixedToolCatalog { adapters = []; shell = None }
                                 stop = fun _ _ _ -> Task.FromResult(Ok())
-                                liveTools = None
-                                fileTracker = FileTracker()
-                                notices = []
+
                                 close = fun () -> Task.CompletedTask
                             }
 
@@ -521,20 +521,13 @@ let private integration =
                         let server =
                             transport.Run(
                                 { handlers transport.Instance (ClientHandlers.respond (AgentRequests.handle service)) with
-                                    withSessionDetail =
-                                        fun (id, register) ->
-                                            service.WithSessionDetail(
-                                                id,
-                                                fun detail ->
-                                                    baselineReady.SetResult()
-
-                                                    registerBaseline.Task
-                                                        .WaitAsync(stop.Token)
-                                                        .GetAwaiter()
-                                                        .GetResult()
-
-                                                    register detail
-                                            )
+                                    sessionSnapshot =
+                                        fun request target ->
+                                            let baseline = service.SubscribeSession request target
+                                            baselineReady.SetResult()
+                                            registerBaseline.Task.WaitAsync(stop.Token).GetAwaiter().GetResult()
+                                            baseline
+                                    groupSnapshot = service.SubscribeGroup
                                     snapshots =
                                         fun () ->
                                             try
@@ -543,7 +536,7 @@ let private integration =
                                                 let competing =
                                                     Task.Run(fun () ->
                                                         attempted.Set()
-                                                        transport.PublishPrepared(fun () -> []))
+                                                        transport.Order ignore)
 
                                                 Expect.isTrue
                                                     (attempted.Wait(TimeSpan.FromSeconds 3.))
@@ -584,8 +577,7 @@ let private integration =
                                             with error ->
                                                 renaming.TrySetException error |> ignore
                                                 reraise ()
-                                },
-                                stop.Token
+                                }
                             )
 
                         do!
@@ -721,7 +713,7 @@ let private integration =
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        use transport = SocketInput.create directory 1 ignore
+                        use transport = SocketInput.create directory 1 ignore stop.Token
 
                         let initial =
                             ServerFrame.Event(HostEvent.StartupNotice(transport.Instance, 0, "snapshot"))
@@ -740,8 +732,7 @@ let private integration =
                                                 "the connection is admitted before snapshots"
 
                                             [ greeting transport.Instance; initial ]
-                                },
-                                stop.Token
+                                }
                             )
 
                         do!
@@ -817,7 +808,7 @@ let private integration =
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        use transport = SocketInput.create directory 2 ignore
+                        use transport = SocketInput.create directory 2 ignore stop.Token
 
                         let entered =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -835,7 +826,7 @@ let private integration =
                                         return failwith "the request should be cancelled"
                                 })
 
-                        let server = transport.Run(handler, stop.Token)
+                        let server = transport.Run(handler)
 
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                         use! stream = connectSocket (sharedSocketPath directory) deadline.Token
@@ -881,12 +872,73 @@ let private integration =
                         let! outcome = server
                         Expect.isOk outcome "host shutdown succeeds"
                     }))
+            testCaseTask "subscription snapshot faults reply on the same socket" (fun () ->
+                withDirectory "socket-snapshot-" (fun directory ->
+                    task {
+                        use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        use transport = SocketInput.create directory 1 ignore stop.Token
+
+                        let handler = handlers transport.Instance (fun _ _ -> failtest "unexpected request")
+
+                        let sessionSnapshot _ (target: string option) =
+                            if target.IsSome then
+                                invalidOp "fixture Session snapshot fault"
+
+                            target, None
+
+                        let groupSnapshot (target: string option) =
+                            if target.IsSome then
+                                invalidOp "fixture Group snapshot fault"
+
+                            Ok None
+
+                        let server =
+                            transport.Run(
+                                { handler with
+                                    sessionSnapshot = sessionSnapshot
+                                    groupSnapshot = groupSnapshot
+                                }
+                            )
+
+                        try
+                            let! path = ready directory server
+                            use! stream = connectSocket path stop.Token
+                            let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+
+                            for request in
+                                [
+                                    Request.Subscribe("selector", Some "main")
+                                    Request.SubscribeSession("session", "a")
+                                    Request.Group("group", GroupRequest.Subscribe(Some "g"))
+                                ] do
+                                let! reply = post stream reader (Request.id request) (ClientProtocol.encode request)
+                                Expect.equal (kind reply) "error" "fault remains correlated"
+
+                                Expect.equal
+                                    (reply.GetProperty("error").GetProperty("code").GetString())
+                                    "internal"
+                                    "fault is internal"
+
+                            let! reply =
+                                post stream reader "clear" (ClientProtocol.encode (Request.Subscribe("clear", None)))
+
+                            Expect.equal
+                                (kind reply)
+                                "session.subscribe"
+                                "subscriptions still work on the same socket"
+                        finally
+                            stop.Cancel()
+
+                        let! outcome = server
+                        Expect.isOk outcome "snapshot faults leave the listener healthy"
+                    }))
             testCaseTask "a storage fault stops the listener and releases the socket" (fun () ->
                 withDirectory "socket-storage-" (fun directory ->
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        use transport = SocketInput.create directory 1 ignore
+                        use transport = SocketInput.create directory 1 ignore stop.Token
                         let fault = SqliteException("fixture storage failure", 10)
                         let mutable failure = None
 
@@ -897,8 +949,7 @@ let private integration =
                             transport.Run(
                                 { handler with
                                     failed = fun error -> failure <- Some error
-                                },
-                                stop.Token
+                                }
                             )
 
                         let path = sharedSocketPath directory
@@ -1269,7 +1320,7 @@ let private integration =
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        use transport = SocketInput.create directory 2 ignore
+                        use transport = SocketInput.create directory 2 ignore stop.Token
 
                         let started =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1291,7 +1342,7 @@ let private integration =
                                     return ServerFrame.Reply(HostReply.Quitting(Request.id request))
                                 })
 
-                        let server = transport.Run(handler, stop.Token)
+                        let server = transport.Run(handler)
 
                         do!
                             withAsyncCleanup
@@ -1406,7 +1457,13 @@ let private integration =
                                     mode = PermissionMode.Ask
                                 }
 
-                            store.CreateSession(settings, None, None, DateTimeOffset.UtcNow, session)
+                            store.CreateSession(
+                                settings,
+                                SessionLineage.Root None,
+                                None,
+                                DateTimeOffset.UtcNow,
+                                session
+                            )
                             |> ok
                             |> ignore
 

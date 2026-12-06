@@ -26,18 +26,27 @@ let internal graphicsText (frame: CellFrame) =
     | ValueSome(struct (bytes, length)) -> Some(Encoding.ASCII.GetString(bytes, 0, length))
     | ValueNone -> None
 
-let internal roundTripFrame (frame: CellFrame) =
+let internal roundTripViewport columns rows viewport =
     use stream = new MemoryStream()
 
-    WorkerProtocol.writeFrame stream frame CancellationToken.None
+    WorkerProtocol.writeFrame stream viewport CancellationToken.None
     |> fun pending -> pending.GetAwaiter().GetResult()
 
     stream.Position <- 0L
 
     WorkerProtocol.read stream WorkerProtocol.maximumGraphicsFrameBytes CancellationToken.None (fun kind body ->
         Expect.equal stream.Position stream.Length "the declared length consumes exactly one message"
-        WorkerProtocol.decodeFrameWithKind kind frame.Columns frame.Rows body)
+        WorkerProtocol.decodeFrameWithKind kind columns rows body)
     |> fun pending -> pending.GetAwaiter().GetResult()
+
+let internal frameCells =
+    function
+    | RenderedViewport.Frame cells -> cells
+    | RenderedViewport.Unavailable -> failtest "Expected a rendered viewport"
+
+let internal roundTripFrame (frame: CellFrame) =
+    roundTripViewport frame.Columns frame.Rows (RenderedViewport.Frame frame)
+    |> frameCells
 
 let private graphicsFixture columns rows format (text: string) =
     let buffer = System.Buffers.ArrayPool<byte>.Shared.Rent text.Length
@@ -499,7 +508,7 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                 data[i * 5 + 4] <-
                     BitConverter.SingleToUInt32Bits(if i / request.Columns < request.Rows / 2 then 9.f else 3.f)
 
-            Task.FromResult frame
+            Task.FromResult(RenderedViewport.Frame frame)
 
         member _.Pan(_, _, dx, dy, state) =
             { state with
@@ -538,7 +547,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
             TerminalClient.runWithAvatar
                 factory
                 device
-                terminal.Attach
+                terminal.Attachments
                 (fun _ -> Ok())
                 (Some path)
                 root
@@ -773,8 +782,9 @@ let tests =
                                     view.RenderBackdrop(
                                         width,
                                         height,
-                                        AvatarInteraction.create options,
+                                        AvatarInteraction.initial,
                                         actions.Add,
+                                        ignore,
                                         TerminalTheme.createForBackground None
                                     )
 
@@ -848,10 +858,8 @@ let tests =
 
                         let initial =
                             ClientState.create (Path.GetTempPath()) "main"
-                            |> apply (ClientAction.EnableAvatar options)
-                            |> fst
-                            |> apply (ClientAction.InsertComposerText "draft")
-                            |> fst
+                            |> QueryResponseFixtures.withPmx options
+                            |> (apply (ClientAction.InsertComposerText "draft") >> fst)
 
                         let immersive, _ = apply (ClientAction.Avatar AvatarAction.ToggleUiOverlay) initial
                         Expect.isFalse (hidden initial) "the UI starts visible"
@@ -885,14 +893,14 @@ let tests =
 
                         let covered =
                             ClientState.create (Path.GetTempPath()) "main"
-                            |> apply (ClientAction.EnableAvatar options)
+                            |> QueryResponseFixtures.withPmx options
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
                             |> apply ClientAction.OpenModelSettings
 
                         let failed =
                             covered
                             |> apply (ClientAction.Avatar(AvatarAction.SetUiHidden true))
-                            |> apply (ClientAction.DisableAvatar "Renderer failed")
+                            |> apply (ClientAction.AvatarNotice "Renderer failed")
 
                         Expect.isTrue failed.interaction.avatar.Value.uiHidden "renderer failure keeps the hidden root"
                         Expect.equal failed.notice (Some "Renderer failed") "the error reaches the viewing mode"
@@ -916,9 +924,9 @@ let tests =
 
                         let avatar (state: ClientSnapshot) = state.interaction.avatar |> Option.get
 
-                        let initial, _ =
+                        let initial =
                             ClientState.create (Path.GetTempPath()) "main"
-                            |> apply (ClientAction.EnableAvatar options)
+                            |> QueryResponseFixtures.withPmx options
 
                         let changed, _ = apply (ClientAction.Avatar(AvatarAction.Orbit(0.2f, 0.1f))) initial
 
@@ -1131,14 +1139,25 @@ let tests =
                         let resolve display caps =
                             let opts = { options with Display = display }
 
-                            AvatarInteraction.create opts
-                            |> AvatarInteraction.update (AvatarInteraction.configureGraphics opts caps)
+                            AvatarInteraction.display
+                                (AvatarInteraction.automaticGraphics (Some caps))
+                                (Some opts)
+                                CompanionOptions.defaults
 
-                        let cycle stage =
-                            match stage.display with
+                        let mode =
+                            function
+                            | StageDisplay.Pmx(mode, _) -> mode
+                            | StageDisplay.Companion _ -> failtest "expected PMX"
+
+                        let cycle =
+                            function
                             | StageDisplay.Pmx(current, preferred) ->
                                 let next = AvatarInteraction.nextPmxDisplay current preferred
-                                AvatarInteraction.commitPmxOptions { options with Display = next } stage
+
+                                AvatarInteraction.display
+                                    preferred
+                                    (Some { options with Display = next })
+                                    CompanionOptions.defaults
                             | StageDisplay.Companion _ -> failtest "expected PMX"
 
                         for kitty, sixel, image in
@@ -1155,7 +1174,7 @@ let tests =
                                 }
 
                             Expect.equal
-                                (resolve AvatarDisplay.Auto caps).mode
+                                (resolve AvatarDisplay.Auto caps |> mode)
                                 (defaultArg image chars)
                                 "automatic mode"
 
@@ -1163,7 +1182,7 @@ let tests =
                             let expected = [ chars; pixel; braille ] @ Option.toList image @ [ chars ]
 
                             let actual =
-                                List.scan (fun stage _ -> cycle stage) start expected.Tail |> List.map _.mode
+                                List.scan (fun stage _ -> cycle stage) start expected.Tail |> List.map mode
 
                             Expect.equal actual expected "automatic image step follows the cell ring when available"
 
@@ -1179,7 +1198,7 @@ let tests =
                             let stage = resolve AvatarDisplay.Auto caps
 
                             let actual =
-                                List.scan (fun stage _ -> cycle stage) stage [ (); (); () ] |> List.map _.mode
+                                List.scan (fun stage _ -> cycle stage) stage [ (); (); () ] |> List.map mode
 
                             Expect.equal
                                 actual
@@ -1195,7 +1214,7 @@ let tests =
 
                                 let actual =
                                     List.scan (fun stage _ -> cycle stage) initial [ (); (); (); () ]
-                                    |> List.map _.mode
+                                    |> List.map mode
 
                                 Expect.equal
                                     actual
@@ -1221,55 +1240,48 @@ let tests =
                                 Display = (AvatarDisplay.Cell CellDisplay.Chars)
                             }
 
+                        let preferred caps =
+                            AvatarInteraction.automaticGraphics (Some caps)
+
                         let stage =
-                            AvatarInteraction.create forced
-                            |> AvatarInteraction.update (AvatarInteraction.configureGraphics forced caps)
-                            |> AvatarInteraction.commitPmxOptions chars
+                            AvatarInteraction.display (preferred caps) (Some forced) CompanionOptions.defaults
 
                         Expect.equal
-                            stage.display
-                            (StageDisplay.Pmx((AvatarRenderMode.Cell CellDisplay.Chars), Some AvatarDisplay.Sixel))
-                            "shortcut keeps Sixel preferred"
+                            stage
+                            (StageDisplay.Pmx(AvatarRenderMode.Sixel, Some AvatarDisplay.Sixel))
+                            "explicit Sixel overrides automatic Kitty"
 
                         let paletteChanged =
                             { caps with
                                 Foreground = Some(0uy, 0uy, 0uy)
-                                Background = Some(255uy, 255uy, 255uy)
+                                Background = Some(255uy, 255uy, 226uy)
                                 CellPixels = Some(10, 20)
                             }
 
-                        Expect.isFalse
-                            (AvatarInteraction.graphicsCapabilitiesChanged caps paletteChanged)
-                            "palette and cell size do not change graphics"
+                        Expect.equal
+                            (preferred caps)
+                            (preferred paletteChanged)
+                            "palette and metrics leave graphics alone"
 
                         let probed = { paletteChanged with Sixel = false }
 
-                        Expect.isTrue
-                            (AvatarInteraction.graphicsCapabilitiesChanged paletteChanged probed)
-                            "backend changes require reconfiguration"
-
                         let refreshed =
-                            stage
-                            |> AvatarInteraction.update (AvatarInteraction.configureGraphics chars probed)
+                            AvatarInteraction.display (preferred probed) (Some chars) CompanionOptions.defaults
 
                         Expect.equal
-                            refreshed.display
-                            (StageDisplay.Pmx((AvatarRenderMode.Cell CellDisplay.Chars), Some AvatarDisplay.Kitty))
-                            "genuine probe refreshes preferred graphics"
+                            refreshed
+                            (StageDisplay.Pmx(AvatarRenderMode.Cell CellDisplay.Chars, Some AvatarDisplay.Kitty))
+                            "capability observation determines the next image mode"
 
                         let automatic =
                             { options with
                                 Display = AvatarDisplay.Auto
                             }
 
-                        let configured =
-                            stage
-                            |> AvatarInteraction.update (AvatarAction.ApplyOptions(chars, automatic, Some caps))
-
                         Expect.equal
-                            configured.display
+                            (AvatarInteraction.display (preferred caps) (Some automatic) CompanionOptions.defaults)
                             (StageDisplay.Pmx(AvatarRenderMode.Graphics, Some AvatarDisplay.Kitty))
-                            "Config recomputes effective and preferred modes"
+                            "Config derives effective and preferred modes"
 
                     testCase "texture buffer validation rejects malformed programmatic images"
                     <| fun () ->
@@ -1834,7 +1846,7 @@ let tests =
                                 task {
                                     entered.SetResult()
                                     do! release.Task
-                                    return new CellFrame(request.Columns, request.Rows)
+                                    return RenderedViewport.Frame(new CellFrame(request.Columns, request.Rows))
                                 }
 
                             use coordinator = new FrameCoordinator(inputs.Capture, render, ignore, ignore, 60.)
@@ -1935,7 +1947,8 @@ let tests =
                                                 | 3 -> third.SetResult request
                                                 | _ -> ()
 
-                                                return new CellFrame(request.Columns, request.Rows)
+                                                return
+                                                    RenderedViewport.Frame(new CellFrame(request.Columns, request.Rows))
                                             }
 
                                         use coordinator = new FrameCoordinator(capture, render, ignore, ignore, 1.)
@@ -2531,7 +2544,7 @@ let tests =
                             let renderer = new FakeRenderer()
 
                             use view =
-                                new AvatarView(
+                                PmxScenario.Create(
                                     options,
                                     renderer,
                                     ignore,
@@ -2539,20 +2552,14 @@ let tests =
                                     getTimestamp = (fun () -> Volatile.Read(&timestamp))
                                 )
 
-                            view.PublishScenario(
-                                80,
-                                20,
-                                AvatarInteraction.create options,
-                                ClientState.create "/tmp" "main"
-                            )
+                            view.PublishScenario(80, 20, AvatarInteraction.initial, ClientState.create "/tmp" "main")
 
                             view.Start()
                             Volatile.Write(&timestamp, 3L * Stopwatch.Frequency)
 
                             do!
                                 waitFor "parked pose" (fun () ->
-                                    let request = renderer.Request
-                                    renderer.Count > 0 && request.IsSettledSleep)
+                                    renderer.Count > 0 && (let request = renderer.Request in request.IsSettledSleep))
 
                             let parked = renderer.Request.State
                             Volatile.Write(&timestamp, 28L * Stopwatch.Frequency)
@@ -2671,7 +2678,7 @@ let tests =
                                                 None
 
                                         use view =
-                                            new AvatarView(
+                                            PmxScenario.Create(
                                                 options,
                                                 renderer,
                                                 (fun () -> frameReady.TrySetResult() |> ignore),
@@ -2680,7 +2687,7 @@ let tests =
                                             )
 
                                         let idle = ClientState.create (Path.GetTempPath()) "main"
-                                        let interaction = AvatarInteraction.create options
+                                        let interaction = AvatarInteraction.initial
                                         let evaluator = Animator.Evaluator expressionModel
 
                                         view.PublishScenario(80, 20, interaction, idle)
@@ -2734,6 +2741,7 @@ let tests =
                                                 20,
                                                 interaction,
                                                 actions.Add,
+                                                ignore,
                                                 TerminalTheme.createForBackground None
                                             )
 
@@ -2764,6 +2772,7 @@ let tests =
 
                                         actions.Clear()
                                         bindings.Click.Value face
+                                        view.NotifyUserActivity()
                                         let clickedAt = Volatile.Read(&timestamp)
                                         advance (float clickedAt / float Stopwatch.Frequency + 0.2)
                                         Expect.isEmpty actions "face click stays on the stage"
@@ -2845,9 +2854,12 @@ let tests =
                     <| fun () ->
                         task {
                             use renderer = new FakeRenderer()
-                            use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.4)
+
+                            use view =
+                                PmxScenario.Create(options, renderer, ignore, inactivitySleepSeconds = 0.4)
+
                             let idle = ClientState.create (Path.GetTempPath()) "main"
-                            let interaction = AvatarInteraction.create options
+                            let interaction = AvatarInteraction.initial
                             view.PublishScenario(80, 20, interaction, idle)
                             view.Start()
                             do! waitFor "initial animated frame" (fun () -> renderer.Count > 0)
@@ -2922,8 +2934,11 @@ let tests =
 
                             for snapshot in [ draft; panel; streaming ] do
                                 use renderer = new FakeRenderer()
-                                use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.)
-                                let interaction = AvatarInteraction.create options
+
+                                use view =
+                                    PmxScenario.Create(options, renderer, ignore, inactivitySleepSeconds = 0.)
+
+                                let interaction = AvatarInteraction.initial
                                 view.PublishScenario(80, 20, interaction, snapshot)
                                 view.Start()
                                 do! waitFor "active startup frame" (fun () -> renderer.Count > 0)
@@ -5442,7 +5457,7 @@ let tests =
                                                         MotionActive = false
                                                         InputChangedAt = now
                                                     }
-                                                Cells = cells
+                                                Viewport = RenderedViewport.Frame cells
                                                 RenderMilliseconds = 2.
                                                 Sequence = 1L
                                                 CapturedAt = now
@@ -5515,17 +5530,15 @@ let tests =
                                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                                         let mutable prepared = false
 
-                                        let attach (ui: UiApp) =
-                                            ui.BeforeFrame <-
-                                                fun () ->
-                                                    prepared <- true
-                                                    cancellation.Cancel()
+                                        let frameCommitted _ =
+                                            prepared <- true
+                                            cancellation.Cancel()
 
                                         do!
                                             (TerminalClient.runWithAvatar
                                                 (fun _ _ -> failtest "disabled avatar must not initialize")
                                                 device
-                                                attach
+                                                (ignore, frameCommitted)
                                                 (fun _ -> Ok())
                                                 None
                                                 root
@@ -6189,10 +6202,15 @@ let tests =
                                     let ui =
                                         UiApp(
                                             presentation.Device,
-                                            (fun () -> ClientPresentationFixture.renderPanels actions state width 24),
+                                            (fun () ->
+                                                UiFrame.Plain(
+                                                    ((fun () ->
+                                                        ClientPresentationFixture.renderPanels actions state width 24)) ()
+                                                )),
                                             interaction = (fun () -> state.interaction.terminal),
                                             onInteractionChange =
-                                                (fun value -> state <- ClientTransition.commitTerminal value state)
+                                                (fun value -> state <- ClientTransition.commitTerminal value state),
+                                            frameCommitted = presentation.CommitFrame
                                         )
 
                                     presentation.Attach ui
@@ -6311,7 +6329,7 @@ let tests =
                                             TerminalClient.runWithAvatar
                                                 factory
                                                 device
-                                                presentation.Attach
+                                                presentation.Attachments
                                                 (fun _ -> Ok())
                                                 (Some prefPath)
                                                 root

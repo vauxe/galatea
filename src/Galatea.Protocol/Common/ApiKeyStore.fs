@@ -10,7 +10,7 @@ module ApiKeyStore =
     let private fileMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
     let private directoryMode = fileMode ||| UnixFileMode.UserExecute
 
-    let private normalizePath (path: string) =
+    let internal normalizePath (path: string) =
         try
             if
                 not (Path.IsPathFullyQualified path)

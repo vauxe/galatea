@@ -18,6 +18,23 @@ type private PreparedFocus =
         this.Root
         |> Option.bind (UiLayout.tryFind (fun node -> node.Element.Key = this.Interaction.FocusedKey))
 
+[<NoEquality; NoComparison>]
+type internal UiFrame =
+    {
+        Element: Element
+        Theme: Theme
+        SelectionStyle: Style -> Style
+        LayoutPrepared: (string -> Rect option) -> unit
+    }
+
+    static member Plain element =
+        {
+            Element = element
+            Theme = Theme.Plain
+            SelectionStyle = Style.withAttributes TextAttributes.Reverse
+            LayoutPrepared = ignore
+        }
+
 /// Runs an element view on a terminal: draws frames when state changes and
 /// dispatches input to the focused element and its ancestors.
 ///
@@ -25,17 +42,25 @@ type private PreparedFocus =
 /// `Invalidate`. `RunAsync` restores the terminal on exit. A suspension releases
 /// the device while posted actions continue on the loop.
 type UiApp
+    internal
     (
         device: ITerminalDevice,
-        view: unit -> Element,
-        ?themeFor: TerminalCapabilities -> Theme,
-        ?frameView: unit -> Element,
+        frameView: unit -> UiFrame,
         ?environment: string -> string option,
         ?interaction: unit -> UiInteractionState,
         ?onInteractionChange: UiInteractionState -> unit,
         ?frameInterval: TimeSpan,
         ?onCopyFrameText: string -> unit,
-        ?pointerScope: unit -> obj
+        ?pointerScope: unit -> obj,
+        ?capabilitiesChanged: TerminalCapabilities -> unit,
+        ?focusChanged: bool -> unit,
+        ?afterUpdate: unit -> unit,
+        ?userActivity: unit -> unit,
+        ?frameDrawn: CellBuffer -> unit,
+        ?frameCompleted: UiFrameTiming -> unit,
+        ?frameCommitted: UiFrameTiming * PresentedLayout -> unit,
+        ?beforeFrame: unit -> unit,
+        ?fallback: string -> FocusTarget list -> FocusTarget option
     ) =
     static let defaultFrameInterval = TimeSpan.FromMilliseconds 16.
 
@@ -47,29 +72,14 @@ type UiApp
 
     do validateFrameInterval frameInterval
 
-    let themeFor = defaultArg themeFor (fun _ -> Theme.Plain)
-
-    [<VolatileField>]
-    let mutable displayed: PresentedLayout option = None
-
-    let mutable fallback: string -> FocusTarget list -> FocusTarget option =
-        fun _ _ -> None
+    let fallback = defaultArg fallback (fun _ _ -> None)
 
     [<VolatileField>]
     let mutable windowFocused = true
 
-    let mutable focusChanged: bool -> unit = ignore
-    let mutable afterUpdate: unit -> unit = ignore
-    let mutable userActivity: unit -> unit = ignore
-    let mutable frameDrawn: CellBuffer -> unit = ignore
-    let mutable frameCompleted: UiFrameTiming -> unit = ignore
-
     [<VolatileField>]
     let mutable compositionSequence = 0L
 
-    let mutable frameCommitted: (UiFrameTiming * PresentedLayout -> unit) option = None
-    let mutable beforeFrame: unit -> unit = ignore
-    let mutable layoutPrepared: (string -> Rect option) -> unit = ignore
     let mutable localInteraction = UiInteractionState.Empty
     let interaction = defaultArg interaction (fun () -> localInteraction)
 
@@ -139,63 +149,8 @@ type UiApp
 
     let environment = TerminalCapabilities.environment device environment
 
-    let lifecycleGate = Lock()
-    let mutable currentRun: UiRun option = None
-
-    let acquireRun (cancellation: CancellationToken) =
-        Galatea.Sync.withLock lifecycleGate (fun () ->
-            if currentRun.IsSome then
-                invalidOp "The terminal already has a starting, running, or stopping run."
-
-            cancellation.ThrowIfCancellationRequested()
-
-            let run = UiRun()
-
-            currentRun <- Some run
-            run)
-
-    let requestStopLocked (run: UiRun) =
-        match currentRun with
-        | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
-            run.Inbox.CloseClipboard()
-            run.Phase <- UiRunPhase.Stopping
-            // The token changes synchronously; callbacks execute outside this lock.
-            run.CancellationCompletion <- run.Cancellation.CancelAsync()
-        | _ -> ()
-
-    let requestStop run =
-        Galatea.Sync.withLock lifecycleGate (fun () -> requestStopLocked run)
-
-    let activateRun (run: UiRun) =
-        Galatea.Sync.withLock lifecycleGate (fun () ->
-            run.Cancellation.Token.ThrowIfCancellationRequested()
-            run.Phase <- UiRunPhase.Running(obj ()))
-
-    let releaseRun run =
-        task {
-            requestStop run
-
-            try
-                do! run.CancellationCompletion
-            finally
-                Galatea.Sync.withLock lifecycleGate (fun () ->
-                    try
-                        (run.Inbox :> IDisposable).Dispose()
-                        run.Cancellation.Dispose()
-                    finally
-                        currentRun <- None)
-        }
-
-    let modes = TerminalModeState()
-    let mutable theme = Theme.Plain
     let mutable focusRequest: (FocusTarget list -> FocusTarget option) option = None
-    // Pointer coordinates describe the frame the user could see, even when
-    // earlier queued input has prepared a newer, unpainted keyboard view.
     let presentation = TerminalPresentation<PresentedLayout>()
-    let mutable pointerView: UiViewState option = None
-
-    let inputView () =
-        pointerView |> Option.defaultWith (fun () -> (interaction ()).View)
 
     let bindings = Dictionary<Arranged, Bindings>(HashIdentity.Reference)
 
@@ -225,18 +180,20 @@ type UiApp
                 updateFocus (fun state -> { state with FocusedKey = key })
         }
 
-    let bindingsFor (node: Arranged) =
+    let bindingsFor view (node: Arranged) =
         match bindings.TryGetValue node with
         | true, existing -> existing
         | _ ->
             let created = Bindings(focusControl, node.Bounds)
-            UiDefaults.bind view interaction inputView updateInteraction node created
+            UiDefaults.bind (fun () -> (frameView ()).Element) interaction view updateInteraction node created
 
             for configure in node.Element.Configure do
                 configure created
 
             bindings[node] <- created
             created
+
+    let keyBindings node = bindingsFor (interaction ()).View node
 
     let focusTargets root =
         UiLayout.focusables (UiFocus.scopeOf root) ""
@@ -254,7 +211,7 @@ type UiApp
 
         targets
 
-    let prepareView view =
+    let prepareView () =
         let struct (width, height) = device.Size
         let width, height = max 1 width, max 1 height
 
@@ -266,25 +223,31 @@ type UiApp
                 Height = height
             }
 
-        let element = view ()
+        let frame = frameView ()
 
         let before = interaction ()
-        let first = UiLayout.arrange before.View before.FocusedKey element bounds bounds
+
+        let first =
+            UiLayout.arrange before.View before.FocusedKey frame.Element bounds bounds
+
         let targets = resolveFocus first
         let after = interaction ()
 
         // Re-arrange when focus moved so a scrolling area and focus-dependent views reflect it.
-        let root, targets =
+        let frame, root, targets =
             if
                 after.FocusedKey <> before.FocusedKey
                 || after.FocusedRegion <> before.FocusedRegion
             then
-                let refreshed = view ()
+                let refreshed = frameView ()
                 let state = interaction ()
-                let root = UiLayout.arrange state.View state.FocusedKey refreshed bounds bounds
-                root, focusTargets root
+
+                let root =
+                    UiLayout.arrange state.View state.FocusedKey refreshed.Element bounds bounds
+
+                refreshed, root, focusTargets root
             else
-                first, targets
+                frame, first, targets
 
         let interaction =
             commitInteraction (fun state ->
@@ -299,20 +262,19 @@ type UiApp
                 Interaction = interaction
             }
 
-        layoutPrepared (fun key ->
+        frame.LayoutPrepared(fun key ->
             UiLayout.tryFind (fun node -> node.Element.Key = key) root
             |> Option.map _.Bounds)
 
         bindings.Clear()
-        root, width, height
+        frame, root, width, height
 
-    let prepare () = prepareView view
-    let frameView = defaultArg frameView view
+    let prepare () = prepareView ()
 
     let pointer =
         UiPointer(
             presentation,
-            (fun () -> let root, _, _ = prepare () in root),
+            (fun () -> let _, root, _, _ = prepare () in root),
             bindingsFor,
             interaction,
             updateInteraction,
@@ -321,11 +283,12 @@ type UiApp
             onCopyFrameText
         )
 
-    let render () =
+    let render options =
         let startedAt = Stopwatch.GetTimestamp()
-        beforeFrame ()
+        beforeFrame |> Option.iter (fun prepare -> prepare ())
 
-        let root, width, height = prepareView frameView
+        let description, root, width, height = prepareView ()
+        let theme = description.Theme
         let state = interaction ()
         let buffer = presentation.NextBuffer(width, height)
 
@@ -338,9 +301,9 @@ type UiApp
             UiDraw.draw theme state.View state.FocusedKey focusPath state.Hover theme.Text buffer root
 
         let pointerScope = pointer.ScopeOf root
-        pointer.Highlight(root, buffer)
+        pointer.Highlight(root, buffer, description.SelectionStyle)
 
-        frameDrawn buffer
+        frameDrawn |> Option.iter (fun observe -> observe buffer)
 
         let frame =
             {
@@ -348,11 +311,6 @@ type UiApp
                 Cursor = cursor
                 CursorColor = theme.CursorColor
             }
-
-        let options =
-            modes.Capabilities
-            |> Option.map _.Output
-            |> Option.defaultValue OutputOptions.Conservative
 
         let scope = UiFocus.scopeOf root
 
@@ -379,7 +337,7 @@ type UiApp
     let keyEvent (press: KeyPress) =
         chain ()
         |> List.rev
-        |> List.tryPick (fun node -> (bindingsFor node).TryFind press)
+        |> List.tryPick (fun node -> (keyBindings node).TryFind press)
         |> function
             | Some action -> action ()
             | None when
@@ -389,7 +347,7 @@ type UiApp
                 chain ()
                 |> List.rev
                 |> List.tryPick (fun node ->
-                    (bindingsFor node).Text
+                    (keyBindings node).Text
                     |> Option.bind (fun handler -> if handler " " then Some() else None))
                 |> ignore
             | None -> ()
@@ -401,7 +359,7 @@ type UiApp
 
         while index < clusters.Length do
             prepare () |> ignore
-            let receivers = chain () |> List.rev |> List.map bindingsFor
+            let receivers = chain () |> List.rev |> List.map keyBindings
             let struct (start, length) = clusters[index]
             let part = text.Substring(start, length)
 
@@ -474,7 +432,7 @@ type UiApp
     let pasteEvent (text: string) =
         chain ()
         |> List.rev
-        |> List.tryPick (fun node -> (bindingsFor node).Paste)
+        |> List.tryPick (fun node -> (keyBindings node).Paste)
         |> Option.iter (fun handler -> handler text |> ignore)
 
     let dispatchInput (event: InputEvent) =
@@ -483,8 +441,8 @@ type UiApp
         | TextInput _
         | Paste _ ->
             pointer.ClearSelection()
-            userActivity ()
-        | MouseInput { Action = Press | Drag } -> userActivity ()
+            userActivity |> Option.iter (fun notify -> notify ())
+        | MouseInput { Action = Press | Drag } -> userActivity |> Option.iter (fun notify -> notify ())
         | _ -> ()
 
         match event with
@@ -496,71 +454,20 @@ type UiApp
             prepare () |> ignore
             pasteEvent text
         | MouseInput mouse ->
-            pointerView <-
-                Some(
-                    presentation.Displayed
-                    |> Option.map _.View
-                    |> Option.defaultValue UiViewState.Empty
-                )
+            pointer.Dispatch mouse
 
-            try
-                pointer.Dispatch mouse
-
-                if mouse.Action = Drag || mouse.Action = Move then
-                    updateInteraction (fun state ->
-                        { state with
-                            Hover = ValueSome(struct (mouse.Column, mouse.Row))
-                        })
-            finally
-                pointerView <- None
-        | Reply(ColorSchemeChanged _) ->
-            let active =
-                modes.Capabilities
-                |> Option.bind _.ColorUpdateMode
-                |> Option.exists (fun setting ->
-                    setting = ModeSetting.Enabled
-                    || setting = ModeSetting.Disabled
-                    || setting = ModeSetting.PermanentlyEnabled)
-
-            if active then
-                modes.QueryColors <- true
-        | Reply(ModeReport(2031, setting) as reply) ->
-            modes.Capabilities <-
-                modes.Capabilities
-                |> Option.map (fun current -> TerminalCapabilities.applyReply current reply)
-
-            if setting = ModeSetting.Disabled && not modes.ManagesColorUpdates then
-                modes.ManagesColorUpdates <- true
-                modes.EnableColorUpdates <- true
-        | Reply((CellPixelSize _ | DeviceAttributes _ | TerminalName _ | KittyGraphicsSupported) as reply) ->
-            match modes.Capabilities with
-            | Some current ->
-                let updated =
-                    TerminalCapabilities.applyReply current reply
-                    |> TerminalCapabilities.resolveOutput environment
-
-                if updated <> current then
-                    modes.Capabilities <- Some updated
-                    theme <- themeFor updated
-                    presentation.Reset()
-            | None -> ()
-        | Reply((ColorReport(TerminalColor.Foreground, _, _, _) | ColorReport(TerminalColor.Background, _, _, _)) as reply) ->
-            match modes.Capabilities with
-            | Some current ->
-                let updated = TerminalCapabilities.applyReply current reply
-
-                if updated <> current then
-                    modes.Capabilities <- Some updated
-                    theme <- themeFor updated
-                    presentation.Reset()
-            | None -> ()
+            if mouse.Action = Drag || mouse.Action = Move then
+                updateInteraction (fun state ->
+                    { state with
+                        Hover = ValueSome(struct (mouse.Column, mouse.Row))
+                    })
         | FocusChange focused when focused <> windowFocused ->
             windowFocused <- focused
 
             if not focused then
                 pointer.Reset()
 
-            focusChanged focused
+            focusChanged |> Option.iter (fun notify -> notify focused)
         | FocusChange _
         | Reply _ -> ()
 
@@ -581,7 +488,6 @@ type UiApp
             device,
             environment,
             frameInterval,
-            modes,
             presentation,
             {
                 Starting =
@@ -590,145 +496,43 @@ type UiApp
 
                         if not windowFocused then
                             windowFocused <- true
-                            focusChanged true)
+                            focusChanged |> Option.iter (fun notify -> notify true))
                 Stopped = onLoop pointer.Reset
                 ClearSelection = pointer.ClearSelection
                 Render = onLoop render
                 PrepareLayout = onLoop (prepare >> ignore)
                 Dispatch = onLoop dispatch
-                AfterUpdate = onLoop (fun () -> afterUpdate ())
+                AfterUpdate = onLoop (defaultArg afterUpdate ignore)
                 FrameCompleted =
                     onLoop (fun timing ->
-                        displayed <- presentation.Displayed
-                        frameCompleted timing
+                        frameCompleted |> Option.iter (fun observe -> observe timing)
 
                         match frameCommitted, presentation.Displayed with
                         | Some observe, Some layout -> observe (timing, layout)
                         | _ -> ())
-                CapabilitiesChanged = onLoop (fun caps -> theme <- themeFor caps)
-            },
-            acquireRun,
-            activateRun,
-            requestStop,
-            releaseRun
+                CapabilitiesChanged = onLoop (defaultArg capabilitiesChanged ignore)
+            }
         )
 
     member _.WindowFocused = windowFocused
+    member internal _.ClipboardWriter = loop.ClipboardWriter
 
-    member internal _.SelectionStyle
-        with set callback = pointer.SelectionStyle <- callback
-
-    member _.FocusChanged
-        with set (callback: bool -> unit) = focusChanged <- callback
-
-    /// Capture the current terminal occupancy before dispatching clipboard work to a worker.
-    member internal _.ClipboardWriter =
-        let occupancy =
-            Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.map _.Phase)
-
-        fun text (cancellation: CancellationToken) ->
-            match occupancy with
-            | Some(UiRunPhase.Running _ as phase) ->
-                if cancellation.IsCancellationRequested then
-                    Task.FromResult(Error "Terminal copy cancelled.")
-                else
-                    match TerminalCapabilities.clipboardControl environment text with
-                    | Error reason -> Task.FromResult(Error reason)
-                    | Ok control ->
-                        Galatea.Sync.withLock lifecycleGate (fun () ->
-                            match currentRun with
-                            | Some run when run.Phase = phase -> run.Inbox.WriteClipboardAsync(control, cancellation)
-                            | _ -> Task.FromResult(Error "Terminal is not available for copying."))
-            | _ -> Task.FromResult(Error "Terminal is not available for copying.")
-
-    member this.NotifyAttention(applicationId: string, message: string, forceBell: bool) =
-        let inbox =
-            Galatea.Sync.withLock lifecycleGate (fun () ->
-                match currentRun with
-                | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
-                | _ -> None)
-
-        inbox
-        |> Option.iter (fun mailbox ->
-            let protocol =
-                if forceBell then
-                    NotificationProtocol.Bell
-                else
-                    TerminalCapabilities.notificationProtocol environment this.Capabilities.Name
-
-            mailbox.NotifyAttention(TerminalCapabilities.formatNotification applicationId protocol message))
-
-    /// Runs after each input batch, posted action, or resize.
-    member _.AfterUpdate
-        with set (callback: unit -> unit) = afterUpdate <- callback
-
-    /// Runs on the UI loop before dispatching active input. Wheel events arrive as presses.
-    member _.UserActivity
-        with set (callback: unit -> unit) = userActivity <- callback
-
-    member internal _.Theme
-        with set value = theme <- value
-
-    /// Runs on the UI loop after drawing the current frame.
-    member internal _.FrameDrawn
-        with set (callback: CellBuffer -> unit) = frameDrawn <- callback
-
-    /// Runs after successful frame output.
-    member _.FrameCompleted
-        with set (callback: UiFrameTiming -> unit) = frameCompleted <- callback
+    member _.NotifyAttention(applicationId, message, forceBell) =
+        loop.NotifyAttention(applicationId, message, forceBell)
 
     member internal _.CompositionSequence = compositionSequence
+    member _.Invalidate() = loop.Invalidate()
+    member _.TryPost(action) = loop.TryPost(onLoop action)
 
-    member internal _.FrameCommitted
-        with set callback = frameCommitted <- Some callback
+    member _.PostAsync(action, cancellation) =
+        loop.PostAsync(onLoop action, cancellation)
 
-    /// Runs on the UI loop immediately before a scheduled frame.
-    member _.BeforeFrame
-        with set (callback: unit -> unit) = beforeFrame <- callback
-
-    /// Publish derived layout preparation after bounds are available, before drawing.
-    member _.LayoutPrepared
-        with set (callback: (string -> Rect option) -> unit) = layoutPrepared <- callback
-
-
-    /// Request a frame from any thread.
-    member _.Invalidate() =
-        Galatea.Sync.withLock lifecycleGate (fun () ->
-            match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.Signal UiSignal.Invalidate
-            | _ -> ())
-
-    /// Admit work until the run stops; return false when stopped, stopping, or full.
-    member _.TryPost(action: unit -> unit) =
-        Galatea.Sync.withLock lifecycleGate (fun () ->
-            match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost(onLoop action)
-            | _ -> false)
-
-    /// Await admission from an external producer without blocking the UI loop.
-    member _.PostAsync(action: unit -> unit, cancellation: CancellationToken) =
-        let mailbox =
-            Galatea.Sync.withLock lifecycleGate (fun () ->
-                match currentRun with
-                | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
-                | _ -> None)
-
-        match mailbox with
-        | Some inbox -> inbox.PostAsync(onLoop action, cancellation)
-        | None -> Task.FromResult false
-
-    /// Run an action on the loop. Reject overflow explicitly; never block the UI thread.
-    member this.Post(action: unit -> unit) =
+    member this.Post(action) =
         if not (this.TryPost action) then
             invalidOp "The terminal is not accepting actions, or its action queue is full."
 
-    /// Cancel I/O and end the loop without waiting for input queue capacity.
-    member _.Stop() =
-        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.iter requestStopLocked)
-
-    member _.Capabilities =
-        modes.Capabilities |> Option.defaultValue TerminalCapabilities.Unknown
-
+    member _.Stop() = loop.Stop()
+    member _.Capabilities = loop.Capabilities
     member _.Size = device.Size
     member _.FocusedKey = (currentInteraction ()).FocusedKey
     member _.Targets = prepared.Targets
@@ -771,39 +575,21 @@ type UiApp
             focusRequest <- Some choose
         | None -> focusRequest <- Some choose
 
-    /// Choose a replacement when the focused element disappears, from the
-    /// region it was in and the frame's targets.
-    member _.Fallback
-        with set (value: string -> FocusTarget list -> FocusTarget option) = fallback <- value
-
     /// The bounds of any element with a key in the last frame.
     member _.Bounds(key: string) =
-        displayed
-        |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
+        presentation.Displayed
+        |> Option.bind (fun layout -> UiLayout.tryFind (fun node -> node.Element.Key = key) layout.Root)
         |> Option.map _.Bounds
 
     member _.FocusNext() = move 1
 
-    /// True while the event loop owns the live terminal.
-    member _.Running =
-        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.exists _.Running)
+    member _.Running = loop.Running
 
-    /// Runs external work after terminal cleanup and returns its result to the loop.
     member internal _.Suspend(work: CancellationToken -> Task<unit -> unit>) =
-        Galatea.Sync.withLock lifecycleGate (fun () ->
-            match currentRun with
-            | Some run when run.Running ->
-                run.Suspension <-
-                    Some(fun token ->
-                        task {
-                            let! resume = work token
-                            return onLoop resume
-                        })
-
-                run.Inbox.CloseClipboard()
-                run.Phase <- UiRunPhase.Suspended
-                run.Inbox.Signal UiSignal.Invalidate
-                true
-            | _ -> false)
+        loop.Suspend(fun token ->
+            task {
+                let! resume = work token
+                return onLoop resume
+            })
 
     member _.RunAsync(cancellation: CancellationToken) : Task = loop.RunAsync cancellation

@@ -40,6 +40,9 @@
     <Compile Include="RequestDecodingTests.fs" />
     <Compile Include="../StringComparisonGate.fs" Link="StringComparisonGate.fs" />
     <Compile Include="../MonitorLockGate.fs" Link="MonitorLockGate.fs" />
+    <Compile Include="../NativeImportGate.fs" Link="NativeImportGate.fs" />
+    <Compile Include="TerminalIsolationFixture.fs" />
+    <Compile Include="TerminalIsolationGate.fs" />
     <Compile Include="ReflectionGateTests.fs" />
     <Compile Include="ProtocolSchemaTests.fs" />
     <Compile Include="SocketInputTests.fs" />

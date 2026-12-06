@@ -52,6 +52,7 @@ module internal Presentation =
         | Event.MessageAppended stored -> ValueSome(struct (stored.message.session, true))
         | Event.TaskChanged task
         | Event.PermissionRequested task -> ValueSome(struct (task.session, true))
+        | Event.SessionCleared _
         | Event.GroupUpdated _
         | Event.GroupMessage _
         | Event.GroupDelta _
@@ -193,6 +194,7 @@ module internal Presentation =
         | Event.SessionChanged id ->
             let snapshot, presentation = snapshotOf context observed (close id presentation)
             snapshot, presentation
+        | Event.SessionCleared _
         | Event.GroupUpdated _
         | Event.GroupMessage _
         | Event.GroupDelta _
@@ -301,12 +303,13 @@ type internal Approval =
 
 module internal Answers =
     /// The waiting task a question names and how the answer settles it.
-    let decide context session (tasks: TaskRecord list) (question: string) (reply: string) =
+    let decide context session (tasks: ActiveTaskRecord list) (question: string) (reply: string) =
         result {
             let! task =
                 tasks
                 |> List.tryFind (fun task ->
-                    TaskState.isWaiting task.state && BackendProjection.questionId task = question)
+                    ActiveTaskState.isWaiting task.state
+                    && BackendProjection.questionId task = question)
                 |> ofOption "This question is no longer awaiting an answer."
 
             let reply = reply.Trim()
@@ -315,10 +318,10 @@ module internal Answers =
                 String.Equals(reply, value, StringComparison.OrdinalIgnoreCase)
 
             match task.state with
-            | TaskState.WaitingForAnswer ->
+            | ActiveTaskState.WaitingForAnswer ->
                 do! check (not (String.IsNullOrWhiteSpace reply)) "The answer must not be empty."
                 return task.id, Approval.Reply reply
-            | TaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
+            | ActiveTaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
                 let! rules =
                     BackendProjection.persistableRules context session task directory
                     |> ofOption "This call cannot be saved as a rule; approve it once instead."
@@ -485,17 +488,16 @@ module internal Capabilities =
                         selected = selected.Contains name
                     })
 
+            let cursor =
+                if offset + entries.Length < matches.Length then
+                    Some(string<int>(offset + entries.Length))
+                else
+                    None
+
             let page =
-                {
-                    session_id = query.session_id
-                    entries = entries
-                    cursor =
-                        if offset + entries.Length < matches.Length then
-                            Some(string<int>(offset + entries.Length))
-                        else
-                            None
-                    inherited_tools = None
-                }
+                match query.session_id with
+                | Some id -> CapabilityPage.Session(id, entries, cursor)
+                | None -> CapabilityPage.Draft(entries, cursor, None)
 
             if
                 query.session_id.IsNone
@@ -503,10 +505,7 @@ module internal Capabilities =
                 && query.cursor.IsNone
                 && selected.Count <= ClientLimits.maxToolNames
             then
-                let inherited =
-                    { page with
-                        inherited_tools = Some(Set.toList selected)
-                    }
+                let inherited = CapabilityPage.Draft(entries, cursor, Some(Set.toList selected))
 
                 if
                     Result.isOk (RequestChecks.toolNames "inherited_tools" inherited.inherited_tools)

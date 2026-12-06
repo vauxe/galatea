@@ -19,7 +19,8 @@ module internal SettingsActions =
         let view = conversation state
 
         if view.session.IsNone then
-            let directoryChanged = workdir |> Option.exists ((<>) view.workdir)
+            let directoryChanged =
+                workdir |> Option.exists ((<>) (view.Workdir(state.sessions)))
 
             let choose (current: BindingChoice) selection =
                 let current =
@@ -43,9 +44,8 @@ module internal SettingsActions =
                 change
                     state.selected
                     (fun v ->
-                        ({ v with
-                            workdir = defaultArg workdir v.workdir
-                         }
+                        (v
+                         |> ConversationState.workdir (defaultArg workdir (v.Workdir(state.sessions)))
                          |> ConversationState.providerChoice (choose v.providerChoice None)
                          |> ConversationState.modelChoice (choose v.modelChoice model)
                          |> ConversationState.effortChoice (
@@ -70,14 +70,17 @@ module internal SettingsActions =
         else if workdir.IsNone && model.IsNone && effort.IsNone then
             state, []
         else
-            let change =
-                { BindingRequest.empty with
-                    workdir = workdir
-                    model = model
-                    reasoning_effort = Change.ofOverride effort
-                }
+            match Galatea.App.Common.ResultWorkflow.traverseOption AbsolutePath.tryCreate workdir with
+            | Error reason -> reportValidation ClientOperation.Binding ("Working directory " + reason) state
+            | Ok path ->
+                let change =
+                    { BindingRequest.empty with
+                        workdir = path
+                        model = model
+                        reasoning_effort = Change.ofOverride effort
+                    }
 
-            sendControl (fun session -> ControlRequest.Bind(session, change)) state
+                sendControl (fun session -> ControlRequest.Bind(session, change)) state
 
     let actSetBinding workdir model effort state =
         if workdir |> Option.exists String.IsNullOrWhiteSpace then
@@ -102,7 +105,7 @@ module internal SettingsActions =
         let effort = reconcileEffort support (activeModel = Some model) current
         setBinding None (Some model) (Some effort) state
 
-    let private savePreferences origin updated (state: ClientSnapshot) =
+    let private savePreferences origin retryAvatar updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
 
         let next =
@@ -116,6 +119,7 @@ module internal SettingsActions =
                 target = next.active.target
                 preferences = updated
                 origin = origin
+                retryAvatar = retryAvatar
                 queuedBackdropDim = None
             }
 
@@ -124,8 +128,11 @@ module internal SettingsActions =
         },
         [ ClientEffect.SavePreferences(id, updated) ]
 
-    let private saveConfigPreferences updated (state: ClientSnapshot) =
-        savePreferences (PreferenceSaveOrigin.Config(state.panel |> Option.map _.scope)) updated state
+    let private configOrigin (state: ClientSnapshot) =
+        PreferenceSaveOrigin.Config(state.panel |> Option.map _.scope)
+
+    let private saveConfigPreferences updated state =
+        savePreferences (configOrigin state) false updated state
 
     let actEditStagePreferences edit (state: ClientSnapshot) =
         match state.preferencesPending, state.interaction.avatar with
@@ -134,9 +141,9 @@ module internal SettingsActions =
             let companion = preferences.companion
 
             let save updated =
-                savePreferences PreferenceSaveOrigin.Stage updated state
+                savePreferences PreferenceSaveOrigin.Stage false updated state
 
-            match stage.display, preferences.avatar, edit with
+            match state.stageDisplay, preferences.avatar, edit with
             | StageDisplay.Pmx(current, preferred), Some options, StagePreferenceEdit.CyclePmxDisplay ->
                 save
                     { preferences with
@@ -192,39 +199,31 @@ module internal SettingsActions =
             match AvatarSettingFields.apply field value state.preferences with
             | Error reason -> reportValidation ClientOperation.Preferences reason state
             | Ok updated ->
-                let retryingFailedAvatar = updated.avatar.IsSome && state.interaction.avatar.IsNone
+                if updated = state.preferences then
+                    let retry =
+                        field = AvatarSettingField.Model
+                        && updated.avatar.IsSome
+                        && (state.feedback.conditions
+                            |> Map.exists (fun owner _ ->
+                                match owner with
+                                | FeedbackOwner.Local(_, ClientOperation.Avatar) -> true
+                                | _ -> false))
 
-                if updated = state.preferences && not retryingFailedAvatar then
-                    let next = resolveLocal ClientOperation.Preferences state
-
-                    next, []
+                    if retry then
+                        resolveLocal ClientOperation.Preferences state, [ ClientEffect.ApplyAvatar updated.avatar ]
+                    else
+                        resolveLocal ClientOperation.Preferences state, []
                 else
-                    saveConfigPreferences updated state
+                    savePreferences
+                        (configOrigin state)
+                        (field = AvatarSettingField.Model && updated.avatar.IsSome)
+                        updated
+                        state
 
     let onPreferencesLoaded (result: Result<ClientPreferences, string>) (state: ClientSnapshot) =
         match result with
         | Ok preferences ->
-            let avatar =
-                if preferences.avatar.IsNone then
-                    state.interaction.avatar
-                    |> Option.map (AvatarInteraction.commitCompanionOptions preferences.companion)
-                else
-                    state.interaction.avatar
-
-            { state with
-                preferences = preferences
-                setup =
-                    state.setup
-                    |> Option.map (fun wizard ->
-                        { wizard with
-                            preferences = preferences
-                        })
-                interaction =
-                    { state.interaction with
-                        avatar = avatar
-                    }
-            },
-            [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
+            { state with preferences = preferences }, [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
         | Error problem ->
             let next, effects =
                 reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
@@ -241,6 +240,7 @@ module internal SettingsActions =
                 | Some(value, scope) when value <> next.preferences.backdropDim ->
                     savePreferences
                         (PreferenceSaveOrigin.Config scope)
+                        false
                         { next.preferences with
                             backdropDim = value
                         }
@@ -279,25 +279,6 @@ module internal SettingsActions =
 
                 let configSave = pending.origin <> PreferenceSaveOrigin.Stage
 
-                let avatarRetry =
-                    configSave
-                    && pending.preferences.theme = state.preferences.theme
-                    && pending.preferences.notifications = state.preferences.notifications
-                    && pending.preferences.backdropDim = state.preferences.backdropDim
-                    && saved.avatar.IsSome
-                    && state.interaction.avatar.IsNone
-
-                let display =
-                    match saved.avatar with
-                    | Some options when not configSave ->
-                        next.interaction.avatar
-                        |> Option.map (AvatarInteraction.commitPmxOptions options)
-                    | None when avatarEdit -> next.interaction.avatar |> Option.filter _.uiHidden
-                    | None when companionEdit ->
-                        next.interaction.avatar
-                        |> Option.map (AvatarInteraction.commitCompanionOptions saved.companion)
-                    | _ -> next.interaction.avatar
-
                 let summary =
                     if themeEdit then
                         "Theme set to "
@@ -314,14 +295,28 @@ module internal SettingsActions =
                     else
                         "Avatar disabled."
 
+                let interaction =
+                    if avatarEdit then
+                        let shortcut =
+                            match pending.origin, state.stageDisplay with
+                            | PreferenceSaveOrigin.Stage, StageDisplay.Pmx(_, preferred) -> preferred
+                            | _ -> None
+
+                        { next.interaction with
+                            avatar =
+                                next.interaction.avatar
+                                |> Option.map (fun avatar ->
+                                    { avatar with
+                                        graphicsShortcut = shortcut
+                                    })
+                        }
+                    else
+                        next.interaction
+
                 let next =
                     { next with
                         preferences = saved
-                        setup = next.setup |> Option.map (fun wizard -> { wizard with preferences = saved })
-                        interaction =
-                            { next.interaction with
-                                avatar = display
-                            }
+                        interaction = interaction
                     }
                     |> resolveOperation ClientOperation.Preferences
                     |> (if avatarEdit || companionEdit then
@@ -349,10 +344,11 @@ module internal SettingsActions =
                 [
                     yield! closed
                     yield! queued
-                    if configSave && (avatarEdit || avatarRetry) then
+                    if
+                        configSave
+                        && (avatarEdit || (pending.retryAvatar && saved.avatar = pending.preferences.avatar))
+                    then
                         ClientEffect.ApplyAvatar saved.avatar
-                    if not configSave && avatarEdit then
-                        yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
                     if configSave && saved.companion.Mode <> state.preferences.companion.Mode then
                         ClientEffect.ReloadCompanionPacks
                 ]
@@ -371,18 +367,13 @@ module internal SettingsActions =
         | FormField.Avatar AvatarSettingField.Model -> applyAvatarField AvatarSettingField.Model value state
         | _ -> state, []
 
-    let private settingsFor (state: ClientSnapshot) =
-        state.panel
-        |> Option.bind _.settings
-        |> Option.orElseWith (fun () -> state.coveredPanels |> List.tryHead |> Option.bind (fst >> _.settings))
-        |> Option.orElse state.conversationDefaults
 
     let private sessionPermission
         (mode: SessionPermissionMode)
         (saveDefault: SettingsSnapshot option)
         (state: ClientSnapshot)
         =
-        let current = permissionMode (settingsFor state) state
+        let current = permissionMode (state.conversationDefaults) state
 
         let section =
             saveDefault
@@ -390,13 +381,7 @@ module internal SettingsActions =
                 let permissions =
                     defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
 
-                snapshot.version,
-                ConfigurationSection.Permissions(
-                    Some
-                        { permissions with
-                            mode = Some mode.key
-                        }
-                ))
+                snapshot.version, ConfigurationSection.Permissions(Some { permissions with mode = Some mode }))
 
         match selectedSession state with
         | Some session when session.state = SessionRunState.Closed -> state, []
@@ -467,7 +452,7 @@ module internal SettingsActions =
     let setSessionPermission mode state = sessionPermission mode None state
 
     let conversationReasoning state =
-        let settings = settingsFor state
+        let settings = state.conversationDefaults
         let provider = bindingProvider settings state
         let model, effort = modelBinding settings state
         reasoningSupport settings provider model state, effort
@@ -484,7 +469,7 @@ module internal SettingsActions =
     let settingChoices field (state: ClientSnapshot) =
         let companion = state.preferences.companion
         let setup = (conversation state).setup
-        let settings = settingsFor state
+        let settings = state.conversationDefaults
 
         let options current wrap values =
             Some(wrap current, List.map wrap values)
@@ -530,7 +515,9 @@ module internal SettingsActions =
             match field with
             | CompanionSettingField.Character ->
                 let installed =
-                    state.companionPacks |> List.sort |> List.map CompanionMode.Character
+                    state.companionPacks
+                    |> List.map (fun pack -> CompanionMode.Character pack.Id)
+                    |> List.sort
 
                 let installed =
                     if List.contains companion.Mode installed then
@@ -573,12 +560,12 @@ module internal SettingsActions =
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
         | FormField.SettingsRow SettingsRowId.SessionPermissionMode, SettingChoice.Permission mode ->
-            match saveDefault, settingsFor state with
+            match saveDefault, state.conversationDefaults with
             | true, None -> reportValidation ClientOperation.Binding "Load configuration before saving a default." state
             | true, Some snapshot -> sessionPermission mode (Some snapshot) state
             | false, _ -> setSessionPermission mode state
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed, SettingChoice.AllowUnsandboxed enabled ->
-            match settingsFor state with
+            match state.conversationDefaults with
             | Some snapshot ->
                 let permissions =
                     defaultArg snapshot.config.permissions ConfigForms.emptyPermissions

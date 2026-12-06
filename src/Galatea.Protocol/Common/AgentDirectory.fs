@@ -2,6 +2,7 @@ namespace Galatea.App.Common
 
 open System
 open System.IO
+open Galatea.Protocol
 
 module AgentDirectory =
     let internal resolvePath home (galateaHome: string option) =
@@ -29,16 +30,13 @@ module AgentDirectory =
 
     let defaultChatGptAuthPath () = chatGptAuthPath (defaultPath ())
 
-    let internal validProviderName (name: string) =
-        name.Length >= 1
-        && name.Length <= 64
-        && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') name
+    let internal validProviderName = ProviderName.tryCreate >> Result.isOk
 
     let apiKeyPath directory provider =
-        if validProviderName provider then
-            Ok(Path.Combine(directory, "keys", provider + "-" + Guid.NewGuid().ToString("N") + ".key"))
-        else
-            Error "Invalid provider name for an API key file."
+        ProviderName.tryCreate provider
+        |> Result.map (fun name ->
+            Path.Combine(directory, "keys", name.value + "-" + Guid.NewGuid().ToString("N") + ".key"))
+        |> Result.mapError (fun _ -> "Invalid provider name for an API key file.")
 
     type private ResourceAnchor = ResourceAnchor
 

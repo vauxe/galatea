@@ -119,7 +119,7 @@ let private roundTrips =
                 HistoryReply.RecordText
                     {
                         record = RecordId.create "m"
-                        field = RecordField.Part 0
+                        field = RecordField.part 0
                         range_start = 0L
                         range_end = 3L
                         total_bytes = 3L
@@ -143,11 +143,7 @@ let private existingTests =
 
                 testCase "draft capability pages omit the session ID and validate inherited tool lists"
                 <| fun () ->
-                    let draft =
-                        { QueryResponseFixtures.capabilities "s" with
-                            session_id = None
-                            inherited_tools = Some []
-                        }
+                    let draft = CapabilityPage.Draft([], None, Some [])
 
                     let reply = ServerFrame.Reply(HostReply.Capabilities("draft-tools", draft))
                     let wire = Protocol.encode reply

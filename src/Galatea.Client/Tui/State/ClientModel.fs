@@ -82,6 +82,7 @@ type ExternalEditTarget =
 type GroupReturn =
     {
         groupId: string
+        session: string
         bookmark: TranscriptBookmark
     }
 
@@ -291,7 +292,8 @@ type PanelMsg =
     | Config of ListInput<SettingsMsg>
     | ConfigDetail of ListInput<DetailAction>
     | BackdropDim of BackdropDimMsg
-    | ModelPicker of ListInput<ModelPickerMsg>
+    | SelectModel of ModelSelection
+    | ModelPicker of ModelPickerMsg
     | Profiles of ListInput<DetailAction>
     | Tools of ListInput<ToolsMsg>
     | PathPicker of PathPickerAction
@@ -327,25 +329,8 @@ type ClientPanel =
         let scope = this.keyScope
         scope.key local
 
-    member this.requestId =
-        match this.state with
-        | PanelPage.Status status -> status.request
-        | _ -> this.request
-
     member this.listViewKey(list: PanelList) = this.ControlKey list.terminalKey
 
-
-    member this.settings =
-        match this.state with
-        | PanelPage.Settings model -> model.settings
-        | PanelPage.ModelPicker model -> model.settings
-        | PanelPage.SettingsDetail model -> model.settings
-        | _ -> None
-
-    member this.availableModels =
-        match this.state with
-        | PanelPage.ModelPicker model -> model.availableModels
-        | _ -> Map.empty
 
     member this.editors =
         match this.state with
@@ -390,13 +375,7 @@ module ClientPanel =
             notice = None
         }
 
-    let withRequest request panel =
-        match panel.state with
-        | PanelPage.Status status ->
-            { panel with
-                state = PanelPage.Status { status with request = request }
-            }
-        | _ -> { panel with request = request }
+    let withRequest request panel = { panel with request = request }
 
     let updateSessions update panel =
         match panel.state with
@@ -479,33 +458,24 @@ module ClientPanel =
             }
         | _ -> withEditors (panel.editors.Add(field, editor)) panel
 
-    let acceptSettings settings panel =
-        let page =
-            match panel.state with
-            | PanelPage.Settings model -> PanelPage.Settings { model with settings = Some settings }
-            | PanelPage.ModelPicker model ->
-                let removed =
-                    model.customModel
-                    |> Option.bind fst
-                    |> Option.exists (fun name ->
-                        settings.config.providers |> Option.forall (Map.containsKey name >> not))
-
-                PanelPage.ModelPicker(
-                    if removed then
+    let reconcileModelPicker (settings: SettingsSnapshot) panel =
+        match panel.state with
+        | PanelPage.ModelPicker model when
+            model.customModel
+            |> Option.bind fst
+            |> Option.exists (fun provider ->
+                settings.config.providers |> Option.forall (Map.containsKey provider >> not))
+            ->
+            { panel with
+                state =
+                    PanelPage.ModelPicker
                         { model with
-                            settings = Some settings
                             customModel = None
                             effort = None
                             selected = None
                         }
-                    else
-                        { model with settings = Some settings }
-                )
-            | PanelPage.SettingsDetail({ detail = SettingsDetail.Collection _ } as model) ->
-                PanelPage.SettingsDetail { model with settings = Some settings }
-            | page -> page
-
-        { panel with state = page }
+            }
+        | _ -> panel
 
     let clearSettingEdit panel =
         match panel.state with
@@ -514,14 +484,6 @@ module ClientPanel =
                 state = PanelPage.ModelPicker { model with customModel = None }
             }
         | _ -> panel
-
-    let setAvailableModels value panel =
-        let page =
-            match panel.state with
-            | PanelPage.ModelPicker model -> PanelPage.ModelPicker { model with availableModels = value }
-            | page -> page
-
-        { panel with state = page }
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]
@@ -732,21 +694,15 @@ type ConversationOptions =
 
 type DraftConversation =
     {
+        workdir: string
         setup: DraftSetup
         options: ConversationOptions
-    }
-
-type BoundConversation =
-    {
-        session: string
-        options: ConversationOptions
-        permissionMode: SessionPermissionMode option
     }
 
 [<RequireQualifiedAccess>]
 type Conversation =
     | Draft of DraftConversation
-    | Bound of BoundConversation
+    | Bound of session: string
 
 type HistoryRepair = { after: int64; cursor: string option }
 
@@ -765,17 +721,157 @@ type GitBranchRequest =
         session: string option
     }
 
+/// Record revisions determine freshness; first presentation determines live order.
+[<NoComparison>]
+type ConversationTimeline =
+    private
+        {
+            items: Map<string, ClientItem>
+            order: ImmutableList<string>
+            unread: Set<string>
+            previousEdit: (Map<string, ClientItem> * ClientItem list) option
+        }
+
+    member this.Items = this.items
+    member this.Order = this.order
+    member this.Unread = this.unread
+    member internal this.PreviousEdit = this.previousEdit
+    member this.Ordered = this.order |> Seq.map (fun id -> this.items[id]) |> List.ofSeq
+
+    static member Empty =
+        {
+            items = Map.empty
+            order = ImmutableList<string>.Empty
+            unread = Set.empty
+            previousEdit = None
+        }
+
+module ConversationTimeline =
+    /// The header of a compaction summary's text, followed by the position it covers.
+    let private key (item: ClientItem) =
+        item.recordPosition.IsNone, item.recordPosition, (if item.kind = ItemKind.Reasoning then 0 else 1), item.id
+
+    let private indexBody (known: Set<string>) (item: ClientItem) =
+        if
+            ClientItem.hasConversationBody item
+            && item.availability = Some ContentAvailability.Chunked
+        then
+            known.Add item.id
+        else
+            known.Remove item.id
+
+    let private replace (item: ClientItem) timeline =
+        { timeline with
+            items = timeline.items.Add(item.id, item)
+            unread = indexBody timeline.unread item
+        }
+
+    let private append (item: ClientItem) timeline =
+        let order =
+            if timeline.items.ContainsKey item.id then
+                timeline.order
+            else
+                timeline.order.Add item.id
+
+        { replace item timeline with
+            order = order
+        }
+
+    let put (item: ClientItem) timeline =
+        { append item timeline with
+            previousEdit = Some(timeline.items, [ item ])
+        }
+
+    let appendLive items timeline =
+        { List.fold (fun timeline item -> append item timeline) timeline items with
+            previousEdit = Some(timeline.items, items)
+        }
+
+    let map change timeline =
+        ({ timeline with previousEdit = None }, timeline.items)
+        ||> Map.fold (fun current _ item ->
+            let result = change item
+
+            if obj.ReferenceEquals(result, item) then
+                current
+            else
+                replace { result with id = item.id } current)
+
+    let remove ids timeline =
+        {
+            items = timeline.items |> Map.filter (fun id _ -> not (Set.contains id ids))
+            order = timeline.order.RemoveAll(fun id -> Set.contains id ids)
+            unread = Set.difference timeline.unread ids
+            previousEdit = None
+        }
+
+    /// Merge a whole page once; existing display slots never move.
+    let mergeHistory (changes: ClientItem list) previous =
+        let updated, added =
+            ((previous, []), changes)
+            ||> List.fold (fun (timeline, added) item ->
+                let added =
+                    if timeline.items.ContainsKey item.id then
+                        added
+                    else
+                        item.id :: added
+
+                replace item timeline, added)
+
+        let mutable incoming =
+            added |> List.map (fun id -> key updated.items[id], id) |> List.sortBy fst
+
+        let updated = { updated with previousEdit = None }
+
+        if incoming.IsEmpty then
+            updated
+        else
+            let order = previous.order.ToBuilder()
+            use shown = (previous.order :> seq<string>).GetEnumerator()
+            let mutable index = 0
+
+            while not incoming.IsEmpty && shown.MoveNext() do
+                let shownKey = key updated.items[shown.Current]
+
+                while not incoming.IsEmpty && fst incoming.Head < shownKey do
+                    order.Insert(index, snd incoming.Head)
+                    incoming <- incoming.Tail
+                    index <- index + 1
+
+                index <- index + 1
+
+            order.AddRange(incoming |> Seq.map snd)
+
+            { updated with
+                order = order.ToImmutable()
+            }
+
+    let rename oldId newId view =
+        match view.items.TryFind oldId with
+        | None -> view
+        | Some item ->
+            let renamed =
+                view.items.TryFind newId |> Option.defaultValue { item with id = newId }
+
+            {
+                items = view.items.Remove(oldId).Add(newId, renamed)
+                unread = indexBody (view.unread.Remove oldId) renamed
+                previousEdit = None
+                order =
+                    view.order
+                    |> Seq.map (fun id -> if id = oldId then newId else id)
+                    |> Seq.distinct
+                    |> ImmutableList.CreateRange
+            }
+
 [<NoComparison>]
 type ConversationState =
     {
         binding: Conversation
         previousPermissionMode: SessionPermissionMode option
-        workdir: string
         gitBranchCache: GitBranchCache option
         gitBranchRequest: GitBranchRequest option
-        items: Map<string, ClientItem>
-        displayOrder: ImmutableList<string>
-        unreadBodies: Set<string>
+        timeline: ConversationTimeline
         cursor: string option
         historyLoaded: bool
         historyThrough: int64 option
@@ -795,47 +891,77 @@ type ConversationState =
         capabilities: CapabilityView option
     }
 
+    member this.items = this.timeline.Items
+
     member this.session =
         match this.binding with
         | Conversation.Draft _ -> None
-        | Conversation.Bound bound -> Some bound.session
+        | Conversation.Bound session -> Some session
 
     member this.setup =
         match this.binding with
         | Conversation.Draft draft -> draft.setup
-        | Conversation.Bound bound ->
-            { DraftSetup.empty with
-                permissionMode = bound.permissionMode
-            }
+        | Conversation.Bound _ -> DraftSetup.empty
 
-    member this.options =
+    member private this.options =
         match this.binding with
         | Conversation.Draft draft -> draft.options
-        | Conversation.Bound bound -> bound.options
+        | Conversation.Bound _ ->
+            {
+                provider = BindingChoice.Inherited None
+                model = BindingChoice.Inherited None
+                effort = BindingChoice.Inherited None
+            }
 
     member this.providerChoice = this.options.provider
     member this.modelChoice = this.options.model
     member this.effortChoice = this.options.effort
-    member this.provider = this.providerChoice.value
-    member this.model = this.modelChoice.value
-    member this.effort = this.effortChoice.value
+
+    member this.Workdir(sessions: SessionIndex) =
+        match this.binding with
+        | Conversation.Draft draft -> draft.workdir
+        | Conversation.Bound session ->
+            sessions.detail session
+            |> Option.bind (_.workspace >> WorkspaceSnapshot.directory)
+            |> Option.defaultValue ""
+
+    member this.Provider(sessions: SessionIndex) =
+        match this.binding with
+        | Conversation.Draft draft -> draft.options.provider.value
+        | Conversation.Bound session -> sessions.detail session |> Option.bind _.binding.provider
+
+    member this.Model(sessions: SessionIndex) =
+        match this.binding with
+        | Conversation.Draft draft -> draft.options.model.value
+        | Conversation.Bound session -> sessions.detail session |> Option.map _.binding.model
+
+    member this.Effort(sessions: SessionIndex) =
+        match this.binding with
+        | Conversation.Draft draft -> draft.options.effort.value
+        | Conversation.Bound session -> sessions.detail session |> Option.bind _.binding.reasoning_effort
 
 module ConversationState =
-    let private options change (view: ConversationState) =
+    let updateTimeline update (view: ConversationState) =
         { view with
-            binding =
-                match view.binding with
-                | Conversation.Draft draft ->
-                    Conversation.Draft
-                        { draft with
-                            options = change draft.options
-                        }
-                | Conversation.Bound bound ->
-                    Conversation.Bound
-                        { bound with
-                            options = change bound.options
-                        }
+            timeline = update view.timeline
         }
+
+    let private editDraft change (view: ConversationState) =
+        match view.binding with
+        | Conversation.Draft draft ->
+            { view with
+                binding = Conversation.Draft(change draft)
+            }
+        | Conversation.Bound _ -> view
+
+    let private options change =
+        editDraft (fun draft ->
+            { draft with
+                options = change draft.options
+            })
+
+    let workdir value =
+        editDraft (fun draft -> { draft with workdir = value })
 
     let providerChoice value =
         options (fun options -> { options with provider = value })
@@ -847,174 +973,27 @@ module ConversationState =
         options (fun options -> { options with effort = value })
 
     let setup value (view: ConversationState) =
-        { view with
-            capabilities =
-                if view.setup.profile = value.profile then
-                    view.capabilities
-                else
-                    None
-            binding =
-                match view.binding with
-                | Conversation.Draft draft -> Conversation.Draft { draft with setup = value }
-                | Conversation.Bound bound ->
-                    Conversation.Bound
-                        { bound with
-                            permissionMode = value.permissionMode
-                        }
-        }
-
-    let unbind (view: ConversationState) =
-        { view with
-            capabilities = if view.session.IsNone then view.capabilities else None
-            binding =
-                Conversation.Draft
-                    {
-                        setup = view.setup
-                        options = view.options
-                    }
-        }
+        match view.binding with
+        | Conversation.Draft draft ->
+            { view with
+                capabilities =
+                    if draft.setup.profile = value.profile then
+                        view.capabilities
+                    else
+                        None
+                binding = Conversation.Draft { draft with setup = value }
+            }
+        | Conversation.Bound _ -> view
 
     let bind session (view: ConversationState) =
-        { view with
-            capabilities =
-                if view.session = Some session then
-                    view.capabilities
-                else
-                    None
-            binding =
-                Conversation.Bound
-                    {
-                        session = session
-                        options = view.options
-                        permissionMode = view.setup.permissionMode
-                    }
-        }
-
-/// Record revisions determine freshness; first presentation determines live order.
-module ConversationItems =
-    /// The header of a compaction summary's text, followed by the position it covers.
-    let private key (item: ClientItem) =
-        item.recordPosition.IsNone, item.recordPosition, (if item.kind = ItemKind.Reasoning then 0 else 1), item.id
-
-    let private indexBody (known: Set<string>) (item: ClientItem) =
-        if
-            ClientItem.hasConversationBody item
-            && item.availability = Some ContentAvailability.Chunked
-        then
-            known.Add item.id
+        if view.session = Some session then
+            view
         else
-            known.Remove item.id
-
-    let private merge existing incoming =
-        let rec collect existing incoming reversed =
-            match existing, incoming with
-            | [], remaining
-            | remaining, [] -> List.rev reversed @ remaining
-            | shown :: rest, added :: tail ->
-                if key added < key shown then
-                    collect existing tail (added :: reversed)
-                else
-                    collect rest incoming (shown :: reversed)
-
-        collect existing incoming []
-
-    /// New historical records can fill gaps without reordering already shown items.
-    let ordered (view: ConversationState) =
-        let existing = view.displayOrder |> Seq.choose view.items.TryFind |> List.ofSeq
-
-        if existing.Length = view.items.Count then
-            existing
-        else
-            let known = Set.ofSeq view.displayOrder
-
-            let incoming =
-                view.items
-                |> Map.toList
-                |> List.choose (fun (id, item) -> if known.Contains id then None else Some item)
-                |> List.sortBy key
-
-            merge existing incoming
-
-    let internal set (item: ClientItem) (view: ConversationState) =
-        { view with
-            items = view.items.Add(item.id, item)
-            unreadBodies = indexBody view.unreadBodies item
-        }
-
-    let put (item: ClientItem) (view: ConversationState) =
-        let order =
-            if view.items.ContainsKey item.id then
-                view.displayOrder
-            elif view.displayOrder.Count = view.items.Count then
-                view.displayOrder.Add item.id
-            else
-                (ordered view |> Seq.map _.id |> ImmutableList.CreateRange).Add item.id
-
-        { set item view with
-            displayOrder = order
-        }
-
-    let remove ids (view: ConversationState) =
-        { view with
-            items = view.items |> Map.filter (fun id _ -> not (Set.contains id ids))
-            displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids)
-            unreadBodies = Set.difference view.unreadBodies ids
-        }
-
-    /// Merge a whole page once; existing display slots never move.
-    let internal placeHistory (previous: ConversationState) (changes: ClientItem list) (view: ConversationState) =
-        if previous.displayOrder.Count <> previous.items.Count then
             { view with
-                displayOrder = ordered view |> Seq.map _.id |> ImmutableList.CreateRange
-            }
-        else
-            let mutable incoming =
-                changes
-                |> List.choose (fun item ->
-                    if previous.items.ContainsKey item.id then
-                        None
-                    else
-                        Some(key item, item.id))
-                |> List.sortBy fst
-
-            if incoming.IsEmpty then
-                view
-            else
-                let order = previous.displayOrder.ToBuilder()
-                use shown = (previous.displayOrder :> seq<string>).GetEnumerator()
-                let mutable index = 0
-
-                while not incoming.IsEmpty && shown.MoveNext() do
-                    let shownKey = key view.items[shown.Current]
-
-                    while not incoming.IsEmpty && fst incoming.Head < shownKey do
-                        order.Insert(index, snd incoming.Head)
-                        incoming <- incoming.Tail
-                        index <- index + 1
-
-                    index <- index + 1
-
-                order.AddRange(incoming |> Seq.map snd)
-
-                { view with
-                    displayOrder = order.ToImmutable()
-                }
-
-    let rename oldId newId (view: ConversationState) =
-        match view.items.TryFind oldId with
-        | None -> view
-        | Some item ->
-            let renamed =
-                view.items.TryFind newId |> Option.defaultValue { item with id = newId }
-
-            { view with
-                items = view.items.Remove(oldId).Add(newId, renamed)
-                unreadBodies = indexBody (view.unreadBodies.Remove oldId) renamed
-                displayOrder =
-                    view.displayOrder
-                    |> Seq.map (fun id -> if id = oldId then newId else id)
-                    |> Seq.distinct
-                    |> ImmutableList.CreateRange
+                binding = Conversation.Bound session
+                capabilities = None
+                gitBranchCache = None
+                gitBranchRequest = None
             }
 
 type ClientFocus =
@@ -1079,6 +1058,7 @@ type ClipboardPending =
         operation: string
         target: string
         selection: (ReaderKey * TranscriptState) option
+        frameText: string option
     }
 
 [<RequireQualifiedAccess>]
@@ -1099,6 +1079,7 @@ type PreferencesPending =
         target: string
         preferences: ClientPreferences
         origin: PreferenceSaveOrigin
+        retryAvatar: bool
         queuedBackdropDim: (int * PanelId option) option
     }
 
@@ -1248,10 +1229,6 @@ type ClientAction =
     | Progress of string
     | DismissNotice
     | Reconnect
-    | ClearStage
-    | EnableCompanion of CompanionOptions
-    | EnableAvatar of AvatarOptions
-    | DisableAvatar of string
     | AvatarNotice of string
     | Avatar of AvatarAction
     | EditStagePreferences of StagePreferenceEdit
@@ -1403,7 +1380,7 @@ type DirectorItems =
         entries: Map<string, ClientItem>
         active: ClientItem list
         position: int64 option
-        changes: (Map<string, ClientItem> * ClientItem list) option
+        edited: (Map<string, ClientItem> * ClientItem list) option
     }
 
 module DirectorItems =
@@ -1412,45 +1389,51 @@ module DirectorItems =
             entries = Map.empty
             active = []
             position = None
-            changes = None
+            edited = None
         }
 
     let private isActive (item: ClientItem) =
         item.state = ItemState.Running || item.state = ItemState.Streaming
 
-    let append entries (added: ClientItem list) previous =
-        let addedIds = added |> List.map _.id |> Set.ofList
-
-        let active =
-            (previous.active |> List.filter (fun item -> not (addedIds.Contains item.id)))
-            @ List.filter isActive added
-
-        {
-            entries = entries
-            active = active
-            position =
-                (previous.position, added)
-                ||> List.fold (fun last item -> max last item.recordPosition)
-            changes = Some(previous.entries, added)
-        }
-
-    let observe (entries: Map<string, ClientItem>) previous =
+    let observe
+        (entries: Map<string, ClientItem>)
+        (edited: (Map<string, ClientItem> * ClientItem list) option)
+        previous
+        =
         if obj.ReferenceEquals(entries, previous.entries) then
             previous
         else
-            let active, position =
-                (([], None), entries)
-                ||> Map.fold (fun (active, position) _ item ->
-                    let active = if isActive item then item :: active else active
+            match edited with
+            | Some(before, changed) when obj.ReferenceEquals(before, previous.entries) ->
+                let changedIds = changed |> List.map _.id |> Set.ofList
 
-                    active, max position item.recordPosition)
+                {
+                    entries = entries
+                    active =
+                        (previous.active |> List.filter (fun item -> not (changedIds.Contains item.id)))
+                        @ List.filter isActive changed
+                    position =
+                        List.fold
+                            (fun position (item: ClientItem) -> max position item.recordPosition)
+                            previous.position
+                            changed
+                    edited = edited
+                }
+            | _ ->
+                let active, position =
+                    (([], None), entries)
+                    ||> Map.fold (fun (active, position) _ item ->
+                        let active = if isActive item then item :: active else active
 
-            {
-                entries = entries
-                active = active
-                position = position
-                changes = None
-            }
+                        active, max position item.recordPosition)
+
+                {
+                    entries = entries
+                    active = active
+                    position = position
+                    edited = None
+                }
+
 
 [<NoComparison>]
 type DirectorSignals =
@@ -1504,19 +1487,18 @@ type ConnectionState =
 type PanelStack =
     private
     | Empty
-    | Covered of (ClientPanel * ClientFocus) list
-    // Keep the existing option object when the visible panel survives a stack update.
-    | Visible of ClientPanel option * (ClientPanel * ClientFocus) list
+    | Covered of (ClientPanel * ClientFocus) * (ClientPanel * ClientFocus) list
+    | Visible of ClientPanel * (ClientPanel * ClientFocus) list
 
     member this.panel =
         match this with
-        | PanelStack.Visible(panel, _) -> panel
+        | PanelStack.Visible(panel, _) -> Some panel
         | _ -> None
 
     member this.covered =
         match this with
-        | PanelStack.Visible(_, covered)
-        | PanelStack.Covered covered -> covered
+        | PanelStack.Visible(_, covered) -> covered
+        | PanelStack.Covered(head, tail) -> head :: tail
         | PanelStack.Empty -> []
 
 module PanelStack =
@@ -1524,9 +1506,9 @@ module PanelStack =
 
     let create panel covered =
         match panel, covered with
-        | Some _, _ -> PanelStack.Visible(panel, covered)
+        | Some panel, _ -> PanelStack.Visible(panel, covered)
         | None, [] -> PanelStack.Empty
-        | None, _ -> PanelStack.Covered covered
+        | None, head :: tail -> PanelStack.Covered(head, tail)
 
     let show (panel, covered) = create (Some panel) covered
 
@@ -1568,13 +1550,15 @@ type ClientSnapshot =
         compactingSessions: Set<string>
         recordProgress: Map<string * RetainedEntry * RecordField, RecordTextProgress>
         pendingCopy: PendingCopy option
-        modelCapabilities: Map<string, ProviderDto * Map<string, AvailableModel>>
+        availableModels: Map<string option, AvailableModelEntry>
         conversationDefaults: SettingsSnapshot option
-        companionCharacter: string option
-        companionPacks: string list
+        settingsPanelRead: string option
+        companionPacks: CompanionPack list
+        terminalGraphics: AvatarDisplay option
         preferences: ClientPreferences
         preferencesPending: PreferencesPending option
         setup: SetupWizard.Model option
+        setupModels: AvailableModel list option
         setupAutoOpen: bool
         setupCompletedAt: int64 option
         starterDismissed: bool
@@ -1582,14 +1566,43 @@ type ClientSnapshot =
         interaction: TerminalInteractionState
         connection: ConnectionState
         feedback: ClientFeedback
-        attention: Set<string>
     }
 
     member this.connected = this.connection = ConnectionState.Connected
     member this.reconnecting = this.connection = ConnectionState.Reconnecting
 
+    member this.setupData: SetupWizard.Data =
+        {
+            settings = this.conversationDefaults
+            preferences = this.preferences
+            packs = this.companionPacks
+            models = this.setupModels
+        }
+
+    member this.stageDisplay =
+        let preferred =
+            this.interaction.avatar
+            |> Option.bind _.graphicsShortcut
+            |> Option.orElse this.terminalGraphics
+
+        AvatarInteraction.display preferred this.preferences.avatar this.preferences.companion
+
     member this.panel = this.panelStack.panel
     member this.coveredPanels = this.panelStack.covered
+
+    member this.attention =
+        this.sessions.details
+        |> Seq.filter (fun detail -> detail.question.IsSome || detail.state = SessionRunState.Waiting)
+        |> Seq.map _.session
+        |> Set.ofSeq
+
+    member this.hostInstance =
+        this.host
+        |> Option.map _.instance
+        |> Option.orElseWith (fun () ->
+            this.sessions.details
+            |> Seq.tryFind (fun detail -> this.sessions.confirmed detail.session)
+            |> Option.map _.instance)
 
     member private this.boundSessions = this.conversations.Values |> Seq.choose _.session
 
@@ -1618,7 +1631,11 @@ type ClientSnapshot =
             obj.ReferenceEquals(this.conversations, previous.conversations)
             || Set.ofSeq this.boundSessions = Set.ofSeq previous.boundSessions
 
-        if samePages && sameBindings then
+        if
+            samePages
+            && sameBindings
+            && obj.ReferenceEquals(this.sessions.detailedIds, previous.sessions.detailedIds)
+        then
             this
         else
             let withParent id =
@@ -1629,10 +1646,6 @@ type ClientSnapshot =
 
             let references =
                 seq {
-                    for detail in this.sessions.details do
-                        yield detail.session
-                        yield! Option.toList detail.parent
-
                     for id in this.boundSessions do
                         yield! withParent id
 
@@ -1654,8 +1667,9 @@ type ClientSnapshot =
 
             { this with
                 sessions =
-                    { this.sessions with
+                    {
                         entries = retained
+                        detailedIds = this.sessions.detailedIds |> Set.filter retained.ContainsKey
                     }
             }
 
@@ -1707,7 +1721,7 @@ type ClientSnapshot =
         }
 
 [<RequireQualifiedAccess>]
-[<NoComparison>]
+[<NoEquality; NoComparison>]
 type ClientEvent =
     | Act of ClientAction
     | Setup of SetupWizard.Msg
@@ -1716,6 +1730,9 @@ type ClientEvent =
     | InvalidReply of id: string * reason: string
     | Received of ServerFrame
     | TerminalFocusChanged of bool
+    | ReadersPrepared of Map<ReaderKey, TranscriptState> * (string -> Rect option)
+    | StageFeedbackChanged of ClientFeedback
+    | SubscriptionRegistered of Request
     | Tick
     | ConfirmationExpired of int64
     | Disconnected of string
@@ -1724,18 +1741,16 @@ type ClientEvent =
     /// Local paths found for a reference query, relative to the conversation's working directory.
     | PathsFound of id: string * paths: string list
     | PathPickerRead of id: string * Result<PathPickerReadResult, string>
-    | FrameCopyRetryChanged of (string * string) option
-    | ClipboardBusy of target: string
-    | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
+    | FrameCopyRequested of text: string
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
     | ExternalEditFinished of ExternalEditTarget * baseVersion: int64 * Result<string, string>
     | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
-    | CompanionResolved of string option
     | ThemesDiscovered of VsCodeTheme.CustomTheme list * string list
-    | CompanionPacksDiscovered of string list
+    | CompanionPacksDiscovered of CompanionPack list
+    | TerminalGraphicsChanged of AvatarDisplay option
     | PreferencesLoaded of Result<ClientPreferences, string>
     | PreferencesSaved of operation: string * result: Result<ClientPreferences, string>
 
@@ -1763,7 +1778,6 @@ type ClientEffect =
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option
-    | RefreshAvatarOptions of AvatarOptions
     | ReloadThemes
     | ReloadCompanionPacks
     | Quit

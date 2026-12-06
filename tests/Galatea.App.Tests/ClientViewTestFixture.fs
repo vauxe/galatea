@@ -88,8 +88,7 @@ let renderWith dispatch width height avatar (state: ClientSnapshot) =
             { state with
                 interaction =
                     { state.interaction with
-                        avatar =
-                            Some(AvatarInteraction.create (AvatarSettingFields.defaultsForModel "/tmp/m1-avatar.pmx"))
+                        avatar = Some(AvatarInteraction.initial)
                     }
             }
         else
@@ -180,10 +179,27 @@ let textEntry text =
         expanded = true
     }
 
+let editTool change (item: ClientItem) =
+    match item.body with
+    | ClientItemBody.Tool tool ->
+        { item with
+            body = ClientItemBody.Tool(change tool)
+        }
+    | _ -> failtest "Expected a tool item"
+
+let withToolSummary summary =
+    editTool (fun tool -> { tool with summary = summary })
+
+let withToolDiff diff =
+    editTool (fun tool -> { tool with diff = diff })
+
 let tool id name subject =
     ((ClientConversations.item id ItemKind.Tool name "output" ClientItemSource.Local ItemState.Complete)
-     |> ClientItem.toolIdentity (Some(ToolIdentity.ofName name))
-     |> ClientItem.summary (
+     |> editTool (fun tool ->
+         { tool with
+             identity = ToolIdentity.ofName name
+         })
+     |> withToolSummary (
          Some
              {
                  action = name

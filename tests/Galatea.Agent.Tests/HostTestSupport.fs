@@ -123,6 +123,14 @@ type FakeModel() =
                         )
         }
 
+let toolWait (wait: TimeSpan) =
+    if wait = TimeSpan.Zero then
+        ToolInlineWait.Background
+    elif wait = Timeout.InfiniteTimeSpan then
+        ToolInlineWait.Infinite
+    else
+        ToolInlineWait.milliseconds (uint32 wait.TotalMilliseconds)
+
 let tool name kind inlineWait (run: string -> CancellationToken -> Task<Outcome>) =
     {
         spec =
@@ -133,7 +141,7 @@ let tool name kind inlineWait (run: string -> CancellationToken -> Task<Outcome>
             }
         source = ToolSource.Local "Test adapter"
         kind = kind
-        inlineWait = fun _ -> inlineWait
+        inlineWait = fun _ -> toolWait inlineWait
         target =
             fun _ arguments ->
                 match kind with
@@ -215,7 +223,7 @@ let fixtureWithStore (change: Store -> HostConfig -> HostConfig) =
     {
         directory = directory
         store = store
-        host = new Host(store, config)
+        host = Host.Start(store, config)
         config = config
         model = model
         events = events
@@ -224,7 +232,7 @@ let fixtureWithStore (change: Store -> HostConfig -> HostConfig) =
 
 let fixture change = fixtureWithStore (fun _ -> change)
 
-let acquireWorktree (store: Store) (SessionId child) repo _ =
+let acquireWorktree (store: Store) (SessionId child) repo (checkout: WorktreeCheckout option) _ =
     let now = DateTimeOffset.UtcNow
 
     let wt: WorktreeRef =
@@ -235,7 +243,9 @@ let acquireWorktree (store: Store) (SessionId child) repo _ =
             baseCommit = "base"
         }
 
-    store.RegisterWorktree(wt, None, now)
+    (match checkout with
+     | Some lease -> lease.Register(wt, now)
+     | None -> store.RegisterWorktree(wt, None, now))
     |> Result.bind (fun () -> store.ActivateWorktree(wt.id, now))
     |> Result.map (fun () -> wt)
     |> Task.FromResult
@@ -255,10 +265,9 @@ let childOf (f: Fixture) (parent: Session) =
         { parent.settings with
             workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly)
         },
-        Some parent.id,
+        SessionLineage.Child(parent.id, origin),
         None,
-        DateTimeOffset.UtcNow,
-        origin = origin
+        DateTimeOffset.UtcNow
     )
     |> Result.defaultWith failtest
 
@@ -425,3 +434,17 @@ let outcomeOf (f: Fixture) (parent: Session) id =
 
 let signal () =
     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+
+let recoverHost (store: Store, config: HostConfig) =
+    StartupRecovery.run store (config.clock ()) ignore
+    Host.Start(store, config)
+
+
+let dedicated action =
+    Task.Factory.StartNew(
+        Func<_>(action),
+        CancellationToken.None,
+        TaskCreationOptions.LongRunning,
+        TaskScheduler.Default
+    )

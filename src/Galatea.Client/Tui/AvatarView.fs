@@ -17,26 +17,29 @@ type internal AvatarView
         renderer: IAvatarRenderer,
         invalidate: unit -> unit,
         ?measurements: FrameMeasurements,
-        ?inactivitySleepSeconds: float,
         ?getTimestamp: unit -> int64
     ) =
     let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
 
-    let sleepSeconds =
-        defaultArg inactivitySleepSeconds AvatarDirector.defaultSleepSeconds
-
-    let runner = AvatarDirectorRunner(sleepSeconds, getTimestamp = getTimestamp)
-    let liveClock = runner.Clock.Snapshot
-    let mutable poseClock = liveClock
-
     let mutable animation = Scene.initial
-
-    let mutable agentActive = false
+    let mutable performance: StagePerformance option = None
 
     let mutable cellPixelWidth, cellPixelHeight = 8, 16
 
     let inputs =
-        RenderInputs(animation, poseClock, 0, 0, cellPixelWidth, cellPixelHeight, getTimestamp)
+        RenderInputs(
+            animation,
+            {
+                Anchor = getTimestamp ()
+                Seconds = 0.
+                Paused = false
+            },
+            0,
+            0,
+            cellPixelWidth,
+            cellPixelHeight,
+            getTimestamp
+        )
 
     let coordinator =
         new FrameCoordinator(
@@ -79,46 +82,14 @@ type internal AvatarView
     let mutable lastDirectorAction = None
     let mutable reported = false
     let mutable clickGaze: Vector2 option = None
+    let mutable pendingHit: (float32 * Vector2) option = None
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
 
-    let sleepDeadline () =
-        if runner.IsActive then
-            Double.PositiveInfinity
-        else
-            poseClock.At runner.LastActiveTimestamp + sleepSeconds
-
-    let poseAt timestamp =
-        AvatarPresence.atTime (poseClock.At timestamp) (sleepDeadline ()) animation
-
-    let noteActivity timestamp =
-        let current = poseAt timestamp
-
-        if current.Presence = AvatarPresence.Sleeping then
-            poseClock <-
-                { poseClock with
-                    Anchor = timestamp
-                    Seconds = current.Time
-                }
-
-            animation <-
-                { animation with
-                    Action = Action.Idle
-                    ActionStart = current.Time
-                    Presence = AvatarPresence.Awake
-                    PresenceStart = current.Time
-                    PresenceFrom = AvatarPresence.sleepWeight current
-                }
-
-        runner.NotifyUserActivity timestamp
-
-        if awaitingResizeScrims then
-            scrims <- []
-            awaitingResizeScrims <- false
-
     let publishScene () =
-        if not awaitingResizeScrims then
+        match performance with
+        | Some performance when not awaitingResizeScrims ->
             let renderRows =
                 if TerminalLayout.pmxBackdropActive columns rows then
                     rows
@@ -130,18 +101,21 @@ type internal AvatarView
             if
                 inputs.Publish(
                     animation,
-                    poseClock,
+                    { performance.Timeline with
+                        Seconds = performance.Timeline.Seconds - performance.ParkedSeconds
+                    },
                     columns,
                     renderRows,
                     cellPixelWidth,
                     cellPixelHeight,
-                    sleepAt = sleepDeadline (),
+                    sleepAt = performance.SleepAt,
                     ?clickGaze = clickGaze,
                     scrims = scrims,
-                    agentActive = agentActive
+                    agentActive = performance.AgentActive
                 )
             then
                 coordinator.Wake()
+        | _ -> ()
 
     let isParked (request: FrameRequest) =
         not awaitingResizeScrims
@@ -150,21 +124,7 @@ type internal AvatarView
                 && Option.exists (FrameRequest.sameRender request) acceptedSettled))
 
     let reactToHit worldY gaze =
-        let timestamp = getTimestamp ()
-        noteActivity timestamp
-        clickGaze <- Some gaze
-
-        animation <-
-            { animation with
-                Action =
-                    if worldY > renderer.ModelHeight * 0.8f then
-                        Galatea.Avatar.Action.Nod
-                    else
-                        Galatea.Avatar.Action.Wave
-                ActionStart = poseClock.At timestamp
-            }
-
-        publishScene ()
+        pendingHit <- Some(worldY, gaze)
         invalidate ()
 
     member _.Start() = coordinator.Start()
@@ -179,8 +139,10 @@ type internal AvatarView
         cellPixelWidth <- Math.Clamp(cw, 1, 128)
         cellPixelHeight <- Math.Clamp(ch, 1, 255)
 
-    member _.NotifyUserActivity() =
-        noteActivity (getTimestamp ())
+        if awaitingResizeScrims then
+            scrims <- []
+            awaitingResizeScrims <- false
+
         publishScene ()
 
     member _.Publish
@@ -188,43 +150,43 @@ type internal AvatarView
             width,
             height,
             avatar: AvatarInteraction,
-            snapshot: ClientSnapshot,
-            ?palette: TerminalPalette,
-            ?scrimsFollow: bool
+            mode: AvatarRenderMode,
+            color: StageColor,
+            directive: StagePerformance,
+            palette: TerminalPalette,
+            scrimsFollow: bool
         ) =
         let previousVisual = animation.Visual
         let resized = struct (width, height) <> publishedSize
         columns <- width
         rows <- height
 
-        let timestamp = getTimestamp ()
-        let now = liveClock.At timestamp
+        let previous = performance
+        performance <- Some directive
+        let now = directive.Now - directive.ParkedSeconds
 
-        let struct (input, output, changed) =
-            runner.Publish(timestamp, DirectorInput.project snapshot, noteActivity)
+        let woke =
+            previous |> Option.exists (fun previous -> previous.WakeAt <> directive.WakeAt)
 
-        agentActive <- input.IsThinking || input.IsRunningTool || input.IsStreaming
-
-        let pose = poseAt timestamp
-
-        if changed then
+        if directive.IdentityChanged || woke then
             lastDirectorAction <- None
             clickGaze <- None
 
             animation <-
                 { animation with
                     Action = Action.Idle
-                    ActionStart = pose.Time
+                    ActionStart = now
                     SpeakingUntil = 0.
                 }
 
-        let directive = AvatarDirector.toPmxDirective output
+        let output = directive.Output
+        let pmx = AvatarDirector.toPmxDirective output
 
-        let action = directive.Action
+        let action = pmx.Action
 
         let newAction =
             action.IsSome
-            && (action <> lastDirectorAction || output.TransitionStartedAt = now)
+            && (action <> lastDirectorAction || output.TransitionStartedAt = directive.Now)
 
         lastDirectorAction <- action
 
@@ -233,25 +195,41 @@ type internal AvatarView
 
         animation <-
             { animation with
-                SpeakingUntil = if directive.Speaking then Double.MaxValue else 0.
-                Expression = directive.Expression
-                Gaze = directive.Gaze
-                Fatigue = directive.Fatigue
+                SpeakingUntil = if pmx.Speaking then Double.MaxValue else 0.
+                Expression = pmx.Expression
+                Gaze = pmx.Gaze
+                Fatigue = pmx.Fatigue
                 Action = if newAction then action.Value else animation.Action
-                ActionStart = if newAction then pose.Time else animation.ActionStart
+                ActionStart = if newAction then now else animation.ActionStart
             }
 
-        animation <- AvatarInteraction.applyToScene avatar animation
-
-        palette
-        |> Option.iter (fun palette ->
-            let struct (backdrop, foreground) = TerminalTheme.stageColors palette
+        match pendingHit with
+        | Some(worldY, gaze) ->
+            pendingHit <- None
+            clickGaze <- Some gaze
 
             animation <-
                 { animation with
-                    BackdropColor = GlyphFitter.rgbWord backdrop
-                    ForegroundColor = GlyphFitter.rgbWord foreground
-                })
+                    Action =
+                        if worldY > renderer.ModelHeight * 0.8f then
+                            Action.Nod
+                        else
+                            Action.Wave
+                    ActionStart = now
+                }
+        | None -> ()
+
+        let struct (backdrop, foreground) = TerminalTheme.stageColors palette
+
+        animation <-
+            { AvatarInteraction.applyToScene avatar animation with
+                Mode = mode
+                Color = color
+                BackdropColor = GlyphFitter.rgbWord backdrop
+                ForegroundColor = GlyphFitter.rgbWord foreground
+                PresenceStart = directive.WakeAt
+                PresenceFrom = directive.WakeFrom
+            }
 
         if animation.Visual <> previousVisual then
             image <- None
@@ -264,11 +242,11 @@ type internal AvatarView
 
         awaitingResizeScrims <-
             resized
-            && defaultArg scrimsFollow false
+            && scrimsFollow
             && TerminalLayout.pmxBackdropActive width height
             && (animation.Mode = AvatarRenderMode.Graphics
                 || animation.Mode = AvatarRenderMode.Sixel)
-            && AvatarPresence.isSettledSleep pose
+            && AvatarPresence.isSettledSleep (AvatarPresence.atTime now directive.SleepAt animation)
 
         if resized && not awaitingResizeScrims then
             scrims <- []
@@ -296,19 +274,19 @@ type internal AvatarView
         | Some completed ->
             use owned = completed
 
-            if completed.Cells.IsUnavailable then
-                if FrameRequest.viewport current = FrameRequest.viewport completed.Request then
-                    image <- None
-                    acceptedSettled <- None
-                    renderFps <- 0
-                    renderMs <- 0.
-                    fpsWindow.Reset()
-                    measurements |> Option.iter _.Clear()
-            elif
+            match completed.Viewport with
+            | RenderedViewport.Unavailable when FrameRequest.viewport current = FrameRequest.viewport completed.Request ->
+                image <- None
+                acceptedSettled <- None
+                renderFps <- 0
+                renderMs <- 0.
+                fpsWindow.Reset()
+                measurements |> Option.iter _.Clear()
+            | RenderedViewport.Frame cells when
                 current.State.Visual = animation.Visual
                 && FrameAcceptance.accepts current completed.Request
-            then
-                image <- Some(TerminalFrame.Image completed.Cells)
+                ->
+                image <- Some(TerminalFrame.Image cells)
 
                 acceptedSettled <-
                     if completed.Request.IsSettledSleep then
@@ -330,6 +308,7 @@ type internal AvatarView
 
                     lastSequence <- completed.Sequence
                     fpsWindow.Restart()
+            | _ -> ()
         | None -> ()
 
         if isParked current then
@@ -411,9 +390,16 @@ type internal AvatarView
         bindings.Bind("-", fun () -> act (AvatarAction.Zoom -1.f))
 
     member _.RenderBackdrop
-        (width: int, height: int, avatar: AvatarInteraction, dispatch: ClientAction -> unit, palette: TerminalPalette)
-        =
+        (
+            width: int,
+            height: int,
+            avatar: AvatarInteraction,
+            dispatch: ClientAction -> unit,
+            onHit: unit -> unit,
+            palette: TerminalPalette
+        ) =
         let image = image
+        let mode = animation.Mode
 
         let displayed =
             image
@@ -434,7 +420,7 @@ type internal AvatarView
                             displayed
                             |> Option.exists (fun frame ->
                                 frame.HasGraphics
-                                && (match avatar.mode, frame.GraphicsFormat with
+                                && (match mode, frame.GraphicsFormat with
                                     | AvatarRenderMode.Graphics, GraphicsFormat.KittyPng
                                     | AvatarRenderMode.Sixel, GraphicsFormat.SixelDcs -> true
                                     | _ -> false))
@@ -498,6 +484,7 @@ type internal AvatarView
                                 1.f - float32 args.LocalRow / float32 height * 2.f
                             )
 
+                        onHit ()
                         reactToHit worldY gaze
                     | None when not avatar.uiHidden -> dispatch (ClientAction.FocusRegion FocusRegion.Composer)
                     | None -> ())
@@ -540,4 +527,11 @@ module internal AvatarView =
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
             |> Option.map (fun path -> new FrameMeasurements(path))
 
-        new AvatarView(options, new WorkerRenderer(options), invalidate, ?measurements = measurements)
+        try
+            // WorkerRenderer stays dormant until the view starts rendering.
+            let renderer = new WorkerRenderer(options)
+            new AvatarView(options, renderer, invalidate, ?measurements = measurements)
+        // boundary: Until the renderer starts, the measurements are the only acquired resource.
+        with _ ->
+            measurements |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+            reraise ()

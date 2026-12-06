@@ -202,7 +202,7 @@ module FileText =
 /// `read`, `edit`, and `write` on host files. Each `run` is a thin I/O shell around `FileText`.
 /// Expected input refusals become `Outcome.Failed`; the core records failures while writing.
 module FileTools =
-    let private inlineWait = TimeSpan.FromSeconds 30.
+    let private inlineWait = ToolInlineWait.milliseconds 30000u
 
     let private readInput (path: string) openInput read =
         BoundedIO.tryFile (fun () ->

@@ -232,10 +232,7 @@ let private waitForTextFrame (presentation: TestPresentation) labels cancellatio
 let private holdAcrossRepaint (presentation: TestPresentation) x y repaint =
     let app = presentation.App.Value
 
-    app.UserActivity <-
-        fun () ->
-            app.UserActivity <- ignore
-            app.Post repaint
+    presentation.OnNextActivity(fun () -> app.Post repaint)
 
     presentation.Push(sgr 0 x y 'M')
 
@@ -658,14 +655,9 @@ let tests =
                                         task {
                                             let! x, y = waitForPoint presentation "first" cancellation
 
-                                            let app = presentation.App.Value
-
-                                            app.UserActivity <-
-                                                fun () ->
-                                                    app.UserActivity <- ignore
-
-                                                    setEntriesWithoutRedraw
-                                                        [ entry "links" Message "" "[first](src/B.fs) updated" true ]
+                                            presentation.OnNextActivity(fun () ->
+                                                setEntriesWithoutRedraw
+                                                    [ entry "links" Message "" "[first](src/B.fs) updated" true ])
 
                                             presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
                                             do! presentation.WaitFor("updated", cancellation)

@@ -25,18 +25,16 @@ let private outcome = Outcome.Returned [ Part.Text "done" ]
 let private reports (background: bool) (events: TaskEvent list) =
     let id = TaskId "t"
 
-    events
-    |> List.fold
-        (fun (state, reports) event ->
-            match event with
-            | Finish ->
-                let next, report = HostState.taskFinished id outcome state
-                next, report :: reports
-            | WaitEnds ->
-                let next, report = HostState.waitEnded id state
-                next, report :: reports)
-        (HostState.taskStarted id background HostState.empty, [])
-    |> fun (state, reports) -> state, List.rev reports
+    let coordinator = SessionCoordinator(ignore)
+    coordinator.StartTask(id, background)
+
+    let reported =
+        events
+        |> List.map (function
+            | Finish -> coordinator.FinishTask(id, outcome)
+            | WaitEnds -> coordinator.EndInlineWait id)
+
+    coordinator.EndInlineWait id, reported
 
 /// Every task delivers its result exactly once: inline to the waiting step, or as one notification.
 let private deliveredOnce (reports: Report list) =
@@ -92,10 +90,10 @@ let private task turn id callId state : TaskRecord =
 let private stateGen =
     Gen.elements
         [
-            TaskState.Pending
-            TaskState.WaitingForPermission(Some "/work")
-            TaskState.WaitingForAnswer
-            TaskState.Running
+            (TaskState.Active ActiveTaskState.Pending)
+            (TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work")))
+            (TaskState.Active ActiveTaskState.WaitingForAnswer)
+            (TaskState.Active ActiveTaskState.Running)
             TaskState.Done(Outcome.Returned [])
         ]
 
@@ -157,15 +155,15 @@ let tests =
                         Check.One(
                             config,
                             Prop.forAll events (fun order ->
-                                let state, reported = reports false order
-                                deliveredOnce reported && state.tasks.IsEmpty)
+                                let after, reported = reports false order
+                                deliveredOnce reported && (after = Report.None))
                         )
 
                     testCase "a task started in the background always notifies once"
                     <| fun () ->
-                        let state, reported = reports true [ Finish ]
+                        let after, reported = reports true [ Finish ]
                         Expect.equal reported [ Report.Notify outcome ] "notified"
-                        Expect.isTrue state.tasks.IsEmpty "slot released"
+                        Expect.equal after Report.None "slot released"
 
                     testCase "a Session never runs two loops and a wake during a loop reruns once"
                     <| fun () ->
@@ -180,16 +178,18 @@ let tests =
                             Prop.forAll operations (fun ops ->
                                 let id = SessionId "s"
 
-                                ((HostState.empty, false, false), ops)
-                                ||> List.fold (fun (state, expectedRunning, expectedPending) op ->
-                                    let next, running, pending =
+                                let coordinator = SessionCoordinator(ignore)
+
+                                ((false, false), ops)
+                                ||> List.fold (fun (expectedRunning, expectedPending) op ->
+                                    let running, pending =
                                         match op with
                                         | LoopOperation.Wake ->
-                                            let next, start = HostState.wake id state
+                                            let start = coordinator.TryStart(id, true)
                                             Expect.equal start (not expectedRunning) "a wake starts only an idle loop"
-                                            next, true, expectedRunning || expectedPending
+                                            true, expectedRunning || expectedPending
                                         | LoopOperation.Finish ->
-                                            let next, again = HostState.loopEnded id state
+                                            let again = coordinator.EndStep(id, true, false)
                                             let rerun = expectedRunning && expectedPending
 
                                             Expect.equal
@@ -197,28 +197,17 @@ let tests =
                                                 rerun
                                                 "a finished loop reruns only after a pending wake"
 
-                                            if not expectedRunning then
-                                                Expect.equal
-                                                    next
-                                                    state
-                                                    "finishing an idle loop leaves state unchanged"
-
-                                            if rerun then
-                                                let next, start = HostState.wake id next
-                                                Expect.isTrue start "the host can start the rerun"
-                                                next, true, false
-                                            else
-                                                next, false, false
+                                            rerun, false
                                         | LoopOperation.Interrupt ->
-                                            HostState.interrupt id state, expectedRunning, false
+                                            coordinator.InterruptStep id
+                                            expectedRunning, false
 
                                     Expect.equal
-                                        (next.stepping.Contains id)
+                                        (coordinator.IsStepping id)
                                         running
-                                        "the stepping set tracks running loops"
+                                        "the phase tracks the running loop"
 
-                                    Expect.equal (next.rerun.Contains id) pending "the rerun set tracks pending wakes"
-                                    next, running, pending)
+                                    running, pending)
                                 |> ignore)
                         )
 

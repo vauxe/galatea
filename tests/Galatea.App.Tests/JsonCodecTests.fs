@@ -227,7 +227,7 @@ let tests =
                         }
 
                     Expect.equal
-                        (Galatea.App.Config.sessionModel settings |> Result.map ignore)
+                        (Galatea.App.Config.ModelBindings().Read settings |> Result.map ignore)
                         (Error "$.max_tokens has the wrong value type")
                         token
             testCase "recursive encoders and readers share the same container depth limit"
@@ -435,7 +435,12 @@ let tests =
 
                         Directory.CreateDirectory(Path.GetDirectoryName(path) |> nonNull) |> ignore
                         File.WriteAllText(path, legacy)
-                        Expect.equal (Backend.GroupPresets.get root preset.name) (Ok preset) "read legacy file"
+
+                        Expect.equal
+                            (Backend.GroupPresets.get root (ProfileName.create preset.name))
+                            (Ok preset)
+                            "read legacy file"
+
                         Expect.equal (Backend.GroupPresets.save root preset) (Ok preset) "save"
                         Expect.equal (File.ReadAllText path) legacy "legacy bytes"
                 finally
@@ -449,7 +454,9 @@ let tests =
                         + "}}"
 
                     let config = Galatea.App.Config.parse raw |> Result.defaultWith failtest
-                    let snapshot = Galatea.App.Config.snapshotModel config.model |> Option.get
+
+                    let snapshot =
+                        Galatea.App.Config.ModelBindings().Snapshot config.model |> Option.get
 
                     let model = config.model.Value
 
@@ -510,13 +517,7 @@ let tests =
                                 Map.ofList
                                     [
                                         "模型",
-                                        {
-                                            kind = "openai"
-                                            base_url = None
-                                            key_env = Some "K"
-                                            key_file = None
-                                            auth_file = None
-                                        }
+                                        ProviderDto.ApiKey(ApiKeyDialect.OpenAi, None, CredentialSource.Environment "K")
                                     ]
                             )
                         model =
@@ -527,27 +528,24 @@ let tests =
                                     max_tokens = Some 8L
                                     context_window = Some 32L
                                     reasoning_effort = None
-                                    reasoning_summary = Some "auto"
+                                    reasoning_summary = Some ReasoningSummary.Auto
                                 }
                         classifier_model = None
                         shell = Some { pass_env = Some [] }
                         mcp =
                             Some
                                 [
-                                    {
-                                        prefix = "tool"
-                                        required = Some false
-                                        auth = Some { env = Some "A"; file = None }
-                                        command = None
-                                        args = None
-                                        env = None
-                                        url = Some "https://example.test"
-                                    }
+                                    McpMountDto.Http(
+                                        "tool",
+                                        Some false,
+                                        "https://example.test",
+                                        Some(CredentialSource.Environment "A")
+                                    )
                                 ]
                         permissions =
                             Some
                                 {
-                                    mode = Some "ask"
+                                    mode = Some SessionPermissionMode.Ask
                                     allow_unsandboxed = Some false
                                     allow = Some []
                                     ask = None

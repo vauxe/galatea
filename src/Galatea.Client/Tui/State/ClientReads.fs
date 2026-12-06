@@ -292,7 +292,7 @@ module internal ClientReads =
                     let view = state.conversations[target]
 
                     let items =
-                        Set.union view.unreadBodies view.expanded |> Seq.choose view.items.TryFind
+                        Set.union view.timeline.Unread view.expanded |> Seq.choose view.items.TryFind
 
                     let loading =
                         state.pending
@@ -370,7 +370,7 @@ module internal ClientReads =
                     |> List.mapi (fun index part ->
                         match part with
                         | HistoryPart.Text text ->
-                            updated.fullText.TryFind(RecordField.Part index) |> Option.defaultValue text
+                            updated.fullText.TryFind(RecordField.part index) |> Option.defaultValue text
                         | HistoryPart.Saved(_, text, _) -> text
                         | HistoryPart.Image _ -> "")
 
@@ -378,7 +378,7 @@ module internal ClientReads =
                     updated.fullText
                     |> Map.toList
                     |> List.choose (function
-                        | RecordField.Part index, text when index >= item.parts.Length -> Some text
+                        | RecordField.Part index, text when index.value >= item.parts.Length -> Some text
                         | _ -> None)
 
                 ClientText.ofString (String.concat "" (preview @ more))
@@ -396,10 +396,12 @@ module internal ClientReads =
                     item.availability
         }
         |> fun updated ->
-            if field = RecordField.Arguments then
-                ClientItem.arguments (Some combined) updated
-            else
-                updated
+            match field, updated.body with
+            | RecordField.Arguments, ClientItemBody.Tool tool ->
+                { updated with
+                    body = ClientItemBody.Tool { tool with arguments = Some combined }
+                }
+            | _ -> updated
 
     let textReceived (pending: PendingRequest) id (read: RecordRead) (slice: RecordTextSlice) (next: ClientSnapshot) =
         let displayId, field = read.source.entry, read.field

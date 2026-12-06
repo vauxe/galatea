@@ -960,7 +960,7 @@ module GpuRaster =
                     Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, &parameters)
 
             if submitted = viewportUnavailable then
-                new CellFrame(columns, rows, unavailable = true), Array.empty
+                RenderedViewport.Unavailable, Array.empty
             else
                 checkSubmission submitted
                 let frame = new CellFrame(columns, rows)
@@ -989,7 +989,7 @@ module GpuRaster =
                         Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
 
                     GC.KeepAlive(handle)
-                    frame, samples
+                    RenderedViewport.Frame frame, samples
                 with _ ->
                     Native.avatar_gpu_cancel_cells handle
                     (frame :> IDisposable).Dispose()
@@ -1027,7 +1027,7 @@ module GpuRaster =
                 Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, &parameters)
 
             if submitted = viewportUnavailable then
-                new CellFrame(columns, rows, unavailable = true)
+                RenderedViewport.Unavailable
             else
                 checkSubmission submitted
                 let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
@@ -1054,7 +1054,7 @@ module GpuRaster =
                         | ValueSome(struct (bytes, length)) -> frame.SetGraphicsUtf8(bytes, length)
                         | ValueNone -> ()
 
-                        frame
+                        RenderedViewport.Frame frame
                     finally
                         ArrayPool<uint32>.Shared.Return rented
                 with _ ->
@@ -1109,15 +1109,16 @@ module GpuRaster =
 
             use owned = frame
 
-            if owned.IsUnavailable then
-                requireViewport viewportUnavailable
-
-            {
-                Columns = columns
-                Rows = rows
-                Samples = samples
-                Cells = owned.Words.ToArray()
-            }
+            match owned with
+            | RenderedViewport.Frame cells ->
+                {
+                    Columns = columns
+                    Rows = rows
+                    Samples = samples
+                    Cells = cells.Words.ToArray()
+                }
+            | RenderedViewport.Unavailable ->
+                raise (InvalidOperationException "Capture exceeds the avatar viewport limits.")
 
         interface IDisposable with
             member _.Dispose() =

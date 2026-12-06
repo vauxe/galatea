@@ -18,8 +18,8 @@ type private WorktreeOperation =
         | Apply task -> task :> Task
 
 /// Per-worktree admission covers the durable transition and the physical hook together.
-type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOwner) =
-    let owner = owner |> Option.defaultWith ScheduleOwner
+type internal HostWorktrees(store: Store, config: HostConfig, coordinator: SessionCoordinator) =
+    let owner = coordinator.Owner
 
     let acquiring = HashSet<TaskCompletionSource<unit>>()
     let active = Dictionary<string, WorktreeOperation>()
@@ -59,7 +59,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
 
     let remove (wt: WorktreeRef) ct =
         task {
-            match! config.reclaimWorktree wt ct with
+            match! config.worktrees.reclaim wt ct with
             | Error reason -> return Error reason
             | Ok() ->
                 return
@@ -97,8 +97,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
                     | Ok() ->
                         let! result = remove row.reference ct
 
-                        result
-                        |> Result.iter (fun row -> owner.DuringSettlement(fun () -> onCompleted row))
+                        result |> Result.iter (onCompleted)
 
                         return result
             }
@@ -126,13 +125,13 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
             owner.ReadOrChange(fun () -> acquiring.Add settled |> ignore)
 
             try
-                match store.ReserveCheckoutSlot config.maxActiveWorktrees with
+                match coordinator.ReserveCheckout(store, config.worktrees.maxActive) with
                 | Error reason -> return Error reason
                 | Ok slot ->
                     use _slot = slot
                     do! Task.Yield()
                     ct.ThrowIfCancellationRequested()
-                    return! config.acquireWorktree session directory ct
+                    return! config.worktrees.acquire session directory slot ct
             finally
                 owner.Settle(fun () ->
                     acquiring.Remove settled |> ignore
@@ -168,7 +167,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
                     ->
                     return Ok row
                 | Some row when row.state = WorktreeState.Active || row.state = WorktreeState.Sealed ->
-                    match! config.sealWorktree wt CancellationToken.None with
+                    match! config.worktrees.seal wt CancellationToken.None with
                     | Error reason -> return Error reason
                     | Ok seal ->
                         match
@@ -197,7 +196,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
                 match store.WorktreeForApply(id, reclaim) with
                 | Error reason -> return Error reason
                 | Ok row ->
-                    match! config.applyWorktree row.reference targetDir ct with
+                    match! config.worktrees.apply row.reference targetDir ct with
                     | Error reason -> return Error reason
                     | Ok stat when not reclaim -> return Ok(refreshed id, stat)
                     | Ok stat ->
@@ -217,8 +216,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
                             |> Result.mapError (fun reason ->
                                 $"Changes were applied to %s{targetDir}, but reclaiming the worktree failed: %s{reason}")
                             |> Result.map (fun updated ->
-                                onReclaimed
-                                |> Option.iter (fun notify -> owner.DuringSettlement(fun () -> notify updated))
+                                onReclaimed |> Option.iter (fun notify -> notify updated)
 
                                 updated, stat)
             }
@@ -249,7 +247,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
 
         if borrowed then Error borrowedForDelete else Ok()
 
-    member _.ReclaimForDelete(trees: WorktreeRecord list, excludeSessions) =
+    member _.ReclaimForDelete(trees: WorktreeRecord list, excludeSessions, cancellation) =
         let rec remove ids remaining =
             task {
                 match remaining with
@@ -260,7 +258,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOw
                         | Some row when row.state = WorktreeState.Reclaimed -> Ok row
                         | _ -> store.BeginWorktreeReclaim(tree.id, config.clock (), excludeSessions, borrowedForDelete)
 
-                    match! reclaim tree.id beginReclaim None ignore ignore CancellationToken.None with
+                    match! reclaim tree.id beginReclaim None ignore ignore cancellation with
                     | Error reason -> return Error reason
                     | Ok row -> return! remove (row.id :: ids) rest
             }

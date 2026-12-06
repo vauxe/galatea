@@ -38,29 +38,6 @@ module internal ClientRuntimeEvents =
             []
         | None -> state, []
 
-    let onClipboardStarted operation target selection (state: ClientSnapshot) =
-        let feedback =
-            ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
-
-        { state with
-            interaction =
-                { state.interaction with
-                    clipboardPending =
-                        Some
-                            {
-                                operation = operation
-                                target = target
-                                selection = selection
-                            }
-                }
-            feedback =
-                if target = state.active.target then
-                    ClientFeedback.progress "Copying..." feedback
-                else
-                    feedback
-        },
-        []
-
     let onClipboardFinished operation target result (state: ClientSnapshot) =
         match state.interaction.clipboardPending with
         | Some pending when pending.operation = operation && pending.target = target ->
@@ -80,6 +57,12 @@ module internal ClientRuntimeEvents =
                     interaction =
                         { state.interaction with
                             clipboardPending = None
+                            frameCopyRetry =
+                                state.interaction.frameCopyRetry
+                                |> Option.orElseWith (fun () ->
+                                    match result, pending.frameText with
+                                    | Error _, Some text -> Some(target, text)
+                                    | _ -> None)
                         }
                     feedback =
                         match result with
@@ -108,7 +91,7 @@ module internal ClientRuntimeEvents =
                         directory = directory
                         session = view.session
                     }
-            && view.workdir = directory
+            && (view.Workdir(state.sessions)) = directory
             ->
             change
                 target
@@ -234,9 +217,9 @@ module internal ClientRuntimeEvents =
                         historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
-                        items =
-                            view.items
-                            |> Map.map (fun _ item ->
+                        timeline =
+                            view.timeline
+                            |> ConversationTimeline.map (fun item ->
                                 if item.state = ItemState.Sharing then
                                     { item with
                                         state = ItemState.Unconfirmed
@@ -280,25 +263,23 @@ module internal ClientRuntimeEvents =
                 (next, List.rev pendingMessages)
                 ||> List.fold (fun current id -> recover id AdmissionState.Unknown current)
 
+            let availableModels =
+                next.availableModels
+                |> Map.toSeq
+                |> Seq.choose (fun (provider, entry) ->
+                    match entry.state with
+                    | AvailableModelState.Loading(_, previous) ->
+                        previous
+                        |> Option.map (fun models ->
+                            provider,
+                            { entry with
+                                state = AvailableModelState.Ready models
+                            })
+                    | _ -> Some(provider, entry))
+                |> Map.ofSeq
+
             PanelRouter.map
                 (fun panel ->
-                    let panel =
-                        match panel.state with
-                        | PanelPage.ModelPicker picker ->
-                            let retained =
-                                picker.availableModels
-                                |> Map.toSeq
-                                |> Seq.choose (fun (provider, entry) ->
-                                    match entry with
-                                    | AvailableModelState.Loading(_, previous) ->
-                                        previous
-                                        |> Option.map (fun models -> provider, AvailableModelState.Ready models)
-                                    | _ -> Some(provider, entry))
-                                |> Map.ofSeq
-
-                            ClientPanel.setAvailableModels retained panel
-                        | _ -> panel
-
                     { panel with
                         notice =
                             if panel.name = PanelKind.Btw && panel.request.IsSome then
@@ -306,8 +287,11 @@ module internal ClientRuntimeEvents =
                             else
                                 panel.notice
                     }
-                    |> ClientPanel.withRequest (panel.requestId |> Option.filter retained.ContainsKey))
-                (ClientGroups.disconnected next),
+                    |> ClientPanel.withRequest (panel.request |> Option.filter retained.ContainsKey))
+                (ClientGroups.disconnected
+                    { next with
+                        availableModels = availableModels
+                    }),
             []
 
     let onReconnected (state: ClientSnapshot) =

@@ -525,11 +525,10 @@ module internal WorkerProtocol =
                 ArrayPool<byte>.Shared.Return bytes
         }
 
-    let writeFrame stream (value: CellFrame) token =
-        if value.IsUnavailable then
-            write stream unavailableFrame Array.empty token
-        else
-            writeAvailableFrame stream value token
+    let writeFrame stream viewport token =
+        match viewport with
+        | RenderedViewport.Unavailable -> write stream unavailableFrame Array.empty token
+        | RenderedViewport.Frame cells -> writeAvailableFrame stream cells token
 
     let private decodeAvailableFrame kind columns rows (bytes: ReadOnlyMemory<byte>) =
         let cellBytes = dimensions columns rows
@@ -612,9 +611,9 @@ module internal WorkerProtocol =
             if not bytes.IsEmpty then
                 raise (InvalidDataException "Unexpected payload for an unavailable avatar viewport.")
 
-            new CellFrame(columns, rows, unavailable = true)
+            RenderedViewport.Unavailable
         else
-            decodeAvailableFrame kind columns rows bytes
+            RenderedViewport.Frame(decodeAvailableFrame kind columns rows bytes)
 
     let decodeFrame columns rows (bytes: byte array) =
-        decodeFrameWithKind frame columns rows (ReadOnlyMemory bytes)
+        decodeAvailableFrame frame columns rows (ReadOnlyMemory bytes)

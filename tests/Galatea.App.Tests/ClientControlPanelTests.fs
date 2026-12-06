@@ -8,6 +8,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
 open Galatea.Protocol
+open Galatea.App.Common
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
@@ -56,13 +57,7 @@ let private initial panelName =
         connection = ConnectionState.Connected
         sessions = QueryResponseFixtures.cached [ selected.session, selected ]
         conversations =
-            created.conversations.Add(
-                "draft",
-                ({ created.conversations["draft"] with
-                    workdir = (WorkspaceSnapshot.directory selected.workspace |> Option.get)
-                 }
-                 |> ConversationState.bind (selected.session))
-            )
+            created.conversations.Add("draft", (ConversationState.bind selected.session created.conversations["draft"]))
         panelStack =
             PanelStack.show (
                 ClientPanel.create (PanelId 0L) created.selected (PanelRouter.tryCreate panelName "" |> Option.get),
@@ -150,7 +145,7 @@ let private existingTests =
                         Path.Combine(Path.GetTempPath(), "avatar.pmx")
                         |> AvatarSettingFields.defaultsForModel
 
-                    let avatar = AvatarInteraction.create options
+                    let avatar = AvatarInteraction.initial
 
                     let state =
                         { state with
@@ -235,7 +230,7 @@ let private existingTests =
                         let running =
                             TerminalClient.runWith
                                 presentation.Device
-                                presentation.Attach
+                                presentation.Attachments
                                 (fun _ -> Ok())
                                 "/report"
                                 "draft"
@@ -656,7 +651,10 @@ let private existingTests =
                         initial PanelKind.Settings
                         |> PanelRouter.openPanel (
                             PanelPage.SettingsDetail(
-                                ConfigDetailModel.Create(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
+                                ConfigDetailModel.Create(
+                                    SettingsDetail.Provider None,
+                                    Some SettingsFixtures.defaults.version
+                                )
                             )
                         )
 
@@ -867,10 +865,7 @@ let private existingTests =
                     let config = snapshot.config
 
                     let other =
-                        { config.providers.Value["openai"] with
-                            kind = "openai-compat"
-                            key_env = Some "GATEWAY_KEY"
-                        }
+                        ProviderDto.ApiKey(ApiKeyDialect.OpenAiCompat, None, CredentialSource.Environment "GATEWAY_KEY")
 
                     let state =
                         start
@@ -878,8 +873,7 @@ let private existingTests =
                             (view
                              |> ConversationState.providerChoice (BindingChoice.Inherited(Some "openai"))
                              |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                        |> PanelRouter.update (
-                            ClientPanel.acceptSettings
+                        |> (QueryResponseFixtures.configured
                                 { snapshot with
                                     config =
                                         { config with
@@ -887,8 +881,7 @@ let private existingTests =
                                         }
                                     provider_models =
                                         Map.ofList [ "openai", [ "fixture" ]; "remote", [ "grok-3-mini" ] ]
-                                }
-                        )
+                                })
 
                     inspect state (fun presentation token _ _ snapshot ->
                         task {
@@ -933,7 +926,7 @@ let private existingTests =
                         |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
                         |> ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter)
                         |> fst
-                        |> PanelRouter.update (ClientPanel.acceptSettings catalog)
+                        |> QueryResponseFixtures.configured catalog
 
                     Expect.equal state.panel.Value.name PanelKind.ModelPicker "/model opens the picker"
 
@@ -1118,21 +1111,19 @@ let private existingTests =
                                 ServerFrame.Reply(
                                     HostReply.Capabilities(
                                         id,
-                                        {
-                                            session_id = Some "root"
-                                            entries =
-                                                [
-                                                    {
-                                                        name = "file.read"
-                                                        description = "Read"
-                                                        description_truncated = None
-                                                        source = "built-in"
-                                                        selected = true
-                                                    }
-                                                ]
-                                            cursor = None
-                                            inherited_tools = None
-                                        }
+                                        CapabilityPage.Session(
+                                            "root",
+                                            [
+                                                {
+                                                    name = "file.read"
+                                                    description = "Read"
+                                                    description_truncated = None
+                                                    source = "built-in"
+                                                    selected = true
+                                                }
+                                            ],
+                                            None
+                                        )
                                     )
                                 )
                             ))
@@ -1166,24 +1157,21 @@ let private existingTests =
                         task {
                             let saved = SettingsFixtures.defaults
 
-                            let providers =
-                                saved.config.providers.Value.Add(
-                                    "z-plan",
-                                    {
-                                        kind = kind
-                                        base_url = None
-                                        key_env = None
-                                        key_file = None
-                                        auth_file = None
-                                    }
-                                )
+                            let kindValue = ProviderKind.tryParse kind |> Result.defaultWith failwith
+
+                            let provider =
+                                match ApiKeyDialect.tryOfKind kindValue with
+                                | Some dialect ->
+                                    ProviderDto.ApiKey(dialect, None, CredentialSource.Environment "TEST_KEY")
+                                | None -> ProviderDto.ChatGpt None
+
+                            let providers = saved.config.providers.Value.Add("z-plan", provider)
 
                             let state =
                                 initial PanelKind.ModelPicker
                                 |> ClientConversations.change "draft" (fun view ->
                                     view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
-                                |> PanelRouter.update (
-                                    ClientPanel.acceptSettings
+                                |> (QueryResponseFixtures.configured
                                         { saved with
                                             config =
                                                 { saved.config with
@@ -1191,8 +1179,7 @@ let private existingTests =
                                                 }
                                             provider_models =
                                                 Map.ofList [ "openai", [ "fixture" ]; "z-plan", [ "local-plan" ] ]
-                                        }
-                                )
+                                        })
 
                             do!
                                 inspect state (fun presentation token _ replace snapshot ->
@@ -1210,7 +1197,9 @@ let private existingTests =
                                             effects
                                             |> List.pick (function
                                                 | ClientEffect.Send(Request.Settings(id,
-                                                                                     SettingsRequest.AvailableModels(Some "z-plan"))) ->
+                                                                                     SettingsRequest.AvailableModels(Some provider))) when
+                                                    provider.value = "z-plan"
+                                                    ->
                                                     Some id
                                                 | _ -> None)
 
@@ -1238,7 +1227,8 @@ let private existingTests =
                                                 current
 
                                         Expect.equal
-                                            ((snd updated.modelCapabilities["z-plan"]).TryFind "remote-plan")
+                                            (updated.availableModels[Some "z-plan"].state.models
+                                             |> Option.bind (List.tryFind (fun model -> model.slug = "remote-plan")))
                                             (List.tryHead reply.models)
                                             "cache ready for Config"
 
@@ -1280,15 +1270,25 @@ let private existingTests =
                     task {
                         let state =
                             initial PanelKind.ModelPicker
-                            |> ClientConversations.change "draft" (fun view ->
-                                (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "gpt-5.4"))))
-                            |> PanelRouter.update (
-                                ClientPanel.acceptSettings
+                            |> fun state ->
+                                let detail = state.sessions.detail "root" |> Option.get
+
+                                let detail =
+                                    { detail with
+                                        binding =
+                                            { detail.binding with
+                                                model = "gpt-5.4"
+                                            }
+                                    }
+
+                                { state with
+                                    sessions = state.sessions.observe DetailSource.Read detail
+                                }
+                            |> (QueryResponseFixtures.configured
                                     { SettingsFixtures.defaults with
                                         provider_models = Map.ofList [ "openai", [ "gpt-5.4"; "gpt-5.1" ] ]
                                         model_choices = [ "gpt-5.4"; "gpt-5.1" ]
-                                    }
-                            )
+                                    })
 
                         for model in [ "gpt-5.1"; "custom-id" ] do
                             do!
@@ -1449,9 +1449,12 @@ let private existingTests =
                             saved =
                                 Some
                                     { settings.saved.Value with
-                                        kind = Galatea.App.Common.ProviderKind.OpenAi
-                                        key_env = Some "TEST_KEY_ENV"
-                                        base_url = "https://example.test/v1"
+                                        connection =
+                                            ProviderConnection.ApiKey(
+                                                ApiKeyDialect.OpenAi,
+                                                "https://example.test/v1",
+                                                CredentialSource.Environment "TEST_KEY_ENV"
+                                            )
                                     }
                         }
 
@@ -1465,7 +1468,7 @@ let private existingTests =
                                 gitBranchCache =
                                     Some
                                         {
-                                            directory = view.workdir
+                                            directory = view.Workdir(state.sessions)
                                             session = view.session
                                             branch = Some "topic"
                                         }
@@ -1654,20 +1657,22 @@ let private existingTests =
                             initial PanelKind.Rewind
                             |> ClientConversations.change
                                 "draft"
-                                (ConversationItems.put (
-                                    { ClientConversations.item
-                                          "input:prompt"
-                                          ItemKind.User
-                                          "You"
-                                          "Original prompt"
-                                          (ClientItemSource.Record 1L)
-                                          ItemState.Included with
-                                        record = Some(RecordId.create input)
-                                    }
-                                    |> fun item ->
-                                        { item with
-                                            body = ClientItemBody.User(Some true)
+                                (ConversationState.updateTimeline (
+                                    ConversationTimeline.put (
+                                        { ClientConversations.item
+                                              "input:prompt"
+                                              ItemKind.User
+                                              "You"
+                                              "Original prompt"
+                                              (ClientItemSource.Record 1L)
+                                              ItemState.Included with
+                                            record = Some(RecordId.create input)
                                         }
+                                        |> fun item ->
+                                            { item with
+                                                body = ClientItemBody.User(Some true)
+                                            }
+                                    )
                                 ))
 
                         do!
@@ -1705,21 +1710,21 @@ let private existingTests =
                                 ||> List.fold (fun view index ->
                                     let id = string<int64> index
 
-                                    ConversationItems.put
-                                        ({ ClientConversations.item
-                                               ("input:" + id)
-                                               ItemKind.User
-                                               "You"
-                                               ("Prompt " + id)
-                                               (ClientItemSource.Record index)
-                                               ItemState.Included with
+                                    let item =
+                                        { ClientConversations.item
+                                              ("input:" + id)
+                                              ItemKind.User
+                                              "You"
+                                              ("Prompt " + id)
+                                              (ClientItemSource.Record index)
+                                              ItemState.Included with
                                             record = Some(RecordId.create id)
-                                         }
-                                         |> fun item ->
-                                             { item with
-                                                 body = ClientItemBody.User(Some true)
-                                             })
-                                        view))
+                                            body = ClientItemBody.User(Some true)
+                                        }
+
+                                    { view with
+                                        timeline = ConversationTimeline.put item view.timeline
+                                    }))
 
                         do!
                             inspect state (fun presentation token _ _ _ ->
@@ -1940,7 +1945,10 @@ module private PanelInteraction =
                                 (Some "reviewer")
                                 "folder retains profile binding"
 
-                            Expect.equal (ClientState.conversation picked).workdir "/chosen" "chosen folder used"
+                            Expect.equal
+                                ((ClientState.conversation picked).Workdir(picked.sessions))
+                                "/chosen"
+                                "chosen folder used"
                         | "d" ->
                             Expect.equal
                                 next.panel.Value.state
@@ -1999,7 +2007,10 @@ module private PanelInteraction =
                         let id =
                             effects
                             |> List.pick (function
-                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete "reviewer")) -> Some id
+                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
+                                    name.value = "reviewer"
+                                    ->
+                                    Some id
                                 | _ -> None)
 
                         let deleted =
@@ -2068,7 +2079,10 @@ module private PanelInteraction =
                         let id =
                             effects
                             |> List.pick (function
-                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete "reviewer")) -> Some id
+                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
+                                    name.value = "reviewer"
+                                    ->
+                                    Some id
                                 | _ -> None)
 
                         let escaped = routeFocused "Esc" deleting |> fst
@@ -2132,12 +2146,11 @@ module private PanelInteraction =
                                 ServerFrame.Reply(
                                     HostReply.Capabilities(
                                         id,
-                                        {
-                                            session_id = Some "root"
-                                            entries = (ClientState.conversation refreshing).capabilities.Value.entries
-                                            cursor = Some "more"
-                                            inherited_tools = None
-                                        }
+                                        CapabilityPage.Session(
+                                            "root",
+                                            (ClientState.conversation refreshing).capabilities.Value.entries,
+                                            Some "more"
+                                        )
                                     )
                                 )
                             ))

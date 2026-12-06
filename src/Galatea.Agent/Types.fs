@@ -76,6 +76,19 @@ module internal Part =
             | _ -> None)
         |> String.concat ""
 
+    let displayText parts =
+        parts
+        |> List.choose (function
+            | Part.Text text -> Some text
+            | Part.TodoList items -> Some(TodoItem.confirmation items)
+            | Part.Saved(_, preview) -> Some preview
+            | Part.Image _
+            | Part.Diff _ -> None)
+        |> String.concat ""
+
+    let previewText parts =
+        (displayText parts).ReplaceLineEndings " "
+
 /// One tool call as the provider issued it.
 type ToolCall =
     {
@@ -95,20 +108,30 @@ type Outcome =
     | Unknown of string
 
 [<RequireQualifiedAccess>]
-type TaskState =
+type ActiveTaskState =
     | Pending
     | Approved
     | WaitingForPermission of directory: string option
     | WaitingForAnswer
     | Running
+
+[<RequireQualifiedAccess>]
+type TaskState =
+    | Active of ActiveTaskState
     | Done of Outcome
+
+module ActiveTaskState =
+    let isWaiting =
+        function
+        | ActiveTaskState.WaitingForPermission _
+        | ActiveTaskState.WaitingForAnswer -> true
+        | _ -> false
 
 module TaskState =
     let isWaiting =
         function
-        | TaskState.WaitingForPermission _
-        | TaskState.WaitingForAnswer -> true
-        | _ -> false
+        | TaskState.Active state -> ActiveTaskState.isWaiting state
+        | TaskState.Done _ -> false
 
 [<RequireQualifiedAccess>]
 type StopReason =
@@ -339,6 +362,12 @@ module Workspace =
         | Workspace.None -> None
         | Workspace.Dir(path, _) -> Some path
         | Workspace.Worktree(wt, _) -> Some wt.path
+
+    let effective canWrite =
+        function
+        | Workspace.Worktree(tree, WorkspaceAccess.ReadWrite) when not (canWrite tree) ->
+            Workspace.Worktree(tree, WorkspaceAccess.ReadOnly)
+        | workspace -> workspace
 
     let readOnlyDirectory =
         function
@@ -589,33 +618,3 @@ module internal TextBoundary =
             length <- length - 1
 
         text.Substring(0, length)
-
-/// Display state derived from the Session, its tasks, and its loop. It is never stored.
-[<RequireQualifiedAccess>]
-type SessionState =
-    | Idle
-    | Running
-    | WaitingForUser of TaskId list
-    | Closed
-
-module SessionState =
-    let internal fromTasks closed stepping (tasks: (TaskId * TaskState) list) =
-        let waiting =
-            tasks
-            |> List.choose (fun (id, state) -> if TaskState.isWaiting state then Some id else None)
-
-        let active =
-            tasks
-            |> List.exists (fun (_, state) ->
-                state = TaskState.Running
-                || state = TaskState.Pending
-                || state = TaskState.Approved)
-
-        if closed then
-            SessionState.Closed
-        elif not waiting.IsEmpty then
-            SessionState.WaitingForUser waiting
-        elif active || stepping then
-            SessionState.Running
-        else
-            SessionState.Idle

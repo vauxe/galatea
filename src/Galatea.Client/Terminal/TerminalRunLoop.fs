@@ -9,13 +9,13 @@ open System.Threading.Tasks
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]
-type internal UiRunPhase =
+type private UiRunPhase =
     | Starting
     | Running of occupancy: obj
     | Suspended
     | Stopping
 
-type internal UiRun() =
+type private UiRun() =
     [<VolatileField>]
     let mutable suspension: (CancellationToken -> Task<unit -> unit>) option = None
 
@@ -34,7 +34,7 @@ type internal UiRun() =
 
     member val CancellationCompletion = Task.CompletedTask with get, set
 
-type internal TerminalModeState() =
+type private TerminalModeState() =
     [<VolatileField>]
     let mutable capabilities: TerminalCapabilities option = None
 
@@ -54,7 +54,7 @@ type internal TerminalRunCallbacks<'Layout> =
         Starting: unit -> unit
         Stopped: unit -> unit
         ClearSelection: unit -> unit
-        Render: unit -> PreparedTerminalFrame<'Layout>
+        Render: OutputOptions -> PreparedTerminalFrame<'Layout>
         PrepareLayout: unit -> unit
         Dispatch: InputEvent -> bool
         AfterUpdate: unit -> unit
@@ -67,14 +67,102 @@ type internal TerminalRunLoop<'Layout>
         device: ITerminalDevice,
         environment: string -> string option,
         frameInterval: TimeSpan,
-        modes: TerminalModeState,
         presentation: TerminalPresentation<'Layout>,
-        callbacks: TerminalRunCallbacks<'Layout>,
-        acquireRun: CancellationToken -> UiRun,
-        activateRun: UiRun -> unit,
-        requestStop: UiRun -> unit,
-        releaseRun: UiRun -> Task<unit>
+        callbacks: TerminalRunCallbacks<'Layout>
     ) =
+    let lifecycleGate = Lock()
+    let mutable currentRun: UiRun option = None
+
+    let acquireRun (cancellation: CancellationToken) =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            if currentRun.IsSome then
+                invalidOp "The terminal already has a starting, running, or stopping run."
+
+            cancellation.ThrowIfCancellationRequested()
+
+            let run = UiRun()
+
+            currentRun <- Some run
+            run)
+
+    let requestStopLocked (run: UiRun) =
+        match currentRun with
+        | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
+            run.Inbox.CloseClipboard()
+            run.Phase <- UiRunPhase.Stopping
+            // The token changes synchronously; callbacks execute outside this lock.
+            run.CancellationCompletion <- run.Cancellation.CancelAsync()
+        | _ -> ()
+
+    let requestStop run =
+        Galatea.Sync.withLock lifecycleGate (fun () -> requestStopLocked run)
+
+    let activateRun (run: UiRun) =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            run.Cancellation.Token.ThrowIfCancellationRequested()
+            run.Phase <- UiRunPhase.Running(obj ()))
+
+    let releaseRun run =
+        task {
+            requestStop run
+
+            try
+                do! run.CancellationCompletion
+            finally
+                Galatea.Sync.withLock lifecycleGate (fun () ->
+                    try
+                        (run.Inbox :> IDisposable).Dispose()
+                        run.Cancellation.Dispose()
+                    finally
+                        currentRun <- None)
+        }
+
+    let modes = TerminalModeState()
+
+    let dispatch event =
+        let updateCapabilities update =
+            for current in Option.toList modes.Capabilities do
+                let next = update current
+
+                if next <> current then
+                    modes.Capabilities <- Some next
+                    callbacks.CapabilitiesChanged next
+                    presentation.Reset()
+
+        match event with
+        | Reply(ColorSchemeChanged _) ->
+            let supportsUpdates =
+                modes.Capabilities
+                |> Option.bind _.ColorUpdateMode
+                |> Option.exists (function
+                    | ModeSetting.Enabled
+                    | ModeSetting.Disabled
+                    | ModeSetting.PermanentlyEnabled -> true
+                    | _ -> false)
+
+            if supportsUpdates then
+                modes.QueryColors <- true
+
+            true
+        | Reply(ModeReport(2031, setting) as reply) ->
+            updateCapabilities (fun current -> TerminalCapabilities.applyReply current reply)
+
+            if setting = ModeSetting.Disabled && not modes.ManagesColorUpdates then
+                modes.ManagesColorUpdates <- true
+                modes.EnableColorUpdates <- true
+
+            true
+        | Reply((CellPixelSize _ | DeviceAttributes _ | TerminalName _ | KittyGraphicsSupported) as reply) ->
+            updateCapabilities (fun current ->
+                TerminalCapabilities.applyReply current reply
+                |> TerminalCapabilities.resolveOutput environment)
+
+            true
+        | Reply(ColorReport(TerminalColor.Foreground, _, _, _) | ColorReport(TerminalColor.Background, _, _, _) as reply) ->
+            updateCapabilities (fun current -> TerminalCapabilities.applyReply current reply)
+            true
+        | _ -> callbacks.Dispatch event
+
     let mutable lastAttention = None
     let attentionInterval = TimeSpan.FromSeconds 2.
 
@@ -82,6 +170,79 @@ type internal TerminalRunLoop<'Layout>
         match lastAttention with
         | Some sent -> max TimeSpan.Zero (attentionInterval - Stopwatch.GetElapsedTime(sent))
         | None -> TimeSpan.Zero
+
+    let activeInbox () =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
+            | _ -> None)
+
+    member _.ClipboardWriter =
+        let occupancy =
+            Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.map _.Phase)
+
+        fun text (cancellation: CancellationToken) ->
+            match occupancy with
+            | Some(UiRunPhase.Running _ as phase) ->
+                if cancellation.IsCancellationRequested then
+                    Task.FromResult(Error "Terminal copy cancelled.")
+                else
+                    match TerminalCapabilities.clipboardControl environment text with
+                    | Error reason -> Task.FromResult(Error reason)
+                    | Ok control ->
+                        Galatea.Sync.withLock lifecycleGate (fun () ->
+                            match currentRun with
+                            | Some run when run.Phase = phase -> run.Inbox.WriteClipboardAsync(control, cancellation)
+                            | _ -> Task.FromResult(Error "Terminal is not available for copying."))
+            | _ -> Task.FromResult(Error "Terminal is not available for copying.")
+
+    member this.NotifyAttention(applicationId, message, forceBell) =
+        activeInbox ()
+        |> Option.iter (fun mailbox ->
+            let protocol =
+                if forceBell then
+                    NotificationProtocol.Bell
+                else
+                    TerminalCapabilities.notificationProtocol environment this.Capabilities.Name
+
+            mailbox.NotifyAttention(TerminalCapabilities.formatNotification applicationId protocol message))
+
+    member _.Invalidate() =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.Signal UiSignal.Invalidate
+            | _ -> ())
+
+    member _.TryPost action =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost action
+            | _ -> false)
+
+    member _.PostAsync(action, cancellation) =
+        match activeInbox () with
+        | Some inbox -> inbox.PostAsync(action, cancellation)
+        | None -> Task.FromResult false
+
+    member _.Stop() =
+        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.iter requestStopLocked)
+
+    member _.Capabilities =
+        modes.Capabilities |> Option.defaultValue TerminalCapabilities.Unknown
+
+    member _.Running =
+        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.exists _.Running)
+
+    member _.Suspend work =
+        Galatea.Sync.withLock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Running ->
+                run.Suspension <- Some work
+                run.Inbox.CloseClipboard()
+                run.Phase <- UiRunPhase.Suspended
+                run.Inbox.Signal UiSignal.Invalidate
+                true
+            | _ -> false)
 
     member private _.RunSuspended(run: UiRun, buffered: Queue<UiDelivery>, work) =
         task {
@@ -132,13 +293,19 @@ type internal TerminalRunLoop<'Layout>
             callbacks.Starting()
 
             let inbox = run.Inbox
-            use stop = CancellationTokenSource.CreateLinkedTokenSource(run.Cancellation.Token)
+            use stop = new CancellationTokenSource()
+
+            // Both stop paths await the same cancellation so input faults reach this run's cleanup.
+            let stopInput = lazy (stop.CancelAsync())
+
+            use _stopInput =
+                run.Cancellation.Token.Register(fun () -> stopInput.Value |> ignore)
 
             let stopTerminal () =
                 if run.Suspension.IsNone then
                     requestStop run
 
-                stop.CancelAsync()
+                stopInput.Value
 
             let mutable dispatching: UiDelivery option = None
             let mutable reader: Task = Task.CompletedTask
@@ -161,7 +328,7 @@ type internal TerminalRunLoop<'Layout>
             let outputReady () = inbox.Signal UiSignal.OutputReady
 
             let draw () =
-                let frame = callbacks.Render()
+                let frame = callbacks.Render(modes.Capabilities.Value.Output)
 
                 presentation.SubmitFrame(writer, frame, stop.Token, outputReady)
                 |> Option.iter callbacks.FrameCompleted
@@ -455,7 +622,7 @@ type internal TerminalRunLoop<'Layout>
                                   && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 8.
                                   && run.Suspension.IsNone
                                   && not run.Cancellation.IsCancellationRequested do
-                                if callbacks.Dispatch(nextInput ()) then
+                                if dispatch (nextInput ()) then
                                     inputChanged <- true
 
                                 handled <- handled + 1
@@ -530,7 +697,9 @@ type internal TerminalRunLoop<'Layout>
                 // boundary: Restore terminal output even if stopping input fails.
                 with error ->
                     match failure with
-                    | Some primary -> primary.SourceException.Data["Terminal stop"] <- error
+                    | Some primary when not (obj.ReferenceEquals(primary.SourceException, error)) ->
+                        primary.SourceException.Data["Terminal stop"] <- error
+                    | Some _ -> ()
                     | None -> failure <- Some(ExceptionDispatchInfo.Capture error)
 
                 do! cleanup.DisposeAsync()

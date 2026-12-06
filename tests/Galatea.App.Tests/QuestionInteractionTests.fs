@@ -86,9 +86,7 @@ let private inspect columns lines initial verify =
             prepared <- frame.readers
             frame.element
 
-        let app = UiApp(presentation.Device, view)
-
-        app.LayoutPrepared <-
+        let layoutPrepared =
             fun bounds ->
                 state <-
                     ClientTransition.commitPreparedReaders prepared state
@@ -96,6 +94,16 @@ let private inspect columns lines initial verify =
                         (fun bounds reader -> reader.Layout(bounds.Width, bounds.Height))
                         (prepared |> Map.keys |> Set.ofSeq)
                         bounds
+
+        let app =
+            UiApp(
+                presentation.Device,
+                (fun () ->
+                    { UiFrame.Plain(view ()) with
+                        LayoutPrepared = layoutPrepared
+                    }),
+                frameCommitted = presentation.CommitFrame
+            )
 
         presentation.Attach app
         let running = app.RunAsync timeout.Token

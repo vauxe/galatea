@@ -74,7 +74,12 @@ let private profileTests =
                     Expect.equal edited.system_prompt "external\r\n" "do not normalize the prompt"
                     Expect.equal edited.tools (Some [ "read" ]) "hot-read tools"
                     Expect.isNone edited.raw_prompt "omitting raw mode leaves the default"
-                    Expect.equal (Profiles.delete root "editor" |> ok) "editor" "deletes the template"
+
+                    Expect.equal
+                        (Profiles.delete root (ProfileName.create "editor") |> ok)
+                        "editor"
+                        "deletes the template"
+
                     Expect.isError (Profiles.get root "editor") "template no longer exists")
             testCase "YAML refuses duplicate frontmatter keys with distinct values"
             <| fun () ->
@@ -100,7 +105,10 @@ let private profileTests =
                         ] do
                         Expect.isError (Profiles.get root name) "unsafe get"
                         Expect.isError (Profiles.save root (profile name "body")) "unsafe save"
-                        Expect.isError (Profiles.delete root name) "unsafe delete"
+
+                        Expect.isError
+                            (ProfileName.tryCreate name |> Result.bind (Profiles.delete root))
+                            "unsafe delete"
 
                     for raw in
                         [
@@ -123,7 +131,7 @@ let private profileTests =
                     File.CreateSymbolicLink(linked, outside) |> ignore
                     Expect.isError (Profiles.get root "editor") "rejects symlink read"
                     Expect.isError (Profiles.save root (profile "editor" "replacement")) "rejects symlink write"
-                    Expect.isError (Profiles.delete root "editor") "rejects deleting a symlink"
+                    Expect.isError (Profiles.delete root (ProfileName.create "editor")) "rejects deleting a symlink"
                     Expect.equal (Profiles.list root |> ok) [] "excludes links"
                     File.Delete linked
                     Directory.Delete folder
@@ -191,21 +199,26 @@ let private factory tools responder : ServiceFactory =
                 {
                     model = fun _ _ -> { stream = responder }
                     availableModels = fun _ _ -> Task.FromResult(Ok [])
-                    toolSnapshot = { adapters = tools; shell = None }
+                    tools = Fixtures.fixedToolCatalog { adapters = tools; shell = None }
                     stop = fun _ _ _ -> Task.FromResult(Ok())
-                    liveTools = None
-                    fileTracker = FileTracker()
-                    notices = []
+
                     close = fun () -> Task.CompletedTask
                 }
         )
+
+let private detail (service: AgentService) id =
+    service.SubscribeSession (Request.SubscribeSession("probe", id)) (Some id)
+    |> snd
 
 let private withProfileServiceUsing configure body =
     withDirectorySync "profile-service-" (fun root ->
         let config = Config.parse "{}" |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
         use store = Store.Open(Config.storeDirectory root)
-        use transport = SocketInput.create root HostLimits.maxClients ignore
+
+        use transport =
+            SocketInput.create root HostLimits.maxClients ignore CancellationToken.None
+
         let configuration = ClientSettings.State(root, config)
 
         let services =
@@ -354,10 +367,9 @@ let private profileServiceTests =
                                 profile = Some "reviewer"
                                 rawPrompt = true
                             },
-                            Some root.id,
+                            lineageFor service.Store (Some root.id) None,
                             None,
-                            DateTimeOffset.UtcNow,
-                            ?origin = originFor service.Store (Some root.id)
+                            DateTimeOffset.UtcNow
                         )
                         |> ok
 
@@ -496,7 +508,7 @@ let private profileServiceTests =
                         |> Seq.toList
 
                     Expect.equal tasks ids "wire chunks neither skip nor repeat IDs"
-                    let merged = HostStatusSnapshot.merge pages
+                    let merged = HostStatusSnapshot.merge (pages[0], Seq.skip 1 pages)
 
                     Expect.equal
                         ((List.exactlyOne merged.sessions).tasks |> List.map _.task_id)
@@ -520,7 +532,12 @@ let private profileServiceTests =
                         }
 
                     let pending =
-                        service.Store.CreateTask(golden.id, call, TaskState.Pending, turn.message.id)
+                        service.Store.CreateTask(
+                            golden.id,
+                            call,
+                            (TaskState.Active ActiveTaskState.Pending),
+                            turn.message.id
+                        )
 
                     let page cursor =
                         service.HostStatus(cursor, Some 1, CancellationToken.None) |> ok
@@ -547,11 +564,10 @@ let private profileServiceTests =
                     let child =
                         service.Store.CreateSession(
                             settings,
-                            Some root.id,
+                            lineageFor service.Store (Some root.id) None,
                             None,
                             DateTimeOffset.UtcNow,
-                            id = SessionId "aaa",
-                            ?origin = originFor service.Store (Some root.id)
+                            id = SessionId "aaa"
                         )
                         |> ok
 
@@ -644,6 +660,39 @@ let private profileServiceTests =
                         (ServerFrame.Reply(HostReply.Subscribed("sub", Some id)))
                         "bound subscription cannot move to B")
 
+            testCase "deletion waits for an ordinary mutation and observes cancellation while waiting"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+                    let target = BackendProjection.sessionText root.id
+
+                    let release =
+                        TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let editing = service.ChangeSessionsAsync([ root.id ], fun () -> release.Task)
+                    use caller = new CancellationTokenSource()
+                    let cancelled = service.DeleteSession(target, true, caller.Token)
+
+                    try
+                        Expect.isFalse cancelled.IsCompleted "ordinary root contention waits"
+                        caller.Cancel()
+
+                        Expect.throwsT<TaskCanceledException>
+                            (fun () -> cancelled.GetAwaiter().GetResult() |> ignore)
+                            "waiting deletion honors cancellation"
+
+                        Expect.isFalse
+                            (service.Store.Session root.id).Value.closed
+                            "cancelled admission leaves root open"
+
+                        let deleting = service.DeleteSession(target, true)
+                        Expect.isFalse deleting.IsCompleted "deletion waits for the edit to finish"
+                        release.SetResult(Ok())
+                        editing.GetAwaiter().GetResult() |> ok
+                        Expect.equal (deleting.GetAwaiter().GetResult()) (Ok(root.id, 1)) "delete runs after the edit"
+                    finally
+                        release.TrySetResult(Ok()) |> ignore)
+
             testCase "caller cancellation during subtree closure still deletes the Session rows"
             <| fun () ->
                 withProfileService (fun service _ ->
@@ -706,7 +755,7 @@ let private profileServiceTests =
                     Expect.isTrue (File.Exists foreign) "foreign file survives"
                     Expect.isNone (service.Store.Session id) "rolled back root"
                     Expect.isNone (service.Store.Received(id, "request")) "rolled back receipt"
-                    service.WithSessionDetail(key, fun detail -> Expect.isNone detail "no subscription baseline")
+                    Expect.isNone (detail service key) "no subscription baseline"
                     Expect.isEmpty (service.SessionPage SessionsQuery.empty |> ok).entries "listing"
                     Expect.isEmpty (service.HostStatus(None, None, CancellationToken.None) |> ok).sessions "status"
                     Directory.Delete(path, true)
@@ -729,7 +778,7 @@ let private profileServiceTests =
                         ))
                         "retried first message"
 
-                    service.WithSessionDetail(key, fun detail -> Expect.isSome detail "committed root is subscribable"))
+                    Expect.isSome (detail service key) "committed root is subscribable")
 
             testCase "fork failures roll back copied files and history before publishing"
             <| fun () ->
@@ -849,11 +898,7 @@ let private profileServiceTests =
                                         (status.sessions |> List.exists (fun row -> row.session = id))
                                         "status hides the pending fork"
 
-                                    service.WithSessionDetail(
-                                        id,
-                                        fun detail ->
-                                            Expect.isNone detail "fork row cannot supply a baseline before commit"
-                                    )
+                                    Expect.isNone (detail service id) "fork row cannot supply a baseline before commit"
                                 finally
                                     resume.Set()
                             finally
@@ -871,10 +916,9 @@ let private profileServiceTests =
                         Expect.isNone (service.Store.Session target) "no orphan Session"
                         Expect.isFalse (Directory.Exists(service.Store.SessionDirectory target)) "no orphan files"
 
-                        service.WithSessionDetail(
-                            BackendProjection.sessionText target,
-                            fun detail -> Expect.isNone detail "no orphan subscription baseline"
-                        )
+                        Expect.isNone
+                            (detail service (BackendProjection.sessionText target))
+                            "no orphan subscription baseline"
 
                         if fault = "copy" then
                             File.Delete(Path.Combine(files, "kept"))
@@ -907,8 +951,12 @@ let private profileServiceTests =
                         let config = Config.parse "{}" |> ok
                         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
                         use store = Store.Open(Config.storeDirectory root)
-                        use transport = SocketInput.create root HostLimits.maxClients ignore
+
+                        use transport =
+                            SocketInput.create root HostLimits.maxClients ignore CancellationToken.None
+
                         let configuration = ClientSettings.State(root, config)
+                        use shutdown = new CancellationTokenSource()
 
                         let entered =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -933,7 +981,7 @@ let private profileServiceTests =
                                     }
                                 source = ToolSource.Local "fixture"
                                 kind = ToolKind.Read
-                                inlineWait = fun _ -> TimeSpan.Zero
+                                inlineWait = fun _ -> ToolInlineWait.Background
                                 target = fun _ _ -> Ok(Target.Path root)
                                 run =
                                     fun context _ token ->
@@ -950,7 +998,15 @@ let private profileServiceTests =
 
                                             let service = owner.Value
                                             service.Store.Session context.session |> ignore
-                                            let! changed = service.ChangeSessions([ context.session ], fun () -> Ok())
+                                            use cleanup = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+
+                                            let! changed =
+                                                service.ChangeSessions(
+                                                    [ context.session ],
+                                                    (fun () -> Ok()),
+                                                    cancellation = cleanup.Token
+                                                )
+
                                             changed |> ok
                                             checkedResources <- true
                                             return ToolResult.ofOutcome (Outcome.Returned [])
@@ -992,15 +1048,9 @@ let private profileServiceTests =
                         let! services = factory [ tool ] responder root configuration CancellationToken.None
 
                         let! service =
-                            AgentService.Open(
-                                root,
-                                configuration,
-                                store,
-                                transport,
-                                services |> ok,
-                                CancellationToken.None
-                            )
+                            AgentService.Open(root, configuration, store, transport, services |> ok, shutdown.Token)
 
+                        use _service = service :> IAsyncDisposable
                         owner <- Some service
 
                         let settings: Settings =
@@ -1018,19 +1068,18 @@ let private profileServiceTests =
 
                         let session = service.Host.CreateSession(settings) |> ok
                         service.Host.Send(session.id, [ Part.Text "start" ]) |> ok |> ignore
-                        do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                        let closing = (service :> IAsyncDisposable).DisposeAsync().AsTask()
-                        serviceClosing <- Some closing
 
-                        do!
-                            withAsyncCleanup
-                                (fun () -> task { do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.) })
-                                (fun () ->
-                                    task {
-                                        release.SetResult()
-                                        do! closing.WaitAsync(TimeSpan.FromSeconds 5.)
-                                    })
+                        try
+                            do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                            do! shutdown.CancelAsync()
+                            do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                            let closing = (service :> IAsyncDisposable).DisposeAsync().AsTask()
+                            serviceClosing <- Some closing
+                            Expect.isFalse closing.IsCompleted "shutdown still owns the slow worker"
+                        finally
+                            release.TrySetResult() |> ignore
 
+                        do! serviceClosing.Value.WaitAsync(TimeSpan.FromSeconds 5.)
                         Expect.isTrue checkedResources "the late worker used live Group storage and session locks"
                     })
 
@@ -1075,70 +1124,64 @@ let private profileServiceTests =
                         (Error(SettingsWriteError.Refused "The host is stopping."))
                         "update refusal")
 
-            testCase "committed settings refresh the shell after a canceled MCP reload"
+            testCase "cancelled MCP reload preserves the committed permission setting"
             <| fun () ->
-                for operation in [ "update"; "reload" ] do
-                    use caller = new CancellationTokenSource()
-                    let mutable refreshed = false
+                use caller = new CancellationTokenSource()
 
-                    let configure (services: Services) =
-                        let tools: ToolSet =
-                            {
-                                snapshot = fun () -> { adapters = []; shell = None }
-                                getNotices = fun () -> []
-                                fileTracker = services.fileTracker
+                let configure (services: Services) =
+                    { services with
+                        tools =
+                            { services.tools with
                                 reload =
                                     fun _ _ token ->
                                         caller.Cancel()
-                                        Task.FromCanceled<Result<string list, string>>(token)
-                                refreshShell =
-                                    fun _ token ->
-                                        Expect.isFalse
-                                            token.IsCancellationRequested
-                                            "committed refresh does not inherit client cancellation"
-
-                                        refreshed <- true
-                                        Task.FromResult()
-                                close = fun () -> Task.CompletedTask
+                                        Task.FromCanceled<Result<string list * SessionId list, string>>(token)
                             }
+                    }
 
-                        { services with liveTools = Some tools }
+                withProfileServiceUsing configure (fun service _ ->
+                    let current = service.GetSettings None |> ok
 
-                    withProfileServiceUsing configure (fun service _ ->
-                        let current = service.Configuration.Get None |> ok
-
-                        let running =
-                            if operation = "reload" then
-                                service.ReloadSettings caller.Token :> Task
-                            else
-                                service.UpdateSettings(
-                                    current.version,
-                                    [ ConfigurationSection.Mcp(Some []) ],
-                                    caller.Token
+                    let running =
+                        service.UpdateSettings(
+                            current.version,
+                            [
+                                ConfigurationSection.Mcp(Some [])
+                                ConfigurationSection.Permissions(
+                                    Some
+                                        {
+                                            mode = None
+                                            allow_unsandboxed = Some false
+                                            allow = None
+                                            ask = None
+                                            deny = None
+                                        }
                                 )
-                                :> Task
+                            ],
+                            caller.Token
+                        )
 
-                        try
-                            running.GetAwaiter().GetResult() |> ignore
-                            failtest "caller cancellation is preserved"
-                        with :? OperationCanceledException ->
-                            ()
+                    try
+                        running.GetAwaiter().GetResult() |> ignore
+                        failtest "caller cancellation is preserved"
+                    with :? OperationCanceledException ->
+                        ()
 
-                        Expect.isTrue refreshed "the shell catalog is synchronized after commit")
+                    Expect.isFalse (service.Configuration.AllowUnsandboxed()) "permissions remain committed")
 
             testCase "profile CRUD progresses while another thread owns the publication gate"
             <| fun () ->
                 withProfileService (fun service transport ->
                     let role = profile "editor" "Review changes."
 
-                    transport.PublishPrepared(fun () ->
+                    transport.Order(fun () ->
                         let request =
                             Task.Run(fun () ->
                                 [
                                     ProfileRequest.Save role
                                     ProfileRequest.List
-                                    ProfileRequest.Get role.name
-                                    ProfileRequest.Delete role.name
+                                    ProfileRequest.Get(ProfileName.create role.name)
+                                    ProfileRequest.Delete(ProfileName.create role.name)
                                     ProfileRequest.List
                                 ]
                                 |> List.map (service.ProfileRequest >> ok))
@@ -1156,19 +1199,16 @@ let private profileServiceTests =
                                 ProfileReply.Deleted role.name
                                 ProfileReply.Listed []
                             ]
-                            "profile CRUD preserves the existing replies"
-
-                        []))
+                            "profile CRUD preserves the existing replies"))
         ]
 
-let private inlineSpec handle =
+let private inlineSpec handle : InlineAgentSpec =
     {
         handle = handle
         role_prompt = Some("Play " + handle + ".")
         profile = None
-        workspace = GroupWorkspace.None
+        workspace = InlineWorkspace.None
         is_coordinator = false
-        workdir = None
         provider = None
         model = None
         reasoning_effort = Galatea.Protocol.Change.Keep
@@ -1255,7 +1295,10 @@ let private withConfiguredService configure configText (store: Store) root respo
         let config = Config.parse configText |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), configText)
         let configuration = ClientSettings.State(root, config)
-        use transport = SocketInput.create root HostLimits.maxClients ignore
+
+        use transport =
+            SocketInput.create root HostLimits.maxClients ignore CancellationToken.None
+
         let! services = factory [] responder root configuration CancellationToken.None
 
         use! service =
@@ -1304,7 +1347,7 @@ let private wireTests =
                             "group",
                             {
                                 title = Some "Draft"
-                                clear_coordinator = false
+                                coordinator = GroupCoordinatorChange.Keep
                                 archived = None
                                 additions = []
                                 members = []
@@ -1437,11 +1480,13 @@ let private wireTests =
                             [
                                 GroupMemberSpec.InlineAgent
                                     { inlineSpec "writer" with
-                                        workspace = GroupWorkspace.DirRw
+                                        workspace =
+                                            InlineWorkspace.DirRw(
+                                                AbsolutePath.create (Path.Combine(Path.GetTempPath(), requestId ()))
+                                            )
                                         role_prompt = None
                                         reasoning_effort = Galatea.Protocol.Change.Clear
                                         is_coordinator = false
-                                        workdir = Some(Path.Combine(Path.GetTempPath(), requestId ()))
                                     }
                             ]
                         )
@@ -1459,7 +1504,7 @@ let private wireTests =
 let private patch =
     {
         title = None
-        clear_coordinator = false
+        coordinator = GroupCoordinatorChange.Keep
         archived = None
         additions = []
         members = []
@@ -1551,7 +1596,7 @@ let private creationTests =
                                                 service
                                                 (change
                                                     { patch with
-                                                        clear_coordinator = true
+                                                        coordinator = GroupCoordinatorChange.Clear
                                                         additions = [ sessionSpec b "bravo" ]
                                                     })
                                         )
@@ -1707,7 +1752,7 @@ let private routingTests =
             <| fun () ->
                 withDirectory "socket-eviction" (fun root ->
                     task {
-                        use transport = SocketInput.create root 2 ignore
+                        use transport = SocketInput.create root 2 ignore CancellationToken.None
 
                         let entered =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1715,7 +1760,7 @@ let private routingTests =
                         use release = new ManualResetEventSlim()
                         use output = new MemoryStream()
 
-                        use writer = new ClientOutput(output, 1L, ignore, CancellationToken.None)
+                        use writer = new ClientOutput(output, 1L, ignore)
 
                         use _registration =
                             writer.Cancellation.Register(fun () ->
@@ -1724,11 +1769,7 @@ let private routingTests =
 
                         let full = NotificationLine.encode (ServerFrame.Event HostEvent.ToolCatalogChanged)
 
-                        let eviction =
-                            Task.Run(fun () ->
-                                transport.PublishPrepared(fun () ->
-                                    writer.Post full
-                                    []))
+                        let eviction = Task.Run(fun () -> transport.Order(fun () -> writer.Post full))
 
                         try
                             do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
@@ -2060,9 +2101,8 @@ let private routingTests =
                                     let coding handle workdir =
                                         GroupMemberSpec.InlineAgent
                                             { inlineSpec handle with
-                                                workspace = GroupWorkspace.DirRw
+                                                workspace = InlineWorkspace.DirRw(AbsolutePath.create workdir)
                                                 is_coordinator = false
-                                                workdir = Some workdir
                                             }
 
                                     let! opened =
@@ -2125,7 +2165,7 @@ let private routingTests =
         ]
 
 let private restoreStartup =
-    testCaseTask "frozen v1 restore and exclusive host startup agree on lineage and recover marked root directories"
+    testCaseTask "frozen v2 restore and exclusive host startup agree on lineage and recover marked root directories"
     <| fun () ->
         withDirectory "root-startup" (fun directory ->
             task {
@@ -2137,7 +2177,7 @@ let private restoreStartup =
                 do
                     use compressed =
                         File.OpenRead(
-                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v1.sqlite.gz")
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v2.sqlite.gz")
                         )
 
                     use input =
@@ -2223,6 +2263,152 @@ let private restoreStartup =
                 Expect.equal (File.ReadAllText(payload (folder "foreign"))) "foreign" "foreign files preserved"
             })
 
+let private recoverAutoCloseWorktree =
+    testCaseTask "startup reports one-shot replies and finishes clean and dirty worktree seals"
+    <| fun () ->
+        withDirectory "auto-close-startup" (fun directory ->
+            task {
+                let data = Path.Combine(directory, "data")
+                let repo = Directory.CreateDirectory(Path.Combine(directory, "repo")).FullName
+                let git = Galatea.GitFixture.run repo
+                git [ "init"; "-q" ]
+                File.WriteAllText(Path.Combine(repo, "base"), "baseline")
+                git [ "add"; "base" ]
+
+                git
+                    [
+                        "-c"
+                        "user.name=Fixture"
+                        "-c"
+                        "user.email=fixture@example.invalid"
+                        "commit"
+                        "-qm"
+                        "base"
+                    ]
+
+                Directory.CreateDirectory data |> ignore
+                File.WriteAllText(Config.configurationPath data, "{}")
+                let storeDirectory = Config.storeDirectory data
+                let now = DateTimeOffset.UtcNow
+                let cancellation = CancellationToken.None
+
+                let! parentId, children =
+                    task {
+                        use store = Store.Open storeDirectory
+
+                        let settings =
+                            {
+                                providerProfile = None
+                                model = "fixture"
+                                effort = None
+                                instructions = None
+                                profile = None
+                                rawPrompt = false
+                                workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
+                                tools = Set.empty
+                                mode = PermissionMode.Ask
+                            }
+
+                        let parent =
+                            store.CreateSession(settings, SessionLineage.Root None, None, now) |> ok
+
+                        let origin = store.Append(parent.id, MessageBody.Notice "Delegate.", now).message.id
+                        let children = ResizeArray<_>()
+
+                        for dirty in [ false; true ] do
+                            let! acquired =
+                                WorktreeHost.acquireWorktree data store store.ReserveWorktree repo cancellation
+
+                            let tree = ok acquired
+
+                            let child =
+                                store.SeedAgentChild(
+                                    { settings with
+                                        workspace = Workspace.Worktree(tree, WorkspaceAccess.ReadWrite)
+                                    },
+                                    parent.id,
+                                    origin,
+                                    "Produce a reply.",
+                                    now,
+                                    SpawnContext.Fresh,
+                                    autoClose = true
+                                )
+                                |> ok
+
+                            if dirty then
+                                File.WriteAllText(Path.Combine(tree.path, "edited"), "retained")
+
+                            store.AttachQueued child.id |> ignore
+                            let answer = if dirty then "dirty reply" else "clean reply"
+
+                            store.Append(
+                                child.id,
+                                MessageBody.Assistant
+                                    {
+                                        model = "fixture"
+                                        parts = [ Part.Text answer ]
+                                        calls = []
+                                        reasoning = None
+                                        native = None
+                                        usage = Usage.zero
+                                        stop = StopReason.Natural
+                                    },
+                                now
+                            )
+                            |> ignore
+
+                            Expect.isFalse (store.Session child.id).Value.closed "crash occurs before auto-close"
+
+                            Expect.equal
+                                (store.GetWorktree tree.id).Value.state
+                                WorktreeState.Active
+                                "checkout is still active"
+
+                            children.Add(child.id, tree, dirty, answer)
+
+                        Expect.hasLength (store.Log parent.id) 1 "parent has not received either reply"
+                        return parent.id, List.ofSeq children
+                    }
+
+                let check () =
+                    use store = Store.Open storeDirectory
+                    let parent = store.Log parentId
+
+                    for child, tree, dirty, answer in children do
+                        Expect.isTrue (store.Session child).Value.closed "startup closed the finished child"
+
+                        let reports =
+                            parent
+                            |> List.choose (fun stored ->
+                                match stored.message.body with
+                                | MessageBody.Input(Source.Peer(PeerOrigin.Session id), parts) when id = child ->
+                                    Some parts
+                                | _ -> None)
+
+                        Expect.equal reports [ [ Part.Text answer ] ] "one durable parent report"
+                        let row = (store.GetWorktree tree.id).Value
+
+                        if dirty then
+                            Expect.equal row.state WorktreeState.Sealed "dirty checkout remains sealed"
+                            Expect.isSome row.diffSummary "startup completed the diff capture"
+                            Expect.isTrue (File.Exists(Path.Combine(tree.path, "edited"))) "dirty edit survives"
+                        else
+                            Expect.equal row.state WorktreeState.Reclaimed "clean checkout automatically reclaimed"
+                            Expect.isFalse (Directory.Exists tree.path) "clean Git checkout removed"
+
+                for _ in 1..2 do
+                    let! started =
+                        TestAgentBackend.withClient
+                            (factory [] (fun _ _ _ -> failtest "startup must not replay the model"))
+                            data
+                            (fun _ _ ->
+                                check ()
+                                Task.FromResult(Ok()))
+                            cancellation
+
+                    Expect.isOk started "real socket host starts after recovery"
+            })
+
 let private subscriptionBoundary =
     testCaseTask "socket Group subscription cuts old state at capture and retains subsequent edits"
     <| fun () ->
@@ -2230,7 +2416,7 @@ let private subscriptionBoundary =
             task {
                 use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                 let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                use transport = SocketInput.create root 1 ready.SetResult
+                use transport = SocketInput.create root 1 ready.SetResult deadline.Token
                 use store = Store.Open(Config.storeDirectory root)
                 let configuration = ClientSettings.State(root, Config.parse "{}" |> ok)
 
@@ -2256,55 +2442,31 @@ let private subscriptionBoundary =
                     |> ok
                     |> ignore
 
-                let handle request ct =
-                    task {
-                        rename "one"
-                        rename "two"
-                        use capturedRead = new ManualResetEventSlim()
-                        use resume = new ManualResetEventSlim()
-                        use editing = new ManualResetEventSlim()
-                        let reader = store.ConnectionHandles[1]
+                let editing =
+                    TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        let trace =
-                            SQLitePCL.strdelegate_trace (fun _ sql ->
-                                if sql.StartsWith("SELECT input_id,group_id", StringComparison.Ordinal) then
-                                    capturedRead.Set()
-                                    resume.Wait(deadline.Token))
+                let capture target =
+                    let snapshot = service.SubscribeGroup target
+                    use started = new ManualResetEventSlim()
 
-                        SQLitePCL.raw.sqlite3_trace (reader, trace, (null: objnull))
+                    let edit =
+                        Task.Run(fun () ->
+                            started.Set()
+                            rename "three")
 
-                        try
-                            let subscription = AgentRequests.handle service request ct
+                    started.Wait(deadline.Token)
+                    editing.SetResult edit
+                    snapshot
 
-                            Expect.isTrue
-                                (capturedRead.Wait(TimeSpan.FromSeconds 3.))
-                                "subscription holds its group snapshot"
-
-                            let edit =
-                                Task.Run(fun () ->
-                                    editing.Set()
-                                    rename "three")
-
-                            editing.Wait(deadline.Token)
-                            resume.Set()
-                            let! reply = subscription
-                            do! edit
-                            return reply
-                        finally
-                            resume.Set()
-
-                            SQLitePCL.raw.sqlite3_trace (
-                                reader,
-                                Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
-                                (null: objnull)
-                            )
-                    }
+                rename "one"
+                rename "two"
 
                 let server =
                     transport.Run(
                         {
-                            withSessionDetail = fun (_, register) -> register None
-                            request = ClientHandlers.respond handle
+                            sessionSnapshot = fun _ target -> target, None
+                            groupSnapshot = capture
+                            request = ClientHandlers.respond (AgentRequests.handle service)
                             snapshots =
                                 fun () ->
                                     [
@@ -2318,8 +2480,7 @@ let private subscriptionBoundary =
                                     ]
                             failed = ExceptionDispatchInfo.Throw
                             stop = deadline.Cancel
-                        },
-                        deadline.Token
+                        }
                     )
 
                 try
@@ -2368,6 +2529,8 @@ let private subscriptionBoundary =
                         Expect.equal current.latest_seq next.latest_seq "metadata edits can share a timeline sequence"
                     | other -> failtestf "Unexpected subscription stream %O" other
 
+                    let! edit = editing.Task.WaitAsync deadline.Token
+                    do! edit.WaitAsync deadline.Token
                     do! client.Close()
                 finally
                     deadline.Cancel()
@@ -2414,12 +2577,16 @@ let private ordering =
                             let rows = history page
 
                             Expect.equal
-                                (rows |> List.skip 4 |> List.map _.handle)
+                                (rows |> List.skip 4 |> List.map (fun row -> row.sender.handle))
                                 [ "first"; "second"; "first" ]
                                 "serial order and next speaker"
 
                             Expect.equal
-                                (rows |> List.skip 1 |> List.take 2 |> List.map _.handle |> Set.ofList)
+                                (rows
+                                 |> List.skip 1
+                                 |> List.take 2
+                                 |> List.map (fun row -> row.sender.handle)
+                                 |> Set.ofList)
                                 (set [ "first"; "second" ])
                                 "both parallel recipients respond"
                         })
@@ -2493,7 +2660,17 @@ let private admission =
                             Expect.isOk resumed "removal restores standalone print admission"
                             do! drain service
                             let other = BackendProjection.sessionText b.id
-                            let! _ = edit [ GroupMemberEdit.SetCoordinator other ]
+
+                            let! _ =
+                                ask
+                                    service
+                                    (GroupRequest.Edit(
+                                        gid,
+                                        { patch with
+                                            coordinator = GroupCoordinatorChange.Set other
+                                        }
+                                    ))
+
                             service.CloseSession b.id
                             let! refused = coordinator ()
                             Expect.isError refused "closed coordinator refuses the original dispatch"
@@ -2575,29 +2752,35 @@ exec {{realGit}} "$@"
                                         }
                                     source = ToolSource.Local "fixture"
                                     kind = ToolKind.Read
-                                    inlineWait = fun _ -> TimeSpan.Zero
+                                    inlineWait = fun _ -> ToolInlineWait.Background
                                     target = fun _ _ -> Ok(Target.Path repo)
                                     run = fun _ _ _ -> failtest "unused"
                                 }
 
                             let next = ToolSnapshot.defaults [ tool ]
 
-                            let live: ToolSet =
-                                {
-                                    snapshot = fun () -> next
-                                    getNotices = fun () -> []
-                                    fileTracker = services.fileTracker
+                            let mutable snapshot = services.tools.snapshot ()
+
+                            let live =
+                                { services.tools with
+                                    snapshot = fun () -> snapshot
                                     reload =
-                                        fun _ publish _ ->
+                                        fun host _ _ ->
+                                            let drained, changed =
+                                                host.ReplaceToolSnapshot(
+                                                    [],
+                                                    fun () ->
+                                                        snapshot <- next
+                                                        host.SyncRootTools(Set.add tool.spec.name)
+                                                )
+
                                             task {
-                                                do! publish [] next ignore
-                                                return Ok []
+                                                do! drained
+                                                return Ok([], changed)
                                             }
-                                    refreshShell = fun _ _ -> Task.FromResult()
-                                    close = fun () -> Task.CompletedTask
                                 }
 
-                            { services with liveTools = Some live }
+                            { services with tools = live }
 
                         do!
                             withConfiguredService
@@ -2652,13 +2835,13 @@ exec {{realGit}} "$@"
                                                     sessionSpec a "reader"
                                                     GroupMemberSpec.InlineAgent
                                                         { inlineSpec "prepared" with
-                                                            workspace = GroupWorkspace.Worktree
-                                                            workdir = Some repo
+                                                            workspace =
+                                                                InlineWorkspace.Worktree(AbsolutePath.create repo)
                                                         }
                                                     GroupMemberSpec.InlineAgent
                                                         { inlineSpec "writer" with
-                                                            workspace = GroupWorkspace.Worktree
-                                                            workdir = Some repo
+                                                            workspace =
+                                                                InlineWorkspace.Worktree(AbsolutePath.create repo)
                                                         }
                                                 ]
                                             )
@@ -2702,6 +2885,14 @@ exec {{realGit}} "$@"
                                                 Expect.isOk canceled "cancel bypasses checkout admission"
                                                 let! refused = send a
                                                 Expect.isError refused "conflicting member admission is refused"
+
+                                                let! deleting =
+                                                    service.DeleteSession(BackendProjection.sessionText a.id, true)
+
+                                                Expect.equal
+                                                    deleting
+                                                    (Error DeleteSessionError.Stopping)
+                                                    "group checkout refuses deletion"
 
                                                 let! conflicting =
                                                     groupRequest
@@ -2832,5 +3023,14 @@ let tests =
             wireTests
             creationTests
             routingTests
-            testList "integration" [ restoreStartup; admission; ordering; subscriptionBoundary; blockedGit ]
+            testList
+                "integration"
+                [
+                    restoreStartup
+                    recoverAutoCloseWorktree
+                    admission
+                    ordering
+                    subscriptionBoundary
+                    blockedGit
+                ]
         ]

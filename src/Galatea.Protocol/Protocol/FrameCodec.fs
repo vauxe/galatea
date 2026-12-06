@@ -18,7 +18,7 @@ let private objectField key (element: JsonElement) =
 let private textField key =
     objectField key >> Option.bind StrictJson.text
 
-let version = 3
+let version = 4
 
 let private envelope family fields =
     fields
@@ -111,7 +111,7 @@ let request: J.Codec<Request> =
     let continueSessionCase, writeContinueSession =
         requestCase
             "session.continue"
-            (J.record id |> J.req "workdir" identity id |> J.objectCodec)
+            (J.record id |> J.req "workdir" AbsolutePath.codec id |> J.objectCodec)
             Request.ContinueSession
 
     let sessionsCase, writeSessions =

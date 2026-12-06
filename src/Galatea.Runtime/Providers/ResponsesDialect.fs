@@ -2,10 +2,9 @@ namespace Galatea.App.Providers
 
 open System
 open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.Agent
 open Galatea.App.Common
-open ProviderJson
+open RequestPayload
 open Galatea.App.Common.ResultWorkflow
 
 /// OpenAI and ChatGPT Responses requests and streams.
@@ -36,12 +35,12 @@ module internal ResponsesDialect =
     let private isSubscription (model: RequestModel) =
         ProviderKinds.isSubscription model.configuration.kind
 
-    let private content (blocks: Block list) : JsonNode =
+    let private content (blocks: Block list) : RequestPayload =
         if Blocks.hasImage blocks then
             blocks
             |> List.map (fun block ->
                 match block with
-                | Block.Text value -> node [ "type", text "input_text"; "text", text value ] :> JsonNode
+                | Block.Text value -> node [ "type", text "input_text"; "text", text value ]
                 | Block.Image(mediaType, data, detail) ->
                     node
                         [
@@ -53,7 +52,7 @@ module internal ResponsesDialect =
         else
             text (Blocks.joinedText blocks)
 
-    let private call (model: RequestModel) (value: ToolCall) : JsonNode =
+    let private call (model: RequestModel) (value: ToolCall) : RequestPayload =
         node
             [
                 "type", text "function_call"
@@ -134,13 +133,13 @@ module internal ResponsesDialect =
         | _ -> None
 
     /// The input items one stored message contributes.
-    let private items (model: RequestModel) images (message: Message) : JsonNode list =
+    let private items (model: RequestModel) images (message: Message) : RequestPayload list =
         match message.body with
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
             Blocks.ofInput model.imageDetail images message.session message.body
-            |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content blocks ] :> JsonNode ])
+            |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content blocks ] ])
             |> Option.defaultValue []
         | MessageBody.Result(callId, reply) ->
             [
@@ -157,7 +156,7 @@ module internal ResponsesDialect =
 
                 [
                     if visible <> "" then
-                        node [ "role", text "assistant"; "content", text visible ] :> JsonNode
+                        node [ "role", text "assistant"; "content", text visible ]
                     yield! turn.calls |> List.map (call model)
                 ]
 
@@ -174,7 +173,7 @@ module internal ResponsesDialect =
                             None)
 
                 if not replay.IsEmpty && replayedCalls = (turn.calls |> List.map _.id) then
-                    replay |> List.map (valueNode >> nonNull)
+                    replay |> List.map RequestPayload.Json
                 else
                     neutral ()
             | _ -> neutral ()
@@ -195,17 +194,16 @@ module internal ResponsesDialect =
         let tools =
             request.tools
             |> List.map (fun tool ->
-                let schema = JsonNode.Parse tool.schema
+                let schema = parse tool.schema
 
                 node
                     [
                         "type", text "function"
                         "name", text tool.name
                         "description", text tool.description
-                        "parameters", schema
-                        "strict", boolean (supportsStrict ProviderDialect.Responses schema)
-                    ]
-                :> JsonNode)
+                        "parameters", RequestPayload.Json schema
+                        "strict", boolean (ProviderJson.supportsStrict ProviderDialect.Responses schema)
+                    ])
 
         let prefixId kind (value: string) =
             text (kind + "_" + (Digest.hex (key + "\n" + value)).Substring(0, 48))
@@ -222,7 +220,7 @@ module internal ResponsesDialect =
                         ]
                 ]
 
-        let prefix: JsonNode list =
+        let prefix: RequestPayload list =
             [
                 if subscription && not tools.IsEmpty then
                     let declared = declarations ()
@@ -230,7 +228,7 @@ module internal ResponsesDialect =
                     node
                         [
                             "type", text "additional_tools"
-                            "id", prefixId "at" (declared.ToJsonString())
+                            "id", prefixId "at" (toJson declared)
                             "role", text "developer"
                             "tools", declared
                         ]
@@ -384,7 +382,7 @@ module internal ResponsesDialect =
     let private mergeItem (terminal: JsonElement) (doneItem: JsonElement) =
         result {
             do! checkItem terminal doneItem
-            let merged = objectNode terminal
+            let merged = ProviderJson.objectNode terminal
 
             for field in doneItem.EnumerateObject() do
                 if
@@ -392,7 +390,7 @@ module internal ResponsesDialect =
                     || ((field.Name = "id" || field.Name = "encrypted_content")
                         && isNull merged[field.Name])
                 then
-                    merged[field.Name] <- valueNode field.Value
+                    merged[field.Name] <- ProviderJson.valueNode field.Value
 
             return Json.element merged
         }

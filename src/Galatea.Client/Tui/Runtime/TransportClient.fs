@@ -182,35 +182,38 @@ type internal TransportClient
             BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
         )
 
-    let mutable connection = initialConnection
     let mutable generation = 0L
-    let mutable sender: OrderedConnectionSender<IClientConnection> option = None
-    let pending = ResizeArray<Task>()
-    let abandoned = ResizeArray<Task>()
+    let mutable current = None
+    let retirementGate = Lock()
+    let retirements = ResizeArray<Task>()
 
-    let track (work: Task) =
-        pending.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
-        |> ignore
+    let track work =
+        Galatea.Sync.withLock retirementGate (fun () ->
+            retirements.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
+            |> ignore
 
-        pending.Add work
+            retirements.Add work)
 
-    let isCurrent source = source = generation && sender.IsSome
+    let isCurrent source = source = generation && current.IsSome
+
+    let retire () =
+        current
+        |> Option.iter (fun (connection: IClientConnection, sender: OrderedConnectionSender<IClientConnection>) ->
+            current <- None
+            sender.Close()
+            task { do! connection.Close() } |> track)
 
     let disconnect source detail =
         if isCurrent source then
-            sender |> Option.iter _.Close()
-            sender <- None
             // Closing wakes the reader. In-flight mutations are admission-unknown.
-            task { do! connection.Close() } |> track
+            retire ()
             post (ClientEvent.Disconnected detail)
 
-    let startSender () =
-        let source = generation
-
+    let startSender connection source =
         let writer =
             new OrderedConnectionSender<IClientConnection>(
                 connection,
-                (fun current request token -> current.Send(request, token)),
+                (fun active request token -> active.Send(request, token)),
                 (fun _ _ result ->
                     enqueue (fun () ->
                         if isCurrent source then
@@ -235,7 +238,10 @@ type internal TransportClient
         }
         |> track
 
-        sender <- Some writer
+        generation <- source
+        current <- Some(connection, writer)
+
+    do startSender initialConnection 0L
 
     let read current source =
         task {
@@ -281,36 +287,39 @@ type internal TransportClient
                 do!
                     invoke (fun () ->
                         if Interlocked.CompareExchange(&transfer, 1, 0) = 0 then
-                            connection <- next
-                            generation <- source
-                            startSender ()
+                            startSender next source
                             post ClientEvent.Reconnected
                             post ClientEvent.LoadConfiguration)
             finally
                 if Interlocked.CompareExchange(&transfer, 2, 0) = 0 then
-                    // Close off-loop and join from Close after the receive loop has ended.
-                    abandoned.RemoveAll(fun work -> work.IsCompletedSuccessfully) |> ignore
-
-                    abandoned.Add(task { do! next.Close() })
+                    task { do! next.Close() } |> track
         }
-
-    member _.Start() = startSender ()
 
     member _.Generation = generation
     member _.IsCurrent(source) = isCurrent source
     member _.Disconnect(source, detail) = disconnect source detail
 
     member _.TrySend(request) =
-        sender |> Option.exists (fun writer -> writer.TrySend request)
+        current |> Option.exists (fun (_, writer) -> writer.TrySend request)
 
-    // Host shutdown uses the captured transport independently of ordinary queue admission.
-    member _.ShutdownSender(request) =
-        let current = connection
-        fun token -> current.Send(request, token)
+    /// Send host shutdown ahead of requests still waiting in the ordinary queue.
+    member _.SendQuitAgent(id, token) =
+        match current with
+        | Some(connection, _) ->
+            Task.Run<Result<unit, ProtocolProblem>>(fun () -> connection.Send(Request.QuitAgent id, token))
+        | None ->
+            Task.FromResult(
+                Error
+                    {
+                        owner = ProblemOwner.Request id
+                        code = ProblemCode.Unavailable
+                        text = "The connection closed."
+                    }
+            )
 
     member _.Finish(source) =
         if isCurrent source then
-            sender |> Option.map _.Finish() |> Option.defaultValue Task.CompletedTask
+            (snd current.Value).Finish()
         else
             Task.CompletedTask
 
@@ -343,13 +352,10 @@ type internal TransportClient
                     | error -> do! notice error.Message
         }
 
-    member _.StopSending() = sender |> Option.iter _.Close()
+    member _.StopSending() =
+        current |> Option.iter (snd >> _.Close())
 
+    // The UI and receive loops have both finished publishing retirements.
     member _.Close() : Task =
-        task {
-
-            if sender.IsSome && not (obj.ReferenceEquals(connection, initialConnection)) then
-                task { do! connection.Close() } |> track
-
-            do! Task.WhenAll(Seq.append pending abandoned)
-        }
+        retire ()
+        Galatea.Sync.withLock retirementGate (fun () -> Task.WhenAll retirements)

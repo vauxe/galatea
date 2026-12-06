@@ -160,7 +160,7 @@ module ClientChrome =
         selected state
         |> Option.filter (fun snapshot ->
             state.connected
-            && state.sessions.instance = Some snapshot.instance
+            && state.hostInstance = Some snapshot.instance
             && ClientState.missingHead snapshot state)
         |> Option.map (fun _ ->
             if view.historyRequest.IsSome then
@@ -368,7 +368,7 @@ module ClientChrome =
         | None -> []
 
     let workspaceParts columns (state: ClientSnapshot) =
-        let path = singleLine (ClientState.conversation state).workdir
+        let path = singleLine ((ClientState.conversation state).Workdir(state.sessions))
         let trimmed = path.TrimEnd('/', '\\')
         let index = trimmed.LastIndexOfAny [| '/'; '\\' |]
         let folder = if trimmed = "" then path else trimmed.Substring(index + 1)

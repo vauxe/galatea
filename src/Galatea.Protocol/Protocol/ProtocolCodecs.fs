@@ -8,9 +8,7 @@ open ProtocolFields
 
 let private displayText = J.utf8String SessionSummary.maxDisplayBytes
 
-let handleName =
-    J.string
-    |> J.stringPattern @"^(?![aA][lL][lL](?![\s\S]))[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\s\S])"
+let handleName = J.string |> J.stringPattern Galatea.GroupHandle.pattern
 
 let nonnegative = J.int64Range 0L System.Int64.MaxValue |> J.refine
 let positive = J.int64Range 1L System.Int64.MaxValue |> J.refine
@@ -37,7 +35,12 @@ let recordField =
 
     let part, writePart =
         J.record id
-        |> J.req "index" (J.intRange 0 System.Int32.MaxValue |> J.refine) id
+        |> J.req
+            "index"
+            (J.intRange 0 System.Int32.MaxValue
+             |> J.refine
+             |> J.tryMap PartIndex.tryCreate _.value)
+            id
         |> J.case "part" RecordField.Part
 
     J.tagged "kind" [ text; reasoning; arguments; diff; part ] (function
@@ -49,14 +52,9 @@ let recordField =
     |> J.named "RecordField"
 
 let providerKind =
-    [
-        ProviderKind.Anthropic
-        ProviderKind.OpenAi
-        ProviderKind.OpenAiCompat
-        ProviderKind.ChatGpt
-    ]
+    ProviderKind.values
     |> List.map (fun value -> value, value.key)
-    |> J.enumeration
+    |> J.enumerationWithError "must be a known model dialect."
 
 let availableModel = AvailableModel.codec
 
@@ -234,6 +232,7 @@ let sessionsQuery: J.Codec<SessionsQuery> =
     |> J.opt "cursor" J.string _.cursor
     |> J.opt "page_size" (sizedPage 100) _.page_size
     |> J.objectCodec
+    |> J.imap SessionsQuery.normalize id
     |> J.named "SessionsQuery"
 
 let toolSummary: J.Codec<ToolSummary> =
@@ -340,7 +339,7 @@ let bindingRequest: J.Codec<BindingRequest> =
     |> J.opt "provider" identity (fun (x: BindingRequest) -> x.provider)
     |> J.opt "model" identity _.model
     |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort
-    |> J.opt "workdir" J.string _.workdir
+    |> J.opt "workdir" AbsolutePath.codec _.workdir
     |> J.opt "tools" toolNames _.tools
     |> J.opt "permission_mode" sessionPermissionMode _.permission_mode
     |> J.objectCodec
@@ -673,22 +672,41 @@ let taskSnapshot: J.Codec<TaskSnapshot> =
     |> J.objectCodec
     |> J.named "TaskSnapshot"
 
+let private providerVariants =
+    let api =
+        [
+            "kind",
+            [
+                ProviderKind.Anthropic.key
+                ProviderKind.OpenAi.key
+                ProviderKind.OpenAiCompat.key
+            ]
+        ]
+
+    [
+        api, [ "key_env" ], [ "key_file"; "auth_file" ]
+        api, [ "key_file" ], [ "key_env"; "auth_file" ]
+        [ "kind", [ ProviderKind.ChatGpt.key ] ], [], [ "key_env"; "key_file" ]
+    ]
+
 let providerDto: J.Codec<ProviderDto> =
-    J.record (fun kind base_url key_env key_file auth_file ->
-        {
-            kind = kind
-            base_url = base_url
-            key_env = key_env
-            key_file = key_file
-            auth_file = auth_file
-        })
-    |> J.req "kind" J.string (fun (x: ProviderDto) -> x.kind)
-    |> J.opt "base_url" J.string _.base_url
-    |> J.opt "key_env" J.string _.key_env
-    |> J.opt "key_file" J.string _.key_file
-    |> J.opt "auth_file" J.string _.auth_file
+    J.record (fun kind endpoint env file auth -> kind, endpoint, env, file, auth)
+    |> J.req "kind" providerKind (fun (kind, _, _, _, _) -> kind)
+    |> J.opt "base_url" J.string (fun (_, endpoint, _, _, _) -> endpoint)
+    |> J.opt "key_env" J.string (fun (_, _, env, _, _) -> env)
+    |> J.opt "key_file" J.string (fun (_, _, _, file, _) -> file)
+    |> J.opt "auth_file" J.string (fun (_, _, _, _, auth) -> auth)
     |> J.objectCodec
+    |> J.objectVariants providerVariants
+    |> J.tryMap
+        (fun (kind, endpoint, env, file, auth) -> ProviderDto.ofFields kind endpoint env file auth)
+        (fun value -> value.kind, value.base_url, value.key_env, value.key_file, value.auth_file)
     |> J.named "ProviderDto"
+
+let reasoningSummary =
+    ReasoningSummary.values
+    |> List.map (fun value -> value, value.key)
+    |> J.enumeration
 
 let modelDto: J.Codec<ModelDto> =
     J.record (fun provider model max_tokens context_window reasoning_effort reasoning_summary ->
@@ -705,36 +723,45 @@ let modelDto: J.Codec<ModelDto> =
     |> J.opt "max_tokens" J.int64 _.max_tokens
     |> J.opt "context_window" J.int64 _.context_window
     |> J.opt "reasoning_effort" J.string _.reasoning_effort
-    |> J.opt "reasoning_summary" J.string _.reasoning_summary
+    |> J.opt "reasoning_summary" reasoningSummary _.reasoning_summary
     |> J.objectCodec
     |> J.named "ModelDto"
 
-let mcpAuthDto: J.Codec<McpAuthDto> =
-    J.record (fun env file -> { env = env; file = file })
-    |> J.opt "env" J.string (fun (x: McpAuthDto) -> x.env)
-    |> J.opt "file" J.string _.file
+let mcpAuthDto: J.Codec<CredentialSource> =
+    J.record (fun env file -> env, file)
+    |> J.opt "env" J.string fst
+    |> J.opt "file" J.string snd
     |> J.objectCodec
+    |> J.objectVariants [ [], [ "env" ], [ "file" ]; [], [ "file" ], [ "env" ] ]
+    |> J.tryMap (fun (env, file) -> CredentialSource.tryOfFields env file) (fun source ->
+        CredentialSource.environment source, CredentialSource.file source)
     |> J.named "McpAuthDto"
 
 let mcpMountDto: J.Codec<McpMountDto> =
-    J.record (fun prefix required auth command args env url ->
-        {
-            prefix = prefix
-            required = required
-            auth = auth
-            command = command
-            args = args
-            env = env
-            url = url
-        })
-    |> J.req "prefix" J.string (fun (x: McpMountDto) -> x.prefix)
-    |> J.opt "required" J.bool _.required
-    |> J.opt "auth" mcpAuthDto _.auth
-    |> J.opt "command" J.string _.command
-    |> J.opt "args" (J.list J.string) _.args
-    |> J.opt "env" (J.list J.string) _.env
-    |> J.opt "url" J.string _.url
+    J.record (fun prefix required auth command args env url -> prefix, required, auth, command, args, env, url)
+    |> J.req "prefix" J.string (fun (prefix, _, _, _, _, _, _) -> prefix)
+    |> J.opt "required" J.bool (fun (_, required, _, _, _, _, _) -> required)
+    |> J.opt "auth" mcpAuthDto (fun (_, _, auth, _, _, _, _) -> auth)
+    |> J.opt "command" J.string (fun (_, _, _, command, _, _, _) -> command)
+    |> J.opt "args" (J.list J.string) (fun (_, _, _, _, args, _, _) -> args)
+    |> J.opt "env" (J.list J.string) (fun (_, _, _, _, _, env, _) -> env)
+    |> J.opt "url" J.string (fun (_, _, _, _, _, _, url) -> url)
     |> J.objectCodec
+    |> J.objectVariants
+        [
+            [], [ "command" ], [ "url"; "auth" ]
+            [], [ "url" ], [ "command"; "args"; "env" ]
+        ]
+    |> J.tryMap
+        (function
+        | prefix, required, None, Some command, args, env, None ->
+            Ok(McpMountDto.Stdio(prefix, required, command, args, env))
+        | prefix, required, auth, None, None, None, Some url -> Ok(McpMountDto.Http(prefix, required, url, auth))
+        | _, _, Some _, Some _, _, _, None -> Error "auth is only supported for HTTP MCP."
+        | _, _, _, None, Some _, _, Some _ -> Error "args is not accepted by HTTP MCP."
+        | _, _, _, None, _, Some _, Some _ -> Error "env is not accepted by HTTP MCP."
+        | _ -> Error "needs exactly one of command or url.")
+        (fun value -> value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url)
     |> J.named "McpMountDto"
 
 let permissionsDto: J.Codec<PermissionsDto> =
@@ -746,7 +773,7 @@ let permissionsDto: J.Codec<PermissionsDto> =
             ask = ask
             deny = deny
         })
-    |> J.opt "mode" J.string (fun (x: PermissionsDto) -> x.mode)
+    |> J.opt "mode" sessionPermissionMode (fun (x: PermissionsDto) -> x.mode)
     |> J.opt "allow_unsandboxed" J.bool _.allow_unsandboxed
     |> J.opt "allow" (J.list J.string) _.allow
     |> J.opt "ask" (J.list J.string) _.ask
@@ -888,7 +915,7 @@ let settingsRequest: J.Codec<SettingsRequest> =
 
     let availableModelsCase, writeAvailableModels =
         J.record (fun provider -> provider)
-        |> J.opt "provider" (J.string |> J.stringPattern @"^[a-zA-Z0-9_-]{1,64}(?![\s\S])") id
+        |> J.opt "provider" ProviderName.codec id
         |> J.case "available_models" SettingsRequest.AvailableModels
 
     J.tagged "kind" [ getCase; updateCase; reloadCase; capabilitiesCase; availableModelsCase ] (function
@@ -900,44 +927,46 @@ let settingsRequest: J.Codec<SettingsRequest> =
     |> J.named "SettingsRequest"
 
 let providerSettings: J.Codec<ProviderSettings> =
-    J.record
-        (fun
-            provider
-            kind
-            model
-            base_url
-            key_env
-            key_file
-            auth_file
-            context_window
-            max_tokens
-            reasoning_effort
-            reasoning_summary ->
-            {
-                provider = provider
-                kind = kind
-                model = model
-                base_url = base_url
-                key_env = key_env
-                key_file = key_file
-                auth_file = auth_file
-                context_window = context_window
-                max_tokens = max_tokens
-                reasoning_effort = reasoning_effort
-                reasoning_summary = reasoning_summary
-            })
-    |> J.req "provider" J.string (fun (x: ProviderSettings) -> x.provider)
-    |> J.req "kind" providerKind _.kind
-    |> J.req "model" J.string _.model
-    |> J.req "base_url" J.string _.base_url
-    |> J.opt "key_env" J.string _.key_env
-    |> J.opt "key_file" J.string _.key_file
-    |> J.opt "auth_file" J.string _.auth_file
-    |> J.req "context_window" J.int64 _.context_window
-    |> J.req "max_tokens" J.int64 _.max_tokens
-    |> J.opt "reasoning_effort" J.string _.reasoning_effort
-    |> J.opt "reasoning_summary" J.string _.reasoning_summary
+    J.record (fun provider kind model url env file auth context maximum effort summary ->
+        (provider, kind, model, url, env, file, auth, context, maximum, effort, summary))
+    |> J.req "provider" J.string (fun (provider, _, _, _, _, _, _, _, _, _, _) -> provider)
+    |> J.req "kind" providerKind (fun (_, kind, _, _, _, _, _, _, _, _, _) -> kind)
+    |> J.req "model" J.string (fun (_, _, model, _, _, _, _, _, _, _, _) -> model)
+    |> J.req "base_url" J.string (fun (_, _, _, url, _, _, _, _, _, _, _) -> url)
+    |> J.opt "key_env" J.string (fun (_, _, _, _, env, _, _, _, _, _, _) -> env)
+    |> J.opt "key_file" J.string (fun (_, _, _, _, _, file, _, _, _, _, _) -> file)
+    |> J.opt "auth_file" J.string (fun (_, _, _, _, _, _, auth, _, _, _, _) -> auth)
+    |> J.req "context_window" J.int64 (fun (_, _, _, _, _, _, _, context, _, _, _) -> context)
+    |> J.req "max_tokens" J.int64 (fun (_, _, _, _, _, _, _, _, maximum, _, _) -> maximum)
+    |> J.opt "reasoning_effort" J.string (fun (_, _, _, _, _, _, _, _, _, effort, _) -> effort)
+    |> J.opt "reasoning_summary" reasoningSummary (fun (_, _, _, _, _, _, _, _, _, _, summary) -> summary)
     |> J.objectCodec
+    |> J.objectVariants providerVariants
+    |> J.tryMap
+        (fun (provider, kind, model, url, env, file, auth, context, maximum, effort, summary) ->
+            ProviderDto.ofFields kind (Some url) env file auth
+            |> Result.map (fun connection ->
+                {
+                    provider = provider
+                    connection = ProviderConnection.Resolve connection
+                    model = model
+                    context_window = context
+                    max_tokens = maximum
+                    reasoning_effort = effort
+                    reasoning_summary = summary
+                }))
+        (fun value ->
+            value.provider,
+            value.kind,
+            value.model,
+            value.base_url,
+            value.key_env,
+            value.key_file,
+            value.auth_file,
+            value.context_window,
+            value.max_tokens,
+            value.reasoning_effort,
+            value.reasoning_summary)
     |> J.named "ProviderSettings"
 
 let projectSettings: J.Codec<ProjectSettings> =
@@ -1466,7 +1495,12 @@ let questionSnapshot: J.Codec<QuestionSnapshot> =
 let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
     J.record (fun title status -> { title = title; status = status })
     |> J.req "title" J.string (fun (x: TodoItemSnapshot) -> x.title)
-    |> J.req "status" J.string _.status
+    |> J.req
+        "status"
+        (TodoStatus.values
+         |> List.map (fun status -> status, status.key)
+         |> J.enumeration)
+        _.status
     |> J.objectCodec
     |> J.named "TodoItemSnapshot"
 
@@ -1652,20 +1686,18 @@ let capabilityEntry: J.Codec<CapabilityEntry> =
     |> J.named "CapabilityEntry"
 
 let capabilityPage: J.Codec<CapabilityPage> =
-    J.record (fun session_id entries cursor inherited_tools ->
-        {
-            session_id = session_id
-            entries = entries
-            cursor = cursor
-            inherited_tools = inherited_tools
-        })
-    |> J.opt "session_id" identity (fun (x: CapabilityPage) -> x.session_id)
-    |> J.req "entries" (J.list capabilityEntry) _.entries
-    |> J.opt "cursor" J.string _.cursor
-    |> J.opt "inherited_tools" toolNames _.inherited_tools
+    J.record (fun session entries cursor tools -> session, entries, cursor, tools)
+    |> J.opt "session_id" identity (fun (session, _, _, _) -> session)
+    |> J.req "entries" (J.list capabilityEntry) (fun (_, entries, _, _) -> entries)
+    |> J.opt "cursor" J.string (fun (_, _, cursor, _) -> cursor)
+    |> J.opt "inherited_tools" toolNames (fun (_, _, _, tools) -> tools)
     |> J.objectCodec
-    |> J.exclusiveFields "session_id" "inherited_tools" (fun page ->
-        page.session_id.IsSome && page.inherited_tools.IsSome)
+    |> J.exclusiveFields "session_id" "inherited_tools" (fun (session, _, _, tools) -> session.IsSome && tools.IsSome)
+    |> J.imap
+        (function
+        | Some session, entries, cursor, _ -> CapabilityPage.Session(session, entries, cursor)
+        | None, entries, cursor, tools -> CapabilityPage.Draft(entries, cursor, tools))
+        (fun page -> page.session_id, page.entries, page.cursor, page.inherited_tools)
     |> J.named "CapabilityPage"
 
 let profile: J.Codec<Profile> =
@@ -1699,7 +1731,7 @@ let profileRequest: J.Codec<ProfileRequest> =
 
     let getCase, writeGet =
         J.record (fun name -> name)
-        |> J.req "name" profileName id
+        |> J.req "name" ProfileName.codec id
         |> J.case "get" ProfileRequest.Get
 
     let saveCase, writeSave =
@@ -1709,7 +1741,7 @@ let profileRequest: J.Codec<ProfileRequest> =
 
     let deleteCase, writeDelete =
         J.record (fun name -> name)
-        |> J.req "name" profileName id
+        |> J.req "name" ProfileName.codec id
         |> J.case "delete" ProfileRequest.Delete
 
     J.tagged "kind" [ listCase; getCase; saveCase; deleteCase ] (function
@@ -1722,7 +1754,7 @@ let profileRequest: J.Codec<ProfileRequest> =
 let profileReply: J.Codec<ProfileReply> =
     let listedCase, writeListed =
         J.record (fun names -> names)
-        |> J.req "names" (J.list J.string) id
+        |> J.req "names" (J.list profileName) id
         |> J.case "listed" ProfileReply.Listed
 
     let foundCase, writeFound =
@@ -1752,11 +1784,6 @@ let groupOrder =
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
-let groupActorKind =
-    [ GroupActorKind.User; GroupActorKind.Agent; GroupActorKind.System ]
-    |> List.map (fun value -> value, value.key)
-    |> J.enumeration
-
 let groupWorkspace =
     [
         GroupWorkspace.None
@@ -1769,7 +1796,8 @@ let groupWorkspace =
 
 let groupPresetMember: J.Codec<GroupPresetMember> =
     J.record (fun handle role_prompt profile is_coordinator workspace provider model reasoning_effort ->
-        {
+        ({
+
             handle = handle
             role_prompt = role_prompt
             profile = profile
@@ -1778,7 +1806,8 @@ let groupPresetMember: J.Codec<GroupPresetMember> =
             provider = provider
             model = model
             reasoning_effort = reasoning_effort
-        })
+        }
+        : GroupPresetMember))
     |> J.req "handle" handleName (fun (x: GroupPresetMember) -> x.handle)
     |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
     |> J.opt "profile" profileName _.profile
@@ -1809,7 +1838,7 @@ let groupPresetRequest: J.Codec<GroupPresetRequest> =
 
     let getCase, writeGet =
         J.record (fun name -> name)
-        |> J.req "name" profileName id
+        |> J.req "name" ProfileName.codec id
         |> J.case "get" GroupPresetRequest.Get
 
     let saveCase, writeSave =
@@ -1819,13 +1848,13 @@ let groupPresetRequest: J.Codec<GroupPresetRequest> =
 
     let saveGroupCase, writeSaveGroup =
         J.record (fun name group_id -> (name, group_id))
-        |> J.req "name" profileName (fun (name, _) -> name)
+        |> J.req "name" ProfileName.codec (fun (name, _) -> name)
         |> J.req "group_id" identity (fun (_, group_id) -> group_id)
         |> J.case "save_group" GroupPresetRequest.SaveGroup
 
     let deleteCase, writeDelete =
         J.record (fun name -> name)
-        |> J.req "name" profileName id
+        |> J.req "name" ProfileName.codec id
         |> J.case "delete" GroupPresetRequest.Delete
 
     J.tagged "kind" [ listCase; getCase; saveCase; saveGroupCase; deleteCase ] (function
@@ -1834,12 +1863,13 @@ let groupPresetRequest: J.Codec<GroupPresetRequest> =
         | GroupPresetRequest.Save preset -> writeSave preset
         | GroupPresetRequest.SaveGroup(name, group_id) -> writeSaveGroup (name, group_id)
         | GroupPresetRequest.Delete name -> writeDelete name)
+    |> J.tryMap GroupPresetRequest.validate id
     |> J.named "GroupPresetRequest"
 
 let groupPresetReply: J.Codec<GroupPresetReply> =
     let listedCase, writeListed =
         J.record (fun names -> names)
-        |> J.req "names" (J.list J.string) id
+        |> J.req "names" (J.list profileName) id
         |> J.case "listed" GroupPresetReply.Listed
 
     let foundCase, writeFound =
@@ -1865,32 +1895,59 @@ let groupPresetReply: J.Codec<GroupPresetReply> =
     |> J.named "GroupPresetReply"
 
 let inlineAgentSpec: J.Codec<InlineAgentSpec> =
-    let workdir =
-        let check = RequestChecks.nonBlank "$.workdir"
-        J.tryMap check (check >> Result.defaultWith (invalidArg "workdir")) J.string
-
-    J.record (fun handle role_prompt profile is_coordinator workspace workdir provider model reasoning_effort ->
-        {
-            handle = handle
-            role_prompt = role_prompt
-            profile = profile
-            is_coordinator = is_coordinator
-            workspace = workspace
-            workdir = workdir
-            provider = provider
-            model = model
-            reasoning_effort = reasoning_effort
-        })
-    |> J.req "handle" handleName (fun (x: InlineAgentSpec) -> x.handle)
-    |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
-    |> J.opt "profile" profileName _.profile
-    |> J.req "is_coordinator" J.bool _.is_coordinator
-    |> J.req "workspace" groupWorkspace _.workspace
-    |> J.opt "workdir" workdir _.workdir
-    |> J.opt "provider" identity _.provider
-    |> J.opt "model" identity _.model
-    |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort
+    J.record (fun handle prompt profile coordinator workspace workdir provider model effort ->
+        handle, prompt, profile, coordinator, workspace, workdir, provider, model, effort)
+    |> J.req "handle" handleName (fun (handle, _, _, _, _, _, _, _, _) -> handle)
+    |> J.opt
+        "role_prompt"
+        (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes)
+        (fun (_, prompt, _, _, _, _, _, _, _) -> prompt)
+    |> J.opt "profile" profileName (fun (_, _, profile, _, _, _, _, _, _) -> profile)
+    |> J.req "is_coordinator" J.bool (fun (_, _, _, coordinator, _, _, _, _, _) -> coordinator)
+    |> J.req "workspace" groupWorkspace (fun (_, _, _, _, workspace, _, _, _, _) -> workspace)
+    |> J.opt "workdir" AbsolutePath.codec (fun (_, _, _, _, _, workdir, _, _, _) -> workdir)
+    |> J.opt "provider" identity (fun (_, _, _, _, _, _, provider, _, _) -> provider)
+    |> J.opt "model" identity (fun (_, _, _, _, _, _, _, model, _) -> model)
+    |> J.optDefault "reasoning_effort" Change.Keep effortChange (fun (_, _, _, _, _, _, _, _, effort) -> effort)
     |> J.objectCodec
+    |> J.objectVariants
+        [
+            [ "workspace", [ GroupWorkspace.None.key ] ], [], [ "workdir" ]
+            [
+                "workspace",
+                [
+                    GroupWorkspace.DirRo.key
+                    GroupWorkspace.DirRw.key
+                    GroupWorkspace.Worktree.key
+                ]
+            ],
+            [ "workdir" ],
+            []
+        ]
+    |> J.tryMap
+        (fun (handle, prompt, profile, coordinator, workspace, workdir, provider, model, effort) ->
+            InlineWorkspace.create workspace workdir
+            |> Result.map (fun workspace ->
+                {
+                    handle = handle
+                    role_prompt = prompt
+                    profile = profile
+                    is_coordinator = coordinator
+                    workspace = workspace
+                    provider = provider
+                    model = model
+                    reasoning_effort = effort
+                }))
+        (fun spec ->
+            spec.handle,
+            spec.role_prompt,
+            spec.profile,
+            spec.is_coordinator,
+            spec.workspace.kind,
+            spec.workspace.directory,
+            spec.provider,
+            spec.model,
+            spec.reasoning_effort)
     |> J.named "InlineAgentSpec"
 
 let groupMemberSpec: J.Codec<GroupMemberSpec> =
@@ -2009,26 +2066,52 @@ let groupDispatch: J.Codec<GroupDispatch> =
     |> J.named "GroupDispatch"
 
 let groupMessage: J.Codec<GroupMessage> =
-    J.record (fun group_id seq id sender_kind session_id handle content created_at ->
-        {
-            group_id = group_id
-            seq = seq
-            id = id
-            sender_kind = sender_kind
-            session_id = session_id
-            handle = handle
-            content = content
-            created_at = created_at
-        })
-    |> J.req "group_id" J.string (fun (x: GroupMessage) -> x.group_id)
-    |> J.req "seq" J.int64 _.seq
-    |> J.req "id" J.string _.id
-    |> J.req "sender_kind" groupActorKind _.sender_kind
-    |> J.opt "session_id" J.string _.session_id
-    |> J.req "handle" J.string _.handle
-    |> J.req "content" J.string _.content
-    |> J.req "created_at" J.int64 _.created_at
+    J.record (fun group seq id kind session handle content created ->
+        group, seq, id, kind, session, handle, content, created)
+    |> J.req "group_id" J.string (fun (group, _, _, _, _, _, _, _) -> group)
+    |> J.req "seq" J.int64 (fun (_, seq, _, _, _, _, _, _) -> seq)
+    |> J.req "id" J.string (fun (_, _, id, _, _, _, _, _) -> id)
+    |> J.req "sender_kind" J.string (fun (_, _, _, kind, _, _, _, _) -> kind)
+    |> J.opt "session_id" identity (fun (_, _, _, _, session, _, _, _) -> session)
+    |> J.req "handle" J.string (fun (_, _, _, _, _, handle, _, _) -> handle)
+    |> J.req "content" J.string (fun (_, _, _, _, _, _, content, _) -> content)
+    |> J.req "created_at" J.int64 (fun (_, _, _, _, _, _, _, created) -> created)
     |> J.objectCodec
+    |> J.objectVariants
+        [
+            [ "sender_kind", [ "user" ]; "handle", [ GroupSender.User.handle ] ], [], [ "session_id" ]
+            [ "sender_kind", [ "system" ]; "handle", [ GroupSender.System.handle ] ], [], [ "session_id" ]
+            [ "sender_kind", [ "agent" ] ], [ "session_id" ], []
+        ]
+    |> J.tryMap
+        (fun (group, seq, id, kind, session, handle, content, created) ->
+            let sender =
+                match kind, session with
+                | "user", None when handle = GroupSender.User.handle -> Ok GroupSender.User
+                | "system", None when handle = GroupSender.System.handle -> Ok GroupSender.System
+                | "agent", Some session ->
+                    GroupHandle.tryCreate handle
+                    |> Result.map (fun handle -> GroupSender.Agent(session, handle))
+                | _ -> Error "invalid sender_kind, session_id or handle combination."
+
+            sender
+            |> Result.map (fun sender ->
+                {
+                    group_id = group
+                    seq = seq
+                    id = id
+                    sender = sender
+                    content = content
+                    created_at = created
+                }))
+        (fun row ->
+            let kind =
+                match row.sender with
+                | GroupSender.User -> "user"
+                | GroupSender.System -> "system"
+                | GroupSender.Agent _ -> "agent"
+
+            row.group_id, row.seq, row.id, kind, row.sender.sessionId, row.sender.handle, row.content, row.created_at)
     |> J.named "GroupMessage"
 
 let groupHistory: J.Codec<GroupHistory> =
@@ -2056,28 +2139,39 @@ let groupMemberEdit: J.Codec<GroupMemberEdit> =
         |> J.req "muted" J.bool (fun (_, muted) -> muted)
         |> J.case "set_muted" GroupMemberEdit.SetMuted
 
-    let setCoordinatorCase, writeSetCoordinator =
-        J.record (fun session_id -> session_id)
-        |> J.req "session_id" identity id
-        |> J.case "set_coordinator" GroupMemberEdit.SetCoordinator
-
-    J.tagged "kind" [ removeCase; setMutedCase; setCoordinatorCase ] (function
+    J.tagged "kind" [ removeCase; setMutedCase ] (function
         | GroupMemberEdit.Remove session_id -> writeRemove session_id
-        | GroupMemberEdit.SetMuted(session_id, muted) -> writeSetMuted (session_id, muted)
-        | GroupMemberEdit.SetCoordinator session_id -> writeSetCoordinator session_id)
+        | GroupMemberEdit.SetMuted(session_id, muted) -> writeSetMuted (session_id, muted))
     |> J.named "GroupMemberEdit"
 
+let groupCoordinatorChange =
+    let keep, writeKeep =
+        J.record () |> J.case "keep" (fun () -> GroupCoordinatorChange.Keep)
+
+    let clear, writeClear =
+        J.record () |> J.case "clear" (fun () -> GroupCoordinatorChange.Clear)
+
+    let set, writeSet =
+        J.record id
+        |> J.req "session_id" identity id
+        |> J.case "set" GroupCoordinatorChange.Set
+
+    J.tagged "kind" [ keep; clear; set ] (function
+        | GroupCoordinatorChange.Keep -> writeKeep ()
+        | GroupCoordinatorChange.Clear -> writeClear ()
+        | GroupCoordinatorChange.Set id -> writeSet id)
+
 let groupEdit: J.Codec<GroupEdit> =
-    J.record (fun title clear_coordinator archived additions members ->
+    J.record (fun title coordinator archived additions members ->
         {
             title = title
-            clear_coordinator = clear_coordinator
+            coordinator = coordinator
             archived = archived
             additions = additions
             members = members
         })
     |> J.opt "title" identity (fun (x: GroupEdit) -> x.title)
-    |> J.req "clear_coordinator" J.bool _.clear_coordinator
+    |> J.req "coordinator" groupCoordinatorChange _.coordinator
     |> J.opt "archived" J.bool _.archived
     |> J.req "additions" (J.list groupMemberSpec) _.additions
     |> J.req "members" (J.list groupMemberEdit) _.members
@@ -2099,8 +2193,8 @@ let groupRequest: J.Codec<GroupRequest> =
 
     let createFromPresetCase, writeCreateFromPreset =
         J.record (fun name workdir -> (name, workdir))
-        |> J.req "name" profileName (fun (name, _) -> name)
-        |> J.req "workdir" J.string (fun (_, workdir) -> workdir)
+        |> J.req "name" ProfileName.codec (fun (name, _) -> name)
+        |> J.req "workdir" AbsolutePath.codec (fun (_, workdir) -> workdir)
         |> J.case "create_from_preset" GroupRequest.CreateFromPreset
 
     let editCase, writeEdit =
@@ -2160,6 +2254,7 @@ let groupRequest: J.Codec<GroupRequest> =
          | GroupRequest.Continue group_id -> writeContinue group_id
          | GroupRequest.History(group_id, after) -> writeHistory (group_id, after)
          | GroupRequest.Subscribe group_id -> writeSubscribe group_id)
+    |> J.tryMap GroupRequest.validate id
     |> J.named "GroupRequest"
 
 let groupReply: J.Codec<GroupReply> =
@@ -2289,26 +2384,14 @@ let worktreeRequest: J.Codec<WorktreeRequest> =
 
     let applyCase, writeApply =
         J.record (fun worktree_id target_dir reclaim -> (worktree_id, target_dir, reclaim))
-        |> J.req
-            "worktree_id"
-            (J.utf8String 128
-             |> J.stringPattern @"^(?!\.{1,2}(?![\s\S]))[^\s/\\\u0000-\u001F\u007F-\u009F]+(?![\s\S])")
-            (fun (worktree_id, _, _) -> worktree_id)
-        |> J.req
-            "target_dir"
-            (J.utf8String 4096
-             |> J.stringPattern @"^[^\u0000-\u001F\u007F-\u009F]+(?![\s\S])")
-            (fun (_, target_dir, _) -> target_dir)
+        |> J.req "worktree_id" WorktreeId.codec (fun (worktree_id, _, _) -> worktree_id)
+        |> J.req "target_dir" (J.utf8String 4096 |> AbsolutePath.refine) (fun (_, target_dir, _) -> target_dir)
         |> J.req "reclaim" J.bool (fun (_, _, reclaim) -> reclaim)
         |> J.case "apply" WorktreeRequest.Apply
 
     let reclaimCase, writeReclaim =
         J.record (fun worktree_id -> worktree_id)
-        |> J.req
-            "worktree_id"
-            (J.utf8String 128
-             |> J.stringPattern @"^(?!\.{1,2}(?![\s\S]))[^\s/\\\u0000-\u001F\u007F-\u009F]+(?![\s\S])")
-            id
+        |> J.req "worktree_id" WorktreeId.codec id
         |> J.case "reclaim" WorktreeRequest.Reclaim
 
     let pruneCase, writePrune =
@@ -2382,7 +2465,7 @@ let sessionSetup: J.Codec<SessionSetup> =
                 permission_mode = permission_mode
                 max_budget = max_budget
             })
-    |> J.opt "workdir" J.string (fun (x: SessionSetup) -> x.workdir)
+    |> J.opt "workdir" AbsolutePath.codec (fun (x: SessionSetup) -> x.workdir)
     |> J.opt "provider" identity _.provider
     |> J.opt "model" identity _.model
     |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort

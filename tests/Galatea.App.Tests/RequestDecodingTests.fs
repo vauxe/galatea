@@ -32,7 +32,7 @@ let private binding model effort workdir tools : Request =
                 provider = None
                 model = model
                 reasoning_effort = Change.ofOverride effort
-                workdir = workdir
+                workdir = Option.map AbsolutePath.create workdir
                 tools = tools
                 permission_mode = None
             }
@@ -69,7 +69,7 @@ let private requests: (string * Request) list =
                 title = "New title"
             }
         )
-        "continue in directory", Request.ContinueSession("continue", directory)
+        "continue in directory", Request.ContinueSession("continue", AbsolutePath.create directory)
         "sessions", Request.Sessions("s", SessionsQuery.empty)
         "host status continuation", Request.HostStatus("s", Some "opaque", Some 2)
         "explicit message queue",
@@ -101,7 +101,7 @@ let private requests: (string * Request) list =
             (MessageTarget.Selector(
                 "main",
                 { SessionSetup.empty with
-                    workdir = Some directory
+                    workdir = Some(AbsolutePath.create directory)
                     provider = Some "provider"
                     model = Some "model"
                     reasoning_effort = Galatea.Protocol.Change.Set "high"
@@ -191,13 +191,12 @@ let private requests: (string * Request) list =
                             Map.ofList
                                 [
                                     "custom",
-                                    {
-                                        kind = "openai"
-                                        base_url = Some "https://example.test"
-                                        key_env = Some "KEY"
-                                        key_file = None
-                                        auth_file = None
-                                    }
+                                    SettingsFixtures.provider
+                                        ProviderKind.OpenAi
+                                        (Some "https://example.test")
+                                        (Some "KEY")
+                                        None
+                                        None
                                 ]
                         )
                     )
@@ -249,11 +248,19 @@ let tests =
                 let codec = ProtocolCodecs.inlineAgentSpec
                 let memberJson = """{"workspace":"none","handle":"reader","is_coordinator":false}"""
 
-                let member_ =
-                    JsonCodec.decodeText codec memberJson |> Result.defaultWith (string >> failwith)
+                let member_: GroupPresetMember =
+                    {
+                        handle = "reader"
+                        role_prompt = None
+                        profile = None
+                        is_coordinator = false
+                        workspace = GroupWorkspace.DirRo
+                        provider = None
+                        model = None
+                        reasoning_effort = Change.Keep
+                    }
 
-                let blank = { member_ with workdir = Some " " }
-                Expect.isError (JsonCodec.checkValue codec blank) "local form"
+                Expect.isError (GroupPreset.withWorkdir member_ (Some " ")) "local form"
                 let wire = memberJson.Replace("}", ""","workdir":" "}""")
                 Expect.isError (JsonCodec.decodeText codec wire) "wire field"
 
@@ -721,7 +728,7 @@ let tests =
                         (MessageTarget.Selector(
                             "main",
                             { SessionSetup.empty with
-                                workdir = Some directory
+                                workdir = Some(AbsolutePath.create directory)
                                 instructions = Some "TOKEN"
                             }
                         ))

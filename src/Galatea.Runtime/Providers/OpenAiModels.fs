@@ -33,7 +33,7 @@ module internal OpenAiModels =
     let private reasoning item =
         ProviderJson.advertisedLevels item
         |> Option.orElseWith (fun () ->
-            ProviderJson.effortLevels [ "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ] item)
+            ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.OpenAi) item)
         |> Option.orElseWith (fun () ->
             match ProviderJson.field "supported_parameters" item with
             | Some parameters when parameters.ValueKind = JsonValueKind.Array ->

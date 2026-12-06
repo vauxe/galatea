@@ -83,7 +83,16 @@ module internal GroupStore =
                 else
                     add tx id sid handle coordinator now
             | GroupMemberSession.Create(sid, settings) ->
-                StoreSessions.createSession tx settings None None now (Some sid) None None None false Set.empty
+                StoreSessions.createSession
+                    tx
+                    settings
+                    (SessionLineage.Root None)
+                    None
+                    now
+                    (Some sid)
+                    None
+                    false
+                    Set.empty
                 |> Result.bind (fun _ -> add tx id sid handle coordinator now)
         | GroupMemberEdit.Remove sid -> change sid "DELETE FROM group_members" [] true
         | GroupMemberEdit.SetMuted(sid, muted) ->
@@ -199,13 +208,6 @@ module internal GroupStore =
 
         member store.GroupSummariesFrom(cursor, needle, limit) : GroupSummaryRecord list * string option =
             store.ReadTransaction(fun tx ->
-                (nonNull tx.Connection)
-                    .CreateFunction(
-                        "group_directory_contains",
-                        Func<string, string, bool>(fun text query ->
-                            text.Contains(query, StringComparison.OrdinalIgnoreCase))
-                    )
-
                 let rows =
                     query
                         tx
@@ -215,10 +217,10 @@ module internal GroupStore =
                            )
                            SELECT id,title,archived,updated_at,
                                CASE WHEN @query IS NULL
-                                   OR group_directory_contains(page.id,@query)
-                                   OR group_directory_contains(page.title,@query)
+                                   OR listing_contains(page.id,@query)
+                                   OR listing_contains(page.title,@query)
                                    OR EXISTS (SELECT 1 FROM group_members
-                                              WHERE group_id=page.id AND group_directory_contains(handle,@query))
+                                              WHERE group_id=page.id AND listing_contains(handle,@query))
                                THEN (SELECT count(*) FROM group_members WHERE group_id=page.id) END
                            FROM page ORDER BY id"""
                         [
@@ -343,7 +345,7 @@ module internal GroupStore =
                 | Some _ -> Error "The post ID was already used for another request."
                 | None when
                     String.IsNullOrWhiteSpace content
-                    || HostGroups.bytes content > HostGroups.postLimit
+                    || HostGroups.bytes content > Galatea.ContentLimits.maximumGroupContentBytes
                     ->
                     Error "Group messages require 1 to 16384 bytes of text."
                 | None ->

@@ -269,7 +269,7 @@ module internal OmniPalette =
             SettingFields.modelChoicesFor provider snapshot.conversationDefaults
             |> List.truncate 12
             |> List.map (fun modelId ->
-                let active = conversation.model = Some modelId
+                let active = (conversation.Model(snapshot.sessions)) = Some modelId
 
                 "Model: " + modelId,
                 (if active then "Current model" else "Switch to this model"),

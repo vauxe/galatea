@@ -12,6 +12,7 @@
     <Compile Include="LocalInstallTests.fs" />
     <Compile Include="../StringComparisonGate.fs" Link="StringComparisonGate.fs" />
     <Compile Include="../MonitorLockGate.fs" Link="MonitorLockGate.fs" />
+    <Compile Include="../NativeImportGate.fs" Link="NativeImportGate.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

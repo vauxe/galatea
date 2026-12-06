@@ -315,7 +315,7 @@ module internal ClientGroups =
         operationOwner cid ClientOperation.GroupSubscription
 
     let private editorPanel snapshot =
-        GroupEditorModel.Empty(GroupEditorMode.Manage snapshot)
+        GroupEditorModel.Empty(GroupEditorMode.Manage(GroupManagement.Create snapshot))
         |> GroupEditorModel.seed (GroupForms.groupSeed snapshot)
         |> GroupDetail.Edit
         |> PanelPage.GroupEditor
@@ -343,6 +343,7 @@ module internal ClientGroups =
             let returning =
                 {
                     groupId = cid
+                    session = sid
                     bookmark = (state.interaction.reader (ReaderKey.Group cid)).Bookmark()
                 }
 
@@ -398,7 +399,7 @@ module internal ClientGroups =
 
                     { mergeMessage message view with
                         streams =
-                            message.session_id
+                            message.sender.sessionId
                             |> Option.map view.streams.Remove
                             |> Option.defaultValue view.streams
                         syncedThrough =
@@ -480,11 +481,11 @@ module internal ClientGroups =
         {
             id = message.id
             kind =
-                match message.sender_kind with
-                | GroupActorKind.User -> TranscriptKind.UserMessage
-                | GroupActorKind.Agent -> TranscriptKind.AssistantMessage
-                | GroupActorKind.System -> TranscriptKind.Notice
-            summary = TranscriptSummary.plain ("@" + message.handle)
+                match message.sender with
+                | GroupSender.User -> TranscriptKind.UserMessage
+                | GroupSender.Agent _ -> TranscriptKind.AssistantMessage
+                | GroupSender.System -> TranscriptKind.Notice
+            summary = TranscriptSummary.plain ("@" + message.sender.handle)
             text = message.content
             readFailed = false
             state = ItemState.Complete
@@ -818,7 +819,11 @@ module internal ClientGroups =
             match panel.state with
             | PanelPage.GroupEditor(GroupDetail.ConfirmDelete(group, _) | GroupDetail.Loading group)
             | PanelPage.GroupEditor(GroupDetail.Edit {
-                                                         mode = GroupEditorMode.Manage { group_id = group }
+                                                         mode = GroupEditorMode.Manage {
+                                                                                           snapshot = {
+                                                                                                          group_id = group
+                                                                                                      }
+                                                                                       }
                                                      }) -> group = cid
             | _ -> false
 

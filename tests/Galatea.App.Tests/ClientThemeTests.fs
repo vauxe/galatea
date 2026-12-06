@@ -109,12 +109,25 @@ let private previewWizard (stagePack: CompanionPack) theme =
                 }
         }
 
-    let wizard, _ = SetupWizard.start false preferences None
+    let state =
+        { ClientState.create "" "main" with
+            preferences = preferences
+            companionPacks = [ stagePack ]
+        }
 
+    let wizard, _ =
+        SetupWizard.start
+            false
+            { state.setupData with
+                preferences =
+                    { preferences with
+                        avatar = Some(AvatarSettingFields.defaultsForModel "/tmp/preview.pmx")
+                    }
+            }
+
+    state,
     { wizard with
-        step = SetupWizard.Provider wizard.providers
         settings = SetupWizard.LoadFailed "Host unavailable."
-        packs = [ stagePack ]
     }
 
 let private stagePack (fixture: CompanionPackFixture.PackFixture) =
@@ -616,10 +629,11 @@ let tests =
 
                         let state = ClientState.create "" "main"
                         let capabilities = caps TrueColor None
-                        stage.ConfigureTerminal(state, capabilities) |> ignore
+                        stage.ConfigureTerminal capabilities
 
                         let frame state =
-                            let palette, _, _, _, _ = stage.PrepareFrame(state, false)
+                            stage.BeforeFrame state
+                            let palette, _, _, _, _ = stage.PrepareFrame state
                             palette
 
                         let config, configEffects = act (ClientAction.OpenPanel PanelKind.Settings) state
@@ -752,6 +766,7 @@ let tests =
                         operation = "save"
                         target = state.selected
                         origin = PreferenceSaveOrigin.Config None
+                        retryAvatar = true
                         queuedBackdropDim = None
                         preferences = prefs
                     }
@@ -1013,10 +1028,11 @@ let tests =
             <| fun () ->
                 withStage (fun stage ->
                     let state = ClientState.create "" "main"
-                    stage.ConfigureTerminal(state, caps TrueColor None) |> ignore
+                    stage.ConfigureTerminal(caps TrueColor None)
 
                     let frame state =
-                        let palette, _, _, _, _ = stage.PrepareFrame(state, false)
+                        stage.BeforeFrame state
+                        let palette, _, _, _, _ = stage.PrepareFrame state
                         palette
 
                     let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) state
@@ -1039,10 +1055,20 @@ let tests =
                             "layout and draw reuse the palette"
 
                         let capabilities = caps TrueColor None
-                        stage.ConfigureTerminal(preview, capabilities) |> ignore
+                        stage.ConfigureTerminal capabilities
 
                         let setup, _ =
-                            stage.PrepareSetup(false, ignore, preview, previewWizard pack ClientTheme.Light)
+                            let local, wizard = previewWizard pack ClientTheme.Light
+
+                            let preview =
+                                { preview with
+                                    preferences = local.preferences
+                                    companionPacks = local.companionPacks
+                                    setup = Some wizard
+                                }
+
+                            stage.BeforeFrame preview
+                            stage.PrepareSetup(ignore, preview, wizard)
 
                         Expect.equal
                             setup.Background
@@ -1250,26 +1276,29 @@ let tests =
                     for theme in ClientTheme.ordered do
                         for depth in [ TrueColor; Palette256; Palette16 ] do
                             for background in [ None; Some(16uy, 24uy, 32uy); Some(245uy, 240uy, 226uy) ] do
-                                let wizard = previewWizard pack theme
+                                let preview, wizard = previewWizard pack theme
                                 let initial = ClientState.create "" "main"
 
                                 let workspace =
                                     { initial with
                                         preferences =
-                                            { wizard.preferences with
+                                            { preview.preferences with
                                                 avatar = Some avatarOptions
                                             }
                                         interaction =
                                             { initial.interaction with
-                                                avatar = Some(AvatarInteraction.create avatarOptions)
+                                                avatar = Some(AvatarInteraction.initial)
                                             }
                                     }
 
                                 let capabilities = caps depth background
-                                stage.ConfigureTerminal(workspace, capabilities) |> ignore
+                                stage.ConfigureTerminal capabilities
                                 let original = TerminalTheme.resolve theme capabilities
-                                let setup, _ = stage.PrepareSetup(false, ignore, workspace, wizard)
-                                let frame, _, _, _, _ = stage.PrepareFrame(workspace, false)
+                                let setupState = { preview with setup = Some wizard }
+                                stage.BeforeFrame setupState
+                                let setup, _ = stage.PrepareSetup(ignore, setupState, wizard)
+                                stage.BeforeFrame workspace
+                                let frame, _, _, _, _ = stage.PrepareFrame workspace
 
                                 Expect.equal
                                     (TerminalTheme.stageColors setup)
@@ -1293,7 +1322,8 @@ let tests =
                                             }
                                     }
 
-                                let inactivePalette, _, _, _, _ = stage.PrepareFrame(inactive, false)
+                                stage.BeforeFrame inactive
+                                let inactivePalette, _, _, _, _ = stage.PrepareFrame inactive
                                 Expect.equal inactivePalette original "no backdrop leaves palette unchanged")
 
             testCase "colored OSC canvases remain readable when xterm rounding crosses the luminance boundary"
@@ -1550,7 +1580,7 @@ let tests =
 
                     for theme in [ ClientTheme.Dark; ClientTheme.Light ] do
                         let p = palette theme
-                        let wizard = previewWizard pack theme
+                        let preview, wizard = previewWizard pack theme
 
                         for columns, rows in [ 80, 24; 100, 30; 50, 30 ] do
                             let layout = SetupWizardView.layout columns rows true
@@ -1566,6 +1596,7 @@ let tests =
                             let screen =
                                 SetupWizardView.renderWithGallery
                                     (fun _ _ _ _ -> None)
+                                    preview.setupData
                                     p
                                     ignore
                                     wizard
@@ -1609,18 +1640,10 @@ let tests =
                                 (TerminalTheme.overBackdrop p).Foreground
                                 "nameplate uses backdrop ink"
 
-                            use companion = new CompanionView(None, ignore, discoverOnCreate = false)
-                            Expect.isSome (SetupWizard.preview wizard) "runner has an active preview"
+                            use companion = new CompanionView(ignore)
+                            Expect.isSome (SetupWizard.preview preview.setupData wizard) "runner has an active preview"
 
-                            let runner =
-                                SetupWizardRunner.view
-                                    (struct (columns, rows))
-                                    p
-                                    companion
-                                    false
-                                    ignore
-                                    (ClientState.create "" "main")
-                                    wizard
+                            let runner = SetupWizardRunner.view columns rows p companion ignore preview wizard
 
                             let buffer = draw columns rows p runner
 
@@ -1695,22 +1718,17 @@ let tests =
                     for theme in [ ClientTheme.Dark; ClientTheme.Light ] do
                         let p = palette theme
                         let state = ClientState.create "" "main"
-                        use companion = new CompanionView(None, ignore, discoverOnCreate = false)
+                        use companion = new CompanionView(ignore)
 
                         let wizard, _ =
                             SetupWizard.start
                                 false
-                                { ClientPreferences.defaults with
-                                    theme = theme
+                                { state.setupData with
+                                    preferences = { state.preferences with theme = theme }
                                 }
-                                None
 
                         let buffer =
-                            draw
-                                80
-                                24
-                                p
-                                (SetupWizardRunner.view (struct (80, 24)) p companion false ignore state wizard)
+                            draw 80 24 p (SetupWizardRunner.view 80 24 p companion ignore state wizard)
 
                         for y in 0..23 do
                             for x in 0..79 do

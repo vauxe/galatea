@@ -215,12 +215,8 @@ module ClientPreferences =
             | :? UnauthorizedAccessException as failure -> return! Error failure.Message
         }
 
-    let private saveGate = Lock()
-
-    let private saveUnlocked path (preferences: ClientPreferences) =
+    let private writeFile (path: string) directory existed (preferences: ClientPreferences) =
         result {
-            do! requireAbsolute path
-
             let! validatedAvatar =
                 match preferences.avatar with
                 | None -> Ok None
@@ -247,58 +243,32 @@ module ClientPreferences =
             let encoded = Utf8.encode serialized
             do! check (encoded.Length <= 65_536) "Preferences exceed 64 KiB."
 
-            let! existed = checkWritableTarget path
+            let temporary =
+                Path.Combine(directory, ".tui-" + Guid.NewGuid().ToString("N") + ".tmp")
 
             try
-                let directory =
-                    Path.GetDirectoryName path
-                    |> Option.ofObj
-                    |> Option.filter (String.IsNullOrEmpty >> not)
+                do
+                    use output =
+                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
-                match directory with
-                | Some dir when not (Directory.Exists dir) ->
-                    Directory.CreateDirectory(
-                        dir,
-                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                    )
-                    |> ignore
-                | _ -> ()
+                    output.Write encoded
+                    output.Flush(true)
 
-                let tempDir = directory |> Option.defaultWith Path.GetTempPath
+                let mode =
+                    if existed then
+                        File.GetUnixFileMode path
+                    else
+                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
-                let temporary =
-                    Path.Combine(tempDir, ".tui-" + Guid.NewGuid().ToString("N") + ".tmp")
+                File.SetUnixFileMode(temporary, mode)
 
-                try
-                    do
-                        use output =
-                            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                        output.Write encoded
-                        output.Flush(true)
-
-                    let mode =
-                        if existed then
-                            File.GetUnixFileMode path
-                        else
-                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
-                    File.SetUnixFileMode(temporary, mode)
-
-                    do! checkWritableTarget path |> Result.map ignore
-                    File.Move(temporary, path, true)
-                    return ()
-                finally
-                    if File.Exists temporary then
-                        File.Delete temporary
-            with
-            | :? IOException
-            | :? NotSupportedException
-            | :? UnauthorizedAccessException as failure -> return! Error failure.Message
+                do! checkWritableTarget path |> Result.map ignore
+                File.Move(temporary, path, true)
+                return ()
+            finally
+                if File.Exists temporary then
+                    File.Delete temporary
         }
-
-    let save path preferences =
-        Galatea.Sync.withLock saveGate (fun () -> saveUnlocked path preferences)
 
     let private lockPreferences lockPath =
         task {
@@ -318,45 +288,61 @@ module ClientPreferences =
                 return Error "Cannot acquire preferences lock."
         }
 
-    let internal updateAsync path edit =
+    let private write path change =
         task {
             match requireAbsolute path with
             | Error reason -> return Error reason
             | Ok() ->
                 try
-                    let parent = Path.GetDirectoryName path |> nonNull
+                    let path = Path.GetFullPath path
 
-                    Directory.CreateDirectory(
-                        parent,
-                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                    )
-                    |> ignore
+                    match Path.GetDirectoryName path |> Option.ofObj with
+                    | None -> return Error "Preferences path is a directory."
+                    | Some directory ->
+                        Directory.CreateDirectory(
+                            directory,
+                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                        )
+                        |> ignore
 
-                    let! held = lockPreferences (path + ".lock")
+                        let! held = lockPreferences (path + ".lock")
 
-                    return
-                        result {
-                            use! _held = held
-                            let! exists = checkWritableTarget path
-
-                            let latest =
-                                if exists then
-                                    try
-                                        readContents path |> Result.defaultValue defaults
-                                    with :? IOException as failure when BoundedIO.isMissing failure ->
-                                        defaults
-                                else
-                                    defaults
-
-                            let updated = edit latest
-                            do! save path updated
-                            return updated
-                        }
+                        return
+                            result {
+                                use! _held = held
+                                let! exists = checkWritableTarget path
+                                let updated = change exists
+                                do! writeFile path directory exists updated
+                                return updated
+                            }
                 with
                 | :? IOException
-                | :? ArgumentException
                 | :? NotSupportedException
                 | :? UnauthorizedAccessException as failure -> return Error failure.Message
+        }
+
+    let save path preferences =
+        (write path (fun _ -> preferences)).GetAwaiter().GetResult()
+        |> Result.map ignore
+
+    let internal updateAsync path edit =
+        let change exists =
+            let latest =
+                if exists then
+                    try
+                        readContents path |> Result.defaultValue defaults
+                    with :? IOException as failure when BoundedIO.isMissing failure ->
+                        defaults
+                else
+                    defaults
+
+            edit latest
+
+        task {
+            try
+                return! write path change
+            with :? ArgumentException as failure ->
+                return Error failure.Message
         }
 
     let update path edit =
@@ -382,41 +368,33 @@ module ClientPreferences =
                 }
         }
 
-    /// Only the UI loop submits writes. Queue their replies in the same order as their disk updates.
+    /// Serialize disk updates and their receipts across workspace and setup actions.
     type internal Writer() =
-        let mutable last = Task.CompletedTask
+        let gate = AsyncResourceGate(CancellationToken.None)
 
-        member _.EnqueueAsync
+        member _.Enqueue
             (
                 write: unit -> Task<Result<ClientPreferences, string>>,
                 deliver: Result<ClientPreferences, string> -> Task<unit>
             ) =
-            let previous = last
+            gate.Run(
+                CancellationToken.None,
+                fun _ ->
+                    Task.Run<unit>(fun () ->
+                        task {
+                            let! result =
+                                task {
+                                    try
+                                        return! write ()
+                                    with
+                                    | :? ArgumentException
+                                    | :? IOException
+                                    | :? InvalidDataException
+                                    | :? UnauthorizedAccessException as failure -> return Error failure.Message
+                                }
 
-            last <-
-                task {
-                    try
-                        do! previous
-                    // boundary: A failed write or delivery belongs to its own enqueue receipt.
-                    with _ ->
-                        ()
+                            do! deliver result
+                        })
+            )
 
-                    let! result =
-                        Task.Run<Result<ClientPreferences, string>>(fun () ->
-                            task {
-                                try
-                                    return! write ()
-                                with
-                                | :? ArgumentException
-                                | :? IOException
-                                | :? InvalidDataException
-                                | :? UnauthorizedAccessException as failure -> return Error failure.Message
-                            })
-
-                    do! deliver result
-                }
-
-            last
-
-        member this.Enqueue(write, deliver) =
-            this.EnqueueAsync((fun () -> Task.FromResult(write ())), deliver)
+        member _.Close() = gate.Close()

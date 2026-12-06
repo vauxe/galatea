@@ -29,7 +29,7 @@ let private seed (source: string) =
     use store = Galatea.Agent.Store.Open(Path.Combine(source, "agent"))
 
     let session =
-        store.CreateSession(settings, None, Some "kept", DateTimeOffset.UtcNow)
+        store.CreateSession(settings, Galatea.Agent.SessionLineage.Root None, Some "kept", DateTimeOffset.UtcNow)
         |> Result.defaultWith failtest
 
     store.Append(
@@ -62,12 +62,12 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version=2"
+                            command.CommandText <- "PRAGMA user_version=1"
                             command.ExecuteNonQuery() |> ignore
                             let target = Path.Combine(root, "target")
 
                             match Maintenance.restore target source with
-                            | Error reason -> Expect.stringContains reason "version 2" "compatibility diagnosis"
+                            | Error reason -> Expect.stringContains reason "version 1" "compatibility diagnosis"
                             | Ok() -> failtest "incompatible store published"
 
                             Expect.isFalse
@@ -76,8 +76,8 @@ let tests =
 
                             Expect.isEmpty (Directory.GetDirectories(root, ".galatea-copy-*")) "staging cleaned"))
 
-                    testCase "restore refuses a damaged v1 schema before installing configuration" (fun () ->
-                        withDirectorySync "galatea-incomplete-v1-" (fun root ->
+                    testCase "restore refuses a damaged v2 schema before installing configuration" (fun () ->
+                        withDirectorySync "galatea-incomplete-v2-" (fun root ->
                             let source = Path.Combine(root, "backup")
 
                             do
@@ -94,7 +94,7 @@ let tests =
                             command.CommandText <- "DROP TABLE tasks"
                             command.ExecuteNonQuery() |> ignore
                             let target = Path.Combine(root, "target")
-                            Expect.isError (Maintenance.restore target source) "v1 with missing table refused"
+                            Expect.isError (Maintenance.restore target source) "v2 with missing table refused"
                             Expect.isFalse (Directory.Exists target) "defaults and store absent"))
 
                     testCase

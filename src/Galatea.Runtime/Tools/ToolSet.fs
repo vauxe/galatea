@@ -12,6 +12,7 @@ open Galatea.App.Common
 [<NoEquality; NoComparison>]
 type internal ToolSetOptions =
     {
+        directory: string
         shell: Sandbox
         allowUnsandboxed: unit -> bool
         shellEnvironment: Settings -> Set<string> * Set<string>
@@ -35,12 +36,8 @@ type internal ToolSet =
         snapshot: unit -> ToolSnapshot
         getNotices: unit -> string list
         fileTracker: FileTracker
-        reload:
-            McpMountOptions list
-                -> (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task)
-                -> CancellationToken
-                -> Task<Result<string list, string>>
-        refreshShell: (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) -> CancellationToken -> Task<unit>
+        loadedMcp: unit -> McpMountOptions list
+        reload: Host -> McpMountOptions list -> CancellationToken -> Task<Result<string list * SessionId list, string>>
         close: unit -> Task
     }
 
@@ -53,12 +50,39 @@ module internal ToolSet =
     [<NoEquality; NoComparison>]
     type private Active =
         {
-            build: bool -> ToolSnapshot
-            allowUnsandboxed: bool
             snapshot: ToolSnapshot
             mounts: Map<McpMountOptions, McpToolAdapters.Mount>
             notices: string list
         }
+
+    let catalog (adapters: ToolAdapter list) =
+        [
+            for adapter in adapters do
+                adapter.spec.name, (adapter.spec, adapter.source.Label)
+            for spec in Host.BuiltInTools do
+                spec.name, (spec, "Galatea")
+        ]
+        |> Map.ofList
+
+    let rootAdapters directory allowUnsandboxed (snapshot: ToolSnapshot) =
+        let caps =
+            {
+                isChild = false
+                mode = PermissionMode.Ask
+                workspace = Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
+                allowUnsandboxed = allowUnsandboxed
+            }
+
+        ToolCatalog.SelectAdapters(snapshot, caps)
+
+    let rootCatalog directory allowUnsandboxed snapshot =
+        rootAdapters directory allowUnsandboxed snapshot
+        |> Map.values
+        |> Seq.toList
+        |> catalog
+
+    let rootNames catalog =
+        (catalog |> Map.keys |> Set.ofSeq).Remove "tool_search"
 
     let private closeAll mounts =
         mounts
@@ -104,18 +128,12 @@ module internal ToolSet =
                         active.run context arguments cancellation
             }
 
-        let build skills external offered =
+        let build skills external =
             {
                 adapters = files @ [ web ] @ skills @ external |> List.map decorate
                 shell =
                     Some(fun caps ->
-                        ShellTool.forSession
-                            options.shell
-                            options.shellEnvironment
-                            options.allowUnsandboxed
-                            { caps with
-                                allowUnsandboxed = offered && caps.allowUnsandboxed
-                            }
+                        ShellTool.forSession options.shell options.shellEnvironment options.allowUnsandboxed caps
                         |> decorate)
             }
 
@@ -131,15 +149,13 @@ module internal ToolSet =
 
         let mutable active =
             {
-                build = build [] []
-                allowUnsandboxed = false
                 snapshot = ToolSnapshot.defaults []
                 mounts = Map.empty
                 notices = []
             }
 
         let read () = Volatile.Read(&active)
-        let reloadGate = AsyncResourceGate(CancellationToken.None)
+        let reloadGate = AsyncResourceGate(cancellation)
 
         let forceRetirement =
             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -156,7 +172,7 @@ module internal ToolSet =
                         yield! retirement.GetAwaiter().GetResult()
             ]
 
-        let reload next (publish: ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) cancellation =
+        let reload host next cancellation =
             reloadGate.Run(
                 cancellation,
                 fun token ->
@@ -205,16 +221,12 @@ module internal ToolSet =
                                             (mounts |> List.map (fst >> _.prefix))
                                             options.skillDirectories
                                         |> Result.bind (fun (skill, skillNotices) ->
-                                            let rebuild =
-                                                build [ skill ] (mounts |> List.rev |> List.collect (snd >> _.tools))
-
-                                            let offered = options.allowUnsandboxed ()
-
                                             validate
                                                 {
-                                                    snapshot = rebuild offered
-                                                    allowUnsandboxed = offered
-                                                    build = rebuild
+                                                    snapshot =
+                                                        build
+                                                            [ skill ]
+                                                            (mounts |> List.rev |> List.collect (snd >> _.tools))
                                                     mounts = Map.ofList mounts
                                                     notices = skillNotices @ mcpNotices
                                                 })
@@ -236,10 +248,43 @@ module internal ToolSet =
                                         let specs =
                                             retired |> List.collect (fun (_, mount) -> mount.tools |> List.map _.spec)
 
-                                        let drained =
-                                            publish specs next.snapshot (fun () ->
-                                                Volatile.Write(&active, next)
-                                                committed <- true)
+                                        let replace () =
+                                            Volatile.Write(&active, next)
+                                            committed <- true
+
+                                        let drained, updated =
+                                            match host with
+                                            | Some(host: Host) ->
+                                                let names snapshot =
+                                                    rootCatalog options.directory false snapshot |> rootNames
+
+                                                let prior = names previous.snapshot
+                                                let current = names next.snapshot
+                                                let removed = Set.difference prior current
+                                                let added = Set.difference current prior
+
+                                                let select selected =
+                                                    let kept = Set.difference selected removed
+
+                                                    if Set.isSubset prior selected then
+                                                        Set.union kept added
+                                                    else
+                                                        kept
+
+                                                host.ReplaceToolSnapshot(
+                                                    specs,
+                                                    fun () ->
+                                                        replace ()
+
+                                                        try
+                                                            Ok(host.SyncRootTools select)
+                                                        // boundary: Retire the previous mounts before propagating a post-swap storage failure.
+                                                        with failure ->
+                                                            Error(ExceptionDispatchInfo.Capture failure)
+                                                )
+                                            | None ->
+                                                replace ()
+                                                Task.CompletedTask, Ok []
 
                                         if not retired.IsEmpty then
                                             retiring.Add(
@@ -250,7 +295,11 @@ module internal ToolSet =
                                                 }
                                             )
 
-                                        return Ok(next.notices @ completedRetirements ())
+                                        match updated with
+                                        | Ok sessions -> return Ok(next.notices @ completedRetirements (), sessions)
+                                        | Error failure ->
+                                            failure.Throw()
+                                            return raise failure.SourceException
                                 // boundary: A failed attempt owns the new mounts until it publishes the snapshot.
                                 with failure ->
                                     if not committed then
@@ -272,25 +321,6 @@ module internal ToolSet =
                                 |> Result.mapError (fun reason -> String.concat "\n" (reason :: failures))
                         else
                             return outcome
-                    }
-            )
-
-        let refreshShell (publish: ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) cancellation =
-            reloadGate.Run(
-                cancellation,
-                fun _ ->
-                    task {
-                        let previous = read ()
-                        let offered = options.allowUnsandboxed ()
-
-                        if offered <> previous.allowUnsandboxed then
-                            let next =
-                                { previous with
-                                    snapshot = previous.build offered
-                                    allowUnsandboxed = offered
-                                }
-
-                            do! publish [] next.snapshot (fun () -> Volatile.Write(&active, next))
                     }
             )
 
@@ -322,14 +352,7 @@ module internal ToolSet =
 
         task {
             try
-                match!
-                    reload
-                        options.mcp
-                        (fun _ _ publish ->
-                            publish ()
-                            Task.CompletedTask)
-                        cancellation
-                with
+                match! reload None options.mcp cancellation with
                 | Error reason ->
                     do! closing.Value
                     return Error reason
@@ -340,8 +363,8 @@ module internal ToolSet =
                                 snapshot = fun () -> (read ()).snapshot
                                 getNotices = fun () -> (read ()).notices
                                 fileTracker = tracker
-                                reload = reload
-                                refreshShell = refreshShell
+                                loadedMcp = fun () -> (read ()).mounts |> Map.keys |> Seq.toList
+                                reload = fun host -> reload (Some host)
                                 close = fun () -> closing.Value
                             }
             // boundary: Initialization may fail before the caller receives the resource owner.

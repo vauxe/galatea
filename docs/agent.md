@@ -27,10 +27,10 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens three unpooled SQLite connections to `<data>/agent/galatea.sqlite` in WAL mode. Scheduling reads and Session observation body reads use separate read-only connections. Writes use a read/write connection. Each connection uses a 10-second busy timeout and serializes its own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. Only an empty database with no user objects can be initialized at SQLite `user_version` 1. Opening an existing store checks its version, SQLite integrity, foreign keys and Session lineage before enabling WAL. It verifies that every child references an existing `Root` parent (`root_id = parent_id`) and every `group_members` row references an existing `Root` Session. If `galatea.sqlite` is absent while legacy `agent.sqlite` or `channels.sqlite` exists in the same store directory, opening fails rather than mixing legacy `sessions/` files with a new database.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. Only an empty database with no user objects can be initialized at SQLite `user_version` 2. Opening an existing store checks its version (rejecting v1 and unknown future versions without modification), SQLite integrity, foreign keys and Session lineage before enabling WAL. It verifies that every child references an existing `Root` parent (`root_id = parent_id`) and every `group_members` row references an existing `Root` Session. If `galatea.sqlite` is absent while legacy `agent.sqlite` or `channels.sqlite` exists in the same store directory, opening fails rather than mixing legacy `sessions/` files with a new database.
 
 ```sql
-sessions(id, parent_id, root_id, origin_turn_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, first_user_id, parent_reported_id, auto_close, activated_tools)
+sessions(id, parent_id, root_id, origin_turn_id, title, selector, head_id, settings, worktree_id, workspace_path, workspace_access, spent, budget, closed, auto_close, created_at, parent_reported_id, needs_recovery, last_activity_at, first_user_id, activated_tools)
 messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)   -- UNIQUE(session_id, client_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, facts, started_at, finished_at)
@@ -117,7 +117,7 @@ The side-question request reuses the Session's effective instructions, offered t
 
 ## Loop
 
-Each Session runs at most one model step at a time. Pure loop decisions live in `Loop` and `HostState`; `Host` executes the effects.
+Each Session runs at most one model step at a time. Pure loop decisions live in `Loop` and `Scheduling`, `SessionCoordinator` owns live scheduling state, and `Host` executes the effects.
 
 1. **Wake**: New input, a task notification, a question answer (`Host.Respond`), or a permission decision wakes the Session. Wakes arriving mid-step are recorded and handled when the step ends.
 2. **Attach**: The host first checks for a suspended tool turn. Queued input attaches under `head` after its results commit. If the head does not need a model reply, the Session goes idle.
@@ -191,7 +191,7 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 
 1. Matching deny rule denies the call in every mode.
 2. In `Plan`, edits and shell targets outside the offline sandbox are denied. External tools always require approval.
-3. `Bypass` allows the call (except `todo`, which still evaluates explicit ask rules).
+3. `Bypass` allows the call (except `todo` and `tool_search`, which still evaluate explicit ask rules).
 4. Matching ask rule prompts the user, except for `ask_user`.
 5. Matching allow rule allows the call.
 6. The mode default decides:

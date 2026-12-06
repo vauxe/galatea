@@ -326,7 +326,7 @@ let tests =
                 Expect.isFalse (view.items.ContainsKey "input:record") "raw input row is removed"
 
                 Expect.equal
-                    (List.ofSeq view.displayOrder)
+                    (List.ofSeq view.timeline.Order)
                     [ "shell:local" ]
                     "the existing shell row keeps its display slot"
 

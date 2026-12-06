@@ -26,12 +26,139 @@ let private choose preset =
 let private edit field text =
     Msg.Edit(field, (TextEditor text).MoveDocumentEnd())
 
+[<NoComparison>]
+type private WizardScenario =
+    {
+        model: SetupWizard.Model
+        data: SetupWizard.Data
+    }
+
+    member this.step = this.model.step
+    member this.baseline = SetupWizard.baseline this.data this.model
+    member this.preferences = this.data.preferences
+    member this.packs = this.data.packs
+
+    member this.providers =
+        match this.model.step with
+        | Provider form -> form
+        | _ -> this.model.providerDraft.Value
+
+    member this.packScan = this.model.packScan
+    member this.packDiagnostics = this.model.packDiagnostics
+    member this.error = this.model.error
+    member this.feedback = this.model.feedback
+    member this.loading = this.model.loading
+    member this.companionSync = this.model.companionSync
+    member this.copyAttempt = this.model.copyAttempt
+    member this.restart = this.model.restart
+
+let private startScenario attached preferences settings =
+    let data: SetupWizard.Data =
+        {
+            settings = settings
+            preferences = preferences
+            packs = []
+            models = None
+        }
+
+    let model, effects = SetupWizard.start attached data
+    { model = model; data = data }, effects
+
+let private advanceWizard message (wizard: WizardScenario) =
+    let model, data, work, outcome = SetupWizard.update wizard.data message wizard.model
+
+    let next =
+        if obj.ReferenceEquals(model, wizard.model) && data = wizard.data then
+            wizard
+        else
+            { model = model; data = data }
+
+    next, work, outcome
+
+let private renderScenario palette dispatch (wizard: WizardScenario) columns rows layout stage =
+    SetupWizardView.render wizard.data palette dispatch wizard.model columns rows layout stage
+
+let private renderScenarioGallery tileFrame palette dispatch (wizard: WizardScenario) columns rows layout stage =
+    SetupWizardView.renderWithGallery tileFrame wizard.data palette dispatch wizard.model columns rows layout stage
+
+let private focusScenario (wizard: WizardScenario) =
+    SetupWizard.focusKey wizard.data wizard.model
+
+let private previewScenario (wizard: WizardScenario) =
+    SetupWizard.preview wizard.data wizard.model
+
+let private scenario (snapshot: ClientSnapshot) =
+    {
+        model = snapshot.setup.Value
+        data = snapshot.setupData
+    }
+
+let private attachWizard (wizard: WizardScenario) (snapshot: ClientSnapshot) =
+    { snapshot with
+        setup = Some wizard.model
+        setupModels = wizard.data.models
+        conversationDefaults = wizard.data.settings
+        preferences = wizard.data.preferences
+        companionPacks = wizard.data.packs
+    }
+
+let private stepIndex (wizard: WizardScenario) = SetupWizard.stepNumber wizard.model
+
+let private focusTransition message (previous: WizardScenario option) (next: WizardScenario) =
+    SetupWizard.focusAfter next.data message (previous |> Option.map _.model) next.model
+
+let private modelOptions (wizard: WizardScenario) form =
+    SetupWizard.modelChoices wizard.data wizard.model form
+
+let private updatePreferences change (wizard: WizardScenario) =
+    { wizard with
+        data =
+            { wizard.data with
+                preferences = change wizard.data.preferences
+            }
+    }
+
+let private withPacks packs (wizard: WizardScenario) =
+    { wizard with
+        data = { wizard.data with packs = packs }
+    }
+
+let private updateWizard change (wizard: WizardScenario) =
+    { wizard with
+        model = change wizard.model
+    }
+
+let private prepareWizardFrame
+    (director: AvatarDirectorRunner)
+    width
+    height
+    palette
+    companion
+    drawing
+    dispatch
+    state
+    wizard
+    =
+    let snapshot = attachWizard wizard state
+
+    if drawing then
+        SetupWizardRunner.prepare
+            width
+            height
+            palette
+            companion
+            (director.Publish(DirectorInput.project snapshot))
+            snapshot
+            wizard.model
+
+    SetupWizardRunner.view width height palette companion dispatch snapshot wizard.model
+
 let private step message wizard =
-    let next, _, _ = SetupWizard.update message wizard
+    let next, _, _ = advanceWizard message wizard
     next
 
 let private skipCharacter wizard =
-    match SetupWizard.update Msg.SkipCharacter wizard with
+    match advanceWizard Msg.SkipCharacter wizard with
     | saving, [ Effect.SaveCompanion(id, _, options) ], Continue ->
         step
             (Msg.CompanionSaved(
@@ -45,15 +172,15 @@ let private skipCharacter wizard =
     | _ -> failtest "Expected a text-only preference save"
 
 let private enter baseline =
-    SetupWizard.start true ClientPreferences.defaults (Some baseline)
+    startScenario true ClientPreferences.defaults (Some baseline)
     |> fst
     |> skipCharacter
 
 let private saveWith message wizard =
     let pending =
-        match SetupWizard.update message wizard with
+        match advanceWizard message wizard with
         | writing, [ Effect.WriteKey(id, name, _) ], Continue ->
-            SetupWizard.update (Msg.KeyWritten(id, Ok($"/private/%s{name}.key"))) writing
+            advanceWizard (Msg.KeyWritten(id, Ok($"/private/%s{name}.key"))) writing
         | result -> result
 
     match pending with
@@ -193,7 +320,7 @@ let private interactWith (device: TestTerminalDevice) attach services preference
     }
 
 let private interact width height services preferences journey =
-    interactWith (TestTerminalDevice(width, height)) ignore services preferences journey
+    interactWith (TestTerminalDevice(width, height)) (ignore, ignore) services preferences journey
 
 let private pmxOptions =
     {
@@ -235,7 +362,7 @@ let private drawWithPalette palette width height focus element =
 let private draw = drawWithPalette palette
 
 let private companionStep () =
-    let start = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+    let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
     step (Msg.PacksDiscovered(start.packScan.Value, [], [])) start
 
 let private pickCompanion (pack: CompanionPack) snapshot message =
@@ -247,10 +374,10 @@ let private pickCompanion (pack: CompanionPack) snapshot message =
                 ModelMatch = spec.ModelMatch
             })
 
-    let start = SetupWizard.start true ClientPreferences.defaults (Some snapshot) |> fst
+    let start = startScenario true ClientPreferences.defaults (Some snapshot) |> fst
     let wall = step (Msg.PacksDiscovered(start.packScan.Value, packs, [])) start
 
-    match SetupWizard.update message wall with
+    match advanceWizard message wall with
     | pending, [ Effect.SaveCompanion(id, _, options) ], _ ->
         step
             (Msg.CompanionSaved(
@@ -267,10 +394,10 @@ let private pickCharacter pack snapshot index =
     pickCompanion pack snapshot (Msg.PickTile index)
 
 let private previewId wizard =
-    SetupWizard.preview wizard |> Option.map (fun (_, pack) -> pack.Id)
+    previewScenario wizard |> Option.map (fun (_, pack) -> pack.Id)
 
 let private highlight choice wizard =
-    let next, work, outcome = SetupWizard.update (Msg.SelectProvider choice) wizard
+    let next, work, outcome = advanceWizard (Msg.SelectProvider choice) wizard
     Expect.isEmpty work "highlighting a provider performs no I/O"
     Expect.equal outcome Continue "highlighting only changes the preview"
     Expect.equal next.preferences wizard.preferences "browsing preserves preferences"
@@ -278,9 +405,9 @@ let private highlight choice wizard =
 
 let private wizardScreen width height wizard =
     let frame =
-        SetupWizardView.render palette ignore wizard width height SetupWizardView.Compact None
+        renderScenario palette ignore wizard width height SetupWizardView.Compact None
 
-    let buffer, _ = draw width height (focusKey wizard) frame
+    let buffer, _ = draw width height (focusScenario wizard) frame
     Array.init height buffer.RowText |> String.concat "\n"
 
 let private unitTests =
@@ -304,7 +431,7 @@ let private unitTests =
 
         testCase "Settings failure survives the companion step and retry exposes only live keys"
         <| fun () ->
-            let start = SetupWizard.start true ClientPreferences.defaults None |> fst
+            let start = startScenario true ClientPreferences.defaults None |> fst
 
             let failed =
                 start
@@ -333,15 +460,17 @@ let private unitTests =
                 let spec = tiles[0].Value
 
                 let failed =
-                    { wizard with
-                        step =
-                            Companion
-                                { form with
-                                    activity = Idle
-                                    focus = 0
-                                    failures = Map.ofList [ spec.Id, "Bad pack digest." ]
-                                }
-                    }
+                    wizard
+                    |> updateWizard (fun model ->
+                        { model with
+                            step =
+                                Companion
+                                    { form with
+                                        activity = Idle
+                                        focus = 0
+                                        failures = Map.ofList [ spec.Id, "Bad pack digest." ]
+                                    }
+                        })
 
                 Expect.stringContains
                     (wizardScreen 54 20 failed)
@@ -352,10 +481,13 @@ let private unitTests =
         testCase "Preset and existing credentials stay exclusive and existing key bytes have no editor"
         <| fun () ->
             let existing =
-                { SettingsFixtures.defaults.config.providers.Value["openai"] with
-                    key_file = Some "/private/openai.key"
-                    key_env = None
-                }
+                SettingsFixtures.changeProvider
+                    SettingsFixtures.defaults.config.providers.Value["openai"]
+                    None
+                    None
+                    (Some None)
+                    (Some(Some "/private/openai.key"))
+                    None
 
             let snapshot =
                 { initial with
@@ -422,9 +554,9 @@ let private unitTests =
                 let credential = step Msg.Advance state
 
                 let frame =
-                    SetupWizardView.render palette ignore credential 120 36 SetupWizardView.Compact None
+                    renderScenario palette ignore credential 120 36 SetupWizardView.Compact None
 
-                let buffer, tree = draw 120 36 (focusKey credential) frame
+                let buffer, tree = draw 120 36 (focusScenario credential) frame
 
                 match (ClientPanelScreenTestFixture.find "setup:Key" tree).Element.Node with
                 | Edit(spec, true) -> Expect.equal spec.Placeholder "Hidden input" "masked key input"
@@ -457,10 +589,7 @@ let private unitTests =
                 ] do
                 for ready in [ false; true ] do
                     let dto =
-                        { original with
-                            key_file = file
-                            key_env = env
-                        }
+                        SettingsFixtures.changeProvider original None None (Some env) (Some file) None
 
                     let baseline =
                         { initial with
@@ -503,7 +632,7 @@ let private unitTests =
                         let mutable next = state
 
                         let frame =
-                            SetupWizardView.render
+                            renderScenario
                                 palette
                                 (fun msg -> next <- step msg next)
                                 state
@@ -512,7 +641,7 @@ let private unitTests =
                                 SetupWizardView.Compact
                                 None
 
-                        let _, tree = draw 120 36 (focusKey state) frame
+                        let _, tree = draw 120 36 (focusScenario state) frame
 
                         match (ClientPanelScreenTestFixture.find id tree).Element.Node with
                         | Button button ->
@@ -549,12 +678,12 @@ let private unitTests =
                 |> step (edit Field.ModelId "custom-model")
 
             let writing, keyId =
-                match SetupWizard.update Msg.Advance editing with
+                match advanceWizard Msg.Advance editing with
                 | next, [ Effect.WriteKey(id, "anthropic", "fixture-secret") ], Continue -> next, id
                 | _ -> failtest "The credential uses a local-only effect"
 
             let pending, id =
-                match SetupWizard.update (Msg.KeyWritten(keyId, Ok "/private/anthropic.key")) writing with
+                match advanceWizard (Msg.KeyWritten(keyId, Ok "/private/anthropic.key")) writing with
                 | next, [ Effect.Save(id, _, sections, _) ], Continue ->
                     Expect.isFalse
                         ((ClientProtocol.encode (Request.Settings("test", SettingsRequest.Update("version", sections))))
@@ -577,7 +706,7 @@ let private unitTests =
                 step (Msg.Saved(id, Error(SaveFailure.Conflict(Ok latest)), None)) pending
 
             Expect.equal refused.baseline (Some latest) "refreshed configuration"
-            Expect.equal (stepNumber refused) 3 "request a new key after discarding the pending file"
+            Expect.equal (stepIndex refused) 3 "request a new key after discarding the pending file"
             Expect.stringContains refused.error.Value "Paste the API key again" "clear recovery action"
 
             match (refused |> step (edit Field.Key "replacement") |> step Msg.Advance).step with
@@ -587,10 +716,13 @@ let private unitTests =
             let path = "/private/anthropic.key"
 
             let provider =
-                { SettingsFixtures.defaults.config.providers.Value["openai"] with
-                    key_env = None
-                    key_file = Some path
-                }
+                SettingsFixtures.changeProvider
+                    SettingsFixtures.defaults.config.providers.Value["openai"]
+                    None
+                    None
+                    (Some None)
+                    (Some(Some path))
+                    None
 
             let referenced =
                 { latest with
@@ -638,25 +770,26 @@ let private unitTests =
 
             for replacement in
                 [
-                    Some
-                        { provider with
-                            base_url = Some "https://changed.invalid/v1"
-                        }
-                    Some
-                        { provider with
-                            key_env = Some "OTHER_KEY"
-                        }
-                    Some
-                        { provider with
-                            key_env = None
-                            key_file = Some "/keys/other.key"
-                        }
-                    Some
-                        { provider with
-                            kind = "chatgpt"
-                            key_env = None
-                            auth_file = Some "/other/auth"
-                        }
+                    Some(
+                        SettingsFixtures.changeProvider
+                            provider
+                            None
+                            (Some(Some "https://changed.invalid/v1"))
+                            None
+                            None
+                            None
+                    )
+                    Some(SettingsFixtures.changeProvider provider None None (Some(Some "OTHER_KEY")) (Some None) None)
+                    Some(
+                        SettingsFixtures.changeProvider
+                            provider
+                            None
+                            None
+                            (Some None)
+                            (Some(Some "/keys/other.key"))
+                            None
+                    )
+                    Some(ProviderDto.ChatGpt(Some "/other/auth"))
                     None
                 ] do
                 let latest =
@@ -671,20 +804,13 @@ let private unitTests =
                 let reviewed =
                     step (Msg.Saved(id, Error(SaveFailure.Conflict(Ok latest)), None)) pending
 
-                Expect.equal (stepNumber reviewed) 2 "old credential cannot be retried"
+                Expect.equal (stepIndex reviewed) 2 "old credential cannot be retried"
                 Expect.stringContains reviewed.error.Value "changed externally" "explains review"
                 Expect.contains (providerChoices reviewed.baseline) reviewed.providers.choice "valid selection"
                 let back = reviewed |> step Msg.Advance |> step Msg.Back
-                Expect.equal (stepNumber back) 2 "back from fresh credential step"
+                Expect.equal (stepIndex back) 2 "back from fresh credential step"
 
-                SetupWizardView.render
-                    (TerminalTheme.createForBackground None)
-                    ignore
-                    back
-                    80
-                    24
-                    SetupWizardView.Compact
-                    None
+                renderScenario (TerminalTheme.createForBackground None) ignore back 80 24 SetupWizardView.Compact None
                 |> ignore
 
         testCase "stale async replies leave focus in the active editor"
@@ -702,7 +828,7 @@ let private unitTests =
                     Msg.DownloadFinished(Guid.NewGuid(), Error "old reply")
                 ] do
                 let next = step message wizard
-                Expect.isNone (focusAfter (Some message) (Some wizard) next) "no programmatic focus request"
+                Expect.isNone (focusTransition (Some message) (Some wizard) next) "no programmatic focus request"
 
         testCase "recreating a registration only flags an account switch for a previously configured path"
         <| fun () ->
@@ -740,14 +866,14 @@ let private unitTests =
                 let chat = enter initial |> step (choose ProviderPresets.chatGpt)
 
                 let pending, check =
-                    match SetupWizard.update Msg.Advance chat with
+                    match advanceWizard Msg.Advance chat with
                     | next, [ Effect.CheckRegistration(id, None) ], Continue -> next, id
                     | _ -> failtest "Expected local registration read"
 
                 let credential = step (Msg.RegistrationChecked(check, registration state)) pending
 
                 let model, discovery =
-                    match SetupWizard.update Msg.Advance credential with
+                    match advanceWizard Msg.Advance credential with
                     | next, [ Effect.DiscoverModels(id, HostRegistration None) ], Continue ->
                         Expect.isTrue (state = Ready || state = Refreshable) "ready without login"
                         next, id
@@ -757,11 +883,11 @@ let private unitTests =
                         let cancelled =
                             step (Msg.LoginFinished(id, registration state, LoginOutcome.Failed "Cancelled")) signing
 
-                        Expect.equal (stepNumber cancelled) 3 "cancelling remains on credential"
+                        Expect.equal (stepIndex cancelled) 3 "cancelling remains on credential"
                         Expect.equal cancelled.error (Some "Cancelled") "updated login feedback"
 
                         match
-                            SetupWizard.update
+                            advanceWizard
                                 (Msg.LoginFinished(id, registration Ready, LoginOutcome.SignedIn true))
                                 signing
                         with
@@ -782,7 +908,7 @@ let private unitTests =
                 Expect.isFalse (summary.Contains "Key ") "OAuth summary omits the API-key label"
 
                 for message, expected in [ Msg.Escape, Continue; Msg.Back, Continue; Msg.Cancel, Outcome.Cancel ] do
-                    let _, effects, outcome = SetupWizard.update message model
+                    let _, effects, outcome = advanceWizard message model
 
                     Expect.equal
                         (effects, outcome)
@@ -808,23 +934,16 @@ let private unitTests =
                         ))
                         back
 
-                Expect.equal (stepNumber stale) 3 "late response cannot re-open the third step"
+                Expect.equal (stepIndex stale) 3 "late response cannot re-open the third step"
 
-                match SetupWizard.update Msg.Advance stale with
+                match advanceWizard Msg.Advance stale with
                 | _, [ Effect.DiscoverModels(current, _) ], _ ->
                     Expect.notEqual current discovery "re-entry fetches again"
                 | _ -> failtest "Re-entry must clear model discovery"
 
             let path = "/registration/custom.json"
 
-            let provider =
-                {
-                    kind = "chatgpt"
-                    base_url = None
-                    key_env = None
-                    key_file = None
-                    auth_file = Some path
-                }
+            let provider = ProviderDto.ChatGpt(Some path)
 
             let baseline =
                 { initial with
@@ -836,17 +955,16 @@ let private unitTests =
 
             for attached in [ false; true ] do
                 let custom =
-                    { enter baseline with
-                        attached = attached
-                    }
+                    enter baseline
+                    |> updateWizard (fun model -> { model with attached = attached })
                     |> step (Msg.SelectProvider(ProviderChoice.Existing "team"))
 
-                match SetupWizard.update Msg.Advance custom with
+                match advanceWizard Msg.Advance custom with
                 | pending, [ Effect.CheckRegistration(id, selected) ], _ ->
                     Expect.equal selected (Some path) "Step 3 checks the saved account"
                     let ready = step (Msg.RegistrationChecked(id, registration Ready)) pending
 
-                    match SetupWizard.update Msg.Advance ready with
+                    match advanceWizard Msg.Advance ready with
                     | model, [ Effect.DiscoverModels(_, source) ], _ ->
                         Expect.equal
                             source
@@ -877,19 +995,12 @@ let private unitTests =
                     reasoning_effort = None
                 }
 
-            let dto =
-                {
-                    kind = "chatgpt"
-                    auth_file = Some path
-                    key_file = None
-                    key_env = None
-                    base_url = None
-                }
+            let dto = ProviderDto.ChatGpt(Some path)
 
             let providers =
                 SettingsFixtures.defaults.config.providers.Value
                 |> Map.add "shared" dto
-                |> Map.add "implicit" { dto with auth_file = None }
+                |> Map.add "implicit" (ProviderDto.ChatGpt None)
 
             let baseline =
                 { SettingsFixtures.defaults with
@@ -912,7 +1023,7 @@ let private unitTests =
                 ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, value)))
 
             let loaded =
-                apply (settings config.panel.Value.requestId.Value baseline) config |> fst
+                apply (settings config.panel.Value.request.Value baseline) config |> fst
 
             let detail target =
                 act (ClientAction.Detail(DetailAction.Open target))
@@ -997,10 +1108,14 @@ let private unitTests =
 
             let managing =
                 { managing with
-                    modelCapabilities =
+                    availableModels =
                         [
                             for name in [ "chatgpt"; "shared"; "openai" ] ->
-                                name, (saved.config.providers.Value[name], Map.empty)
+                                Some name,
+                                {
+                                    definition = Some saved.config.providers.Value[name]
+                                    state = AvailableModelState.Ready []
+                                }
                         ]
                         |> Map.ofList
                 }
@@ -1022,7 +1137,10 @@ let private unitTests =
                 Expect.isNone closed.setup "OAuth finished"
 
                 Expect.equal
-                    (closed.modelCapabilities |> Map.keys |> Seq.toList)
+                    (closed.availableModels
+                     |> Map.keys
+                     |> Seq.choose (fun name -> name)
+                     |> Seq.toList)
                     [ "openai" ]
                     "credentials invalidate shared discovery"
 
@@ -1037,7 +1155,7 @@ let private unitTests =
                 let read =
                     match effects with
                     | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some workdir))) ] when
-                        workdir = (ClientState.conversation closed).workdir
+                        workdir = ((ClientState.conversation closed).Workdir(closed.sessions))
                         ->
                         id
                     | other -> failtestf "Expected only a readiness refresh, got %O" other
@@ -1055,10 +1173,11 @@ let private unitTests =
                     }
 
                 let finished = apply (settings read fresh) closed |> fst
-                Expect.equal finished.panel.Value.settings (Some fresh) "provider readiness refreshed"
-                Expect.equal (fst finished.coveredPanels.Head).settings (Some fresh) "parent Config refreshed"
 
-                Expect.equal finished.conversationDefaults (Some fresh) "retain project defaults"
+                Expect.equal
+                    finished.conversationDefaults
+                    (Some fresh)
+                    "refresh provider readiness and retain project defaults"
 
                 Expect.equal
                     (ClientState.selectedSession finished).Value.binding
@@ -1091,7 +1210,7 @@ let private unitTests =
                 send (Msg.LoginFinished(operation, registration Ready, LoginOutcome.SignedIn false)) pending
 
             Expect.stringContains
-                (wizardScreen 100 30 connected.setup.Value)
+                (wizardScreen 100 30 (scenario connected))
                 "Choose model…"
                 "ready credentials can choose a model"
 
@@ -1103,7 +1222,7 @@ let private unitTests =
             let verifyId =
                 match verify with
                 | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some workdir))) ] when
-                    workdir = (ClientState.conversation existing).workdir
+                    workdir = ((ClientState.conversation existing).Workdir(existing.sessions))
                     ->
                     id
                 | other -> failtestf "Expected an active-workdir settings read, got %O" other
@@ -1118,16 +1237,15 @@ let private unitTests =
 
                 match picker.panel.Value.state with
                 | PanelPage.ModelPicker model ->
-                    Expect.equal
-                        model.selected
-                        (Some(ModelPickerModel.customKey (Some "chatgpt")))
-                        "picker targets ChatGPT"
+                    Expect.equal model.selected (Some(ModelSelection.Custom(Some "chatgpt"))) "picker targets ChatGPT"
                 | _ -> failtest "Expected model picker"
 
                 Expect.isTrue
                     (effects
                      |> List.exists (function
-                         | ClientEffect.Send(Request.Settings(_, SettingsRequest.AvailableModels(Some "chatgpt"))) ->
+                         | ClientEffect.Send(Request.Settings(_, SettingsRequest.AvailableModels(Some provider))) when
+                             provider.value = "chatgpt"
+                             ->
                              true
                          | _ -> false))
                     "fresh discovery"
@@ -1138,9 +1256,9 @@ let private unitTests =
             let initial = ClientState.create "/project" "draft" |> chatSettings
             let draft, _ = modelSaved initial
             let current = ClientState.conversation draft
-            Expect.equal current.provider (Some "anthropic") "new provider bound to draft"
-            Expect.equal current.model ProviderPresets.anthropic.model "new model bound to draft"
-            Expect.equal current.effort (Some "medium") "Claude effort bound to draft"
+            Expect.equal (current.Provider(draft.sessions)) (Some "anthropic") "new provider bound to draft"
+            Expect.equal (current.Model(draft.sessions)) ProviderPresets.anthropic.model "new model bound to draft"
+            Expect.equal (current.Effort(draft.sessions)) (Some "medium") "Claude effort bound to draft"
             Expect.isNone draft.setup "successful save opens the workspace immediately"
 
             let withSession =
@@ -1192,7 +1310,7 @@ let private unitTests =
                     Expect.equal job.active.Count (min 4 (8 - index)) "fill all available slots"
                     Expect.equal wizard.packs.Length index "each completion is visible immediately"
                     let id = job.active |> Map.findKey (fun _ release -> release.Id = spec.Id)
-                    let cancelling, commands, _ = SetupWizard.update Msg.Escape wizard
+                    let cancelling, commands, _ = advanceWizard Msg.Escape wizard
 
                     Expect.equal
                         commands
@@ -1200,12 +1318,12 @@ let private unitTests =
                         "cancel all active slots"
 
                     Expect.equal
-                        (SetupWizard.update Msg.Cancel wizard)
+                        (advanceWizard Msg.Cancel wizard)
                         (cancelling, commands, Continue)
                         "Ctrl+C cancels the same transfers"
 
                     Expect.equal
-                        (SetupWizard.update Msg.Cancel cancelling)
+                        (advanceWizard Msg.Cancel cancelling)
                         (cancelling, [], Continue)
                         "wait for cancellation"
 
@@ -1213,7 +1331,7 @@ let private unitTests =
 
                     for KeyValue(key, _) in job.active do
                         let next, work, _ =
-                            SetupWizard.update (Msg.DownloadFinished(key, Error "Cancelled.")) cancelled
+                            advanceWizard (Msg.DownloadFinished(key, Error "Cancelled.")) cancelled
 
                         Expect.isEmpty work "cancellation never admits queued packs"
                         cancelled <- next
@@ -1221,7 +1339,7 @@ let private unitTests =
                     Expect.equal cancelled.packs wizard.packs "completed packs survive"
 
                     Expect.equal
-                        (focusKey cancelled)
+                        (focusScenario cancelled)
                         "setup:tile-4"
                         "interactive wall even when cancelled before first publish"
 
@@ -1231,7 +1349,7 @@ let private unitTests =
             Expect.equal wizard.packs.Length 8 "all eight installed"
 
             for i, release in List.indexed tiles do
-                let selected, effects, _ = SetupWizard.update (Msg.PickTile i) wizard
+                let selected, effects, _ = advanceWizard (Msg.PickTile i) wizard
 
                 let id, options =
                     match effects with
@@ -1255,31 +1373,31 @@ let private unitTests =
                     | None -> ProviderPresets.compatible
 
                 Expect.equal next.providers.choice (ProviderChoice.Preset expected) "matching provider suggestion"
-                Expect.equal (stepNumber next) 2 "advances to providers"
-                Expect.equal (stepNumber (step Msg.Back next)) 1 "back returns to roster"
+                Expect.equal (stepIndex next) 2 "advances to providers"
+                Expect.equal (stepIndex (step Msg.Back next)) 1 "back returns to roster"
 
-            match SetupWizard.update (Msg.SelectCompanion CompanionMode.Off) wizard with
+            match advanceWizard (Msg.SelectCompanion CompanionMode.Off) wizard with
             | saving, [ Effect.SaveCompanion(id, _, options) ], _ ->
                 Expect.equal options.Mode CompanionMode.Off "off is persisted"
                 let failed = step (Msg.CompanionSaved(id, Error "Permission denied.")) saving
-                Expect.equal (stepNumber failed) 2 "failed preferences do not block model setup"
+                Expect.equal (stepIndex failed) 2 "failed preferences do not block model setup"
                 Expect.stringContains failed.error.Value "Permission denied" "failure visible"
             | _ -> failtest "Expected preference save"
 
             let pmx, _ =
-                SetupWizard.start
+                startScenario
                     false
                     { ClientPreferences.defaults with
                         avatar = Some pmxOptions
                     }
                     None
 
-            Expect.equal (stepNumber pmx) 2 "PMX bypasses the character step immediately"
+            Expect.equal (stepIndex pmx) 2 "PMX bypasses the character step immediately"
 
         testCase "Out-of-order publications render dark silhouettes beside live, failed and waiting packs"
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
-            let pending, work, _ = SetupWizard.update Msg.Download (companionStep ())
+            let pending, work, _ = advanceWizard Msg.Download (companionStep ())
 
             let slot name =
                 work
@@ -1327,9 +1445,9 @@ let private unitTests =
                 None
 
             let frame =
-                SetupWizardView.renderWithGallery tile palette ignore partial 120 36 SetupWizardView.Compact None
+                renderScenarioGallery tile palette ignore partial 120 36 SetupWizardView.Compact None
 
-            let buffer, _ = draw 120 36 (focusKey partial) frame
+            let buffer, _ = draw 120 36 (focusScenario partial) frame
             let screen = Array.init 36 buffer.RowText |> String.concat "\n"
             Expect.sequenceEqual drawn [ "glm", true ] "newly installed pack requests a silhouette immediately"
 
@@ -1340,7 +1458,7 @@ let private unitTests =
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
             let pack = fixture.Load()
-            let downloading, work, _ = SetupWizard.update Msg.Download (companionStep ())
+            let downloading, work, _ = advanceWizard Msg.Download (companionStep ())
 
             let finish name =
                 work
@@ -1359,25 +1477,21 @@ let private unitTests =
                     None
 
                 let dispatch message =
-                    let next, effects, outcome = SetupWizard.update message wizard
-                    Expect.isNone (focusAfter (Some message) (Some wizard) next) "hover leaves keyboard focus alone"
+                    let next, effects, outcome = advanceWizard message wizard
+
+                    Expect.isNone
+                        (focusTransition (Some message) (Some wizard) next)
+                        "hover leaves keyboard focus alone"
+
                     Expect.isEmpty effects "hover starts no work"
                     Expect.equal outcome Continue "hover stays in the wizard"
                     wizard <- next
 
                 let view =
-                    SetupWizardView.renderWithGallery
-                        tileFrame
-                        palette
-                        dispatch
-                        wizard
-                        120
-                        36
-                        SetupWizardView.Compact
-                        None
+                    renderScenarioGallery tileFrame palette dispatch wizard 120 36 SetupWizardView.Compact None
 
-                Expect.equal (focusKey wizard) "setup:cancel-download" "cancel keeps keyboard focus"
-                let buffer, tree = draw 120 36 (focusKey wizard) view
+                Expect.equal (focusScenario wizard) "setup:cancel-download" "cancel keeps keyboard focus"
+                let buffer, tree = draw 120 36 (focusScenario wizard) view
 
                 let node i =
                     ClientPanelScreenTestFixture.find $"setup:tile-%d{i}" tree
@@ -1416,7 +1530,7 @@ let private unitTests =
 
             render 1 None [ "deepseek", true ] |> hover 1
             let revealed = render 1 (Some 1) [ "deepseek", false ]
-            let unchanged, effects, outcome = SetupWizard.update (Msg.PickTile 1) wizard
+            let unchanged, effects, outcome = advanceWizard (Msg.PickTile 1) wizard
 
             Expect.isTrue
                 (obj.ReferenceEquals(unchanged, wizard))
@@ -1462,9 +1576,9 @@ let private unitTests =
             let dispatch message = wizard <- step message wizard
 
             let frame =
-                SetupWizardView.render palette dispatch start 120 36 SetupWizardView.Compact None
+                renderScenario palette dispatch start 120 36 SetupWizardView.Compact None
 
-            let _, tree = draw 120 36 (focusKey start) frame
+            let _, tree = draw 120 36 (focusScenario start) frame
 
             match (ClientPanelScreenTestFixture.find "setup:providers" tree).Element.Node with
             | ListBox list ->
@@ -1554,11 +1668,12 @@ let private unitTests =
                     "saved provider recognition follows the same canonical endpoint"
 
                 let switched =
-                    step
-                        Msg.ToggleRegion
-                        { edited with
+                    edited
+                    |> updateWizard (fun model ->
+                        { model with
                             feedback = Some(Problem "previous notice")
-                        }
+                        })
+                    |> step Msg.ToggleRegion
 
                 Expect.equal switched.providers.endpoint.Text target "provider draft follows normalized endpoint"
                 Expect.isNone switched.feedback "successful toggle clears the notice"
@@ -1576,16 +1691,9 @@ let private unitTests =
 
             for columns in [ 35; 80 ] do
                 let frame =
-                    SetupWizardView.render
-                        palette
-                        ignore
-                        wizard
-                        columns
-                        12
-                        (SetupWizardView.layout columns 12 true)
-                        None
+                    renderScenario palette ignore wizard columns 12 (SetupWizardView.layout columns 12 true) None
 
-                let buffer, _ = draw columns 12 (focusKey wizard) frame
+                let buffer, _ = draw columns 12 (focusScenario wizard) frame
 
                 let visible =
                     [
@@ -1610,7 +1718,7 @@ let private unitTests =
                         let state = step (Msg.SelectProvider choice) start
 
                         let frame =
-                            SetupWizardView.render
+                            renderScenario
                                 palette
                                 ignore
                                 state
@@ -1619,7 +1727,7 @@ let private unitTests =
                                 layout
                                 (if preview then Some Ui.empty else None)
 
-                        let buffer, tree = draw columns rows (focusKey state) frame
+                        let buffer, tree = draw columns rows (focusScenario state) frame
                         let lines = Array.init rows buffer.RowText
                         let top = lines |> Array.findIndex (fun line -> line.Contains "◇ Galatea")
                         let bottom = lines |> Array.findIndexBack (fun line -> line.Contains '╯')
@@ -1734,9 +1842,13 @@ let private unitTests =
             use fixture = new CompanionPackFixture.PackFixture()
 
             let dto =
-                { SettingsFixtures.defaults.config.providers.Value["openai"] with
-                    kind = ProviderKind.OpenAiCompat.key
-                }
+                SettingsFixtures.changeProvider
+                    SettingsFixtures.defaults.config.providers.Value["openai"]
+                    (Some ProviderKind.OpenAiCompat)
+                    None
+                    None
+                    None
+                    None
 
             let settings =
                 { initial with
@@ -1770,16 +1882,19 @@ let private unitTests =
 
             check (ProviderChoice.Existing "my-qwen") "qwen"
             check (ProviderChoice.Existing "work") "grok"
-            let _, unmatchedWork, _ = SetupWizard.update Msg.Advance wizard
+            let _, unmatchedWork, _ = advanceWizard Msg.Advance wizard
             Expect.isEmpty unmatchedWork "an unmatched saved provider keeps the pin"
 
             wizard <-
                 { wizard with
-                    packs = wizard.packs |> List.filter (fun pack -> pack.Id <> "claude")
+                    data =
+                        { wizard.data with
+                            packs = wizard.packs |> List.filter (fun pack -> pack.Id <> "claude")
+                        }
                 }
 
             check (ProviderChoice.Preset ProviderPresets.anthropic) "grok"
-            let _, missingPackWork, _ = SetupWizard.update Msg.Advance wizard
+            let _, missingPackWork, _ = advanceWizard Msg.Advance wizard
             Expect.isEmpty missingPackWork "a missing pack cannot replace the pin"
 
         testCase "Continuing syncs the pin in place and ignores superseded companion saves"
@@ -1788,11 +1903,7 @@ let private unitTests =
             let grok = pickCharacter (fixture.Load()) (withEnv [ "ANTHROPIC_API_KEY" ]) 6
 
             let advance preset expected wizard =
-                match
-                    wizard
-                    |> highlight (ProviderChoice.Preset preset)
-                    |> SetupWizard.update Msg.Advance
-                with
+                match wizard |> highlight (ProviderChoice.Preset preset) |> advanceWizard Msg.Advance with
                 | next, [ Effect.SaveCompanion(id, _, options) ], Continue ->
                     Expect.equal next.companionSync (Some(id, options)) "tracks this save"
 
@@ -1826,7 +1937,9 @@ let private unitTests =
             for current in [ credential; model; back ] do
                 let client =
                     { ClientState.create "" "setup" with
-                        setup = Some current
+                        setup = Some current.model
+                        setupModels = current.data.models
+                        companionPacks = current.data.packs
                         preferences = grok.preferences
                     }
 
@@ -1839,7 +1952,9 @@ let private unitTests =
 
             let launching =
                 { ClientState.create "" "setup" with
-                    setup = Some saving
+                    setup = Some saving.model
+                    setupModels = saving.data.models
+                    companionPacks = saving.data.packs
                     preferences = grok.preferences
                 }
 
@@ -1856,7 +1971,9 @@ let private unitTests =
                     send
                         Msg.Cancel
                         { launching with
-                            setup = Some credential
+                            setup = Some credential.model
+                            setupModels = credential.data.models
+                            companionPacks = credential.data.packs
                         }
                 ] do
                 Expect.isNone closed.setup "wizard closed before the reply"
@@ -1884,24 +2001,20 @@ let private unitTests =
             Expect.isNone rosterSave.companionSync "a new roster selection supersedes Step 2"
 
             Expect.equal
-                (SetupWizard.update saved rosterSave)
-                ({ rosterSave with
-                    preferences = confirmed
-                 },
-                 [],
-                 PreferencesSaved confirmed)
+                (advanceWizard saved rosterSave)
+                (updatePreferences (fun _ -> confirmed) rosterSave, [], PreferencesSaved confirmed)
                 "earlier confirmation leaves the roster save in progress"
 
         testCase "Download card saves text-only mode when only a custom pack is installed"
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
-            let start = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+            let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
             let pack = { fixture.Load() with Id = "local" }
             let offer = step (Msg.PacksDiscovered(start.packScan.Value, [ pack ], [])) start
             Expect.stringContains (wizardScreen 100 30 offer) "Skip · Text only" "download card"
             let provider = skipCharacter offer
             Expect.equal provider.preferences.companion.Mode CompanionMode.Off "saved text only"
-            Expect.equal (stepNumber provider) 2 "advanced after saving"
+            Expect.equal (stepIndex provider) 2 "advanced after saving"
             Expect.isNone (previewId provider) "no custom-pack preview"
 
         testCase "Text only and PMX suppress provider previews and companion saves"
@@ -1914,17 +2027,16 @@ let private unitTests =
             let pinned = pickCharacter (fixture.Load()) initial 6
 
             let pmx =
-                { pinned with
-                    preferences =
-                        { pinned.preferences with
-                            avatar = Some pmxOptions
-                        }
-                }
+                pinned
+                |> updatePreferences (fun preferences ->
+                    { preferences with
+                        avatar = Some pmxOptions
+                    })
 
             for wizard in [ off; pmx ] do
                 for preset in [ ProviderPresets.anthropic; ProviderPresets.qwen ] do
                     let provider = highlight (ProviderChoice.Preset preset) wizard
-                    let credential, work, _ = SetupWizard.update Msg.Advance provider
+                    let credential, work, _ = advanceWizard Msg.Advance provider
                     Expect.isNone (previewId provider) "no 2D stage"
                     Expect.isNone (previewId credential) "no 2D stage after Continue"
                     Expect.isEmpty work "no preference write"
@@ -1938,15 +2050,15 @@ let private unitTests =
             let saved =
                 Map.ofList
                     [
-                        "work",
-                        { dto with
-                            kind = ProviderKind.Anthropic.key
-                        }
+                        "work", SettingsFixtures.changeProvider dto (Some ProviderKind.Anthropic) None None None None
                         "team-work",
-                        { dto with
-                            kind = ProviderKind.OpenAiCompat.key
-                            base_url = ProviderPresets.grok.baseUrl
-                        }
+                        SettingsFixtures.changeProvider
+                            dto
+                            (Some ProviderKind.OpenAiCompat)
+                            (Some ProviderPresets.grok.baseUrl)
+                            None
+                            None
+                            None
                     ]
 
             let settings =
@@ -1966,7 +2078,7 @@ let private unitTests =
                     ProviderChoice.Existing "team-work", "grok"
                 ] do
                 let provider = highlight choice auto
-                let credential, work, _ = SetupWizard.update Msg.Advance provider
+                let credential, work, _ = advanceWizard Msg.Advance provider
                 Expect.equal (previewId provider) (Some expected) "provider preview"
                 Expect.isEmpty work "Auto needs no preference write"
                 Expect.equal credential.preferences.companion.Mode CompanionMode.Auto "Auto remains enabled"
@@ -1974,7 +2086,7 @@ let private unitTests =
 
                 let model = credential |> step (edit Field.Key "fixture") |> step Msg.Advance
 
-                Expect.equal (stepNumber model) 4 "model editor"
+                Expect.equal (stepIndex model) 4 "model editor"
 
                 Expect.equal
                     (previewId (step (edit Field.ModelId "internal-model") model))
@@ -2001,7 +2113,7 @@ let private unitTests =
                 let copies = ResizeArray<string>()
 
                 let dispatch message =
-                    let next, effects, _ = SetupWizard.update message wizard
+                    let next, effects, _ = advanceWizard message wizard
                     wizard <- next
 
                     match message, effects with
@@ -2012,7 +2124,7 @@ let private unitTests =
                     | _ -> failtestf "Unexpected editor message or effects for %O" field
 
                 let view () =
-                    SetupWizardView.render palette dispatch wizard 100 36 SetupWizardView.Compact None
+                    renderScenario palette dispatch wizard 100 36 SetupWizardView.Compact None
 
                 let key = SetupWizardView.key (string<Field> field)
                 let _, tree = draw 100 36 key (view ())
@@ -2024,13 +2136,7 @@ let private unitTests =
                     (field <> Field.Key)
                     "only public fields bind copy"
 
-                UiDefaults.bind
-                    view
-                    (fun () -> UiInteractionState.Empty)
-                    (fun () -> UiViewState.Empty)
-                    ignore
-                    node
-                    bindings
+                UiDefaults.bind view (fun () -> UiInteractionState.Empty) UiViewState.Empty ignore node bindings
 
                 let point offset =
                     let x = TextWidth.measure "❯ " + offset
@@ -2060,7 +2166,7 @@ let private unitTests =
                 enter initial |> step Msg.Advance |> step (edit Field.Key "fixture")
 
             let frame =
-                SetupWizardView.render palette ignore credential 80 24 SetupWizardView.Compact None
+                renderScenario palette ignore credential 80 24 SetupWizardView.Compact None
 
             let buffer, tree = draw 80 24 "setup:Key" frame
             let field = (ClientPanelScreenTestFixture.find "setup:Key" tree).Bounds
@@ -2117,20 +2223,24 @@ let private unitTests =
                 Expect.isNone (act ClientAction.DismissOrInterrupt state).setup "Ctrl+C exits immediately"
                 state <- act ClientAction.Escape state
                 Expect.equal (stepNumber state.setup.Value) (number - 1) "Escape returns one step"
-                Expect.equal state.interaction.terminal.FocusedKey (focusKey state.setup.Value) "focus follows the step"
+
+                Expect.equal
+                    state.interaction.terminal.FocusedKey
+                    (focusScenario (scenario state))
+                    "focus follows the step"
 
             Expect.isNone (act ClientAction.Escape state).setup "Escape skips at the roster"
 
             let pmx, _ =
-                SetupWizard.start
+                startScenario
                     true
                     { ClientPreferences.defaults with
                         avatar = Some pmxOptions
                     }
                     (Some initial)
 
-            let _, _, outcome = SetupWizard.update Msg.Escape pmx
-            Expect.equal (stepNumber pmx, outcome) (2, Outcome.Cancel) "a configured PMX makes provider the first step"
+            let _, _, outcome = advanceWizard Msg.Escape pmx
+            Expect.equal (stepIndex pmx, outcome) (2, Outcome.Cancel) "a configured PMX makes provider the first step"
 
         testCase "Model suggestions show the model ID followed by its source"
         <| fun () ->
@@ -2140,7 +2250,7 @@ let private unitTests =
                 }
 
             let frame =
-                SetupWizardView.render palette ignore (apiModel settings) 80 24 SetupWizardView.Compact None
+                renderScenario palette ignore (apiModel settings) 80 24 SetupWizardView.Compact None
 
             let _, tree = draw 80 24 "setup:models" frame
 
@@ -2220,7 +2330,7 @@ let private unitTests =
                 "Sign-in Browser OAuth · no API key needed"
                 "read-only sign-in method"
 
-            match SetupWizard.update Msg.Advance chat with
+            match advanceWizard Msg.Advance chat with
             | pending, [ Effect.CheckRegistration(id, None) ], _ ->
                 match
                     (pending
@@ -2267,8 +2377,7 @@ let private unitTests =
                 for effort in [ "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ] do
                     let dispatch msg = wizard <- step msg wizard
 
-                    let view =
-                        SetupWizardView.render palette dispatch wizard 29 42 SetupWizardView.Compact None
+                    let view = renderScenario palette dispatch wizard 29 42 SetupWizardView.Compact None
 
                     let buffer, tree = drawWithPalette palette 29 42 key view
                     let button = Galatea.App.ClientConfigTestFixture.find key tree
@@ -2279,7 +2388,7 @@ let private unitTests =
                     let expected =
                         tier |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Underline)
 
-                    let unfocused, _ = drawWithPalette palette 29 42 (focusKey wizard) view
+                    let unfocused, _ = drawWithPalette palette 29 42 (focusScenario wizard) view
 
                     for i in 0 .. label.Length - 1 do
                         Expect.equal unfocused[x + i, y].Style tier "unfocused tier"
@@ -2369,7 +2478,7 @@ let private unitTests =
                     |> step Msg.Advance
                     |> step (edit Field.Key "fixture")
 
-                let waiting, effects, _ = SetupWizard.update Msg.Advance credential
+                let waiting, effects, _ = advanceWizard Msg.Advance credential
 
                 let id =
                     match effects with
@@ -2395,9 +2504,9 @@ let private unitTests =
 
                 let loaded = step (Msg.ModelsLoaded(id, Ok models)) waiting
 
-                let options wizard =
+                let options (wizard: WizardScenario) =
                     match wizard.step with
-                    | Model form -> modelChoices wizard form
+                    | Model form -> modelOptions wizard form
                     | _ -> failtest "Expected step 4"
 
                 let modelSavedWith message wizard =
@@ -2412,7 +2521,7 @@ let private unitTests =
                 let actions = ResizeArray<Msg>()
 
                 let frame =
-                    SetupWizardView.render palette actions.Add partial 110 40 SetupWizardView.Compact None
+                    renderScenario palette actions.Add partial 110 40 SetupWizardView.Compact None
 
                 let key = SetupWizardView.key "ModelId"
                 let _, tree = draw 110 40 key frame
@@ -2422,7 +2531,7 @@ let private unitTests =
                     |> ClientPanelScreenTestFixture.configured
 
                 (bindings.TryFind(KeyPress.Of Key.Enter) |> Option.get) ()
-                let selected, effects, _ = SetupWizard.update (Seq.exactlyOne actions) partial
+                let selected, effects, _ = advanceWizard (Seq.exactlyOne actions) partial
                 Expect.isEmpty effects "first Enter selects the matching ID"
 
                 match selected.step with
@@ -2481,10 +2590,12 @@ let private unitTests =
 
                 for wizard, status in [ writing, "Saving API key…"; pending, "Saving configuration…" ] do
                     let visible =
-                        screen
-                            { wizard with
+                        wizard
+                        |> updateWizard (fun model ->
+                            { model with
                                 feedback = Some(Confirm "Copied.")
-                            }
+                            })
+                        |> screen
 
                     Expect.stringContains visible status "feedback cannot mask saving"
                     Expect.isFalse (visible.Contains "LARGE Plus") "saving hides list"
@@ -2537,13 +2648,7 @@ let private unitTests =
                 let url = "https://gateway.test/v1"
 
                 let provider =
-                    {
-                        kind = "anthropic"
-                        base_url = Some url
-                        key_file = keyFile
-                        key_env = keyEnv
-                        auth_file = None
-                    }
+                    SettingsFixtures.provider ProviderKind.Anthropic (Some url) keyEnv keyFile None
 
                 let baseline =
                     { initial with
@@ -2555,13 +2660,13 @@ let private unitTests =
 
                 for attached in [ true; false ] do
                     let wizard =
-                        SetupWizard.start attached ClientPreferences.defaults (Some baseline)
+                        startScenario attached ClientPreferences.defaults (Some baseline)
                         |> fst
                         |> skipCharacter
                         |> step (Msg.SelectProvider(ProviderChoice.Existing "team"))
                         |> step Msg.Advance
 
-                    match SetupWizard.update Msg.Advance wizard with
+                    match advanceWizard Msg.Advance wizard with
                     | _, [ Effect.DiscoverModels(_, source) ], _ ->
                         Expect.equal
                             source
@@ -2575,13 +2680,7 @@ let private unitTests =
         testCase "Testing a replacement Anthropic key keeps discovered capabilities private until save"
         <| fun () ->
             let provider =
-                {
-                    kind = "anthropic"
-                    base_url = None
-                    key_file = Some "/private/old.key"
-                    key_env = None
-                    auth_file = None
-                }
+                SettingsFixtures.provider ProviderKind.Anthropic None None (Some "/private/old.key") None
 
             let baseline =
                 { initial with
@@ -2635,7 +2734,8 @@ let private unitTests =
             let loaded = waiting |> send (Msg.ModelsLoaded(id, Ok [ live ]))
 
             let cached (state: ClientSnapshot) =
-                (snd state.modelCapabilities["anthropic"])["private"]
+                (state.availableModels[Some "anthropic"].state.models.Value
+                 |> List.find (fun model -> model.slug = "private"))
 
             Expect.equal (cached loaded) old "testing leaves saved account tiers available"
             let cancelled = loaded |> send Msg.Escape |> send Msg.Cancel
@@ -2643,12 +2743,16 @@ let private unitTests =
             Expect.equal (cached cancelled) old "cancel retains saved account tiers"
 
             let refreshing = loaded |> send Msg.RefreshModels
-            let saving, operation, _ = save refreshing.setup.Value
+            let saving, operation, _ = save (scenario refreshing)
 
             let savedProvider =
-                { provider with
-                    key_file = Some "/private/anthropic.key"
-                }
+                SettingsFixtures.changeProvider
+                    provider
+                    None
+                    None
+                    (Some None)
+                    (Some(Some "/private/anthropic.key"))
+                    None
 
             let saved =
                 { baseline with
@@ -2659,8 +2763,7 @@ let private unitTests =
                 }
 
             let committed =
-                { loaded with setup = Some saving }
-                |> send (Msg.Saved(operation, Ok saved, None))
+                attachWizard saving loaded |> send (Msg.Saved(operation, Ok saved, None))
 
             Expect.equal (cached committed) live "successful save publishes the replacement account"
 
@@ -2691,10 +2794,10 @@ let private unitTests =
                         loading
 
                 Expect.isFalse
-                    (refreshed.modelCapabilities.ContainsKey "anthropic")
+                    (refreshed.availableModels.ContainsKey(Some "anthropic"))
                     "changed or removed definition drops capabilities"
 
-            Expect.stringContains (wizardScreen 100 36 loaded.setup.Value) "Reasoning ‹ large ›" "live default"
+            Expect.stringContains (wizardScreen 100 36 (scenario loaded)) "Reasoning ‹ large ›" "live default"
 
             let disabled =
                 { live with
@@ -2705,7 +2808,7 @@ let private unitTests =
             let unsupported = waiting |> send (Msg.ModelsLoaded(id, Ok [ disabled ]))
 
             Expect.isFalse
-                ((wizardScreen 100 36 unsupported.setup.Value).Contains "Reasoning ‹")
+                ((wizardScreen 100 36 (scenario unsupported)).Contains "Reasoning ‹")
                 "live refusal overrides catalog"
 
         testCase "ChatGPT discovery reconciles the GPT starter, selection and saved model with user edits"
@@ -2769,7 +2872,7 @@ let private unitTests =
                 match loaded.step with
                 | Model current ->
                     Expect.equal
-                        (current.model.Text, selectedModel (modelChoices loaded current) current)
+                        (current.model.Text, selectedModel (modelOptions loaded current) current)
                         (expectedText, selected)
                         "editor and highlight"
                 | _ -> failtest "Expected model selection"
@@ -2818,11 +2921,13 @@ let private unitTests =
                     3, "international", "  HTTPS://API.Z.AI:443/api/paas/v4///  ", "glm-5.4"
                 ] do
                 let dto =
-                    { SettingsFixtures.defaults.config.providers.Value["openai"] with
-                        kind = ProviderKind.OpenAiCompat.key
-                        base_url = Some endpoint
-                        key_env = Some "TEAM_API_KEY"
-                    }
+                    SettingsFixtures.changeProvider
+                        SettingsFixtures.defaults.config.providers.Value["openai"]
+                        (Some ProviderKind.OpenAiCompat)
+                        (Some(Some endpoint))
+                        (Some(Some "TEAM_API_KEY"))
+                        (Some None)
+                        None
 
                 let settings =
                     { initial with
@@ -2857,13 +2962,7 @@ let private unitTests =
 
             for env, file in [ Some "TEAM_KEY", None; None, Some "/private/team.key" ] do
                 let dto =
-                    {
-                        kind = ProviderKind.OpenAiCompat.key
-                        base_url = Some "https://proxy.example/v1"
-                        key_env = env
-                        key_file = file
-                        auth_file = None
-                    }
+                    SettingsFixtures.provider ProviderKind.OpenAiCompat (Some "https://proxy.example/v1") env file None
 
                 let name = "team-gemini"
 
@@ -2928,10 +3027,10 @@ let private unitTests =
                 }
 
             let frame =
-                SetupWizardView.render
+                renderScenario
                     palette
                     ignore
-                    expanded.setup.Value
+                    (scenario expanded)
                     bounds.Width
                     bounds.Height
                     SetupWizardView.Compact
@@ -3046,7 +3145,7 @@ let private unitTests =
                         }
                     |> Result.defaultWith (fst >> _.message >> failtest)
 
-                    let snapshot = host.Get None |> Result.defaultWith failtest
+                    let snapshot = host.Get(None, []) |> Result.defaultWith failtest
                     Expect.isFalse snapshot.provider_readiness["team"].credential_present "unusable registration"
                     let screen = wizardScreen 100 30 (enter snapshot)
                     let row = screen.Split('\n') |> Array.find (fun row -> row.Contains "❯ team")
@@ -3111,7 +3210,9 @@ let private unitTests =
 
             let state =
                 { ClientState.create "" "setup" with
-                    setup = Some wizard
+                    setup = Some wizard.model
+                    setupModels = wizard.data.models
+                    companionPacks = wizard.data.packs
                 }
 
             let id, spec = job.active |> Map.toSeq |> Seq.head
@@ -3155,7 +3256,7 @@ let private unitTests =
                     step (Msg.RegistrationChecked(id, registration SignedOut)) checking
                 | _ -> failtest "Expected registration check"
 
-            let signing, effects, _ = SetupWizard.update Msg.Advance credential
+            let signing, effects, _ = advanceWizard Msg.Advance credential
 
             let id =
                 match effects with
@@ -3163,7 +3264,7 @@ let private unitTests =
                 | _ -> failtest "Expected sign-in"
 
             Expect.equal
-                (focusAfter (Some Msg.Advance) (Some credential) signing)
+                (focusTransition (Some Msg.Advance) (Some credential) signing)
                 (Some "setup:cancel-login")
                 "can cancel before prompt"
 
@@ -3195,14 +3296,13 @@ let private unitTests =
                     let active = step message signing
 
                     Expect.equal
-                        (focusAfter (Some message) (Some signing) active)
+                        (focusTransition (Some message) (Some signing) active)
                         None
                         "the prompt preserves focus on cancel"
 
                     let layout = SetupWizardView.layout columns rows true
 
-                    let frame =
-                        SetupWizardView.render palette ignore active columns rows layout (Some Ui.empty)
+                    let frame = renderScenario palette ignore active columns rows layout (Some Ui.empty)
 
                     let buffer, tree = draw columns rows focus frame
                     let lines = Array.init rows buffer.RowText
@@ -3257,15 +3357,15 @@ let private unitTests =
                     Msg.CopyFinished(Guid.NewGuid(), Ok ClipboardDelivery.Native)
                     Msg.LoginFinished(Guid.NewGuid(), registration Ready, LoginOutcome.SignedIn true)
                 ] do
-                let next, work, _ = SetupWizard.update stale signing
+                let next, work, _ = advanceWizard stale signing
                 Expect.isTrue (obj.ReferenceEquals(signing, next)) "no state change"
                 Expect.isEmpty work "no stale work"
-                Expect.isNone (focusAfter (Some stale) (Some signing) next) "focus is preserved"
+                Expect.isNone (focusTransition (Some stale) (Some signing) next) "focus is preserved"
 
             for cancel in [ Msg.CancelLogin; Msg.Escape; Msg.Cancel ] do
-                let cancelling, work, _ = SetupWizard.update cancel signing
+                let cancelling, work, _ = advanceWizard cancel signing
                 Expect.equal work [ Effect.CancelLogin id ] "cancel the active operation"
-                let again, work, _ = SetupWizard.update cancel cancelling
+                let again, work, _ = advanceWizard cancel cancelling
                 Expect.isEmpty work "cancel only once"
 
                 let settled =
@@ -3297,7 +3397,7 @@ let private unitTests =
                     let observed = registration status
 
                     let next, work, _ =
-                        SetupWizard.update (Msg.LoginFinished(id, observed, LoginOutcome.SignedIn false)) signing
+                        advanceWizard (Msg.LoginFinished(id, observed, LoginOutcome.SignedIn false)) signing
 
                     Expect.equal next.error (Some observed.description) "surface the status actually read"
 
@@ -3310,16 +3410,14 @@ let private unitTests =
                 let consent =
                     step (Msg.LoginFinished(id, registration ConsentRequired, LoginOutcome.SignedIn false)) cancelling
 
-                Expect.equal (stepNumber consent) 3 "keep the consent action"
+                Expect.equal (stepIndex consent) 3 "keep the consent action"
                 Expect.isNone consent.feedback "completed exchange wins"
 
                 match
-                    SetupWizard.update
-                        (Msg.LoginFinished(id, registration Ready, LoginOutcome.SignedIn true))
-                        cancelling
+                    advanceWizard (Msg.LoginFinished(id, registration Ready, LoginOutcome.SignedIn true)) cancelling
                 with
                 | model, [ Effect.DiscoverModels _ ], Continue ->
-                    Expect.equal (stepNumber model) 4 "successful redemption advances"
+                    Expect.equal (stepIndex model) 4 "successful redemption advances"
                     Expect.isTrue model.restart "preserve account change"
                 | _ -> failtest "Expected model discovery"
 
@@ -3365,25 +3463,27 @@ let private unitTests =
                         action ()
                     }
 
+                let preferenceWriter = new ClientPreferences.Writer()
+
                 let worker =
                     SetupWizardRunner.Worker(
                         services,
                         post,
                         (fun _ -> false),
                         (fun _ _ -> failtest "Unexpected copy"),
-                        (fun msg -> delivered.TrySetResult(msg) |> ignore),
                         tasks.Add,
-                        timeout.Token
+                        timeout.Token,
+                        preferenceWriter
                     )
 
                 let id = Guid.NewGuid()
-                worker.Run(Effect.Login(id, None, false, []))
+                worker.Run(Effect.Login(id, None, false, []), (fun msg -> delivered.TrySetResult(msg) |> ignore))
                 do! pending.Task.WaitAsync timeout.Token
                 Expect.isFalse delivered.Task.IsCompleted "blocked mailbox"
                 capacity.SetResult()
                 let! msg = delivered.Task.WaitAsync timeout.Token
                 Expect.equal msg (Msg.LoginPromptReady(id, prompt)) "handoff delivered once capacity returns"
-                worker.Run(Effect.CancelLogin id)
+                worker.Run(Effect.CancelLogin id, (fun msg -> delivered.TrySetResult(msg) |> ignore))
                 do! Task.WhenAll(tasks.ToArray()).WaitAsync timeout.Token
             }
 
@@ -3438,15 +3538,17 @@ let private unitTests =
                             let replies = ResizeArray<Msg>()
                             let tasks = ResizeArray<Task>()
 
+                            let preferenceWriter = new ClientPreferences.Writer()
+
                             let worker =
                                 SetupWizardRunner.Worker(
                                     services,
                                     (fun apply _ -> task { apply () }),
                                     (fun _ -> false),
                                     (fun _ _ -> failtest "Unexpected copy"),
-                                    replies.Add,
                                     tasks.Add,
-                                    CancellationToken.None
+                                    CancellationToken.None,
+                                    preferenceWriter
                                 )
 
                             let checking =
@@ -3458,8 +3560,8 @@ let private unitTests =
                                     step (Msg.RegistrationChecked(id, registration SignedOut)) checking
                                 | _ -> failtest "Expected registration check"
 
-                            let signing, work, _ = SetupWizard.update Msg.Advance credential
-                            List.iter worker.Run work
+                            let signing, work, _ = advanceWizard Msg.Advance credential
+                            List.iter (fun effect -> worker.Run(effect, replies.Add)) work
                             do! Task.WhenAll tasks
                             let settled = step (Seq.exactlyOne replies) (step Msg.CancelLogin signing)
 
@@ -3484,18 +3586,20 @@ let private unitTests =
                 let replies = ResizeArray<Msg>()
                 let tasks = ResizeArray<Task>()
 
+                let preferenceWriter = new ClientPreferences.Writer()
+
                 let worker =
                     SetupWizardRunner.Worker(
                         services,
                         (fun apply _ -> task { apply () }),
                         (fun _ -> false),
                         (fun _ _ -> failtest "Unexpected copy"),
-                        replies.Add,
                         tasks.Add,
-                        CancellationToken.None
+                        CancellationToken.None,
+                        preferenceWriter
                     )
 
-                worker.Run(Effect.Save(id, version, sections, Some path))
+                worker.Run(Effect.Save(id, version, sections, Some path), replies.Add)
                 do! Task.WhenAll tasks
                 let settled = step (Seq.exactlyOne replies) pending
 
@@ -3520,15 +3624,17 @@ let private unitTests =
                             Error "Clipboard unavailable."
                     )
 
+                let preferenceWriter = new ClientPreferences.Writer()
+
                 let worker =
                     SetupWizardRunner.Worker(
                         fixtureServices initial,
                         (fun action _ -> task { action () }),
                         (fun _ -> false),
                         copy,
-                        replies.Add,
                         tasks.Add,
-                        CancellationToken.None
+                        CancellationToken.None,
+                        preferenceWriter
                     )
 
                 let id = Guid.NewGuid()
@@ -3539,9 +3645,12 @@ let private unitTests =
                 let state =
                     match checking.step with
                     | Credential(ChatGpt(provider, _)) ->
-                        { checking with
-                            step = Credential(ChatGpt(provider, SigningIn(id, registration SignedOut, None, false)))
-                        }
+                        checking
+                        |> updateWizard (fun model ->
+                            { model with
+                                step =
+                                    Credential(ChatGpt(provider, SigningIn(id, registration SignedOut, None, false)))
+                            })
                     | _ -> failtest "Expected ChatGPT"
 
                 for text, expected, feedback, tone in
@@ -3549,16 +3658,16 @@ let private unitTests =
                         "link", "✓ Copied.", Confirm "✓ Copied.", palette.Accent
                         "other", "Clipboard unavailable.", CopyProblem "Clipboard unavailable.", palette.Attention
                     ] do
-                    let pending, effects, _ = SetupWizard.update (Msg.CopyFrameText text) state
-                    List.iter worker.Run effects
+                    let pending, effects, _ = advanceWizard (Msg.CopyFrameText text) state
+                    List.iter (fun effect -> worker.Run(effect, replies.Add)) effects
                     do! Task.WhenAll tasks
                     let next = step replies[replies.Count - 1] pending
                     Expect.equal next.feedback (Some feedback) "delivery feedback"
 
                     let frame =
-                        SetupWizardView.render palette ignore next 80 24 (SetupWizardView.layout 80 24 true) None
+                        renderScenario palette ignore next 80 24 (SetupWizardView.layout 80 24 true) None
 
-                    let buffer, _ = draw 80 24 (focusKey next) frame
+                    let buffer, _ = draw 80 24 (focusScenario next) frame
                     let lines = Array.init 24 buffer.RowText
 
                     let y =
@@ -3605,20 +3714,23 @@ let private unitTests =
                             return Ok ClipboardDelivery.Native
                         }
 
+                    let clipboardWriter = new ClientClipboard.ClipboardWriter(copy, lifetime.Token)
+                    let preferenceWriter = new ClientPreferences.Writer()
+
                     let worker =
                         SetupWizardRunner.Worker(
                             fixtureServices initial,
                             (fun action _ -> task { action () }),
                             (fun _ -> false),
-                            ClientClipboard.orderedWrites copy,
-                            ignore,
+                            (fun text token -> clipboardWriter.Write(text, token)),
                             tasks.Add,
-                            lifetime.Token
+                            lifetime.Token,
+                            preferenceWriter
                         )
 
-                    worker.Run(Effect.Copy(Guid.NewGuid(), "first"))
+                    worker.Run(Effect.Copy(Guid.NewGuid(), "first"), ignore)
                     do! firstStarted.Task.WaitAsync(timeout.Token)
-                    worker.Run(Effect.Copy(Guid.NewGuid(), "second"))
+                    worker.Run(Effect.Copy(Guid.NewGuid(), "second"), ignore)
                     let! _ = Task.WhenAny(secondStarted.Task, Task.Delay(150, timeout.Token))
 
                     if cancel then
@@ -3627,6 +3739,7 @@ let private unitTests =
                         releaseFirst.SetResult()
 
                     do! Task.WhenAll(tasks).WaitAsync(timeout.Token)
+                    do! clipboardWriter.Close()
 
                     Expect.sequenceEqual
                         (writes.ToArray())
@@ -3667,9 +3780,11 @@ let private unitTests =
             Expect.equal (step (complete first.copyAttempt.Value) second) second "late copy"
 
             let withError =
-                { second with
-                    feedback = Some(Problem "Login failed.")
-                }
+                second
+                |> updateWizard (fun model ->
+                    { model with
+                        feedback = Some(Problem "Login failed.")
+                    })
 
             Expect.equal
                 (step (complete second.copyAttempt.Value) withError).feedback
@@ -3678,7 +3793,9 @@ let private unitTests =
 
             let client =
                 { ClientState.create "" "setup" with
-                    setup = Some original
+                    setup = Some original.model
+                    setupModels = original.data.models
+                    companionPacks = original.data.packs
                 }
 
             let copying, effects =
@@ -3705,7 +3822,7 @@ let private unitTests =
                 (Some "Login failed.")
                 "later problem survives"
 
-            let reopened = { copying with setup = Some original }
+            let reopened = attachWizard original copying
 
             Expect.equal
                 (finish (Ok ClipboardDelivery.Native) reopened).setup
@@ -3750,22 +3867,26 @@ let private unitTests =
 
                     let tasks = ResizeArray<Task>()
 
+                    let preferenceWriter = new ClientPreferences.Writer()
+
                     let worker =
                         SetupWizardRunner.Worker(
                             services,
                             (fun action _ -> task { action () }),
                             (fun _ -> false),
                             (fun _ _ -> failtest "unexpected copy"),
-                            ignore,
                             tasks.Add,
-                            timeout.Token
+                            timeout.Token,
+                            preferenceWriter
                         )
 
-                    worker.Run(Effect.SaveCompanion(Guid.NewGuid(), CompanionOptions.defaults, first))
+                    worker.Run(Effect.SaveCompanion(Guid.NewGuid(), CompanionOptions.defaults, first), ignore)
                     do! started.Task.WaitAsync(timeout.Token)
-                    worker.Run(Effect.SaveCompanion(Guid.NewGuid(), first, latest))
+                    worker.Run(Effect.SaveCompanion(Guid.NewGuid(), first, latest), ignore)
                     release.TrySetResult() |> ignore
                     do! Task.WhenAll(tasks).WaitAsync(timeout.Token)
+
+                    do! preferenceWriter.Close()
 
                     let saved =
                         ClientPreferences.load (Path.Combine(directory, "tui.json"))
@@ -3818,6 +3939,8 @@ let private unitTests =
                 let replies = Collections.Concurrent.ConcurrentQueue<Msg>()
                 let mutable attempts = 0
 
+                let preferenceWriter = new ClientPreferences.Writer()
+
                 let worker =
                     SetupWizardRunner.Worker(
                         services,
@@ -3826,16 +3949,16 @@ let private unitTests =
                             Interlocked.Increment(&attempts) |> ignore
                             false),
                         (fun _ _ -> failtest "unexpected copy"),
-                        replies.Enqueue,
                         tasks.Add,
-                        timeout.Token
+                        timeout.Token,
+                        preferenceWriter
                     )
 
                 let id = Guid.NewGuid()
-                worker.Run(Effect.Download(id, first))
+                worker.Run(Effect.Download(id, first), replies.Enqueue)
                 let! token = started.Task.WaitAsync timeout.Token
-                worker.Run(Effect.CancelDownload id)
-                worker.Run(Effect.Download(Guid.NewGuid(), CompanionReleaseCatalog.all[1]))
+                worker.Run(Effect.CancelDownload id, replies.Enqueue)
+                worker.Run(Effect.Download(Guid.NewGuid(), CompanionReleaseCatalog.all[1]), replies.Enqueue)
                 resume.SetResult()
                 do! Task.WhenAll(tasks).WaitAsync timeout.Token
 
@@ -3855,15 +3978,14 @@ let private unitTests =
                     (fun () -> token.WaitHandle |> ignore)
                     "task disposed its source"
 
-                worker.Run(Effect.CancelDownload id)
+                worker.Run(Effect.CancelDownload id, replies.Enqueue)
             }
 
         testCase "Pack discovery shows a compact checking card before the first local result"
         <| fun () ->
-            let wizard = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+            let wizard = startScenario true ClientPreferences.defaults (Some initial) |> fst
 
-            let frame =
-                SetupWizardView.render palette ignore wizard 80 24 SetupWizardView.Compact None
+            let frame = renderScenario palette ignore wizard 80 24 SetupWizardView.Compact None
 
             let buffer, _ = draw 80 24 "" frame
             let screen = Array.init 24 buffer.RowText |> String.concat "\n"
@@ -3873,7 +3995,7 @@ let private unitTests =
         <| fun () ->
             task {
                 use fixture = new CompanionPackFixture.PackFixture()
-                let start = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+                let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
 
                 for packs in [ []; [ { fixture.Load() with Id = "claude" } ] ] do
                     let issue = "Unreadable pack: broken"
@@ -3886,18 +4008,20 @@ let private unitTests =
                     let tasks = ResizeArray<Task>()
                     let replies = ResizeArray<Msg>()
 
+                    let preferenceWriter = new ClientPreferences.Writer()
+
                     let worker =
                         SetupWizardRunner.Worker(
                             services,
                             (fun apply _ -> task { apply () }),
                             (fun _ -> false),
                             (fun _ _ -> failtest "unexpected copy"),
-                            replies.Add,
                             tasks.Add,
-                            CancellationToken.None
+                            CancellationToken.None,
+                            preferenceWriter
                         )
 
-                    worker.Run(Effect.DiscoverPacks start.packScan.Value)
+                    worker.Run(Effect.DiscoverPacks start.packScan.Value, replies.Add)
                     do! Task.WhenAll tasks
                     let next = step (Seq.exactlyOne replies) start
                     Expect.equal next.packDiagnostics [ issue ] "scan details survive discovery"
@@ -3909,7 +4033,7 @@ let private unitTests =
 
             for width, height in [ 120, 36; 50, 18 ] do
                 let frame =
-                    SetupWizardView.render palette ignore wizard width height SetupWizardView.Compact None
+                    renderScenario palette ignore wizard width height SetupWizardView.Compact None
 
                 let buffer, tree = draw width height "setup:download" frame
                 let lines = Array.init height buffer.RowText
@@ -3966,7 +4090,7 @@ let private unitTests =
 
         testCase "Only an entirely failed download batch offers a fresh batch retry"
         <| fun () ->
-            let start = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+            let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
             let offer = step (Msg.PackScanFailed(start.packScan.Value, "scan failed")) start
 
             Expect.stringContains
@@ -3974,7 +4098,7 @@ let private unitTests =
                 "[Download 8 companions]"
                 "an unrelated error is a first offer"
 
-            let rec failDownloads state =
+            let rec failDownloads (state: WizardScenario) =
                 match state.step with
                 | Companion { activity = Downloading job } ->
                     let id, _ = Map.minKeyValue job.active
@@ -4000,7 +4124,7 @@ let private unitTests =
         testCase "Cold-start and download confirmation keep both actions visible in short viewports"
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
-            let start, _ = SetupWizard.start true ClientPreferences.defaults (Some initial)
+            let start, _ = startScenario true ClientPreferences.defaults (Some initial)
 
             let confirm =
                 start
@@ -4010,12 +4134,14 @@ let private unitTests =
             for width, height in [ 20, 10; 32, 10; 50, 18 ] do
                 for wizard, secondary in [ companionStep (), "skip"; confirm, "back" ] do
                     let wizard =
-                        { wizard with
-                            feedback = Some(Problem(String.replicate 30 "long notice "))
-                        }
+                        wizard
+                        |> updateWizard (fun model ->
+                            { model with
+                                feedback = Some(Problem(String.replicate 30 "long notice "))
+                            })
 
                     let frame =
-                        SetupWizardView.render palette ignore wizard width height SetupWizardView.Compact None
+                        renderScenario palette ignore wizard width height SetupWizardView.Compact None
 
                     let buffer, tree = draw width height "" frame
 
@@ -4036,14 +4162,13 @@ let private unitTests =
             let pack = fixture.Load()
 
             let start, _ =
-                SetupWizard.start true ClientPreferences.defaults (Some(withEnv [ "OPENAI_API_KEY" ]))
+                startScenario true ClientPreferences.defaults (Some(withEnv [ "OPENAI_API_KEY" ]))
 
             let wall = step (Msg.PacksDiscovered(start.packScan.Value, [ pack ], [])) start
-            let confirm, effects, _ = SetupWizard.update (Msg.PickTile 5) wall
+            let confirm, effects, _ = advanceWizard (Msg.PickTile 5) wall
             Expect.isEmpty effects "selection displays consent before fetching bytes"
 
-            let frame =
-                SetupWizardView.render palette ignore confirm 80 24 SetupWizardView.Compact None
+            let frame = renderScenario palette ignore confirm 80 24 SetupWizardView.Compact None
 
             let buffer, _ = draw 80 24 "setup:download" frame
             let copy = [ for y in 0..23 -> buffer.RowText y ] |> String.concat "\n"
@@ -4051,11 +4176,11 @@ let private unitTests =
             for expected in [ "GPT"; "MiB"; "ZipZipPipe"; "sharing statement" ] do
                 Expect.stringContains copy expected "consent details"
 
-            match SetupWizard.update Msg.Download confirm with
+            match advanceWizard Msg.Download confirm with
             | downloading, [ Effect.Download(id, release) ], _ ->
                 Expect.equal release.Id "gpt" "only requested release"
 
-                match SetupWizard.update (Msg.DownloadFinished(id, Ok { pack with Id = "gpt" })) downloading with
+                match advanceWizard (Msg.DownloadFinished(id, Ok { pack with Id = "gpt" })) downloading with
                 | saving, [ Effect.SaveCompanion(id, _, options) ], _ ->
                     let provider =
                         step
@@ -4079,14 +4204,14 @@ let private unitTests =
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
             let pack = fixture.Load()
-            let start, _ = SetupWizard.start true ClientPreferences.defaults (Some initial)
+            let start, _ = startScenario true ClientPreferences.defaults (Some initial)
 
             let packs =
                 CompanionReleaseCatalog.all
                 |> List.map (fun release -> { pack with Id = release.Id })
 
             let wall = step (Msg.PacksDiscovered(start.packScan.Value, packs, [])) start
-            Expect.equal (focusKey wall) "setup:tile-4" "center has initial focus"
+            Expect.equal (focusScenario wall) "setup:tile-4" "center has initial focus"
             let center = wizardScreen 120 36 wall
             Expect.stringContains center "Ollama · OpenRouter · any API" "custom model description"
             Expect.isFalse (center.Contains "Enter to configure") "no duplicate custom selection hint"
@@ -4109,9 +4234,9 @@ let private unitTests =
                     None
 
                 let screen =
-                    SetupWizardView.renderWithGallery tile palette ignore focused w h SetupWizardView.Compact None
+                    renderScenarioGallery tile palette ignore focused w h SetupWizardView.Compact None
 
-                let buffer, tree = draw w h (focusKey focused) screen
+                let buffer, tree = draw w h (focusScenario focused) screen
 
                 let node i =
                     (ClientPanelScreenTestFixture.find $"setup:tile-%d{i}" tree).Bounds
@@ -4155,10 +4280,9 @@ let private unitTests =
             let credential = wizard |> step Msg.Advance
 
             let screen wizard =
-                let frame =
-                    SetupWizardView.render palette ignore wizard 120 36 SetupWizardView.Compact None
+                let frame = renderScenario palette ignore wizard 120 36 SetupWizardView.Compact None
 
-                let buffer, _ = draw 120 36 (focusKey wizard) frame
+                let buffer, _ = draw 120 36 (focusScenario wizard) frame
                 [ for y in 0..35 -> buffer.RowText y ] |> String.concat " "
 
             for state in
@@ -4205,7 +4329,7 @@ let private unitTests =
                 let layout = SetupWizardView.layout width height true
 
                 let frame =
-                    SetupWizardView.render palette ignore provider width height layout (Some Ui.empty)
+                    renderScenario palette ignore provider width height layout (Some Ui.empty)
 
                 let bounds =
                     {
@@ -4230,8 +4354,7 @@ let private unitTests =
 
             Expect.equal (SetupWizardView.layout 120 36 false) SetupWizardView.Compact "native canvas with no preview"
 
-            let tiny =
-                SetupWizardView.render palette ignore provider 14 6 SetupWizardView.Tiny None
+            let tiny = renderScenario palette ignore provider 14 6 SetupWizardView.Tiny None
 
             let bounds = { X = 0; Y = 0; Width = 14; Height = 6 }
             let tree = UiLayout.arrange UiViewState.Empty key tiny bounds bounds
@@ -4257,7 +4380,7 @@ let private unitTests =
 
                 let render value =
                     let frame =
-                        SetupWizardView.render
+                        renderScenario
                             palette
                             ignore
                             (step (edit Field.ModelId value) model)
@@ -4334,7 +4457,7 @@ let private unitTests =
                 let layout = SetupWizardView.layout width height preview
                 let stage = if preview then Some Ui.empty else None
 
-                let frame = SetupWizardView.render palette ignore wizard width height layout stage
+                let frame = renderScenario palette ignore wizard width height layout stage
 
                 let buffer, tree = draw width height "setup:providers" frame
                 let lines = Array.init height buffer.RowText
@@ -4407,8 +4530,7 @@ let private unitTests =
                             state)
                     pending
 
-            let frame =
-                SetupWizardView.render palette ignore wizard 50 18 SetupWizardView.Compact None
+            let frame = renderScenario palette ignore wizard 50 18 SetupWizardView.Compact None
 
             let buffer, _ = draw 50 18 "setup:cancel-download" frame
             let lines = Array.init 18 buffer.RowText
@@ -4560,29 +4682,23 @@ let private terminalTests =
                         "",
                         "draft",
                         peer.Connection,
-                        stop,
+                        stop.Token,
                         AvatarView.create,
                         setupServices = services,
-                        autoSetup = true
+                        autoSetup = true,
+                        frameCommitted = terminal.CommitFrame
                     )
 
-                owner.Start()
-                owner.LoadConfiguration()
+                let running = owner.Run(terminal.Attach, Seq.empty)
 
-                let id =
-                    owner.State.pending
-                    |> Map.toSeq
-                    |> Seq.pick (fun (id, pending) ->
-                        if pending.context = RequestContext.Configuration then
-                            Some id
-                        else
-                            None)
+                let! settings = peer.ReadRequest(stop.Token)
 
-                owner.LoadStartup(ServerFrame.Reply(HostReply.Settings(id, initial)))
+                match settings with
+                | Request.Settings(id, SettingsRequest.Get _) ->
+                    do! peer.Notify(ServerFrame.Reply(HostReply.Settings(id, initial)), stop.Token)
+                | unexpected -> failtestf "Expected configuration request, got %O" unexpected
+
                 do! scan.Task.WaitAsync stop.Token
-                let ui = owner.CreateUi TerminalClientView.prepare
-                owner.Attach(ui, terminal.Attach)
-                let running = owner.Run(ui, owner.Receive())
 
                 let exercise () =
                     task {
@@ -4676,16 +4792,14 @@ let private terminalTests =
                         "",
                         "draft",
                         peer.Connection,
-                        stop,
+                        stop.Token,
                         AvatarView.create,
-                        setupServices = fixtureServices initial
+                        setupServices = fixtureServices initial,
+                        frameCommitted = terminal.CommitFrame
                     )
 
-                owner.Start()
-                let ui = owner.CreateUi TerminalClientView.prepare
-                owner.Attach(ui, terminal.Attach)
-                owner.Act(ClientAction.Copy "main")
-                let running = owner.Run(ui, owner.Receive())
+                let running = owner.Run(terminal.Attach, Seq.empty)
+                terminal.App.Value.Post(fun () -> owner.Act(ClientAction.Copy "main"))
 
                 let exercise () =
                     task {
@@ -4788,16 +4902,15 @@ let private terminalTests =
                         "",
                         "draft",
                         peer.Connection,
-                        stop,
+                        stop.Token,
                         AvatarView.create,
-                        setupServices = services
+                        setupServices = services,
+                        frameCommitted = terminal.CommitFrame
                     )
 
-                owner.Start()
-                owner.Act ClientAction.OpenSetup
-                let ui = owner.CreateUi TerminalClientView.prepare
-                owner.Attach(ui, terminal.Attach)
-                let running = owner.Run(ui, owner.Receive())
+                let running = owner.Run(terminal.Attach, Seq.empty)
+                let ui = terminal.App.Value
+                ui.Post(fun () -> owner.Act ClientAction.OpenSetup)
 
                 let exercise () =
                     task {
@@ -4861,11 +4974,11 @@ let private terminalTests =
         <| async {
             let wizard = enter initial
             let expanded = step Msg.ToggleAdvanced wizard
-            let focus = focusAfter (Some Msg.ToggleAdvanced) (Some wizard) expanded
+            let focus = focusTransition (Some Msg.ToggleAdvanced) (Some wizard) expanded
             Expect.equal focus (Some "setup:Name") "the button hands focus to the new field"
 
             let frame =
-                SetupWizardView.render palette ignore expanded 100 30 SetupWizardView.Compact None
+                renderScenario palette ignore expanded 100 30 SetupWizardView.Compact None
 
             let buffer, _ = draw 100 30 focus.Value frame
             let lines = Array.init 30 buffer.RowText
@@ -5041,7 +5154,7 @@ let private terminalTests =
             let device = TestTerminalDevice(120, 36)
 
             let! result =
-                interactWith device ignore services preferences (fun device token ->
+                interactWith device (ignore, ignore) services preferences (fun device token ->
                     task {
                         do! waitFor device "Other / Custom" token
                         device.Push "\u001b[A\r"
@@ -5098,7 +5211,7 @@ let private terminalTests =
             task {
                 use fixture = new CompanionPackFixture.PackFixture()
                 let pack = fixture.Load()
-                let start = SetupWizard.start true ClientPreferences.defaults (Some initial) |> fst
+                let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
                 let partial = step (Msg.PacksDiscovered(start.packScan.Value, [ pack ], [])) start
 
                 let options =
@@ -5108,23 +5221,22 @@ let private terminalTests =
                     }
 
                 let wizard =
-                    { skipCharacter partial with
-                        preferences =
-                            { start.preferences with
-                                companion = options
-                            }
-                    }
+                    skipCharacter partial
+                    |> updatePreferences (fun preferences -> { preferences with companion = options })
 
                 let snapshot =
                     { ClientState.create "" "setup" with
-                        setup = Some wizard
+                        setup = Some wizard.model
+                        setupModels = wizard.data.models
+                        companionPacks = wizard.data.packs
                     }
 
-                use companion = new CompanionView(None, ignore, discoverOnCreate = false)
+                use companion = new CompanionView(ignore)
+                let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
 
                 for width, height in [ 120, 36; 80, 24; 60, 42; 50, 18 ] do
                     let view () =
-                        SetupWizardRunner.view (struct (width, height)) palette companion true ignore snapshot wizard
+                        prepareWizardFrame director width height palette companion true ignore snapshot wizard
 
                     view () |> ignore
                     do! companion.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
@@ -5177,26 +5289,27 @@ let private terminalTests =
                         let pack = fixture.Load()
 
                         let wizard =
-                            { pickCompanion pack initial (Msg.SelectCompanion CompanionMode.Auto) with
-                                packs = [ pack ]
-                            }
+                            pickCompanion pack initial (Msg.SelectCompanion CompanionMode.Auto)
+                            |> withPacks [ pack ]
 
-                        let options = wizard.preferences.companion
-                        let workspace = ClientState.create "" "setup"
+                        let workspace = attachWizard wizard (ClientState.create "" "setup")
+                        let workspace = { workspace with setup = None }
 
                         let workspace =
                             { workspace with
                                 interaction =
                                     { workspace.interaction with
-                                        avatar = Some(AvatarInteraction.createCompanion options)
+                                        avatar = Some(AvatarInteraction.initial)
                                     }
                             }
 
                         let current, _ =
-                            stage.PrepareSetup(true, ignore, { workspace with setup = Some wizard }, wizard)
+                            let setup = attachWizard wizard workspace
+                            stage.BeforeFrame setup
+                            stage.PrepareSetup(ignore, setup, wizard.model)
 
-                        stage.Publish workspace
-                        let workspacePalette, _, _, _, _ = stage.PrepareFrame(workspace, false)
+                        stage.BeforeFrame workspace
+                        let workspacePalette, _, _, _, _ = stage.PrepareFrame workspace
 
                         Expect.equal
                             (TerminalTheme.stageColors current)
@@ -5218,13 +5331,15 @@ let private terminalTests =
                                     }
                             }
 
-                        stage.ConfigureTerminal(workspace, caps) |> ignore
+                        stage.ConfigureTerminal caps
 
                         let setup16, _ =
-                            stage.PrepareSetup(true, ignore, { workspace with setup = Some wizard }, wizard)
+                            let setup = attachWizard wizard workspace
+                            stage.BeforeFrame setup
+                            stage.PrepareSetup(ignore, setup, wizard.model)
 
-                        stage.Publish workspace
-                        let workspace16, _, _, _, _ = stage.PrepareFrame(workspace, false)
+                        stage.BeforeFrame workspace
+                        let workspace16, _, _, _, _ = stage.PrepareFrame workspace
                         let ansi = TerminalTheme.createForCapabilities caps
 
                         for displayed in [ setup16; workspace16 ] do
@@ -5264,9 +5379,13 @@ let private terminalTests =
                     let settings, model, pack, packs =
                         if auto then
                             let provider =
-                                { SettingsFixtures.defaults.config.providers.Value["openai"] with
-                                    kind = "anthropic"
-                                }
+                                SettingsFixtures.changeProvider
+                                    SettingsFixtures.defaults.config.providers.Value["openai"]
+                                    (Some ProviderKind.Anthropic)
+                                    None
+                                    None
+                                    None
+                                    None
 
                             let settings =
                                 { initial with
@@ -5301,17 +5420,15 @@ let private terminalTests =
                         }
 
                     let wizard =
-                        { model with
-                            packs = packs
-                            preferences =
-                                { model.preferences with
-                                    companion = options
-                                }
-                        }
+                        model
+                        |> withPacks packs
+                        |> updatePreferences (fun preferences -> { preferences with companion = options })
 
                     let snapshot =
                         { ClientState.create "" "setup" with
-                            setup = Some wizard
+                            setup = Some wizard.model
+                            setupModels = wizard.data.models
+                            companionPacks = wizard.data.packs
                             preferences = wizard.preferences
                         }
 
@@ -5325,13 +5442,10 @@ let private terminalTests =
 
                         renderer.Render request
 
-                    use companion = new CompanionView(None, ignore, renderFrame = render)
-                    companion.SetPacks(packs, [])
+                    use companion = new CompanionView(ignore, renderFrame = render)
+                    let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
 
-                    let interaction = AvatarInteraction.createCompanion options
-                    companion.Publish(width, height, interaction, snapshot, palette)
-
-                    SetupWizardRunner.view (struct (width, height)) palette companion true ignore snapshot wizard
+                    prepareWizardFrame director width height palette companion true ignore snapshot wizard
                     |> ignore
 
                     let warm =
@@ -5368,6 +5482,7 @@ let private terminalTests =
                     for request in requests do
                         while (companion.GalleryFrame request).IsNone do
                             do! Task.Delay(5, timeout.Token)
+                            companion.BeforeFrame() |> ignore
 
                     Expect.equal
                         (warm.Pose, warm.FaceKey, warm.Emote)
@@ -5378,26 +5493,32 @@ let private terminalTests =
                     let pending, id, _ = save wizard
 
                     let workspace, _ =
-                        apply
-                            (ClientEvent.Setup(Msg.Saved(id, Ok settings, None)))
-                            { snapshot with setup = Some pending }
+                        apply (ClientEvent.Setup(Msg.Saved(id, Ok settings, None))) (attachWizard pending snapshot)
 
                     Expect.isNone workspace.setup "lands immediately"
                     Expect.equal workspace.focusOrigin.region FocusRegion.Composer "composer focused"
                     let interaction = workspace.interaction.avatar.Value
 
                     Expect.equal
-                        (companion.Resolve workspace |> Option.map _.Id)
+                        (DirectorInput.resolveCompanion workspace |> Option.map _.Id)
                         (Some pack.Id)
                         "launch resolves the prewarmed character"
 
                     Volatile.Write(&launched, true)
 
                     try
-                        companion.Publish(width, height, interaction, workspace, palette)
+                        companion.Publish(
+                            width,
+                            height,
+                            workspace.preferences.companion,
+                            DirectorInput.resolveCompanion workspace,
+                            palette,
+                            false,
+                            director.Publish(DirectorInput.project workspace)
+                        )
 
                         let backdrop =
-                            companion.RenderBackdrop(width, height, interaction, ignore, palette)
+                            companion.RenderBackdrop(width, height, interaction, ignore, ignore, palette)
                             |> Option.get
 
                         let buffer, _ = draw width height "" backdrop
@@ -5460,26 +5581,25 @@ let private terminalTests =
 
                     renderer.Render request
 
-                use companion =
-                    new CompanionView(None, ignore, renderFrame = render, discoverOnCreate = false)
+                use companion = new CompanionView(ignore, renderFrame = render)
 
+                let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
                 let snapshot = ClientState.create "" "setup"
 
                 let view width height drawing mode preset =
                     let state = step (choose preset) wizard
 
                     let state =
-                        { state with
-                            preferences =
-                                { state.preferences with
-                                    companion =
-                                        { state.preferences.companion with
-                                            Mode = mode
-                                        }
-                                }
-                        }
+                        state
+                        |> updatePreferences (fun preferences ->
+                            { preferences with
+                                companion =
+                                    { preferences.companion with
+                                        Mode = mode
+                                    }
+                            })
 
-                    SetupWizardRunner.view (struct (width, height)) palette companion drawing ignore snapshot state
+                    prepareWizardFrame director width height palette companion drawing ignore snapshot state
 
                 view 100 30 true CompanionMode.Auto ProviderPresets.gemini |> ignore
                 do! companion.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
@@ -5524,20 +5644,23 @@ let private terminalTests =
                 let pack = fixture.Load()
 
                 let wizard =
-                    { pickCompanion pack initial (Msg.SelectCompanion CompanionMode.Auto) with
-                        packs = [ pack ]
-                    }
+                    pickCompanion pack initial (Msg.SelectCompanion CompanionMode.Auto)
+                    |> withPacks [ pack ]
 
                 let snapshot =
                     { ClientState.create "" "setup" with
-                        setup = Some wizard
+                        setup = Some wizard.model
+                        setupModels = wizard.data.models
+                        companionPacks = wizard.data.packs
                     }
 
                 let palette = TerminalTheme.createForBackground None
                 let key = SetupWizardView.key "providers"
 
                 use companion =
-                    new CompanionView(None, ignore, renderFrame = (fun _ -> raise (IOException "missing asset")))
+                    new CompanionView(ignore, renderFrame = (fun _ -> raise (IOException "missing asset")))
+
+                let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
 
                 let bounds =
                     {
@@ -5549,7 +5672,7 @@ let private terminalTests =
 
                 let controls drawing =
                     let screen =
-                        SetupWizardRunner.view (struct (100, 30)) palette companion drawing ignore snapshot wizard
+                        prepareWizardFrame director 100 30 palette companion drawing ignore snapshot wizard
 
                     let tree = UiLayout.arrange UiViewState.Empty key screen bounds bounds
                     (ClientPanelScreenTestFixture.find key tree).Bounds
@@ -5587,11 +5710,13 @@ let private terminalTests =
                             let original = SettingsFixtures.defaults.config.providers.Value["openai"]
 
                             let current =
-                                { original with
-                                    kind = "anthropic"
-                                    key_env = None
-                                    key_file = Some old
-                                }
+                                SettingsFixtures.changeProvider
+                                    original
+                                    (Some ProviderKind.Anthropic)
+                                    None
+                                    (Some None)
+                                    (Some(Some old))
+                                    None
 
                             let config =
                                 { initial.config with
@@ -5700,7 +5825,7 @@ let private terminalTests =
                 let terminal = TerminalInteractionTests.TestPresentation(device)
 
                 let! _ =
-                    interactWith device terminal.Attach services ClientPreferences.defaults (fun device token ->
+                    interactWith device terminal.Attachments services ClientPreferences.defaults (fun device token ->
                         task {
                             let waitForText text = terminal.WaitFor(text, token)
 

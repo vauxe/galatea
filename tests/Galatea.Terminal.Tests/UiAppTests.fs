@@ -35,15 +35,14 @@ let private waitScreen (device: TestTerminalDevice) (text: string) =
         return ()
     }
 
-let private observeScreen (device: TestTerminalDevice) (app: UiApp) =
+let private observeScreen (device: TestTerminalDevice) =
     let mutable committed: string array = [||]
 
-    app.FrameCommitted <-
-        fun (timing, layout) ->
-            device.ReadFrame(timing, layout.Root.Bounds, fun screen -> Array.init screen.Height screen.RowText)
-            |> Option.iter (fun rows -> Volatile.Write(&committed, rows))
+    let commitFrame (timing, layout: PresentedLayout) =
+        device.ReadFrame(timing, layout.Root.Bounds, fun screen -> Array.init screen.Height screen.RowText)
+        |> Option.iter (fun rows -> Volatile.Write(&committed, rows))
 
-    fun (expected: string) ->
+    let waitForFrame (expected: string) =
         task {
             let mutable rows = [||]
 
@@ -57,6 +56,8 @@ let private observeScreen (device: TestTerminalDevice) (app: UiApp) =
             return rows
         }
 
+    commitFrame, waitForFrame
+
 let private onDedicatedThread action =
     Task.Factory.StartNew(
         Action(action),
@@ -68,6 +69,15 @@ let private onDedicatedThread action =
 // F12 follows the tested input through the same decoder and dispatch queue.
 type private InputCheckpoint(device: TestTerminalDevice) =
     let reached = new SemaphoreSlim(0, 1)
+    let mutable onActivity: Action | null = null
+
+    member _.OnNextActivity action =
+        Volatile.Write(&onActivity, Action action)
+
+    member _.Activity() =
+        Interlocked.Exchange(&onActivity, null)
+        |> Option.ofObj
+        |> Option.iter _.Invoke()
 
     member _.Bind element =
         element
@@ -159,8 +169,11 @@ let private view (sample: Sample) () =
     Ui.layers layers |> Ui.bind navigation
 
 let private start (device: TestTerminalDevice) (sample: Sample) =
-    let app = UiApp(device, view sample)
-    let waitForFrame = observeScreen device app
+    let commitFrame, waitForFrame = observeScreen device
+
+    let app =
+        UiApp(device, (fun () -> UiFrame.Plain(view sample ())), frameCommitted = commitFrame)
+
     let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
     let running = app.RunAsync cancellation.Token
     app, running, cancellation, waitForFrame
@@ -379,8 +392,17 @@ let private selectionTests =
             let copies = Collections.Concurrent.ConcurrentQueue<string>()
             use checkpoint = new InputCheckpoint(device)
             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-            let app = UiApp(device, view >> checkpoint.Bind, onCopyFrameText = copies.Enqueue)
-            let waitForFrame = observeScreen device app
+            let commitFrame, waitForFrame = observeScreen device
+
+            let app =
+                UiApp(
+                    device,
+                    (fun () -> UiFrame.Plain(view () |> checkpoint.Bind)),
+                    onCopyFrameText = copies.Enqueue,
+                    userActivity = checkpoint.Activity,
+                    frameCommitted = commitFrame
+                )
+
             let running = app.RunAsync cancellation.Token
 
             do!
@@ -469,10 +491,7 @@ let private selectionTests =
                     task {
                         let! _ = waitForFrame "alpha"
 
-                        app.UserActivity <-
-                            fun () ->
-                                app.UserActivity <- ignore
-                                app.Post(fun () -> label <- "omega")
+                        checkpoint.OnNextActivity(fun () -> app.Post(fun () -> label <- "omega"))
 
                         let click = press 2 0 + release 2 0
                         device.Push click
@@ -571,7 +590,7 @@ let private selectionTests =
                         let pressed =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        app.UserActivity <- fun () -> pressed.TrySetResult() |> ignore
+                        checkpoint.OnNextActivity(fun () -> pressed.TrySetResult() |> ignore)
                         device.Push(press 4 0)
                         do! pressed.Task.WaitAsync(TimeSpan.FromSeconds 3.)
 
@@ -665,7 +684,7 @@ let tests =
                             use release = new ManualResetEventSlim(false)
                             use executed = new ManualResetEventSlim(false)
                             let device = LifecycleDevice(inner, hold entered release, ignore)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
                             Expect.isFalse (app.TryPost ignore) "idle work is refused"
                             Expect.throwsT<InvalidOperationException> (fun () -> app.Post ignore) "Post reports refusal"
                             app.Stop()
@@ -715,7 +734,7 @@ let tests =
                             use entered = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             let device = LifecycleDevice(inner, hold entered release, ignore)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let running = startBlocked app cancellation.Token
                             let mutable executed = false
@@ -778,39 +797,10 @@ let tests =
                                     onRead = (fun token -> token.Register(fun () -> raise secondary) |> ignore)
                                 )
 
-                            let run = UiRun()
-                            use _inbox = run.Inbox
-                            use _cancellation = run.Cancellation
-
-                            let callbacks: TerminalRunCallbacks<unit> =
-                                {
-                                    Starting = ignore
-                                    Stopped = ignore
-                                    ClearSelection = ignore
-                                    Render = fun () -> raise primary
-                                    PrepareLayout = ignore
-                                    Dispatch = fun _ -> false
-                                    AfterUpdate = ignore
-                                    FrameCompleted = ignore
-                                    CapabilitiesChanged = ignore
-                                }
-
-                            let loop =
-                                TerminalRunLoop(
-                                    device,
-                                    (fun _ -> None),
-                                    TimeSpan.Zero,
-                                    TerminalModeState(),
-                                    TerminalPresentation<unit>(),
-                                    callbacks,
-                                    (fun _ -> run),
-                                    ignore,
-                                    ignore,
-                                    (fun _ -> Task.FromResult())
-                                )
+                            let app = UiApp(device, (fun () -> raise primary), environment = (fun _ -> None))
 
                             try
-                                do! awaitRun (loop.RunAsync CancellationToken.None)
+                                do! awaitRun (app.RunAsync CancellationToken.None)
                                 failtest "The render error should reach the caller."
                             with :? IO.IOException as observed ->
                                 Expect.isTrue (obj.ReferenceEquals(observed, primary)) "stop preserves the render error"
@@ -828,7 +818,7 @@ let tests =
                             use entered = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             let device = LifecycleDevice(inner, ignore, hold entered release)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
                             use firstCancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let first = app.RunAsync firstCancellation.Token
 
@@ -925,7 +915,7 @@ let tests =
                                     raise (IO.IOException "startup failed")
 
                             let device = LifecycleDevice(inner, start, ignore)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
 
                             do!
                                 (Galatea.TestSupport.throwsTask<IO.IOException>
@@ -957,7 +947,7 @@ let tests =
                             use entered = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             let device = LifecycleDevice(inner, hold entered release, ignore)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
                             use cancelled = new CancellationTokenSource()
                             cancelled.Cancel()
 
@@ -1010,7 +1000,7 @@ let tests =
                         task {
                             let inner = TestTerminalDevice(24, 3)
                             let device = LifecycleDevice(inner, ignore, ignore)
-                            let app = UiApp(device, fun () -> Ui.text "READY")
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let running = app.RunAsync cancellation.Token
                             let mutable callbackRan = false
@@ -1093,21 +1083,21 @@ let tests =
                                     ]
                                 |> checkpoint.Bind
 
+                            let beforeFrame = fun () -> beforeFrames <- beforeFrames + 1
+                            let commitFrame, waitForFrame = observeScreen inner
+
                             let app =
                                 UiApp(
                                     device,
                                     (fun () ->
                                         layouts <- layouts + 1
-                                        tree ()),
-                                    frameView =
-                                        (fun () ->
-                                            frames <- frames + 1
-                                            tree ())
+                                        UiFrame.Plain(tree ())),
+                                    beforeFrame = beforeFrame,
+                                    frameDrawn = (fun _ -> frames <- frames + 1),
+                                    frameCommitted = commitFrame
                                 )
 
-                            app.BeforeFrame <- fun () -> beforeFrames <- beforeFrames + 1
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            let waitForFrame = observeScreen inner app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -1164,7 +1154,7 @@ let tests =
 
                                             Expect.equal drags 1 "the displayed pointer target still owns the drag"
                                             Expect.isGreaterThan layouts oldLayouts "input rebuilt the current layout"
-                                            Expect.equal frames prepared "input never builds another drawing view"
+                                            Expect.equal frames prepared "input never draws another frame"
 
                                             Expect.equal
                                                 beforeFrames
@@ -1192,9 +1182,8 @@ let tests =
                             use updated = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             use written = new ManualResetEventSlim(false)
-                            let app = UiApp(device, (fun () -> Ui.text (string published) |> Ui.key "value"))
 
-                            app.AfterUpdate <-
+                            let afterUpdate =
                                 fun () ->
                                     published <- value
 
@@ -1205,19 +1194,30 @@ let tests =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             let mutable composedValue = 0
-                            app.BeforeFrame <- fun () -> composedValue <- published
+                            let beforeFrame () = composedValue <- published
 
-                            app.FrameCompleted <-
-                                fun timing ->
-                                    Expect.isSome (app.Bounds "value") "completion sees the committed frame"
+                            let frameCommitted (timing, layout: PresentedLayout) =
+                                Expect.isSome
+                                    (UiLayout.tryFind (fun node -> node.Element.Key = "value") layout.Root)
+                                    "completion sees the committed frame"
 
-                                    if composedValue = 0 then
-                                        firstFrame.TrySetResult() |> ignore
+                                if composedValue = 0 then
+                                    firstFrame.TrySetResult() |> ignore
 
-                                    if composedValue = 42 then
-                                        Expect.isTrue (device.Contains "42") "output has reached the device"
-                                        completed <- timing
-                                        written.Set()
+                                if composedValue = 42 then
+                                    Expect.isTrue (device.Contains "42") "output has reached the device"
+                                    completed <- timing
+                                    written.Set()
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        UiFrame.Plain(((fun () -> Ui.text (string published) |> Ui.key "value")) ())),
+                                    afterUpdate = afterUpdate,
+                                    beforeFrame = beforeFrame,
+                                    frameCommitted = frameCommitted
+                                )
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
@@ -1292,14 +1292,7 @@ let tests =
                             let extraFrame =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let app =
-                                UiApp(
-                                    device,
-                                    (fun () -> Ui.text (string consumed) |> Ui.key "value"),
-                                    frameInterval = TimeSpan.FromMilliseconds 100.
-                                )
-
-                            app.BeforeFrame <-
+                            let beforeFrame =
                                 fun () ->
                                     consumed <- Volatile.Read(&latest)
 
@@ -1308,6 +1301,15 @@ let tests =
 
                                     if Interlocked.Increment(&callbacks) > 2 then
                                         extraFrame.TrySetResult() |> ignore
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        UiFrame.Plain(((fun () -> Ui.text (string consumed) |> Ui.key "value")) ())),
+                                    frameInterval = TimeSpan.FromMilliseconds 100.,
+                                    beforeFrame = beforeFrame
+                                )
 
                             use posted = new ManualResetEventSlim(false)
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -1376,7 +1378,12 @@ let tests =
                             for invalid in [ TimeSpan.FromTicks -1L; TimeSpan.FromSeconds 2. ] do
                                 Expect.throwsT<ArgumentException>
                                     (fun () ->
-                                        UiApp(device, (fun () -> Ui.text "idle"), frameInterval = invalid) |> ignore)
+                                        UiApp(
+                                            device,
+                                            (fun () -> UiFrame.Plain(((fun () -> Ui.text "idle")) ())),
+                                            frameInterval = invalid
+                                        )
+                                        |> ignore)
                                     "invalid interval is rejected"
 
                             let mutable label = "idle"
@@ -1385,15 +1392,21 @@ let tests =
                             let extraFrame =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let app = UiApp(device, (fun () -> Ui.text label), frameInterval = TimeSpan.Zero)
-
-                            app.BeforeFrame <-
+                            let beforeFrame =
                                 fun () ->
                                     if label = "idle" then
                                         idleFrames <- idleFrames + 1
 
                                         if idleFrames > 1 then
                                             extraFrame.TrySetResult() |> ignore
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text label)) ())),
+                                    frameInterval = TimeSpan.Zero,
+                                    beforeFrame = beforeFrame
+                                )
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
@@ -1425,7 +1438,7 @@ let tests =
                         task {
                             let device = TestTerminalDevice(24, 3)
                             let mutable label = "before"
-                            let app = UiApp(device, fun () -> Ui.text label)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text label)))
                             app.Invalidate()
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
@@ -1473,7 +1486,7 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 3
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -1538,7 +1551,7 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 4
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -1654,19 +1667,23 @@ let tests =
                                         Ui.button second ignore |> Ui.key second
                                     ]
 
-                            let app = UiApp(device, view)
-                            focusedKey <- fun () -> app.FocusedKey
+                            let mutable focusNext = ignore
 
                             let firstFrame =
                                 TaskCompletionSource<string * string>(
                                     TaskCreationOptions.RunContinuationsAsynchronously
                                 )
 
-                            app.FrameCompleted <-
-                                fun _ ->
-                                    if not firstFrame.Task.IsCompleted then
-                                        app.FocusNext()
-                                        firstFrame.SetResult((device.Text, app.FocusedKey))
+                            let frameCompleted _ =
+                                if not firstFrame.Task.IsCompleted then
+                                    focusNext ()
+                                    firstFrame.SetResult((device.Text, focusedKey ()))
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCompleted = frameCompleted)
+
+                            focusedKey <- fun () -> app.FocusedKey
+                            focusNext <- app.FocusNext
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
@@ -1695,15 +1712,17 @@ let tests =
                             let view () =
                                 Ui.vertical [ for key in [ "one"; "two" ] -> Ui.button key ignore |> Ui.key key ]
 
+                            let commitFrame, waitForFrame = observeScreen device
+
                             let app =
                                 UiApp(
                                     device,
-                                    view,
+                                    (fun () -> UiFrame.Plain(view ())),
                                     interaction = (fun () -> state),
-                                    onInteractionChange = (fun next -> state <- next)
+                                    onInteractionChange = (fun next -> state <- next),
+                                    frameCommitted = commitFrame
                                 )
 
-                            let waitForFrame = observeScreen device app
 
                             let inside =
                                 TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1751,7 +1770,7 @@ let tests =
                             let app =
                                 UiApp(
                                     device,
-                                    view sample,
+                                    (fun () -> UiFrame.Plain(view sample ())),
                                     interaction = (fun () -> state),
                                     onInteractionChange =
                                         (fun next ->
@@ -1819,7 +1838,7 @@ let tests =
                                         bindings.Bind("Shift+Space", fun () -> activations <- activations + 1))
                                 |> checkpoint.Bind
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let running = app.RunAsync cancellation.Token
 
@@ -1889,7 +1908,7 @@ let tests =
                                             secondChanges <- secondChanges + 1)
                                     ]
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -1952,7 +1971,7 @@ let tests =
                                             received.Enqueue part
                                             true))
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -2010,7 +2029,7 @@ let tests =
                                     }
                                 |> Ui.key "editor"
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -2058,7 +2077,8 @@ let tests =
                         let completed =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        let app = UiApp(device, fun () -> Ui.text (sprintf "count=%06d" count.Value))
+                        let app =
+                            UiApp(device, (fun () -> UiFrame.Plain(Ui.text (sprintf "count=%06d" count.Value))))
 
                         // Spend time inside the synchronous posted action to exercise frame fairness.
                         let rec work () =
@@ -2150,7 +2170,7 @@ let tests =
                                             hold entered release ()
                                             true))
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             let running = app.RunAsync CancellationToken.None
 
                             do!
@@ -2211,34 +2231,40 @@ let tests =
                             let resized =
                                 TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let app =
-                                UiApp(
-                                    device,
-                                    (fun () ->
-                                        Ui.text (sprintf "keys=%d" handled)
-                                        |> Ui.key "root"
-                                        |> Ui.bind (fun bindings ->
-                                            bindings.Bind(
-                                                "Left",
-                                                fun () ->
-                                                    if Interlocked.Increment(&handled) = 8 then
-                                                        hold entered release ()
-                                            ))),
-                                    frameInterval = TimeSpan.Zero
-                                )
-
                             let initial =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             let mutable frame = 0, 0
-                            app.FrameDrawn <- fun buffer -> frame <- buffer.Width, handled
+                            let frameDrawn = fun (buffer: CellBuffer) -> frame <- buffer.Width, handled
 
-                            app.FrameCompleted <-
+                            let frameCompleted =
                                 fun _ ->
                                     match frame with
                                     | 24, 0 -> initial.TrySetResult() |> ignore
                                     | 30, keys -> resized.TrySetResult(keys) |> ignore
                                     | _ -> ()
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        UiFrame.Plain(
+                                            ((fun () ->
+                                                Ui.text (sprintf "keys=%d" handled)
+                                                |> Ui.key "root"
+                                                |> Ui.bind (fun bindings ->
+                                                    bindings.Bind(
+                                                        "Left",
+                                                        fun () ->
+                                                            if Interlocked.Increment(&handled) = 8 then
+                                                                hold entered release ()
+                                                    )))) ()
+                                        )),
+                                    frameInterval = TimeSpan.Zero,
+                                    frameDrawn = frameDrawn,
+                                    frameCompleted = frameCompleted
+                                )
+
 
                             let running = app.RunAsync CancellationToken.None
 
@@ -2291,7 +2317,13 @@ let tests =
                             use writing = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             let device = BlockingFrameDevice(inner, writing, release)
-                            let app = UiApp(device, (fun () -> Ui.text "BLOCK" |> Ui.key "pending"))
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text "BLOCK" |> Ui.key "pending")) ()))
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -2343,21 +2375,28 @@ let tests =
                             let mutable frames = 0
                             let mutable completions = 0
 
+                            let beforeFrame = fun () -> frames <- frames + 1
+                            let frameCompleted = fun _ -> completions <- completions + 1
+
                             let app =
                                 UiApp(
                                     device,
                                     (fun () ->
-                                        Ui.vertical
-                                            [
-                                                if label <> "" then
-                                                    Ui.text label
-                                                Ui.button "Target" (fun () -> clicks <- clicks + 1) |> Ui.key "target"
-                                            ]),
-                                    frameInterval = TimeSpan.Zero
+                                        UiFrame.Plain(
+                                            ((fun () ->
+                                                Ui.vertical
+                                                    [
+                                                        if label <> "" then
+                                                            Ui.text label
+                                                        Ui.button "Target" (fun () -> clicks <- clicks + 1)
+                                                        |> Ui.key "target"
+                                                    ])) ()
+                                        )),
+                                    frameInterval = TimeSpan.Zero,
+                                    beforeFrame = beforeFrame,
+                                    frameCompleted = frameCompleted
                                 )
 
-                            app.BeforeFrame <- fun () -> frames <- frames + 1
-                            app.FrameCompleted <- fun _ -> completions <- completions + 1
                             let running = app.RunAsync CancellationToken.None
 
                             do!
@@ -2466,7 +2505,14 @@ let tests =
                             use writing = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             let device = BlockingFrameDevice(inner, writing, release)
-                            let app = UiApp(device, (fun () -> Ui.text "BLOCK"), environment = (fun _ -> None))
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text "BLOCK")) ())),
+                                    environment = (fun _ -> None)
+                                )
+
                             use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                             let running = app.RunAsync lifetime.Token
 
@@ -2516,7 +2562,12 @@ let tests =
                             let device =
                                 BlockingFrameDevice(inner, writing, release, frameMarker = "\u001b]52;c;")
 
-                            let app = UiApp(device, (fun () -> Ui.text "ready"), environment = (fun _ -> None))
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text "ready")) ())),
+                                    environment = (fun _ -> None)
+                                )
 
                             do!
                                 withClipboardApp app (fun token ->
@@ -2559,7 +2610,14 @@ let tests =
                                     use release = new ManualResetEventSlim(false)
                                     let marker = if inFlight then "\u001b]52;c;" else "BLOCK"
                                     let device = BlockingFrameDevice(inner, writing, release, frameMarker = marker)
-                                    let app = UiApp(device, (fun () -> Ui.text "BLOCK"), environment = (fun _ -> None))
+
+                                    let app =
+                                        UiApp(
+                                            device,
+                                            (fun () -> UiFrame.Plain(((fun () -> Ui.text "BLOCK")) ())),
+                                            environment = (fun _ -> None)
+                                        )
+
                                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                                     let running = app.RunAsync lifetime.Token
 
@@ -2650,7 +2708,11 @@ let tests =
                                 )
 
                             let app =
-                                UiApp(device, (fun () -> Ui.text "visible"), environment = (fun _ -> None))
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text "visible")) ())),
+                                    environment = (fun _ -> None)
+                                )
 
                             use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                             let running = app.RunAsync lifetime.Token
@@ -2694,8 +2756,15 @@ let tests =
                             let device = BlockingFrameDevice(inner, writing, release)
                             let mutable label = "BLOCK"
                             let mutable completions = 0
-                            let app = UiApp(device, (fun () -> Ui.text label |> Ui.key "label"))
-                            app.FrameCompleted <- fun _ -> completions <- completions + 1
+                            let frameCompleted = fun _ -> completions <- completions + 1
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text label |> Ui.key "label")) ())),
+                                    frameCompleted = frameCompleted
+                                )
+
                             let running = app.RunAsync CancellationToken.None
 
                             let! awaited102 =
@@ -2743,8 +2812,15 @@ let tests =
                             let device = BlockingFrameDevice(inner, writing, release, failFrame = true)
                             let mutable label = "ready"
                             let mutable completions = 0
-                            let app = UiApp(device, (fun () -> Ui.text label |> Ui.key label))
-                            app.FrameCompleted <- fun _ -> completions <- completions + 1
+                            let frameCompleted = fun _ -> completions <- completions + 1
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.text label |> Ui.key label)) ())),
+                                    frameCompleted = frameCompleted
+                                )
+
                             let running = app.RunAsync CancellationToken.None
                             do! waitUntil "first committed frame" (fun () -> Volatile.Read(&completions) = 1)
                             app.Post(fun () -> label <- "BLOCK")
@@ -2865,14 +2941,25 @@ let tests =
                                     bindings.Bind("Tab", bindings.Focus.FocusNext)
                                     bindings.Bind("Shift+Tab", bindings.Focus.FocusPrevious))
 
-                            let app = UiApp(device, view)
-
                             let redrawn =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                            let mutable waiting = false
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view ())),
+                                    frameCompleted =
+                                        (fun _ ->
+                                            if waiting then
+                                                redrawn.TrySetResult() |> ignore),
+                                    frameCommitted = commitFrame
+                                )
+
                             app.Focus "back"
                             let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -2897,13 +2984,7 @@ let tests =
                                                 (device.Contains "Footer")
                                                 "scrolling stays inside the viewport"
 
-                                            app.Post(fun () ->
-                                                app.BeforeFrame <-
-                                                    fun () ->
-                                                        app.FrameCompleted <-
-                                                            fun _ -> redrawn.TrySetResult() |> ignore
-
-                                                app.Invalidate())
+                                            app.Post(fun () -> waiting <- true)
 
                                             do! redrawn.Task.WaitAsync(cancellation.Token)
 
@@ -2934,9 +3015,16 @@ let tests =
                             use checkpoint = new InputCheckpoint(device)
                             let sample = Sample()
                             sample.Dialog <- true
-                            let app = UiApp(device, view sample >> checkpoint.Bind)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view sample () |> checkpoint.Bind)),
+                                    frameCommitted = commitFrame
+                                )
+
                             let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -2993,8 +3081,16 @@ let tests =
                                     bindings.Bind("Ctrl+G", fun () -> externalEdits <- externalEdits + 1))
                                 |> checkpoint.Bind
 
-                            let app = UiApp(device, view, onCopyFrameText = copied.Add)
-                            let waitForFrame = observeScreen device app
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view ())),
+                                    onCopyFrameText = copied.Add,
+                                    frameCommitted = commitFrame
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let running = app.RunAsync cancellation.Token
 
@@ -3134,11 +3230,19 @@ let tests =
                             let sample = Sample()
                             sample.Editor <- sample.Editor.Insert "hello world"
 
+                            let commitFrame, waitForFrame = observeScreen device
+
                             let app =
-                                UiApp(device, fun () -> view sample () |> Ui.frostedScrim (Rgb(10uy, 20uy, 30uy)) 0.5)
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        UiFrame.Plain(
+                                            (fun () -> view sample () |> Ui.frostedScrim (Rgb(10uy, 20uy, 30uy)) 0.5) ()
+                                        )),
+                                    frameCommitted = commitFrame
+                                )
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -3172,7 +3276,7 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10)
                             device.Close()
-                            let app = UiApp(device, view (Sample()))
+                            let app = UiApp(device, (fun () -> UiFrame.Plain((view (Sample())) ())))
                             let running = app.RunAsync CancellationToken.None
 
                             let! awaited130 =
@@ -3191,9 +3295,11 @@ let tests =
                             use release = new ManualResetEventSlim(false)
                             let device = BlockingFrameDevice(inner, writing, release, frameMarker = "Title")
                             let sample = Sample()
-                            let app = UiApp(device, view sample)
                             let mutable prepared = false
-                            app.BeforeFrame <- fun () -> prepared <- true
+                            let beforeFrame = fun () -> prepared <- true
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view sample ())), beforeFrame = beforeFrame)
 
                             let sawPrepared =
                                 TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -3246,7 +3352,7 @@ let tests =
                         task {
                             let inner = TestTerminalDevice(40, 10)
                             let device = FaultingDevice(inner, failRead = true)
-                            let app = UiApp(device, view (Sample()))
+                            let app = UiApp(device, (fun () -> UiFrame.Plain((view (Sample())) ())))
                             let running = app.RunAsync CancellationToken.None
 
                             let! error =
@@ -3368,7 +3474,18 @@ let tests =
                                     Text = Style.foreground color
                                 }
 
-                            let app = UiApp(device, view sample, themeFor = themeFor)
+                            let mutable theme = Theme.Plain
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        { UiFrame.Plain(view sample ()) with
+                                            Theme = theme
+                                        }),
+                                    capabilitiesChanged = (fun caps -> theme <- themeFor caps)
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -3470,7 +3587,15 @@ let tests =
                                         CursorColor = if managed then Rgb(1uy, 2uy, 3uy) else Default
                                     }
 
-                                let app = UiApp(device, (fun () -> Ui.text "ready"), themeFor = (fun _ -> theme))
+                                let app =
+                                    UiApp(
+                                        device,
+                                        (fun () ->
+                                            { UiFrame.Plain(Ui.text "ready") with
+                                                Theme = theme
+                                            })
+                                    )
+
                                 use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                                 let running = app.RunAsync cancellation.Token
 
@@ -3493,12 +3618,20 @@ let tests =
                                 let count (sequence: string) =
                                     device.Output.Split(sequence, StringSplitOptions.None).Length - 1
 
-                                let theme =
+                                let mutable theme =
                                     { Theme.Plain with
                                         CursorColor = Rgb(1uy, 2uy, 3uy)
                                     }
 
-                                let app = UiApp(device, (fun () -> Ui.text "ready"), themeFor = (fun _ -> theme))
+                                let app =
+                                    UiApp(
+                                        device,
+                                        (fun () ->
+                                            { UiFrame.Plain(Ui.text "ready") with
+                                                Theme = theme
+                                            })
+                                    )
+
                                 use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                                 let running = app.RunAsync cancellation.Token
 
@@ -3521,7 +3654,7 @@ let tests =
                                                 waitUntil "custom cursor reapplied on resume" (fun () ->
                                                     count setCursor = 2)
 
-                                        app.Post(fun () -> app.Theme <- Theme.Plain)
+                                        app.Post(fun () -> theme <- Theme.Plain)
                                         let resets = if suspend then 2 else 1
                                         do! waitUntil "Plain restores the cursor" (fun () -> count resetCursor = resets)
                                     }
@@ -3613,9 +3746,12 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 2
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -3681,7 +3817,7 @@ let tests =
                                             click |> Option.iter (fun handler -> handler args)
                                             released.TrySetResult(()) |> ignore))
 
-                            let app = UiApp(device, view)
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -3726,9 +3862,16 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
 
-                            let app = UiApp(device, view >> checkpoint.Bind)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view () |> checkpoint.Bind)),
+                                    frameCommitted = commitFrame
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -3799,9 +3942,12 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -3888,9 +4034,16 @@ let tests =
                                             Ui.scrimModal None (Ui.placed 10 0 (Ui.text "Modal" |> Ui.fixedWidth 8))
                                     ]
 
-                            let app = UiApp(device, view >> checkpoint.Bind)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view () |> checkpoint.Bind)),
+                                    frameCommitted = commitFrame
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -3946,9 +4099,12 @@ let tests =
                                                     Finish = fun args -> finishedWidth <- args.Bounds.Width
                                                 }))
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4024,9 +4180,12 @@ let tests =
                                                         Finish = fun _ -> finishes <- finishes + 1
                                                     }))
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4109,9 +4268,12 @@ let tests =
                                                     Finish = fun args -> finishes <- args.Bounds.Width
                                                 }))
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4184,9 +4346,16 @@ let tests =
                                 else
                                     Ui.text "gone"
 
-                            let app = UiApp(device, view >> checkpoint.Bind)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view () |> checkpoint.Bind)),
+                                    frameCommitted = commitFrame
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4251,9 +4420,12 @@ let tests =
                                         |> Ui.key "second"
                                     ]
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4310,9 +4482,12 @@ let tests =
                                         |> Ui.fixedHeight 2
                                     ]
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4382,7 +4557,13 @@ let tests =
                                     }
                                 |> Ui.key "list"
 
-                            let app = UiApp(device, view, frameInterval = TimeSpan.FromSeconds 1.)
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view ())),
+                                    frameInterval = TimeSpan.FromSeconds 1.
+                                )
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -4551,9 +4732,12 @@ let tests =
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
 
-                            let app = UiApp(device, view)
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!
@@ -4590,7 +4774,7 @@ let tests =
                         task {
                             let inner = TestTerminalDevice(40, 10)
                             let device = FaultingDevice(inner, failRestoreWrite = true)
-                            let app = UiApp(device, view (Sample()))
+                            let app = UiApp(device, (fun () -> UiFrame.Plain((view (Sample())) ())))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
                             do! waitUntil "started" (fun () -> app.Running)
@@ -4609,7 +4793,7 @@ let tests =
                         task {
                             let inner = TestTerminalDevice(40, 10)
                             let device = FaultingDevice(inner, failStart = true)
-                            let app = UiApp(device, view (Sample()))
+                            let app = UiApp(device, (fun () -> UiFrame.Plain((view (Sample())) ())))
                             let running = app.RunAsync CancellationToken.None
 
                             let! error =
@@ -4659,21 +4843,34 @@ let tests =
                                 |> Ui.fillWidth
 
                             let interval = TimeSpan.FromSeconds 1.
-                            let app = UiApp(device, view, frameInterval = interval)
-                            app.BeforeFrame <- fun () -> Interlocked.Increment(&draws) |> ignore
-                            app.AfterUpdate <- fun () -> moved.TrySetResult() |> ignore
+                            let mutable invalidate = ignore
+                            let beforeFrame = fun () -> Interlocked.Increment(&draws) |> ignore
 
-                            app.FrameCompleted <-
+                            let frameCompleted =
                                 fun timing ->
                                     if timing.OutputCharacters = 0 && emptyAt = 0L then
                                         outputAtEmptyFrame <- device.Output
                                         emptyAt <- Diagnostics.Stopwatch.GetTimestamp()
                                         label <- "new frame"
-                                        app.Invalidate()
+                                        invalidate ()
                                     elif device.Contains "new frame" then
                                         updated.TrySetResult(Diagnostics.Stopwatch.GetElapsedTime emptyAt) |> ignore
                                     else
                                         first.TrySetResult() |> ignore
+
+                            let afterUpdate = fun () -> moved.TrySetResult() |> ignore
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view ())),
+                                    frameInterval = interval,
+                                    beforeFrame = beforeFrame,
+                                    frameCompleted = frameCompleted,
+                                    afterUpdate = afterUpdate
+                                )
+
+                            invalidate <- app.Invalidate
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                             let running = app.RunAsync cancellation.Token
@@ -4726,8 +4923,11 @@ let tests =
                             let view () =
                                 Ui.vertical [ control "first"; control "second"; Ui.text "outside" ]
 
-                            let app = UiApp(device, view)
-                            let waitForFrame = observeScreen device app
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let app =
+                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+
                             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync stop.Token
 
@@ -4763,18 +4963,25 @@ let tests =
                             let sample = Sample()
                             let hover = Indexed 2uy
 
+                            let mutable activity = 0
+                            let userActivity = fun () -> Interlocked.Increment(&activity) |> ignore
+                            let commitFrame, waitForFrame = observeScreen device
+
                             let app =
                                 UiApp(
                                     device,
-                                    view sample,
-                                    themeFor =
-                                        (fun _ ->
-                                            { Theme.Plain with
-                                                Hover =
-                                                    { Style.Default with
-                                                        Foreground = hover
-                                                    }
-                                            })
+                                    (fun () ->
+                                        { UiFrame.Plain(view sample ()) with
+                                            Theme =
+                                                { Theme.Plain with
+                                                    Hover =
+                                                        { Style.Default with
+                                                            Foreground = hover
+                                                        }
+                                                }
+                                        }),
+                                    userActivity = userActivity,
+                                    frameCommitted = commitFrame
                                 )
 
                             let move column row =
@@ -4783,11 +4990,8 @@ let tests =
                             let hovered column row =
                                 device.Cell(column, row).Style.Foreground = hover
 
-                            let mutable activity = 0
-                            app.UserActivity <- fun () -> Interlocked.Increment(&activity) |> ignore
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                            let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
 
                             do!

@@ -32,15 +32,20 @@ module internal ConfigDetailActions =
                 else
                     PanelRouter.openPanel
 
-            openPanel (PanelPage.SettingsDetail(ConfigDetailModel.Create(detail, settings))) state
+            let version =
+                match detail with
+                | SettingsDetail.Collection _ -> None
+                | _ -> settings |> Option.map (fun (snapshot: SettingsSnapshot) -> snapshot.version)
+
+            openPanel (PanelPage.SettingsDetail(ConfigDetailModel.Create(detail, version))) state
 
         let fields = ConfigForms.seedValues detail settings (conversation state).setup
         PanelRouter.update (DetailForms.seedValues fields) next
 
-    let private openDetail detail (panel: ClientPanel) (state: ClientSnapshot) =
+    let private openDetail detail (state: ClientSnapshot) =
         match detail with
         | SettingsDetail.SessionEffort ->
-            let text = (conversation state).effort |> Option.defaultValue ""
+            let text = ((conversation state).Effort(state.sessions)) |> Option.defaultValue ""
 
             openSettings detail None state
             |> PanelRouter.update (DetailForms.seedValues [ ConfigFieldId.SessionEffort, text ]),
@@ -51,7 +56,7 @@ module internal ConfigDetailActions =
                 let text =
                     session.budget_limit |> Option.map string<int64> |> Option.defaultValue ""
 
-                openSettings detail panel.settings state
+                openSettings detail state.conversationDefaults state
                 |> PanelRouter.update (DetailForms.seedValues [ ConfigFieldId.TokenBudget, text ]),
                 []
             | _ -> state, []
@@ -66,7 +71,7 @@ module internal ConfigDetailActions =
                 | SettingsDetail.SessionProfile _ -> listProfiles next
                 | _ -> next, []
         | _ ->
-            match panel.settings with
+            match state.conversationDefaults with
             | Some settings ->
                 match detail with
                 | SettingsDetail.Provider(Some name) when not ((ConfigForms.providers settings.config).ContainsKey name) ->
@@ -94,13 +99,14 @@ module internal ConfigDetailActions =
     let private saveSettings selection =
         saveTo (DetailSaveDestination.Collection selection)
 
-    let private save (panel: ClientPanel) state =
+    let private save (panel: ClientPanel) (state: ClientSnapshot) =
         let read = DetailForms.read panel
 
-        match panel.state with
+        match panel.state, state.conversationDefaults with
         | PanelPage.SettingsDetail {
                                        detail = SettingsDetail.SessionEffort
-                                   } ->
+                                   },
+          _ ->
             let next, effects =
                 SettingsActions.setManualEffort (read ConfigFieldId.SessionEffort) state
 
@@ -109,7 +115,7 @@ module internal ConfigDetailActions =
             else
                 let closed, cleanup = closePanel next
                 closed, effects @ cleanup
-        | PanelPage.SettingsDetail { detail = SettingsDetail.TokenBudget } ->
+        | PanelPage.SettingsDetail { detail = SettingsDetail.TokenBudget }, _ ->
             let next, effects =
                 SettingsActions.submitBudget (read ConfigFieldId.TokenBudget) state
 
@@ -117,7 +123,7 @@ module internal ConfigDetailActions =
                 next, effects
             else
                 let closed, cleanup = closePanel next in closed, effects @ cleanup
-        | PanelPage.SettingsDetail { detail = SettingsDetail.Instructions } ->
+        | PanelPage.SettingsDetail { detail = SettingsDetail.Instructions }, _ ->
             let text = read ConfigFieldId.Instructions
 
             submitSetup
@@ -128,8 +134,9 @@ module internal ConfigDetailActions =
                 state
         | PanelPage.SettingsDetail {
                                        detail = detail
-                                       settings = Some settings
-                                   } ->
+                                       baseVersion = version
+                                   },
+          Some settings when version = Some settings.version ->
             match ConfigForms.sections detail settings.config read with
             | Ok sections ->
                 let selection =
@@ -189,17 +196,18 @@ module internal ConfigDetailActions =
                 state, []
         | _ -> state, []
 
-    let update action (panel: ClientPanel) state =
-        match action, panel.state with
-        | DetailAction.Open detail, (PanelPage.Settings _ | PanelPage.ModelPicker _) ->
+    let update action (panel: ClientPanel) (state: ClientSnapshot) =
+        match action, panel.state, state.conversationDefaults with
+        | DetailAction.Open detail, (PanelPage.Settings _ | PanelPage.ModelPicker _), _ ->
             if ClientRequests.savingDefaults state then
                 notice ClientRequests.saveInProgress state
             else
-                openDetail detail panel state
+                openDetail detail state
         | DetailAction.Open detail,
           PanelPage.SettingsDetail {
                                        detail = SettingsDetail.Collection collection
-                                   } ->
+                                   },
+          _ ->
             if ClientRequests.savingDefaults state then
                 notice ClientRequests.saveInProgress state
             elif panel.request.IsSome then
@@ -208,16 +216,17 @@ module internal ConfigDetailActions =
                 match detail, collection with
                 | (SettingsDetail.Provider _ | SettingsDetail.AddProvider _), SettingsCollection.Providers
                 | SettingsDetail.Mount _, SettingsCollection.Mcp
-                | SettingsDetail.Hook _, SettingsCollection.Hooks -> openDetail detail panel state
+                | SettingsDetail.Hook _, SettingsCollection.Hooks -> openDetail detail state
                 | _ -> state, []
-        | DetailAction.SetSessionPermission mode, PanelPage.Settings _ ->
+        | DetailAction.SetSessionPermission mode, PanelPage.Settings _, _ ->
             SettingsActions.setSessionPermission mode state
-        | DetailAction.ToggleRawPrompt, PanelPage.Settings _ when (conversation state).session.IsNone ->
+        | DetailAction.ToggleRawPrompt, PanelPage.Settings _, _ when (conversation state).session.IsNone ->
             SettingsActions.actStepSetting (FormField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
         | DetailAction.SetSessionProfile name,
           PanelPage.SettingsDetail {
                                        detail = SettingsDetail.SessionProfile _
-                                   } when panel.request.IsNone ->
+                                   },
+          _ when panel.request.IsNone ->
             submitSetup
                 (fun setup ->
                     { setup with
@@ -229,12 +238,15 @@ module internal ConfigDetailActions =
                                 None
                     })
                 state
-        | _ when panel.request.IsSome -> state, []
+        | _, _, _ when panel.request.IsSome -> state, []
+        | _, PanelPage.SettingsDetail { baseVersion = Some version }, Some settings when version <> settings.version ->
+            notice "Configuration changed. Reopen this form before saving." state
         | DetailAction.ChatGptSignIn,
           PanelPage.SettingsDetail {
                                        detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
-                                       settings = Some settings
-                                   } ->
+                                       baseVersion = version
+                                   },
+          Some settings when version = Some settings.version ->
             let read = DetailForms.read panel
 
             if not state.connected then
@@ -254,15 +266,18 @@ module internal ConfigDetailActions =
                             settings
                             sections
                             state
-        | DetailAction.Save, _ -> save panel state
+        | DetailAction.Save, _, _ -> save panel state
         | DetailAction.ClearModel,
           PanelPage.SettingsDetail {
                                        detail = SettingsDetail.Model classifier
-                                       settings = Some settings
-                                   } -> saveSettings None settings [ ConfigForms.modelSection classifier None ] state
+                                       baseVersion = version
+                                   },
+          Some settings when version = Some settings.version ->
+            saveSettings None settings [ ConfigForms.modelSection classifier None ] state
         | _,
           PanelPage.SettingsDetail {
                                        detail = detail
-                                       settings = Some settings
-                                   } -> editEntry action detail settings state
+                                       baseVersion = version
+                                   },
+          Some settings when version = Some settings.version -> editEntry action detail settings state
         | _ -> state, []

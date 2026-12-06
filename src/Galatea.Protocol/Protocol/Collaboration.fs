@@ -1,7 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open System.IO
 open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -22,9 +21,9 @@ type Profile =
 [<RequireQualifiedAccess>]
 type ProfileRequest =
     | List
-    | Get of name: string
+    | Get of name: ProfileName
     | Save of profile: Profile
-    | Delete of name: string
+    | Delete of name: ProfileName
 
 [<RequireQualifiedAccess>]
 type ProfileReply =
@@ -35,10 +34,9 @@ type ProfileReply =
 
 module internal CollaborationChecks =
     let handle path (value: string) =
-        check
-            (Galatea.GroupHandle.isValid value)
-            (path + " must be a 1–64 character ASCII identifier and cannot be all.")
-        |> Result.map (fun () -> value)
+        GroupHandle.tryCreate value
+        |> Result.map _.value
+        |> Result.mapError (fun reason -> path + " " + reason)
 
     let profile (profile: Profile) =
         result {
@@ -62,28 +60,12 @@ module Profile =
     let validate = CollaborationChecks.profile
 
 module ProfileRequest =
-    let validate request =
-        result {
-            match request with
-            | ProfileRequest.Get name
-            | ProfileRequest.Delete name ->
-                let! _ = RequestChecks.profileName "$.name" name
-                ()
-            | ProfileRequest.Save profile ->
-                let! _ = CollaborationChecks.profile profile
-                ()
-            | ProfileRequest.List -> ()
-
-            return request
-        }
-
-
     let matches request reply =
         match request, reply with
         | ProfileRequest.List, ProfileReply.Listed _ -> true
-        | ProfileRequest.Get name, ProfileReply.Found profile
+        | ProfileRequest.Get name, ProfileReply.Found profile -> name.value = profile.name
         | ProfileRequest.Save { name = name }, ProfileReply.Saved profile -> name = profile.name
-        | ProfileRequest.Delete name, ProfileReply.Deleted deleted -> name = deleted
+        | ProfileRequest.Delete name, ProfileReply.Deleted deleted -> name.value = deleted
         | _ -> false
 
 [<RequireQualifiedAccess>]
@@ -107,27 +89,21 @@ type GroupOrder =
 
 
 [<RequireQualifiedAccess>]
-type GroupActorKind =
+type GroupSender =
     | User
-    | Agent
     | System
+    | Agent of sessionId: string * handle: GroupHandle
 
-    member this.key =
+    member this.handle =
         match this with
-        | GroupActorKind.User -> "user"
-        | GroupActorKind.Agent -> "agent"
-        | GroupActorKind.System -> "system"
+        | GroupSender.User -> "You"
+        | GroupSender.System -> "System"
+        | GroupSender.Agent(_, handle) -> handle.value
 
-    static member internal ofWireKey =
-        function
-        | "user" -> Some GroupActorKind.User
-        | "agent" -> Some GroupActorKind.Agent
-        | "system" -> Some GroupActorKind.System
+    member this.sessionId =
+        match this with
+        | GroupSender.Agent(id, _) -> Some id
         | _ -> None
-
-    static member parse value =
-        GroupActorKind.ofWireKey value |> ofOption "Unknown group actor kind."
-
 
 [<RequireQualifiedAccess>]
 type GroupWorkspace =
@@ -166,10 +142,10 @@ type GroupPreset =
 [<RequireQualifiedAccess>]
 type GroupPresetRequest =
     | List
-    | Get of name: string
+    | Get of name: ProfileName
     | Save of preset: GroupPreset
-    | SaveGroup of name: string * group_id: string
-    | Delete of name: string
+    | SaveGroup of name: ProfileName * group_id: string
+    | Delete of name: ProfileName
 
 [<RequireQualifiedAccess>]
 type GroupPresetReply =
@@ -178,14 +154,44 @@ type GroupPresetReply =
     | Saved of preset: GroupPreset
     | Deleted of name: string
 
+[<RequireQualifiedAccess>]
+type InlineWorkspace =
+    | None
+    | DirRo of AbsolutePath
+    | DirRw of AbsolutePath
+    | Worktree of AbsolutePath
+
+    member this.kind =
+        match this with
+        | InlineWorkspace.None -> GroupWorkspace.None
+        | InlineWorkspace.DirRo _ -> GroupWorkspace.DirRo
+        | InlineWorkspace.DirRw _ -> GroupWorkspace.DirRw
+        | InlineWorkspace.Worktree _ -> GroupWorkspace.Worktree
+
+    member this.directory: AbsolutePath option =
+        match this with
+        | InlineWorkspace.None -> Option.None
+        | InlineWorkspace.DirRo path
+        | InlineWorkspace.DirRw path
+        | InlineWorkspace.Worktree path -> Some path
+
+module internal InlineWorkspace =
+    let create kind path =
+        match kind, path with
+        | GroupWorkspace.None, None -> Ok InlineWorkspace.None
+        | GroupWorkspace.DirRo, Some path -> Ok(InlineWorkspace.DirRo path)
+        | GroupWorkspace.DirRw, Some path -> Ok(InlineWorkspace.DirRw path)
+        | GroupWorkspace.Worktree, Some path -> Ok(InlineWorkspace.Worktree path)
+        | GroupWorkspace.None, Some _ -> Error "workdir is only used by coding members."
+        | _ -> Error "workdir must be an absolute path for coding members."
+
 type InlineAgentSpec =
     {
         handle: string
         role_prompt: string option
         profile: string option
         is_coordinator: bool
-        workspace: GroupWorkspace
-        workdir: string option
+        workspace: InlineWorkspace
         provider: string option
         model: string option
         reasoning_effort: Change<string>
@@ -252,9 +258,7 @@ type GroupMessage =
         group_id: string
         seq: int64
         id: string
-        sender_kind: GroupActorKind
-        session_id: string option
-        handle: string
+        sender: GroupSender
         content: string
         created_at: int64
     }
@@ -283,18 +287,21 @@ type GroupMemberEdit =
     | Remove of session_id: string
     | SetMuted of session_id: string * muted: bool
 
-    | SetCoordinator of session_id: string
-
     member this.sessionId =
         match this with
         | GroupMemberEdit.Remove id
-        | GroupMemberEdit.SetCoordinator id
         | GroupMemberEdit.SetMuted(id, _) -> id
+
+[<RequireQualifiedAccess>]
+type GroupCoordinatorChange =
+    | Keep
+    | Clear
+    | Set of sessionId: string
 
 type GroupEdit =
     {
         title: string option
-        clear_coordinator: bool
+        coordinator: GroupCoordinatorChange
         archived: bool option
         additions: GroupMemberSpec list
         members: GroupMemberEdit list
@@ -304,7 +311,7 @@ type GroupEdit =
 type GroupRequest =
     | List of query: string option * cursor: string option
     | Create of title: string * members: GroupMemberSpec list
-    | CreateFromPreset of name: string * workdir: string
+    | CreateFromPreset of name: ProfileName * workdir: AbsolutePath
     | Edit of group_id: string * changes: GroupEdit
     | Delete of group_id: string
     | Post of group_id: string * content: string * dispatch: GroupDispatch
@@ -323,60 +330,37 @@ type GroupReply =
     | Subscribed of snapshot: GroupSnapshot option
 
 module internal GroupLimits =
-    let maximumContentBytes = 16_384L
+    let maximumContentBytes = int64 Galatea.ContentLimits.maximumGroupContentBytes
     let historyPageSize = 8
 
 module GroupRequest =
-    let private validateAdditions specs =
+    let internal validateRoster (rolesAndHandles: (bool * string option) list) =
+        let roles, handles = List.unzip rolesAndHandles
+
+        let names =
+            handles |> List.choose id |> List.map (fun handle -> handle.ToLowerInvariant())
+
         result {
-            for member_ in specs do
-                match member_ with
-                | GroupMemberSpec.InlineAgent spec ->
-                    do!
-                        check
-                            (spec.workspace = GroupWorkspace.None
-                             || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
-                            "$.workdir must be an absolute path for coding members."
-                | GroupMemberSpec.ExistingSession _ -> ()
-
-            let roles, handles =
-                specs
-                |> List.map (function
-                    | GroupMemberSpec.ExistingSession(_, handle, role) -> role, handle
-                    | GroupMemberSpec.InlineAgent spec -> spec.is_coordinator, Some spec.handle)
-                |> List.unzip
-
-            let names =
-                handles |> List.choose id |> List.map (fun handle -> handle.ToLowerInvariant())
-
             do! check (List.distinct names = names) "Member handles must be unique."
-
             do! check (roles |> List.filter id |> List.length |> (>=) 1) "A group can have one coordinator."
         }
+
+    let private validateAdditions specs =
+        specs
+        |> List.map (function
+            | GroupMemberSpec.ExistingSession(_, handle, role) -> role, handle
+            | GroupMemberSpec.InlineAgent spec -> spec.is_coordinator, Some spec.handle)
+        |> validateRoster
 
     let validate request =
         result {
             match request with
-            | GroupRequest.CreateFromPreset(_, workdir) ->
-                do! check (Path.IsPathFullyQualified workdir) "$.workdir must be absolute."
             | GroupRequest.Create(_, members) -> do! validateAdditions members
             | GroupRequest.Edit(_, changes) ->
                 let rosterEdits =
-                    changes.members
-                    |> List.choose (function
-                        | GroupMemberEdit.SetCoordinator _ -> None
-                        | edit -> Some edit.sessionId)
-
-                let promotions =
-                    changes.members
-                    |> List.choose (function
-                        | GroupMemberEdit.SetCoordinator sid -> Some sid
-                        | _ -> None)
-
-                do! check (promotions.Length <= 1) "Choose one coordinator."
+                    List.map (fun (edit: GroupMemberEdit) -> edit.sessionId) changes.members
 
                 do! check (List.distinct rosterEdits = rosterEdits) "$.members must contain unique roster edits."
-
                 do! validateAdditions changes.additions
             | _ -> ()
 
@@ -393,8 +377,7 @@ module GroupRequest =
         | GroupRequest.Continue id, GroupReply.Continued deleted -> id = deleted
         | GroupRequest.Post(id, content, _), GroupReply.Posted message ->
             id = message.group_id
-            && message.sender_kind = GroupActorKind.User
-            && message.session_id.IsNone
+            && message.sender = GroupSender.User
             && message.content = content
         | GroupRequest.History(id, after), GroupReply.History page ->
             id = page.group_id && GroupHistory.advances (defaultArg after 0L) page
@@ -403,13 +386,12 @@ module GroupRequest =
         | _ -> false
 
 module GroupPreset =
-    let internal withWorkdir (m: GroupPresetMember) workdir =
+    let private memberFor (m: GroupPresetMember) workspace =
         GroupMemberSpec.InlineAgent
             {
                 handle = m.handle
                 is_coordinator = m.is_coordinator
-                workspace = m.workspace
-                workdir = if m.workspace = GroupWorkspace.None then None else workdir
+                workspace = workspace
                 profile = m.profile
                 role_prompt = m.role_prompt
                 provider = m.provider
@@ -417,15 +399,27 @@ module GroupPreset =
                 reasoning_effort = m.reasoning_effort
             }
 
-    let memberSpec workdir member_ = withWorkdir member_ (Some workdir)
+    let internal withWorkdir (member_: GroupPresetMember) workdir =
+        workdir
+        |> traverseOption AbsolutePath.tryCreate
+        |> Result.bind (InlineWorkspace.create member_.workspace)
+        |> Result.map (memberFor member_)
+
+    let memberSpec workdir (member_: GroupPresetMember) =
+        let workspace =
+            match member_.workspace with
+            | GroupWorkspace.None -> InlineWorkspace.None
+            | GroupWorkspace.DirRo -> InlineWorkspace.DirRo workdir
+            | GroupWorkspace.DirRw -> InlineWorkspace.DirRw workdir
+            | GroupWorkspace.Worktree -> InlineWorkspace.Worktree workdir
+
+        memberFor member_ workspace
 
     let validate (preset: GroupPreset) =
-        result {
-            let! _ =
-                GroupRequest.validate (GroupRequest.Create(preset.title, List.map (memberSpec "/") preset.members))
-
-            return preset
-        }
+        preset.members
+        |> List.map (fun member_ -> member_.is_coordinator, Some member_.handle)
+        |> GroupRequest.validateRoster
+        |> Result.map (fun () -> preset)
 
 module GroupPresetRequest =
     let validate request =
@@ -437,9 +431,9 @@ module GroupPresetRequest =
         match request, reply with
         | GroupPresetRequest.List, GroupPresetReply.Listed _ -> true
         | GroupPresetRequest.Get name, GroupPresetReply.Found preset
-        | GroupPresetRequest.SaveGroup(name, _), GroupPresetReply.Saved preset
+        | GroupPresetRequest.SaveGroup(name, _), GroupPresetReply.Saved preset -> name.value = preset.name
         | GroupPresetRequest.Save { name = name }, GroupPresetReply.Saved preset -> name = preset.name
-        | GroupPresetRequest.Delete name, GroupPresetReply.Deleted deleted -> name = deleted
+        | GroupPresetRequest.Delete name, GroupPresetReply.Deleted deleted -> name.value = deleted
         | _ -> false
 
 [<RequireQualifiedAccess>]
@@ -487,8 +481,8 @@ type WorktreeSnapshot =
 [<RequireQualifiedAccess>]
 type WorktreeRequest =
     | List of cursor: string option * page_size: int option
-    | Apply of worktree_id: string * target_dir: string * reclaim: bool
-    | Reclaim of worktree_id: string
+    | Apply of worktree_id: WorktreeId * target_dir: AbsolutePath * reclaim: bool
+    | Reclaim of worktree_id: WorktreeId
     | Prune of all_sealed: bool
 
 type WorktreePruneFailure = { worktree_id: string; reason: string }
@@ -501,35 +495,11 @@ type WorktreeReply =
     | Pruned of reclaimed_ids: string list * skipped_ids: string list * failed: WorktreePruneFailure list
 
 module WorktreeRequest =
-    let validate =
-        function
-        | WorktreeRequest.List(cursor, size) as request ->
-            result {
-                let! _ = traverseOption (RequestChecks.identity "$.cursor") cursor
-                do! check (size |> Option.forall (fun n -> n >= 1 && n <= 100)) "$.page_size must be between 1 and 100."
-                return request
-            }
-        | WorktreeRequest.Apply(id, dir, _) as request ->
-            result {
-                let! _ = RequestChecks.worktreeId "$.worktree_id" id
-                let! _ = RequestChecks.boundedText "$.target_dir" 4096 dir
-
-                do!
-                    check
-                        (not (Seq.exists Char.IsControl dir) && Path.IsPathFullyQualified dir)
-                        "$.target_dir must be an absolute path without control characters."
-
-                return request
-            }
-        | WorktreeRequest.Reclaim id ->
-            RequestChecks.worktreeId "$.worktree_id" id
-            |> Result.map WorktreeRequest.Reclaim
-        | request -> Ok request
-
     let matches request reply =
         match request, reply with
         | WorktreeRequest.List _, WorktreeReply.Listed _
         | WorktreeRequest.Prune _, WorktreeReply.Pruned _ -> true
-        | WorktreeRequest.Apply(id, dir, _), WorktreeReply.Applied(tree, target, _) -> id = tree.id && dir = target
-        | WorktreeRequest.Reclaim id, WorktreeReply.Reclaimed tree -> id = tree.id
+        | WorktreeRequest.Apply(id, dir, _), WorktreeReply.Applied(tree, target, _) ->
+            id.value = tree.id && dir.value = target
+        | WorktreeRequest.Reclaim id, WorktreeReply.Reclaimed tree -> id.value = tree.id
         | _ -> false

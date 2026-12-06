@@ -181,7 +181,6 @@ let tests =
                                     stop.Token
                                 )
 
-                            client.Start()
                             let receiving = client.Receive()
 
                             try
@@ -421,10 +420,7 @@ let tests =
                                     selected = selected
                                 }
 
-                            let page =
-                                { QueryResponseFixtures.capabilities "main" with
-                                    entries = [ entry ]
-                                }
+                            let page = CapabilityPage.Session("main", [ entry ], None)
 
                             let json = TestJson.element page
 
@@ -461,8 +457,8 @@ let tests =
                                 RecordField.Text
                                 RecordField.Reasoning
                                 RecordField.Arguments
-                                RecordField.Part 0
-                                RecordField.Part 27
+                                RecordField.part 0
+                                RecordField.part 27
                             ] do
                             let request =
                                 Request.ReadHistory(
@@ -487,7 +483,7 @@ let tests =
                             match field with
                             | RecordField.Part index ->
                                 Expect.equal (selector.GetProperty("kind").GetString()) "part" "indexed field"
-                                Expect.equal (selector.GetProperty("index").GetInt32()) index "part index"
+                                Expect.equal (selector.GetProperty("index").GetInt32()) index.value "part index"
                             | _ -> Expect.equal (selector.GetProperty("kind").GetString()) field.key "simple field"
 
                             Expect.equal (Protocol.decode 4096 wire |> ok) request "selector identity survives decoding"
@@ -994,11 +990,6 @@ let tests =
                         let large =
                             NotificationLine.encode (frame (ClientLimits.maxObjectUtf8Bytes - overhead + 1))
 
-                        Expect.equal
-                            large.sourceBytes
-                            (int64 line.bytes.Length + 1L)
-                            "source size survives the correlated refusal"
-
                         match
                             ClientProtocol.readFrame
                                 ClientLimits.maxObjectUtf8Bytes
@@ -1011,32 +1002,11 @@ let tests =
                                 "correlated size refusal"
                         | other -> failtestf "expected a size refusal, got %O" other
 
-                    testCase "Group snapshot handoff charges the source size of a bounded refusal"
-                    <| fun () ->
-                        let mutable disconnected = false
-
-                        let subscription = ChannelSubscription(ignore, fun () -> disconnected <- true)
-
-                        let event =
-                            ServerFrame.Event(
-                                HostEvent.GroupDelta("g", "s", "agent", String('x', ClientLimits.maxObjectUtf8Bytes))
-                            )
-
-                        let frame = NotificationLine.encode event
-                        subscription.Start(Some "g")
-
-                        for _ in 1L .. ClientTransports.outputBytes / frame.sourceBytes do
-                            subscription.Publish(event, frame)
-
-                        Expect.isFalse disconnected "the handoff admits all original frames within its budget"
-                        subscription.Publish(event, frame)
-                        Expect.isTrue disconnected "an extra event evicts the stalled subscriber"
-
                     testCaseTask "an oversized query returns a correlated problem within the client line limit"
                     <| fun () ->
                         task {
                             use output = new MemoryStream()
-                            use writer = new ClientOutput(output, 2_000_000L, ignore, CancellationToken.None)
+                            use writer = new ClientOutput(output, 2_000_000L, ignore)
                             let payload = String.replicate 1_100_000 "x"
 
                             writer.Post(
@@ -1077,7 +1047,7 @@ let tests =
                                         ValueTask(result, 0s)
                                 }
 
-                            use writer = new ClientOutput(output, 4096L, ignore, CancellationToken.None)
+                            use writer = new ClientOutput(output, 4096L, ignore)
 
                             let line =
                                 NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text")))
@@ -1114,8 +1084,7 @@ let tests =
                                     4096L,
                                     (fun () ->
                                         closing.SetResult()
-                                        raise fault),
-                                    CancellationToken.None
+                                        raise fault)
                                 )
 
                             writer.Post(NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text"))))
@@ -1166,8 +1135,7 @@ let tests =
                             let disconnected =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            use writer =
-                                new ClientOutput(output, 1024L, disconnected.SetResult, CancellationToken.None)
+                            use writer = new ClientOutput(output, 1024L, disconnected.SetResult)
 
                             let notification =
                                 ServerFrame.Problem
@@ -1246,7 +1214,8 @@ let tests =
                                                                             MessageTarget.Selector(
                                                                                 "archived",
                                                                                 { SessionSetup.empty with
-                                                                                    workdir = Some root
+                                                                                    workdir =
+                                                                                        Some(AbsolutePath.create root)
                                                                                 }
                                                                             )
                                                                     })
@@ -1894,7 +1863,7 @@ let tests =
                                                                     MessageTarget.Selector(
                                                                         "large",
                                                                         { SessionSetup.empty with
-                                                                            workdir = Some root
+                                                                            workdir = Some(AbsolutePath.create root)
                                                                         }
                                                                     )
                                                                 | Some session -> MessageTarget.Session session

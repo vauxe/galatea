@@ -16,8 +16,8 @@ type internal ClientHandlers =
         request: Request -> CancellationToken -> Task<ServerFrame>
         failed: exn -> unit
         stop: unit -> unit
-        /// Invokes registration with the target's ordered Session baseline.
-        withSessionDetail: string * (SessionDetail option -> unit) -> unit
+        sessionSnapshot: Request -> string option -> string option * SessionDetail option
+        groupSnapshot: string option -> Result<GroupSnapshot option, string>
         snapshots: unit -> ServerFrame list
     }
 
@@ -130,12 +130,7 @@ module internal NotificationRouting =
         | _ -> false
 
 [<NoComparison>]
-type internal NotificationLine =
-    {
-        bytes: ReadOnlyMemory<byte>
-        /// Snapshot handoff charges the original event, including the delimiter, even for a size refusal.
-        sourceBytes: int64
-    }
+type internal NotificationLine = { bytes: ReadOnlyMemory<byte> }
 
 module internal NotificationLine =
     let encode notification =
@@ -158,19 +153,16 @@ module internal NotificationLine =
         payload.Span.CopyTo(bytes)
         bytes[payload.Length] <- 10uy
 
-        {
-            bytes = ReadOnlyMemory bytes
-            sourceBytes = int64 json.Length + 1L
-        }
+        { bytes = ReadOnlyMemory bytes }
 
 // Only this writer touches the connection's output. Producers never wait for
 // a client; a full queue closes that connection.
-type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> unit, cancellation: CancellationToken) =
+type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> unit) =
     let queue =
         Channel.CreateUnbounded<NotificationLine>(UnboundedChannelOptions(SingleReader = true))
 
     let gate = Lock()
-    let stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+    let stop = new CancellationTokenSource()
     let mutable queued = 0L
     let mutable ended = false
 
@@ -308,63 +300,3 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
 
 module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
-
-// The transport's publication gate owns registration and the bounded snapshot handoff.
-type internal ChannelSubscription(send: NotificationLine -> unit, close: unit -> unit) =
-    let pending = ResizeArray<struct (NotificationLine * string option * bool)>()
-    let mutable target: string option = None
-    let mutable captured = 0
-    let mutable capturing = false
-    let mutable bytes = 0L
-
-    member _.Target = target
-
-    member _.Start channel =
-        target <- channel
-        captured <- 0
-        capturing <- true
-        pending.Clear()
-        bytes <- 0L
-
-    member _.Publish(notification, frame) =
-        if capturing then
-            let size = frame.sourceBytes
-
-            if size > ClientTransports.outputBytes - bytes then
-                pending.Clear()
-                target <- None
-                capturing <- false
-                bytes <- 0L
-                close ()
-            else
-                bytes <- bytes + size
-
-                let update =
-                    match notification with
-                    | ServerFrame.Event(HostEvent.GroupUpdated _) -> true
-                    | _ -> false
-
-                pending.Add(struct (frame, NotificationRouting.detailChannel notification, update))
-        else
-            send frame
-
-    member _.SnapshotCaptured() = captured <- pending.Count
-
-    member _.Complete(response, frame) =
-        target <-
-            match response with
-            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed snapshot)) ->
-                snapshot |> Option.map (fun value -> value.group_id)
-            | _ -> None
-
-        capturing <- false
-        send frame
-
-        for i in 0 .. pending.Count - 1 do
-            let struct (event, channel, update) = pending[i]
-
-            if channel = target && not (update && i < captured) then
-                send event
-
-        pending.Clear()
-        bytes <- 0L

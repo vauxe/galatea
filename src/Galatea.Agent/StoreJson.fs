@@ -3,7 +3,7 @@ namespace Galatea.Agent
 open System
 open System.Text.Json
 
-/// SQLite v1 uses external union tags with positional fields. Fieldless cases and single-case
+/// SQLite v2 uses external union tags with positional fields. Fieldless cases and single-case
 /// string IDs are bare strings. Record field order is part of the frozen byte representation.
 module internal StoreJson =
     open JsonOutput
@@ -136,24 +136,33 @@ module internal StoreJson =
         | OneField("Unknown", reason) -> Outcome.Unknown(stringValue reason)
         | _ -> invalid "Outcome"
 
+    let private activeTaskState =
+        function
+        | ActiveTaskState.Pending -> text "Pending"
+        | ActiveTaskState.Approved -> text "Approved"
+        | ActiveTaskState.WaitingForPermission directory -> tagged "WaitingForPermission" [ optional text directory ]
+        | ActiveTaskState.WaitingForAnswer -> text "WaitingForAnswer"
+        | ActiveTaskState.Running -> text "Running"
+
     let private taskState =
         function
-        | TaskState.Pending -> text "Pending"
-        | TaskState.Approved -> text "Approved"
-        | TaskState.WaitingForPermission directory -> tagged "WaitingForPermission" [ optional text directory ]
-        | TaskState.WaitingForAnswer -> text "WaitingForAnswer"
-        | TaskState.Running -> text "Running"
+        | TaskState.Active state -> activeTaskState state
         | TaskState.Done result -> tagged "Done" [ outcome result ]
+
+    let private readActiveTaskState e =
+        match e with
+        | Fieldless "Pending" -> ActiveTaskState.Pending
+        | Fieldless "Approved" -> ActiveTaskState.Approved
+        | OneField("WaitingForPermission", directory) ->
+            ActiveTaskState.WaitingForPermission(option stringValue directory)
+        | Fieldless "WaitingForAnswer" -> ActiveTaskState.WaitingForAnswer
+        | Fieldless "Running" -> ActiveTaskState.Running
+        | _ -> invalid "ActiveTaskState"
 
     let private readTaskState e =
         match e with
-        | Fieldless "Pending" -> TaskState.Pending
-        | Fieldless "Approved" -> TaskState.Approved
-        | OneField("WaitingForPermission", directory) -> TaskState.WaitingForPermission(option stringValue directory)
-        | Fieldless "WaitingForAnswer" -> TaskState.WaitingForAnswer
-        | Fieldless "Running" -> TaskState.Running
         | OneField("Done", result) -> TaskState.Done(readOutcome result)
-        | _ -> invalid "TaskState"
+        | _ -> TaskState.Active(readActiveTaskState e)
 
     let private peer =
         function
@@ -339,61 +348,6 @@ module internal StoreJson =
         | "Bypass" -> PermissionMode.Bypass
         | _ -> invalid "PermissionMode"
 
-    let private access =
-        function
-        | WorkspaceAccess.ReadOnly -> text "ReadOnly"
-        | WorkspaceAccess.ReadWrite -> text "ReadWrite"
-
-    let private readAccess e =
-        match stringValue e with
-        | "ReadOnly" -> WorkspaceAccess.ReadOnly
-        | "ReadWrite" -> WorkspaceAccess.ReadWrite
-        | _ -> invalid "WorkspaceAccess"
-
-    let private worktree (value: WorktreeRef) =
-        fields
-            [
-                "id", text value.id
-                "repoRoot", text value.repoRoot
-                "path", text value.path
-                "baseCommit", text value.baseCommit
-            ]
-
-    let private readWorktree (e: JsonElement) : WorktreeRef =
-        let mutable id = ValueNone
-        let mutable repoRoot = ValueNone
-        let mutable path = ValueNone
-        let mutable baseCommit = ValueNone
-
-        for prop in e.EnumerateObject() do
-            match prop.Name with
-            | "id" -> id <- ValueSome(stringValue prop.Value)
-            | "repoRoot" -> repoRoot <- ValueSome(stringValue prop.Value)
-            | "path" -> path <- ValueSome(stringValue prop.Value)
-            | "baseCommit" -> baseCommit <- ValueSome(stringValue prop.Value)
-            | _ -> ()
-
-        {
-            id = required "id" id
-            repoRoot = required "repoRoot" repoRoot
-            path = required "path" path
-            baseCommit = required "baseCommit" baseCommit
-        }
-
-    let private workspace =
-        function
-        | Workspace.None -> text "None"
-        | Workspace.Dir(path, permission) -> tagged "Dir" [ text path; access permission ]
-        | Workspace.Worktree(reference, permission) -> tagged "Worktree" [ worktree reference; access permission ]
-
-    let private readWorkspace e =
-        match e with
-        | Fieldless "None" -> Workspace.None
-        | TwoFields("Dir", path, permission) -> Workspace.Dir(stringValue path, readAccess permission)
-        | TwoFields("Worktree", reference, permission) ->
-            Workspace.Worktree(readWorktree reference, readAccess permission)
-        | _ -> invalid "Workspace"
-
     let private settings (value: Settings) =
         fields
             [
@@ -401,19 +355,17 @@ module internal StoreJson =
                 "instructions", optional text value.instructions
                 "model", text value.model
                 "effort", optional text value.effort
-                "workspace", workspace value.workspace
                 "profile", optional text value.profile
                 "rawPrompt", boolean value.rawPrompt
                 "tools", items text value.tools
                 "mode", mode value.mode
             ]
 
-    let private readSettings (e: JsonElement) : Settings =
+    let private readSettings workspace (e: JsonElement) : Settings =
         let mutable providerProfile = ValueNone
         let mutable instructions = ValueNone
         let mutable model = ValueNone
         let mutable effort = ValueNone
-        let mutable workspace = ValueNone
         let mutable profile = ValueNone
         let mutable rawPrompt = ValueNone
         let mutable tools = ValueNone
@@ -425,7 +377,6 @@ module internal StoreJson =
             | "instructions" -> instructions <- ValueSome(option stringValue prop.Value)
             | "model" -> model <- ValueSome(stringValue prop.Value)
             | "effort" -> effort <- ValueSome(option stringValue prop.Value)
-            | "workspace" -> workspace <- ValueSome(readWorkspace prop.Value)
             | "profile" -> profile <- ValueSome(option stringValue prop.Value)
             | "rawPrompt" -> rawPrompt <- ValueSome(prop.Value.GetBoolean())
             | "tools" -> tools <- ValueSome(list stringValue prop.Value |> Set.ofList)
@@ -437,7 +388,7 @@ module internal StoreJson =
             instructions = required "instructions" instructions
             model = required "model" model
             effort = required "effort" effort
-            workspace = required "workspace" workspace
+            workspace = workspace
             profile = required "profile" profile
             rawPrompt = required "rawPrompt" rawPrompt
             tools = required "tools" tools
@@ -470,11 +421,12 @@ module internal StoreJson =
     let encodeBody value = render (body value)
     let decodeBody json = read readBody json
     let encodeSettings value = render (settings value)
-    let decodeSettings json = read readSettings json
+    let decodeSettings workspace json = read (readSettings workspace) json
     let encodeUsage value = render (usage value)
     let decodeUsage json = read readUsage json
     let encodeTaskState value = render (taskState value)
     let decodeTaskState json = read readTaskState json
+    let decodeActiveTaskState json = read readActiveTaskState json
 
     let encodeCalls calls = render (items call calls)
     let decodeCalls json = read (list readCall) json

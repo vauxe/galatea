@@ -23,12 +23,8 @@ type internal Services =
     {
         model: ModelThinking -> Settings -> ModelAdapter
         availableModels: ProviderDefinition -> CancellationToken -> Task<Result<AvailableModel list, string>>
-        toolSnapshot: ToolSnapshot
-        liveTools: ToolSet option
+        tools: ToolSet
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
-        fileTracker: FileTracker
-        /// Optional components that did not start, reported when clients attach.
-        notices: string list
         close: unit -> Task
     }
 
@@ -175,7 +171,7 @@ module internal Composition =
                 let config = settings.Current
 
                 let profile =
-                    Config.sessionModel binding
+                    settings.Bindings.Read binding
                     |> Result.toOption
                     |> Option.flatten
                     |> Option.bind _.keyEnvironment
@@ -192,8 +188,9 @@ module internal Composition =
                 | Ok shell ->
                     let options =
                         {
+                            directory = directory
                             shell = shell
-                            allowUnsandboxed = fun () -> settings.Current.permissions.allowUnsandboxed
+                            allowUnsandboxed = settings.AllowUnsandboxed
                             shellEnvironment = shellEnvironment
                             mcpEnvironment =
                                 fun passed ->
@@ -228,7 +225,7 @@ module internal Composition =
                             hooks = fun () -> settings.Current.hooks
                             mcp = startup.mcp
                             providerName =
-                                Config.sessionModel
+                                settings.Bindings.Read
                                 >> Result.toOption
                                 >> Option.flatten
                                 >> Option.map _.provider
@@ -241,8 +238,8 @@ module internal Composition =
                     return
                         toolSet
                         |> Result.map (fun toolSet ->
-                            let model thinking settings =
-                                match Config.sessionModel settings with
+                            let model thinking binding =
+                                match settings.Bindings.Read binding with
                                 | Ok(Some configured) ->
                                     ProviderScope.createAdapter
                                         scopeKey
@@ -251,8 +248,8 @@ module internal Composition =
                                         configured
                                         (sessionFiles directory)
                                         registrations
-                                        settings
-                                | Ok None -> unconfigured settings
+                                        binding
+                                | Ok None -> unconfigured binding
                                 | Error detail ->
                                     {
                                         stream =
@@ -268,26 +265,21 @@ module internal Composition =
                                                 )
                                     }
 
-                            settings.MarkMcpLoaded startup.mcp
-
                             {
                                 model = model
                                 availableModels = availableModels
-                                toolSnapshot = toolSet.snapshot ()
-                                liveTools = Some toolSet
+                                tools = toolSet
                                 stop =
                                     fun session text cancellation ->
                                         if session.settings.mode = PermissionMode.Plan then
                                             Task.FromResult(Ok())
                                         else
                                             HookRunner.stop settings.Current.hooks session text cancellation
-                                fileTracker = toolSet.fileTracker
-                                notices = toolSet.notices
                                 close =
                                     fun () ->
                                         task {
+                                            use _tools = toolSet :> IAsyncDisposable
                                             do! authorization.Drain()
-                                            return! toolSet.close ()
                                         }
                             })
             }

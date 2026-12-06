@@ -1,6 +1,7 @@
 namespace Galatea.App.Backend
 
 open System
+open Galatea.Protocol
 open System.Buffers
 open System.IO
 open System.Text
@@ -26,7 +27,6 @@ type internal AttachmentPlan =
 module internal BackendContent =
     let maximumAttachments = 32
     let maximumImageBytes = 20 * 1024 * 1024
-    let private inlineChars = 30_000
     let private strict = UTF8Encoding(false, true)
 
     let private decode (bytes: byte array) =
@@ -68,7 +68,7 @@ module internal BackendContent =
     let part (file: FileRef) =
         function
         | AttachmentPlan.Image content -> Part.Image(file, content.media)
-        | AttachmentPlan.Text(content, text) when text.Length <= inlineChars ->
+        | AttachmentPlan.Text(content, text) when text.Length <= ClientLimits.inlineChars ->
             Part.Text("Attachment " + content.name + ":\n" + text)
         | AttachmentPlan.Text(content, text) ->
             let length = if Char.IsHighSurrogate text[1_999] then 1_999 else 2_000

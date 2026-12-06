@@ -5,45 +5,53 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
 open Galatea.App.Common
-open ProviderJson
+open RequestPayload
 open Galatea.App.Common.ResultWorkflow
 
 /// Anthropic Messages requests and streams.
 /// Native data: the turn's accepted content blocks in order, including signed `thinking` and `redacted_thinking`.
 module internal MessagesDialect =
     // Request limits count optional properties and unions, including nested schemas.
-    let rec private schemaCosts (schema: JsonNode | null) =
-        match schema with
-        | :? JsonObject as value ->
-            let union =
-                if value["type"] :? JsonArray || value["anyOf"] :? JsonArray then
-                    1
-                else
-                    0
+    let rec private schemaCosts schema =
+        let kind key =
+            ProviderJson.field key schema |> Option.map _.ValueKind
 
-            let fields =
-                match value["properties"] with
-                | :? JsonObject as fields ->
-                    let required =
-                        match value["required"] with
-                        | :? JsonArray as names -> names |> Seq.choose tryString |> Set.ofSeq
-                        | _ -> Set.empty
+        let union =
+            if
+                kind "type" = Some JsonValueKind.Array
+                || kind "anyOf" = Some JsonValueKind.Array
+            then
+                1
+            else
+                0
 
-                    fields
-                    |> Seq.map (fun field ->
-                        let optional, unions = schemaCosts field.Value
-                        optional + (if required.Contains field.Key then 0 else 1), unions)
-                    |> Seq.toList
-                | _ -> []
+        let fields =
+            match ProviderJson.field "properties" schema with
+            | Some fields when fields.ValueKind = JsonValueKind.Object ->
+                let required =
+                    match ProviderJson.field "required" schema with
+                    | Some names when names.ValueKind = JsonValueKind.Array ->
+                        names.EnumerateArray() |> Seq.choose StrictJson.text |> Set.ofSeq
+                    | _ -> Set.empty
 
-            let choices =
-                match value["anyOf"] with
-                | :? JsonArray as choices -> choices |> Seq.map schemaCosts |> Seq.toList
-                | _ -> []
+                fields.EnumerateObject()
+                |> Seq.map (fun field ->
+                    let optional, unions = schemaCosts field.Value
+                    optional + (if required.Contains field.Name then 0 else 1), unions)
+                |> Seq.toList
+            | _ -> []
 
-            (schemaCosts value["items"] :: fields @ choices)
-            |> List.fold (fun (o, u) (optional, unions) -> o + optional, u + unions) (0, union)
-        | _ -> 0, 0
+        let choices =
+            match ProviderJson.field "anyOf" schema with
+            | Some choices when choices.ValueKind = JsonValueKind.Array ->
+                choices.EnumerateArray() |> Seq.map schemaCosts |> Seq.toList
+            | _ -> []
+
+        let items =
+            ProviderJson.field "items" schema |> Option.map schemaCosts |> Option.toList
+
+        (fields @ choices @ items)
+        |> List.fold (fun (o, u) (optional, unions) -> o + optional, u + unions) (0, union)
 
     type private StrictBudget =
         {
@@ -57,8 +65,11 @@ module internal MessagesDialect =
         request.tools
         |> List.mapFold
             (fun (budget: StrictBudget) declaration ->
-                let schema = JsonNode.Parse declaration.schema
-                let eligible = defaultEndpoint && supportsStrict ProviderDialect.Messages schema
+                let schema = parse declaration.schema
+
+                let eligible =
+                    defaultEndpoint && ProviderJson.supportsStrict ProviderDialect.Messages schema
+
                 let optional, unions = if eligible then schemaCosts schema else 0, 0
 
                 let strict =
@@ -72,11 +83,11 @@ module internal MessagesDialect =
                         [
                             "name", text declaration.name
                             "description", text declaration.description
-                            "input_schema", schema
+                            "input_schema", RequestPayload.Json schema
                             if strict then
                                 "strict", boolean true
                         ]
-                    :> JsonNode
+
 
                 tool,
                 if strict then
@@ -90,7 +101,7 @@ module internal MessagesDialect =
             { tools = 0; unions = 0; optional = 0 }
         |> fst
 
-    let private block (value: Block) : JsonNode =
+    let private block (value: Block) : RequestPayload =
         match value with
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
         | Block.Image(mediaType, data, _) ->
@@ -102,18 +113,36 @@ module internal MessagesDialect =
                         [
                             "type", text "base64"
                             "media_type", text mediaType
-                            "data", RequestImage.node "" data
+                            "data", RequestPayload.Image("", data)
                         ]
                 ]
 
+    let private fields =
+        function
+        | RequestPayload.Object fields -> fields
+        | _ -> []
+
+    let private blockType value =
+        fields value
+        |> List.tryPick (function
+            | "type", RequestPayload.Text kind -> Some kind
+            | _ -> None)
+
     /// Empty text blocks are rejected by the API and never rendered.
-    let private nonEmptyText (value: JsonNode) =
-        match tryString value["type"], tryString value["text"] with
-        | Some "text", Some content -> content <> ""
-        | _ -> true
+    let private nonEmptyText value =
+        blockType value <> Some "text"
+        || not (
+            fields value
+            |> List.exists (function
+                | "text", RequestPayload.Text "" -> true
+                | _ -> false)
+        )
+
+    let private cache value =
+        node (fields value @ [ "cache_control", node [ "type", text "ephemeral" ] ])
 
     /// The (role, block) entries one stored message contributes.
-    let private entries (model: RequestModel) images (message: Message) : (string * JsonNode) list =
+    let private entries (model: RequestModel) images (message: Message) : (string * RequestPayload) list =
         match message.body with
         | MessageBody.Input _
         | MessageBody.Summary _
@@ -149,9 +178,20 @@ module internal MessagesDialect =
             | Some(NativeData.MessagesContent saved) ->
                 saved
                 |> List.map (fun item ->
-                    let block = (valueNode item |> nonNull).AsObject()
-                    block.Remove "cache_control" |> ignore
-                    "assistant", block :> JsonNode)
+                    let fields =
+                        [
+                            for field in item.EnumerateObject() do
+                                if field.Name <> "cache_control" then
+                                    let data =
+                                        if field.Value.ValueKind = JsonValueKind.String then
+                                            text (nonNull (field.Value.GetString()))
+                                        else
+                                            RequestPayload.Json field.Value
+
+                                    yield field.Name, data
+                        ]
+
+                    "assistant", node fields)
             | _ ->
                 [
                     yield!
@@ -166,13 +206,12 @@ module internal MessagesDialect =
                                     "type", text "tool_use"
                                     "id", text call.id
                                     "name", text call.name
-                                    "input", Calls.objectNode call.arguments
-                                ]
-                            :> JsonNode)
+                                    "input", Calls.requestArguments call.arguments
+                                ])
                 ]
 
     /// Consecutive blocks with the same role form one message, as the API requires alternating roles.
-    let private group (entries: (string * JsonNode) list) =
+    let private group (entries: (string * RequestPayload) list) =
         entries
         |> List.fold
             (fun groups (role, value) ->
@@ -183,28 +222,10 @@ module internal MessagesDialect =
         |> List.rev
         |> List.map (fun (role, blocks) -> role, List.rev blocks)
 
-    let private cacheable (value: JsonNode) =
-        match tryString value["type"] with
+    let private cacheable value =
+        match blockType value with
         | Some("thinking" | "redacted_thinking") -> false
         | _ -> nonEmptyText value
-
-    let private supportsAdaptiveThinking (name: string) =
-        let hasDateSuffix =
-            function
-            | [] -> true
-            | [ date: string ] -> date.Length = 8 && Seq.forall Char.IsAsciiDigit date
-            | _ -> false
-
-        match name.Split('-') |> Array.toList with
-        | "claude" :: "fable" :: version :: _ -> version <> ""
-        | "claude" :: family :: "4" :: ("6" | "7" | "8") :: suffix -> family <> "" && hasDateSuffix suffix
-        | "claude" :: ("opus" | "sonnet") :: "5" :: suffix when hasDateSuffix suffix -> true
-        | "claude" :: family :: "5" :: minor :: suffix ->
-            family <> ""
-            && minor <> ""
-            && Seq.forall Char.IsAsciiDigit minor
-            && hasDateSuffix suffix
-        | _ -> false
 
     let private thinkingDisplay (model: RequestModel) =
         if model.suppressThinking then
@@ -212,7 +233,10 @@ module internal MessagesDialect =
         else
             match model.configuration.reasoningSummary with
             | Some value -> Some value.key
-            | None when model.configuration.isDefaultEndpoint && supportsAdaptiveThinking model.model ->
+            | None when
+                model.configuration.isDefaultEndpoint
+                && ModelRegistry.supportsAdaptiveThinking model.model
+                ->
                 Some "summarized"
             | None -> None
 
@@ -233,17 +257,29 @@ module internal MessagesDialect =
                     "The first nonempty Messages message must have the user role."
             )
         | _ ->
-            grouped
-            |> List.rev
-            |> Seq.choose (snd >> List.tryFindBack cacheable)
-            |> Seq.truncate 2
-            |> Seq.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+            let mark blocks =
+                match List.tryFindIndexBack cacheable blocks with
+                | Some index -> List.updateAt index (cache blocks[index]) blocks, true
+                | None -> blocks, false
+
+            let grouped, _ =
+                List.mapFoldBack
+                    (fun (role, blocks) remaining ->
+                        if remaining = 0 then
+                            (role, blocks), remaining
+                        else
+                            let blocks, marked = mark blocks
+                            (role, blocks), (if marked then remaining - 1 else remaining))
+                    grouped
+                    2
 
             let declared = tools model.configuration.isDefaultEndpoint request
 
-            declared
-            |> List.tryLast
-            |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+            let declared =
+                if declared.IsEmpty then
+                    declared
+                else
+                    List.updateAt (declared.Length - 1) (cache (List.last declared)) declared
 
             node
                 [
@@ -264,7 +300,7 @@ module internal MessagesDialect =
                     "max_tokens", number model.configuration.maxOutputTokens
                     "messages",
                     grouped
-                    |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ] :> JsonNode)
+                    |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ])
                     |> array
                     "stream", boolean true
                     for display in thinkingDisplay model |> Option.toList do
@@ -274,7 +310,7 @@ module internal MessagesDialect =
                     | None when
                         model.suppressThinking
                         && model.configuration.isDefaultEndpoint
-                        && supportsAdaptiveThinking model.model
+                        && ModelRegistry.supportsAdaptiveThinking model.model
                         ->
                         "output_config", node [ "effort", text "low" ]
                     | None -> ()
@@ -576,15 +612,15 @@ module internal MessagesDialect =
         }
 
     let private completedBlock (block: OpenBlock) : JsonNode =
-        let value = objectNode block.start
+        let value = ProviderJson.objectNode block.start
         let kind = Json.peekText "type" block.start |> Option.defaultValue ""
 
         for KeyValue(name, fragments) in block.fragments do
             let prior = Json.peekText name block.start |> Option.defaultValue ""
-            value[name] <- text (prior + (fragments |> List.rev |> String.concat ""))
+            value[name] <- ProviderJson.text (prior + (fragments |> List.rev |> String.concat ""))
 
         let arguments = block.arguments |> List.rev |> String.concat ""
-        let invalid = node [ "type", text "invalid" ] :> JsonNode
+        let invalid = ProviderJson.node [ "type", ProviderJson.text "invalid" ] :> JsonNode
 
         if not block.closed && kind <> "text" then
             invalid
@@ -593,7 +629,7 @@ module internal MessagesDialect =
         else
             match Json.parse arguments with
             | Ok parsed ->
-                value["input"] <- valueNode parsed
+                value["input"] <- ProviderJson.valueNode parsed
                 value
             | Error _ -> invalid
 

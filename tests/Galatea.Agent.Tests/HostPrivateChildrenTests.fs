@@ -47,8 +47,8 @@ let privateChildTests =
                                             providerProfile = req.provider |> Option.orElse s.providerProfile
                                             effort = req.effort |> Option.defaultValue s.effort
                                         }
-                            acquireWorktree =
-                                fun (SessionId id) repo _ ->
+                            worktrees.acquire =
+                                fun (SessionId id) repo lease _ ->
                                     let wt: WorktreeRef =
                                         {
                                             id = id
@@ -59,12 +59,12 @@ let privateChildTests =
 
                                     Directory.CreateDirectory wt.path |> ignore
 
-                                    store.RegisterWorktree(wt, None, cfg.clock ())
+                                    lease.Register(wt, cfg.clock ())
                                     |> Result.bind (fun () -> store.ActivateWorktree(id, cfg.clock ()))
                                     |> Result.map (fun () -> wt)
                                     |> Task.FromResult
                             toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
-                            sealWorktree =
+                            worktrees.seal =
                                 fun wt _ ->
                                     seals.Enqueue wt.id
 
@@ -233,8 +233,16 @@ let privateChildTests =
                         (Outcome.Failed "Invalid agent_manage arguments.")
                         "strict arguments"
 
+                Expect.isTrue
+                    (f.host.ContextBreakdown child.id).Value.anchoredToReported
+                    "the child has a reported input anchor before rebinding"
+
                 invoke [ call "bind" "agent_manage" binding ]
                 do! settle f
+
+                Expect.isFalse
+                    (f.host.ContextBreakdown child.id).Value.anchoredToReported
+                    "agent_manage bind_model invalidates the child's reported input anchor"
 
                 Expect.equal
                     (result "bind" |> historyText)
@@ -414,8 +422,8 @@ let privateChildTests =
                     fixtureWithStore (fun store c ->
                         { c with
                             model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
-                            acquireWorktree = acquireWorktree store
-                            sealWorktree =
+                            worktrees.acquire = fun id dir lease ct -> acquireWorktree store id dir (Some lease) ct
+                            worktrees.seal =
                                 fun wt _ ->
                                     task {
                                         seals.Enqueue wt.id
@@ -516,8 +524,8 @@ let privateChildTests =
                                         | "writer" -> writer.Adapter
                                         | "reader" -> reader.Adapter
                                         | _ -> parentModel.Adapter
-                                acquireWorktree = acquireWorktree store
-                                sealWorktree =
+                                worktrees.acquire = fun id dir lease ct -> acquireWorktree store id dir (Some lease) ct
+                                worktrees.seal =
                                     fun _ _ ->
                                         task {
                                             sealing.TrySetResult() |> ignore
@@ -533,7 +541,7 @@ let privateChildTests =
                                                             diffSummary = Some "changed"
                                                         }
                                         }
-                                applyWorktree = fun _ _ _ -> Task.FromResult(Ok "applied")
+                                worktrees.apply = fun _ _ _ -> Task.FromResult(Ok "applied")
                             })
 
                     let parent = createdIn f (settings PermissionMode.Bypass)
@@ -751,7 +759,7 @@ let privateChildTests =
                 Expect.isEmpty (reports ()) "saved answer awaits delivery"
 
                 for _ in 1..2 do
-                    use restarted = new Host(f.store, f.config)
+                    use restarted = HostTestSupport.recoverHost (f.store, f.config)
 
                     Expect.equal
                         (reports ())
@@ -918,8 +926,8 @@ let privateChildTests =
 
                             { c with
                                 model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
-                                acquireWorktree = acquireWorktree store
-                                sealWorktree =
+                                worktrees.acquire = fun id dir lease ct -> acquireWorktree store id dir (Some lease) ct
+                                worktrees.seal =
                                     fun _ ct ->
                                         task {
                                             sealing.SetResult()
@@ -985,7 +993,7 @@ let privateChildTests =
                                             ]
                                         allow = [ { tool = "agent_send"; pattern = None } ]
                                     }
-                            sealWorktree =
+                            worktrees.seal =
                                 fun _ _ ->
                                     attempts <- attempts + 1
 
@@ -1004,7 +1012,7 @@ let privateChildTests =
                 let root = createdIn f (settings PermissionMode.Ask)
 
                 let wt =
-                    acquireWorktree f.store (SessionId "writer") "/repo" CancellationToken.None
+                    acquireWorktree f.store (SessionId "writer") "/repo" None CancellationToken.None
                     |> _.Result
                     |> Result.defaultWith failtest
 
@@ -1016,10 +1024,9 @@ let privateChildTests =
                         { root.settings with
                             workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                         },
-                        Some root.id,
+                        SessionLineage.Child(root.id, origin),
                         None,
-                        f.config.clock (),
-                        origin = origin
+                        f.config.clock ()
                     )
                     |> Result.defaultWith failtest
 
@@ -1041,7 +1048,7 @@ let privateChildTests =
 
                         let prompt =
                             f.store.UnfinishedTasks root.id
-                            |> List.find (fun t -> TaskState.isWaiting t.state)
+                            |> List.find (fun t -> ActiveTaskState.isWaiting t.state)
 
                         f.host.Answer(prompt.id, true) |> Result.defaultWith failtest
                         do! settle f
@@ -1055,7 +1062,7 @@ let privateChildTests =
                 let deferred =
                     f.store.UnfinishedTasks root.id |> List.find (fun t -> t.name = "agent_send")
 
-                Expect.equal deferred.state TaskState.Approved "authorized send deferred"
+                Expect.equal deferred.state ActiveTaskState.Approved "authorized send deferred"
                 Expect.isEmpty (f.store.Log child.id) "send has not run"
                 do! approve ()
                 Expect.isTrue (f.store.Session child.id).Value.closed "close committed"
@@ -1125,7 +1132,7 @@ let privateChildTests =
 
             let restart () =
                 use store = Store.Open f.directory
-                use host = new Host(store, f.config)
+                use host = recoverHost (store, f.config)
                 let head = (store.Head child.id).Value
                 Expect.equal head.parent (Some follow.message.id) "settled the attached follow-up"
 
@@ -1175,7 +1182,7 @@ let privateChildTests =
                 |> ignore
 
                 let restart () =
-                    use restarted = new Host(f.store, f.config)
+                    use restarted = HostTestSupport.recoverHost (f.store, f.config)
                     Expect.isFalse (restarted.Busy()) "no model replay"
 
                 restart ()
@@ -1245,7 +1252,7 @@ let privateChildTests =
             let snapshot () = ids |> List.map f.store.Log
 
             let restart () =
-                use host = new Host(f.store, f.config)
+                use host = HostTestSupport.recoverHost (f.store, f.config)
                 Expect.isFalse (host.Busy()) "no private model turn starts"
 
             restart ()

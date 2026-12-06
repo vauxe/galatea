@@ -10,6 +10,7 @@ module internal ClientConversations =
             binding =
                 Conversation.Draft
                     {
+                        workdir = workdir
                         setup = DraftSetup.empty
                         options =
                             {
@@ -19,12 +20,9 @@ module internal ClientConversations =
                             }
                     }
             previousPermissionMode = None
-            workdir = workdir
             gitBranchCache = None
             gitBranchRequest = None
-            items = Map.empty
-            displayOrder = System.Collections.Immutable.ImmutableList<string>.Empty
-            unreadBodies = Set.empty
+            timeline = ConversationTimeline.Empty
             cursor = None
             historyLoaded = false
             historyThrough = None
@@ -48,9 +46,12 @@ module internal ClientConversations =
         state.conversations.TryFind target
         |> Option.defaultWith (fun () -> fresh state.workdir)
 
-    let private commit target (current: ConversationState) (changed: ConversationState) state =
+    let private commit target (current: ConversationState) (changed: ConversationState) (state: ClientSnapshot) =
         let changed =
-            if current.workdir <> changed.workdir || current.session <> changed.session then
+            if
+                current.Workdir(state.sessions) <> changed.Workdir(state.sessions)
+                || current.session <> changed.session
+            then
                 { changed with
                     gitBranchCache = None
                     gitBranchRequest = None
@@ -74,7 +75,7 @@ module internal ClientConversations =
 
     let mapItem id changeItem (view: ConversationState) =
         match view.items.TryFind id with
-        | Some item -> ConversationItems.put (changeItem item) view
+        | Some item -> ConversationState.updateTimeline (ConversationTimeline.put (changeItem item)) view
         | None -> view
 
     let keyFor session state =
@@ -105,20 +106,12 @@ module internal ClientConversations =
         match origin with
         | MessageOrigin.Composer -> state
         | MessageOrigin.Shell displayId ->
-            change
-                target
-                (fun view ->
-                    { view with
-                        items =
-                            view.items
-                            |> Map.change displayId (Option.map (fun item -> { item with state = delivery }))
-                    })
-                state
+            change target (mapItem displayId (fun item -> { item with state = delivery })) state
 
-    let sharedShell (view: ConversationState) (entry: ClientItem) =
-        match view.shellInputs.TryFind entry.id with
+    let private sharedShell (shellInputs: Map<string, string>) (items: Map<string, ClientItem>) (entry: ClientItem) =
+        match shellInputs.TryFind entry.id with
         | Some displayId ->
-            match view.items.TryFind displayId with
+            match items.TryFind displayId with
             | Some existing ->
                 { existing with
                     source = entry.source
@@ -158,11 +151,16 @@ module internal ClientConversations =
                         let next = { entry with fullText = prior.fullText }
 
                         match next.body with
-                        | ClientItemBody.Tool _ ->
-                            next
-                            |> ClientItem.arguments (
-                                prior.fullText.TryFind RecordField.Arguments |> Option.orElse entry.arguments
-                            )
+                        | ClientItemBody.Tool tool ->
+                            { next with
+                                body =
+                                    ClientItemBody.Tool
+                                        { tool with
+                                            arguments =
+                                                prior.fullText.TryFind RecordField.Arguments
+                                                |> Option.orElse tool.arguments
+                                        }
+                            }
                         | _ -> next
                     else
                         entry
@@ -218,17 +216,11 @@ module internal ClientConversations =
     let private writeEntries historical target entries (state: ClientSnapshot) =
         let before = current target state
 
-        let update =
-            if historical then
-                ConversationItems.set
-            else
-                ConversationItems.put
-
-        let after, changed =
-            ((before, []), entries)
-            ||> List.fold (fun (view, changed) entry ->
-                let entry = sharedShell view entry
-                let existing = view.items.TryFind entry.id
+        let items, changed =
+            ((before.items, []), entries)
+            ||> List.fold (fun (items, changed) entry ->
+                let entry = sharedShell before.shellInputs items entry
+                let existing = items.TryFind entry.id
                 let merged = mergeItem existing entry
 
                 match existing with
@@ -237,31 +229,25 @@ module internal ClientConversations =
                     || (ClientText.length shown.textContent = ClientText.length merged.textContent
                         && shown = merged)
                     ->
-                    view, changed
-                | _ -> update merged view, merged :: changed)
+                    items, changed
+                | _ -> items.Add(merged.id, merged), merged :: changed)
 
-        let changed = changed |> List.distinctBy _.id
+        let changed =
+            changed
+            |> List.rev
+            |> List.distinctBy _.id
+            |> List.map (fun item -> items[item.id])
 
-        let after =
-            if historical then
-                ConversationItems.placeHistory before changed after
-            else
-                after
-
-        let next = commit target before after state
-
-        if
-            not changed.IsEmpty
-            && obj.ReferenceEquals(before.items, state.director.items.entries)
-        then
-            { next with
-                director =
-                    { next.director with
-                        items = DirectorItems.append after.items changed state.director.items
-                    }
-            }
+        if changed.IsEmpty then
+            state
         else
-            next
+            let update =
+                if historical then
+                    ConversationTimeline.mergeHistory changed
+                else
+                    ConversationTimeline.appendLive changed
+
+            commit target before (ConversationState.updateTimeline update before) state
 
     let addEntries target entries = writeEntries false target entries
 

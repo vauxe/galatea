@@ -124,7 +124,9 @@ let private existingTests =
                             conversations =
                                 missing.conversations.Add(
                                     "main",
-                                    ConversationState.unbind missing.conversations["main"]
+                                    { missing.conversations["main"] with
+                                        binding = (ClientConversations.fresh "/client").binding
+                                    }
                                 )
                         }
 
@@ -412,7 +414,6 @@ let private existingTests =
                                          ConnectionState.Connected
                                      else
                                          ConnectionState.Disconnected)
-                                attention = Set.ofList [ "abcd-one"; "abcd-two" ]
                             }
 
                         for width in [ 38; 78; 118 ] do
@@ -438,10 +439,7 @@ let private existingTests =
                             conversations =
                                 initial.conversations.Add(
                                     "draft",
-                                    ({ initial.conversations["draft"] with
-                                        workdir = ""
-                                     }
-                                     |> ConversationState.bind ("archived"))
+                                    (ConversationState.bind "archived" initial.conversations["draft"])
                                 )
                         }
 
@@ -537,13 +535,16 @@ let private existingTests =
 
                     let updated =
                         { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    "main",
-                                    { initial.conversations["main"] with
-                                        workdir = "/项目/" + System.String('界', 80)
+                            sessions =
+                                initial.sessions.observe
+                                    DetailSource.Read
+                                    { initial.sessions.detail("abcd-one").Value with
+                                        workspace =
+                                            WorkspaceSnapshot.Dir(
+                                                "/项目/" + System.String('界', 80),
+                                                SnapshotAccess.ReadWrite
+                                            )
                                     }
-                                )
                         }
 
                     let footer = (BottomChrome.supporting 108 updated).context
@@ -554,7 +555,7 @@ let private existingTests =
 
                     Expect.stringContains
                         (statusText updated)
-                        updated.conversations["main"].workdir
+                        (updated.conversations["main"].Workdir(updated.sessions))
                         "full path is available in Status"
                 testCase "waiting uses the current model step and the scrolled horizon owns background activity"
                 <| fun _ ->
@@ -1040,6 +1041,8 @@ let private existingTests =
                                     DetailSource.Read
                                     ({ (original.sessions.detail "abcd-one").Value with
                                         title = Some "Investigate a very long project issue"
+                                        workspace =
+                                            WorkspaceSnapshot.Dir("/very/long/nested/project", SnapshotAccess.ReadWrite)
                                         binding =
                                             { (original.sessions.detail "abcd-one").Value.binding with
                                                 model = fullModel
@@ -1055,7 +1058,6 @@ let private existingTests =
                                 original.conversations.Add(
                                     "main",
                                     { original.conversations["main"] with
-                                        workdir = "/very/long/nested/project"
                                         gitBranchCache =
                                             Some
                                                 {

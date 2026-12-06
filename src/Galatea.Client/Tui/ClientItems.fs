@@ -384,37 +384,6 @@ type ClientItem =
         | _ -> None
 
 module ClientItem =
-    let private mapTool change (item: ClientItem) =
-        match item.body with
-        | ClientItemBody.Tool tool ->
-            { item with
-                body = ClientItemBody.Tool(change tool)
-            }
-        | _ -> invalidOp "Tool fields require a tool item."
-
-    let toolIdentity value item =
-        match value with
-        | Some identity -> mapTool (fun tool -> { tool with identity = identity }) item
-        | None ->
-            match item.body with
-            | ClientItemBody.Tool _ ->
-                mapTool
-                    (fun tool ->
-                        { tool with
-                            identity = ToolIdentity.Unspecified
-                        })
-                    item
-            | _ -> item
-
-    let arguments value =
-        mapTool (fun tool -> { tool with arguments = value })
-
-    let summary value =
-        mapTool (fun tool -> { tool with summary = value })
-
-    let diff value =
-        mapTool (fun tool -> { tool with diff = value })
-
     let kind value (item: ClientItem) =
         let body =
             match value, item.body with
@@ -453,13 +422,14 @@ module ClientItem =
 
     let setFieldAvailability field value (item: ClientItem) =
         match item.body with
-        | ClientItemBody.Tool _ when field <> textField item ->
-            mapTool
-                (fun tool ->
-                    { tool with
-                        fieldAvailability = tool.fieldAvailability.Add(field, value)
-                    })
-                item
+        | ClientItemBody.Tool tool when field <> textField item ->
+            { item with
+                body =
+                    ClientItemBody.Tool
+                        { tool with
+                            fieldAvailability = tool.fieldAvailability.Add(field, value)
+                        }
+            }
         | _ -> { item with availability = Some value }
 
     let missingToolFields (item: ClientItem) =
@@ -488,17 +458,17 @@ module ClientItem =
             seq {
                 for index, part in List.indexed parts do
                     match part with
-                    | HistoryPart.Text _ -> yield RecordField.Part index
+                    | HistoryPart.Text _ -> yield RecordField.part index
                     | HistoryPart.Saved(_, preview, _) when
                         int64 (Encoding.UTF8.GetByteCount preview)
                         >= ClientLimits.recordPartPreviewUtf8Bytes - 3L
                         ->
-                        yield RecordField.Part index
+                        yield RecordField.part index
                     | HistoryPart.Image _
                     | HistoryPart.Saved _ -> ()
 
                 for index = parts.Length to count - 1 do
-                    yield RecordField.Part index
+                    yield RecordField.part index
             }
 
     let missingBodyField (item: ClientItem) =

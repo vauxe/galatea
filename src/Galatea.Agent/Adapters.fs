@@ -100,6 +100,28 @@ module ToolResult =
             return ofOutcome outcome
         }
 
+[<Struct>]
+type PositiveMs = private PositiveMs of uint32
+
+module PositiveMs =
+    let create duration =
+        if duration = 0u || duration = UInt32.MaxValue then
+            invalidArg (nameof duration) "A bounded tool wait must fit a positive timer interval."
+
+        PositiveMs duration
+
+    let duration (PositiveMs value) = TimeSpan.FromMilliseconds(float value)
+
+[<RequireQualifiedAccess>]
+type ToolInlineWait =
+    | Background
+    | Bounded of PositiveMs
+    | Infinite
+
+module ToolInlineWait =
+    let milliseconds duration =
+        ToolInlineWait.Bounded(PositiveMs.create duration)
+
 [<NoEquality; NoComparison>]
 type ToolAdapter =
     {
@@ -107,7 +129,7 @@ type ToolAdapter =
         source: ToolSource
         kind: ToolKind
         /// How long the final tool batch waits for the result before the call continues in the background.
-        inlineWait: string -> TimeSpan
+        inlineWait: string -> ToolInlineWait
         /// What the call acts on, for permission decisions.
         target: ToolScope -> string -> Result<Target, string>
         run: ToolContext -> string -> CancellationToken -> Task<ToolResult>
@@ -138,6 +160,7 @@ type Event =
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string
     | SessionFault of SessionId * reason: string
     | SessionChanged of SessionId
+    | SessionCleared of SessionId
     | TurnFinished of SessionId * input: MessageId
 
     | GroupUpdated of GroupId * membershipChanges: SessionId list
@@ -203,6 +226,51 @@ type SpawnRequest =
         tools: Set<string> option
     }
 
+/// A reserved checkout slot becomes a durable Creating row when registration succeeds.
+type WorktreeCheckout internal (register: WorktreeRef * DateTimeOffset -> Result<unit, string>, release: unit -> unit) =
+    member _.Register(tree, now) = register (tree, now)
+
+    interface IDisposable with
+        member _.Dispose() = release ()
+
+type InstructionKey =
+    {
+        directory: string option
+        mode: PermissionMode
+        instructions: string option
+        profile: string option
+        rawPrompt: bool
+        offeredTools: Set<string>
+    }
+
+module InstructionKey =
+    let create (settings: Settings) offeredTools =
+        {
+            directory = settings.directory
+            mode = settings.mode
+            instructions = settings.instructions
+            profile = settings.profile
+            rawPrompt = settings.rawPrompt
+            offeredTools = offeredTools
+        }
+
+[<NoEquality; NoComparison>]
+type WorktreeHooks =
+    {
+        /// Register the unowned Creating row and activate it after creating the directory. Store claims it with the child.
+        acquire: SessionId -> string -> WorktreeCheckout -> CancellationToken -> Task<Result<WorktreeRef, string>>
+        /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
+        apply: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
+        readableWakeTrees: (Session -> WorktreeRecord list -> CancellationToken -> Task<Set<string>>) option
+        canRead: Session -> WorktreeRecord -> CancellationToken -> Task<bool>
+        discard: WorktreeRef -> Task<Result<unit, string>>
+        /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
+        seal: WorktreeRef -> CancellationToken -> Task<Result<WorktreeSeal, string>>
+        /// Remove the physical worktree. A retry can follow an interrupted removal. The host owns the audit row.
+        reclaim: WorktreeRef -> CancellationToken -> Task<Result<unit, string>>
+        maxActive: int option
+    }
+
 [<NoEquality; NoComparison>]
 type HostConfig =
     {
@@ -213,18 +281,8 @@ type HostConfig =
         toolSnapshot: unit -> ToolSnapshot
         resolveBindModel: Settings -> ModelBindingRequest -> Result<Settings, string>
         resolveSpawn: SpawnRequest -> Result<Settings, string>
-        /// Register the unowned Creating row and activate it after creating the directory. Store claims it with the child.
-        acquireWorktree: SessionId -> string -> CancellationToken -> Task<Result<WorktreeRef, string>>
-        /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
-        applyWorktree: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
-        readableWakeTrees: (Session -> WorktreeRecord list -> CancellationToken -> Task<Set<string>>) option
-        canReadWorktree: Session -> WorktreeRecord -> CancellationToken -> Task<bool>
-        discardWorktree: WorktreeRef -> Task<Result<unit, string>>
-        /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
-        sealWorktree: WorktreeRef -> CancellationToken -> Task<Result<WorktreeSeal, string>>
-        /// Remove the physical worktree. A retry can follow an interrupted removal. The host owns the audit row.
-        reclaimWorktree: WorktreeRef -> CancellationToken -> Task<Result<unit, string>>
-        instructions: Session -> Set<string> -> string
+        worktrees: WorktreeHooks
+        instructions: InstructionKey -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         permissionScope: Session -> Scope -> CancellationToken -> Task<Result<Scope, string>>
         allowUnsandboxed: unit -> bool
@@ -235,7 +293,6 @@ type HostConfig =
         /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
         deferredMcpThreshold: int option
-        maxActiveWorktrees: int option
         maxGroupAutoHops: int option
         /// Inline result size; larger text is saved with a preview.
         inlineChars: int
@@ -250,11 +307,11 @@ type HostConfig =
 
 module HostConfig =
     let internal probeWake config reader trees (ct: CancellationToken) =
-        match config.readableWakeTrees with
+        match config.worktrees.readableWakeTrees with
         | Some probe -> probe reader trees ct
         | None ->
             task {
-                let allowed = config.canReadWorktree reader
+                let allowed = config.worktrees.canRead reader
                 let mutable readable = Set.empty
 
                 for tree in trees do
@@ -309,14 +366,18 @@ module HostConfig =
                             model = defaultArg request.model request.parent.model
                             profile = Option.orElse request.parent.profile request.profile
                         }
-            acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
-            applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
-            readableWakeTrees = None
-            canReadWorktree = worktreeReader store (fun _ _ -> Task.FromResult true)
-            discardWorktree = fun _ -> Task.FromResult(Ok())
-            sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
-            reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
-            instructions = fun _ _ -> ""
+            worktrees =
+                {
+                    acquire = fun _ _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
+                    apply = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
+                    readableWakeTrees = None
+                    canRead = worktreeReader store (fun _ _ -> Task.FromResult true)
+                    discard = fun _ -> Task.FromResult(Ok())
+                    seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+                    reclaim = fun _ _ -> Task.FromResult(Ok())
+                    maxActive = Some 16
+                }
+            instructions = fun _ -> ""
             stop = fun _ _ _ -> Task.FromResult(Ok())
             permissionScope = fun _ scope _ -> Task.FromResult(Ok scope)
             resolveBindModel =
@@ -334,9 +395,8 @@ module HostConfig =
             reservedOutput = fun _ -> 32_000L
             maxTasks = 16
             deferredMcpThreshold = Some 10
-            maxActiveWorktrees = Some 16
             maxGroupAutoHops = Some 24
-            inlineChars = 30_000
+            inlineChars = Galatea.ContentLimits.inlineChars
             retryDelays = [ 1.; 2.; 4.; 8.; 16. ] |> List.map TimeSpan.FromSeconds
             classifierTimeout = TimeSpan.FromSeconds 30.
             clock = fun () -> DateTimeOffset.UtcNow

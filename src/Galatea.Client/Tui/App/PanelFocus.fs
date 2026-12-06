@@ -33,7 +33,7 @@ module internal PanelFocus =
             | SettingsDetail.SessionProfile _
             | SettingsDetail.Collection _ -> [ PanelList.ConfigCollection.terminalKey ]
             | detail ->
-                ConfigForms.fieldsFor local.settings (DetailForms.read panel) detail
+                ConfigForms.fieldsFor state.conversationDefaults (DetailForms.read panel) detail
                 |> List.tryHead
                 |> Option.map (fun field ->
                     match field.input with

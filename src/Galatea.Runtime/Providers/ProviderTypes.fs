@@ -57,12 +57,32 @@ type ProviderAuth =
     | ApiKeyFile of string
     | ChatGptAuthFile of string
 
+[<RequireQualifiedAccess>]
 type ProviderDefinition =
-    {
-        kind: ProviderKind
-        baseUrl: string
-        auth: ProviderAuth
-    }
+    | ApiKey of dialect: ApiKeyDialect * endpoint: string * source: CredentialSource
+    | ChatGpt of endpoint: string * authFile: string
+
+    member this.kind =
+        match this with
+        | ProviderDefinition.ApiKey(dialect, _, _) -> dialect.kind
+        | ProviderDefinition.ChatGpt _ -> ProviderKind.ChatGpt
+
+    member this.baseUrl =
+        match this with
+        | ProviderDefinition.ApiKey(_, endpoint, _) -> endpoint
+        | ProviderDefinition.ChatGpt(endpoint, _) -> endpoint
+
+    member this.auth =
+        match this with
+        | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) -> ProviderAuth.ApiKeyEnv name
+        | ProviderDefinition.ApiKey(_, _, CredentialSource.File path) -> ProviderAuth.ApiKeyFile path
+        | ProviderDefinition.ChatGpt(_, file) -> ProviderAuth.ChatGptAuthFile file
+
+    member this.toDto =
+        match this with
+        | ProviderDefinition.ApiKey(dialect, endpoint, source) ->
+            Galatea.Protocol.ProviderDto.ApiKey(dialect, Some endpoint, source)
+        | ProviderDefinition.ChatGpt(_, file) -> Galatea.Protocol.ProviderDto.ChatGpt(Some file)
 
 [<RequireQualifiedAccess>]
 type ContextWindow =
@@ -236,79 +256,82 @@ module internal ProviderJson =
                 "uuid"
             ]
 
-    let tryString (node: JsonNode | null) =
-        match node with
-        | :? JsonValue as value ->
-            match value.TryGetValue<string>() with
-            | true, text -> Some(nonNull text)
-            | _ -> None
-        | _ -> None
+    let private arrayForAll check =
+        function
+        | None -> true
+        | Some(value: JsonElement) when value.ValueKind = JsonValueKind.Null -> true
+        | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray() |> Seq.forall check
+        | Some _ -> false
 
-    let private arrayForAll allowNull check (node: JsonNode | null) =
-        match node with
-        | null -> allowNull
-        | :? JsonArray as values -> Seq.forall check values
-        | _ -> false
+    let private isScalar (value: JsonElement) =
+        value.ValueKind <> JsonValueKind.Array
+        && value.ValueKind <> JsonValueKind.Object
+
+    let private nonNullField key value =
+        field key value
+        |> Option.filter (fun item -> item.ValueKind <> JsonValueKind.Null)
 
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.
-    let rec private strictNode dialect (schema: JsonNode | null) =
-        match schema with
-        | :? JsonObject as value ->
+    let rec private strictNode dialect (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Object then
+            false
+        else
             let objects =
-                match value["properties"] with
-                | :? JsonObject as properties ->
+                match field "properties" value with
+                | Some properties when properties.ValueKind = JsonValueKind.Object ->
                     let required =
-                        match value["required"] with
-                        | null -> Some Set.empty
-                        | :? JsonArray as values ->
-                            let names = values |> Seq.choose tryString |> Seq.toArray
+                        match nonNullField "required" value with
+                        | None -> Some Set.empty
+                        | Some values when values.ValueKind = JsonValueKind.Array ->
+                            let names = values.EnumerateArray() |> Seq.choose StrictJson.text |> Seq.toArray
 
-                            if names.Length = values.Count then
+                            if names.Length = values.GetArrayLength() then
                                 Some(Set.ofArray names)
                             else
                                 None
-                        | _ -> None
+                        | Some _ -> None
 
-                    let names = properties |> Seq.map _.Key |> Set.ofSeq
+                    let names = properties.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
 
-                    (match value["additionalProperties"] with
-                     | :? JsonValue as flag -> flag.ToJsonString() = "false"
-                     | _ -> false)
+                    (field "additionalProperties" value
+                     |> Option.exists (fun flag -> flag.ValueKind = JsonValueKind.False))
                     && (match required with
                         | Some req when dialect = ProviderDialect.Messages -> Set.isSubset req names
                         | Some req -> req = names
                         | None -> false)
-                    && properties |> Seq.forall (fun property -> strictNode dialect property.Value)
+                    && properties.EnumerateObject()
+                       |> Seq.forall (fun property -> strictNode dialect property.Value)
                 | _ ->
-                    tryString value["type"] <> Some "object"
-                    && match value["type"] with
-                       | :? JsonArray as kinds -> kinds |> Seq.forall (fun kind -> tryString kind <> Some "object")
+                    peekText "type" value <> Some "object"
+                    && match field "type" value with
+                       | Some kinds when kinds.ValueKind = JsonValueKind.Array ->
+                           kinds.EnumerateArray()
+                           |> Seq.forall (fun kind -> StrictJson.text kind <> Some "object")
                        | _ -> true
 
             objects
             && (dialect <> ProviderDialect.Messages
-                || not (value.ContainsKey "anyOf")
-                || not (value.ContainsKey "type" || value.ContainsKey "properties"))
-            && arrayForAll true (strictNode dialect) value["anyOf"]
-            && value
+                || (field "anyOf" value).IsNone
+                || ((field "type" value).IsNone && (field "properties" value).IsNone))
+            && arrayForAll (strictNode dialect) (field "anyOf" value)
+            && value.EnumerateObject()
                |> Seq.forall (fun property ->
-                   Set.contains property.Key strictKeywords
+                   Set.contains property.Name strictKeywords
                    || (dialect <> ProviderDialect.Messages
-                       && Set.contains property.Key strictOpenAiKeywords))
-            && arrayForAll true (fun item -> isNull item || item :? JsonValue) value["enum"]
-            && (isNull value["const"] || value["const"] :? JsonValue)
-            && (isNull value["format"]
-                || match tryString value["format"] with
-                   | Some format ->
-                       Set.contains format strictFormats
-                       || (dialect = ProviderDialect.Messages && format = "uri")
-                   | None -> false)
+                       && Set.contains property.Name strictOpenAiKeywords))
+            && arrayForAll isScalar (field "enum" value)
+            && (field "const" value |> Option.forall isScalar)
+            && (nonNullField "format" value
+                |> Option.forall (fun item ->
+                    StrictJson.text item
+                    |> Option.exists (fun format ->
+                        Set.contains format strictFormats
+                        || (dialect = ProviderDialect.Messages && format = "uri"))))
             && (dialect <> ProviderDialect.Messages
-                || isNull value["minItems"]
-                || (let raw = (nonNull value["minItems"]).ToJsonString() in raw = "0" || raw = "1"))
-            && (isNull value["items"] || strictNode dialect value["items"])
-        | _ -> false
+                || (nonNullField "minItems" value
+                    |> Option.forall (fun item -> let raw = item.GetRawText() in raw = "0" || raw = "1")))
+            && (nonNullField "items" value |> Option.forall (strictNode dialect))
 
     // OpenAI applies aggregate limits in addition to the supported schema subset.
     let private withinOpenAiLimits schema =
@@ -317,53 +340,52 @@ module internal ProviderJson =
         let mutable characters = 0
         let mutable allowed = true
 
-        let stringLength node =
-            tryString node |> Option.map _.Length |> Option.defaultValue 0
+        let stringLength value =
+            StrictJson.text value |> Option.map _.Length |> Option.defaultValue 0
 
-        let rec visit depth (schema: JsonNode | null) =
-            match schema with
-            | :? JsonObject as value ->
+        let rec visit depth (value: JsonElement) =
+            if value.ValueKind = JsonValueKind.Object then
                 let objectDepth =
-                    match value["properties"] with
-                    | :? JsonObject as fields ->
-                        properties <- properties + fields.Count
-
-                        for field in fields do
-                            characters <- characters + field.Key.Length
-                            visit (depth + 1) field.Value
+                    match field "properties" value with
+                    | Some fields when fields.ValueKind = JsonValueKind.Object ->
+                        for property in fields.EnumerateObject() do
+                            properties <- properties + 1
+                            characters <- characters + property.Name.Length
+                            visit (depth + 1) property.Value
 
                         depth + 1
                     | _ -> depth
 
                 allowed <- allowed && objectDepth <= 10
 
-                match value["enum"] with
-                | :? JsonArray as values ->
-                    let length = values |> Seq.sumBy stringLength
-                    enumValues <- enumValues + values.Count
+                match field "enum" value with
+                | Some values when values.ValueKind = JsonValueKind.Array ->
+                    let count = values.GetArrayLength()
+                    let length = values.EnumerateArray() |> Seq.sumBy stringLength
+                    enumValues <- enumValues + count
                     characters <- characters + length
-                    allowed <- allowed && (values.Count <= 250 || length <= 15000)
+                    allowed <- allowed && (count <= 250 || length <= 15000)
                 | _ -> ()
 
-                characters <- characters + stringLength value["const"]
-                visit objectDepth value["items"]
+                field "const" value
+                |> Option.iter (fun item -> characters <- characters + stringLength item)
 
-                match value["anyOf"] with
-                | :? JsonArray as choices -> choices |> Seq.iter (visit objectDepth)
+                field "items" value |> Option.iter (visit objectDepth)
+
+                match field "anyOf" value with
+                | Some choices when choices.ValueKind = JsonValueKind.Array ->
+                    choices.EnumerateArray() |> Seq.iter (visit objectDepth)
                 | _ -> ()
-            | _ -> ()
 
         visit 0 schema
         allowed && properties <= 5000 && enumValues <= 1000 && characters <= 120000
 
-    let supportsStrict dialect (schema: JsonNode | null) =
-        match schema with
-        | :? JsonObject as root ->
-            tryString root["type"] = Some "object"
-            && isNull root["anyOf"]
-            && strictNode dialect root
-            && (dialect = ProviderDialect.Messages || withinOpenAiLimits root)
-        | _ -> false
+    let supportsStrict dialect (schema: JsonElement) =
+        schema.ValueKind = JsonValueKind.Object
+        && peekText "type" schema = Some "object"
+        && (nonNullField "anyOf" schema).IsNone
+        && strictNode dialect schema
+        && (dialect = ProviderDialect.Messages || withinOpenAiLimits schema)
 
 module internal ProviderClient =
     // Provider POSTs do not legitimately redirect. Following a 3xx could forward the request body and custom

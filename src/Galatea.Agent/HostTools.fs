@@ -46,12 +46,6 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
     member _.WorktreeWritable wt =
         defaultArg activeWorktree (fun _ -> true) wt
 
-    member this.EffectiveWorkspace(workspace) =
-        match workspace with
-        | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) when not (this.WorktreeWritable wt) ->
-            Workspace.Worktree(wt, WorkspaceAccess.ReadOnly)
-        | _ -> workspace
-
     static member Capabilities(settings: Settings, child, effective, allowUnsandboxed) =
         {
             isChild = child
@@ -70,7 +64,7 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
             ToolCatalog.Capabilities(
                 settings,
                 child,
-                this.EffectiveWorkspace settings.workspace,
+                Workspace.effective this.WorktreeWritable settings.workspace,
                 config.allowUnsandboxed ()
             )
 

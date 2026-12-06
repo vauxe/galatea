@@ -238,7 +238,18 @@ let private existingTests =
                         (ClientTransition.update 0L) change state |> fst
 
                     let initial = ClientState.create (absolutePath "/project") "A"
-                    let started = initial |> update (ClientEvent.ClipboardStarted("one", "A", None))
+                    let started = initial |> update (ClientEvent.Act(ClientAction.Copy "first"))
+                    let first = started.interaction.clipboardPending.Value.operation
+
+                    let busy, effects =
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.Copy "second")) started
+
+                    Expect.isEmpty effects "an overlapping copy emits no effect"
+
+                    Expect.equal
+                        busy.interaction.clipboardPending
+                        started.interaction.clipboardPending
+                        "copy retains ownership"
 
                     let switched =
                         { started with
@@ -256,7 +267,7 @@ let private existingTests =
 
                     let failed =
                         switched
-                        |> update (ClientEvent.ClipboardFinished("one", "A", Error "clipboard failed"))
+                        |> update (ClientEvent.ClipboardFinished(first, "A", Error "clipboard failed"))
 
                     Expect.equal failed.selected "B" "completion does not navigate"
 
@@ -265,10 +276,16 @@ let private existingTests =
                         (Some "A")
                         "failure belongs to initiating view"
 
-                    let retry = failed |> update (ClientEvent.ClipboardStarted("two", "A", None))
+                    let retry =
+                        { failed with
+                            active = ActiveSurface.Session "A"
+                        }
+                        |> update (ClientEvent.Act(ClientAction.Copy "retry"))
+
+                    let second = retry.interaction.clipboardPending.Value.operation
 
                     let stale =
-                        retry |> update (ClientEvent.ClipboardFinished("one", "A", Error "stale"))
+                        retry |> update (ClientEvent.ClipboardFinished(first, "A", Error "stale"))
 
                     Expect.equal
                         stale.interaction.clipboardPending
@@ -281,7 +298,7 @@ let private existingTests =
 
                     let succeeded =
                         stale
-                        |> update (ClientEvent.ClipboardFinished("two", "A", Ok ClipboardDelivery.Native))
+                        |> update (ClientEvent.ClipboardFinished(second, "A", Ok ClipboardDelivery.Native))
 
                     Expect.isNone succeeded.interaction.clipboardPending "matching completion retires operation"
 

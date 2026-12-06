@@ -31,7 +31,7 @@ let private receive id settings state =
     ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, settings)))) state
     |> fst
 
-let private panelSettings (state: ClientSnapshot) = state.panel |> Option.bind _.settings
+let private panelSettings (state: ClientSnapshot) = state.conversationDefaults
 
 let private sent effects =
     effects
@@ -62,7 +62,7 @@ let private chatGptProviderForm root =
 
     File.WriteAllText(Config.configurationPath root, raw)
     let host = ClientSettings.State(root, Config.load root |> ok)
-    let original = host.Get(Some root) |> ok
+    let original = host.Get(Some root, []) |> ok
     let draft = ClientState.create root "draft"
 
     let client =
@@ -118,7 +118,10 @@ let private integrationTests =
                             )
 
                         File.WriteAllText(Config.configurationPath root, raw)
-                        let snapshot = ClientSettings.State(root, Config.load root |> ok).Get None |> ok
+
+                        let snapshot =
+                            ClientSettings.State(root, Config.load root |> ok).Get(None, []) |> ok
+
                         Expect.equal snapshot.reasoning_choices expected model)
             testCase "reload notices fit a valid settings snapshot within the wire budget"
             <| fun () ->
@@ -171,7 +174,7 @@ let private integrationTests =
                         ]
                     |> ignore
 
-                    let view = host.Get None |> ok
+                    let view = host.Get(None, []) |> ok
                     Expect.equal view.saved.Value.context_window 512_000L "host sees the large live limit"
 
                     let model =
@@ -180,7 +183,7 @@ let private integrationTests =
                         }
 
                     Expect.isError
-                        (host.Update(view.version, [ ConfigurationSection.Model(Some model) ]))
+                        (host.Update(view.version, [ ConfigurationSection.Model(Some model) ], []))
                         "refuse cold-start-invalid output"
 
                     Expect.equal (File.ReadAllText(Config.configurationPath root)) raw "file remains intact"
@@ -190,6 +193,50 @@ let private integrationTests =
                         128_000L
                         "cold start still succeeds")
 
+            testCase "an intervening project settings reply cannot hide a concurrent ChatGPT registration edit"
+            <| fun () ->
+                temporary (fun root ->
+                    let host, original, form = chatGptProviderForm root
+                    let path = Path.Combine(root, "changed.json")
+
+                    let providers =
+                        original.config.providers.Value.Add("account", ProviderDto.ChatGpt(Some path))
+
+                    let updated =
+                        host.Update(original.version, [ ConfigurationSection.Providers(Some providers) ], [])
+                        |> ok
+
+                    let checking, verify = act (ClientAction.Detail DetailAction.ChatGptSignIn) form
+                    let verifyId, _ = sent verify
+
+                    let loading, read =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration checking
+
+                    let readId, _ = sent read
+                    let read = receive readId updated loading
+
+                    Expect.equal
+                        read.conversationDefaults
+                        (Some updated)
+                        "the intervening reply applied the provider change"
+
+                    let changed = receive verifyId updated read
+                    Expect.isNone changed.setup "OAuth waits for review"
+                    Expect.equal changed.panel.Value.scope form.panel.Value.scope "the existing form remains open"
+
+                    Expect.equal
+                        (DetailForms.read changed.panel.Value (ConfigFieldId.Provider ProviderField.AuthFile))
+                        path
+                        "form refreshes to the current registration"
+
+                    Expect.equal
+                        changed.panel.Value.notice
+                        (Some(
+                            PanelNotice.Attention
+                                "Provider settings changed. Review the current registration before signing in."
+                        ))
+                        "the concurrent change is visible")
+
             testCase "Manage ChatGPT sign-in refreshes an externally changed registration before OAuth"
             <| fun () ->
                 temporary (fun root ->
@@ -197,15 +244,12 @@ let private integrationTests =
                     let path = Path.Combine(root, "second.json")
                     let providers = original.config.providers.Value
 
-                    let changedProvider =
-                        { providers["account"] with
-                            auth_file = Some path
-                        }
+                    let changedProvider = ProviderDto.ChatGpt(Some path)
 
                     let section =
                         ConfigurationSection.Providers(Some(providers.Add("account", changedProvider)))
 
-                    host.Update(original.version, [ section ]) |> ok |> ignore
+                    host.Update(original.version, [ section ], []) |> ok |> ignore
 
                     let checking, verify = act (ClientAction.Detail DetailAction.ChatGptSignIn) form
                     let verifyId, request = sent verify
@@ -216,7 +260,7 @@ let private integrationTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.Settings(verifyId, host.Get(Some root) |> ok))
+                                ServerFrame.Reply(HostReply.Settings(verifyId, host.Get(Some root, []) |> ok))
                             ))
                             checking
 
@@ -263,7 +307,7 @@ let private integrationTests =
 
                     match request with
                     | SettingsRequest.Update(version, sections) ->
-                        let saved = host.Update(version, sections) |> ok
+                        let saved = host.Update(version, sections, []) |> ok
                         Expect.equal saved.config.model.Value.provider "renamed" "default name repaired"
                         Expect.equal saved.config.classifier_model.Value.provider "renamed" "classifier name repaired"
                         let managing = receive id saved saving
@@ -281,7 +325,7 @@ let private integrationTests =
 
                         let readId, request = sent refresh
                         Expect.equal request (SettingsRequest.Get(Some root)) "refresh renamed project binding"
-                        let refreshed = receive readId (host.Get(Some root) |> ok) closed
+                        let refreshed = receive readId (host.Get(Some root, []) |> ok) closed
 
                         Expect.equal
                             refreshed.conversationDefaults.Value.project.Value.provider
@@ -289,14 +333,14 @@ let private integrationTests =
                             "fresh project provider"
 
                         Expect.equal
-                            (ClientState.conversation refreshed).provider
+                            ((ClientState.conversation refreshed).Provider(refreshed.sessions))
                             (Some "renamed")
                             "draft inherits the rename"
 
                         let retry, retryEffects = save renamed
                         let retryId, _ = sent retryEffects
 
-                        match host.Update(version, sections) with
+                        match host.Update(version, sections, []) with
                         | Ok _ -> failtest "Stale host revision must be refused"
                         | Error reason ->
                             let rejected, work =
@@ -324,7 +368,7 @@ let private integrationTests =
                     File.WriteAllText(path, "{}")
                     let state = ClientSettings.State(root, Config.load root |> ok)
 
-                    let get () = state.Get None |> ok
+                    let get () = state.Get(None, []) |> ok
                     let before = get ()
 
                     let update version values =
@@ -357,7 +401,7 @@ let private integrationTests =
 
                         match Protocol.decode ClientLimits.maxObjectUtf8Bytes wire with
                         | Ok(Request.Settings(_, SettingsRequest.Update(expected, sections))) ->
-                            state.Update(expected, sections)
+                            state.Update(expected, sections, [])
                         | Ok _ -> failtest "expected settings update"
                         | Error problem -> Error(SettingsWriteError.Refused problem.text)
 
@@ -408,11 +452,18 @@ let private integrationTests =
                     Expect.isTrue added.restart_required "the saved MCP list has not been loaded"
                     Expect.equal added.config.mcp.Value.Head.env (Some [ "TASK_SETTING" ]) "stdio env visible"
                     Expect.equal added.config.hooks configured.config.hooks "omitted sections are retained"
-                    state.MarkMcpLoaded state.Current.mcp
-                    Expect.isFalse (get ()).restart_required "successful activation clears the flag"
+                    let mounted = state.Current.mcp
+
+                    Expect.isFalse
+                        (state.Get(None, loadedMcp = mounted) |> ok).restart_required
+                        "successful activation clears the flag"
+
                     let removed = update added.version """{"mcp":null,"classifier_model":null}""" |> ok
-                    Expect.isTrue removed.restart_required "removal must also be applied"
-                    state.MarkMcpLoaded state.Current.mcp
+
+                    Expect.isTrue
+                        (state.Get(None, loadedMcp = mounted) |> ok).restart_required
+                        "removal must also be applied"
+
                     Expect.isFalse (get ()).restart_required "the running mount list is now empty"
                     Expect.isNone state.Current.classifierModel "null clears classifier"
                     Expect.equal removed.config.model configured.config.model "main binding remains")
@@ -449,13 +500,13 @@ let private integrationTests =
                         let state =
                             ClientSettings.State(directory.FullName, Config.load directory.FullName |> ok, read)
 
-                        let first = run (fun () -> state.Get None |> ok)
+                        let first = run (fun () -> state.Get(None, []) |> ok)
                         Expect.isTrue (firstEntered.Wait deadline) "first read reached the disk boundary"
 
                         let second =
                             run (fun () ->
                                 secondStarted.Set()
-                                state.Get None |> ok)
+                                state.Get(None, []) |> ok)
 
                         try
                             Expect.isTrue
@@ -497,7 +548,7 @@ let private integrationTests =
                         let state =
                             ClientSettings.State(directory.FullName, Config.load directory.FullName |> ok)
 
-                        let before = state.Get None |> ok
+                        let before = state.Get(None, []) |> ok
 
                         let update name =
                             System.Threading.Tasks.Task.Run(fun () ->
@@ -505,14 +556,15 @@ let private integrationTests =
 
                                 state.Update(
                                     before.version,
-                                    [ ConfigurationSection.Shell(Some { pass_env = Some [ name ] }) ]
+                                    [ ConfigurationSection.Shell(Some { pass_env = Some [ name ] }) ],
+                                    []
                                 ))
 
                         let first, second = update "FIRST", update "SECOND"
                         start.Set()
                         let! results = System.Threading.Tasks.Task.WhenAll(first, second)
                         let winner = results |> Array.choose Result.toOption |> Array.exactlyOne
-                        Expect.equal (state.Get None |> ok) winner "file and receipt agree"
+                        Expect.equal (state.Get(None, []) |> ok) winner "file and receipt agree"
                         Expect.equal state.Current.document winner.config "live configuration agrees with the winner"
                     finally
                         directory.Delete true
@@ -526,10 +578,10 @@ let private integrationTests =
                     let config = Config.load directory |> ok
                     let first = ClientSettings.State(directory, config)
                     let second = ClientSettings.State(directory, config)
-                    let version = (first.Get None |> ok).version
+                    let version = (first.Get(None, []) |> ok).version
 
                     let update () =
-                        first.Update(version, [ ConfigurationSection.Shell(Some { pass_env = Some [ "KEPT" ] }) ])
+                        first.Update(version, [ ConfigurationSection.Shell(Some { pass_env = Some [ "KEPT" ] }) ], [])
                         |> Result.map ignore
 
                     let allow () = second.AllowAlways [ "read" ]
@@ -600,7 +652,7 @@ let private integrationTests =
                     let original = """{"model":[]}"""
                     File.WriteAllText(path, original)
                     let state = ClientSettings.State(root, Config.parse "{}" |> ok)
-                    let response = state.Update("v", [ ConfigurationSection.Model None ])
+                    let response = state.Update("v", [ ConfigurationSection.Model None ], [])
                     Expect.isError response "the malformed file cannot be changed by an optimistic update"
                     Expect.equal (File.ReadAllText path) original "original bytes")
 
@@ -615,21 +667,13 @@ let private integrationTests =
                     )
 
                     let state = ClientSettings.State(root, Config.load root |> ok)
-                    let before = state.Get None |> ok
+                    let before = state.Get(None, []) |> ok
 
                     let switch before name =
                         let providers = before.config.providers.Value
 
                         let definition =
-                            providers.TryFind name
-                            |> Option.defaultValue
-                                {
-                                    kind = "chatgpt"
-                                    base_url = None
-                                    key_env = None
-                                    key_file = None
-                                    auth_file = None
-                                }
+                            providers.TryFind name |> Option.defaultValue (ProviderDto.ChatGpt None)
 
                         let model =
                             { before.config.model.Value with
@@ -642,7 +686,8 @@ let private integrationTests =
                             [
                                 ConfigurationSection.Providers(Some(Map.add name definition providers))
                                 ConfigurationSection.Model(Some model)
-                            ]
+                            ],
+                            []
                         )
                         |> ok
 
@@ -756,17 +801,10 @@ let private configuration (provider: ProviderKind option) =
                 }
 
             let definition =
-                {
-                    kind = kind.key
-                    base_url = None
-                    key_env =
-                        if kind = ProviderKind.ChatGpt then
-                            None
-                        else
-                            Some "TEST_KEY"
-                    key_file = None
-                    auth_file = None
-                }
+                match ApiKeyDialect.tryOfKind kind with
+                | Some dialect ->
+                    ProviderDto.ApiKey(dialect, Some kind.defaultBaseUrl, CredentialSource.Environment "TEST_KEY")
+                | None -> ProviderDto.ChatGpt None
 
             { defaults with
                 config =
@@ -778,7 +816,7 @@ let private configuration (provider: ProviderKind option) =
                     Some
                         { defaults.saved.Value with
                             provider = kind.key
-                            kind = kind
+                            connection = ProviderConnection.Resolve definition
                         }
             }
 
@@ -991,10 +1029,12 @@ let private unitTests =
             <| fun () ->
                 let initial = configuration None
 
+                use pack = new CompanionPackFixture.PackFixture()
+
                 let config =
                     { initial with
                         preferences = ClientPreferences.defaults
-                        companionPacks = [ "deepseek" ]
+                        companionPacks = [ pack.Load() ]
                     }
 
                 let current = config.preferences.companion
@@ -1037,13 +1077,15 @@ let private unitTests =
                         Emotes = false
                     }
 
+                use pack = new CompanionPackFixture.PackFixture()
+
                 let configured =
                     { state with
                         preferences =
                             { state.preferences with
                                 companion = companion
                             }
-                        companionPacks = [ "deepseek" ]
+                        companionPacks = [ pack.Load() ]
                     }
 
                 let character = FormField.Companion CompanionSettingField.Character
@@ -1170,8 +1212,16 @@ let private unitTests =
                 let display = StagePreferenceEdit.SetCompanionDisplay CellDisplay.Pixel
                 let color = StagePreferenceEdit.ToggleColor
 
+                use pack = new CompanionPackFixture.PackFixture()
+
                 let stage =
-                    act (ClientAction.EnableCompanion initial.preferences.companion) initial |> fst
+                    { initial with
+                        companionPacks = [ pack.Load() ]
+                    }
+                    |> QueryResponseFixtures.withCompanion
+                        { initial.preferences.companion with
+                            Mode = CompanionMode.Character "deepseek"
+                        }
 
                 let hidden = act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) stage |> fst
 
@@ -1200,8 +1250,8 @@ let private unitTests =
                 Expect.equal loaded.preferences requested "loading commits persisted options"
 
                 Expect.equal
-                    (loaded.interaction.avatar |> Option.map _.display)
-                    (Some(StageDisplay.Companion CellDisplay.Pixel))
+                    loaded.stageDisplay
+                    (StageDisplay.Companion CellDisplay.Pixel)
                     "loading synchronizes an already active companion"
 
 
@@ -1239,14 +1289,12 @@ let private unitTests =
                 Expect.isEmpty effects "shortcut applies without rediscovering companion packs"
                 Expect.equal applied.preferences requested "matching success commits requested preferences"
 
+                Expect.equal applied.interaction.avatar intervening.interaction.avatar "success preserves interaction"
+
                 Expect.equal
-                    applied.interaction.avatar
-                    (intervening.interaction.avatar
-                     |> Option.map (fun stage ->
-                         { stage with
-                             display = StageDisplay.Companion CellDisplay.Pixel
-                         }))
-                    "success merges only display into the live stage"
+                    applied.stageDisplay
+                    (StageDisplay.Companion CellDisplay.Pixel)
+                    "display derives from saved preferences"
 
                 let duplicate, effects =
                     ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, Error "duplicate")) applied
@@ -1271,12 +1319,14 @@ let private unitTests =
             <| fun () ->
                 let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
 
+                use fixture = new CompanionPackFixture.PackFixture()
+                let pack = fixture.Load()
+
                 let visible =
                     { initial with
-                        companionCharacter = Some "deepseek"
+                        companionPacks = [ pack; { pack with Id = "claude" } ]
                     }
-                    |> act (ClientAction.EnableCompanion initial.preferences.companion)
-                    |> fst
+                    |> QueryResponseFixtures.withCompanion initial.preferences.companion
 
                 let hidden = act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) visible |> fst
 
@@ -1338,16 +1388,11 @@ let private unitTests =
                         "stage controls and visibility persist"
 
                     Expect.equal
-                        saved.companionCharacter
-                        hidden.companionCharacter
-                        "runtime still owns resolved character"
+                        (DirectorInput.resolveCompanion saved |> Option.map _.Id)
+                        (Some "claude")
+                        "saved mode resolves directly from the catalog"
 
-                    let resolved, _ =
-                        ClientTransition.update 0L (ClientEvent.CompanionResolved(Some "claude")) saved
-
-                    Expect.equal resolved.companionCharacter (Some "claude") "runtime resolution updates the character"
-
-                    let unchanged, effects = edit "claude" resolved
+                    let unchanged, effects = edit "claude" saved
                     Expect.isEmpty effects "same character is ignored"
                     Expect.isNone unchanged.preferencesPending "same character never enters pending state")
 
@@ -1688,7 +1733,7 @@ let private unitTests =
             testCase "Config saves notification choices live without restarting the avatar"
             <| fun () ->
                 let problem = "Avatar renderer failed"
-                let state = configuration None |> act (ClientAction.DisableAvatar problem) |> fst
+                let state = configuration None |> act (ClientAction.AvatarNotice problem) |> fst
 
                 let changed, effects =
                     act (ClientAction.StepSetting(FormField.Notifications, 1)) state
@@ -1720,10 +1765,13 @@ let private unitTests =
                 let defaults = SettingsFixtures.defaults
 
                 let gateway =
-                    { defaults.config.providers.Value["openai"] with
-                        kind = "openai-compat"
-                        key_env = Some "GATEWAY_KEY"
-                    }
+                    SettingsFixtures.changeProvider
+                        defaults.config.providers.Value["openai"]
+                        (Some ProviderKind.OpenAiCompat)
+                        None
+                        (Some(Some "GATEWAY_KEY"))
+                        (Some None)
+                        None
 
                 let snapshot =
                     { defaults with
@@ -1750,7 +1798,7 @@ let private unitTests =
                 let view = ClientState.conversation selected
 
                 Expect.equal
-                    (view.provider, view.model)
+                    (view.Provider(selected.sessions), view.Model(selected.sessions))
                     (Some "gateway", Some "gateway-model")
                     "provider and its model move together"
 
@@ -1798,6 +1846,83 @@ let private unitTests =
                     (panelSettings ready |> Option.map _.version)
                     (Some SettingsFixtures.defaults.version)
                     "Config receives a live version"
+
+            testCase "global settings reads and writes preserve project draft inheritance"
+            <| fun () ->
+                let workdir = "/project"
+
+                let project =
+                    {
+                        workdir = workdir
+                        context_window = None
+                        provider = "openai"
+                        model = "project-model"
+                        reasoning_effort = Some "high"
+                    }
+
+                let globalSettings = SettingsFixtures.defaults
+
+                let pending, read =
+                    ClientTransition.update 0L ClientEvent.LoadConfiguration (ClientState.create workdir "draft")
+
+                let configured =
+                    receive
+                        (sent read |> fst)
+                        { globalSettings with
+                            project = Some project
+                        }
+                        pending
+
+                let checkProject state =
+                    Expect.equal
+                        (state.conversationDefaults |> Option.bind _.project)
+                        (Some project)
+                        "project is retained"
+
+                    Expect.equal
+                        (ClientState.draftDefaults state workdir)
+                        (Some project.provider, Some project.model, project.reasoning_effort)
+                        "new drafts inherit the project binding"
+
+                for panel in [ PanelKind.Settings; PanelKind.ModelPicker ] do
+                    let reading, effects = act (ClientAction.OpenPanel panel) configured
+                    let id, request = sent effects
+                    Expect.equal request (SettingsRequest.Get None) "panel requests global settings"
+                    receive id globalSettings reading |> checkProject
+
+                let changed, effects =
+                    ClientState.querySettings
+                        RequestContext.Default
+                        (SettingsRequest.Update(globalSettings.version, [ ConfigurationSection.Shell None ]))
+                        configured
+
+                let updated =
+                    receive
+                        (sent effects |> fst)
+                        { globalSettings with
+                            version = "updated"
+                        }
+                        changed
+
+                checkProject updated
+
+                let reloading, effects = act ClientAction.ReloadSettings updated
+                let reloaded = receive (sent effects |> fst) globalSettings reloading
+                checkProject reloaded
+
+                let refreshing, effects =
+                    ClientTransition.update 0L ClientEvent.LoadConfiguration reloaded
+
+                let cleared = receive (sent effects |> fst) globalSettings refreshing
+
+                Expect.isNone
+                    (cleared.conversationDefaults |> Option.bind _.project)
+                    "a fresh project read clears a removed file"
+
+                Expect.equal
+                    (ClientState.draftDefaults cleared workdir |> fun (_, model, _) -> model)
+                    (Some globalSettings.saved.Value.model)
+                    "drafts fall back to the global model"
 
             testCase "settings operations and snapshots cross the wire without JSON state"
             <| fun () ->
@@ -1956,7 +2081,7 @@ let private unitTests =
                     | [ ClientEffect.ReadPathPicker(id, PathPickerRead.Start(PathPickerKind.Folder, current, workdir)) ] ->
                         Expect.equal
                             current
-                            (ClientState.conversation initial).workdir
+                            ((ClientState.conversation initial).Workdir(initial.sessions))
                             "picker starts in the draft directory"
 
                         Expect.equal workdir current "picker uses the same working directory as fallback"
@@ -1985,7 +2110,7 @@ let private unitTests =
                 Expect.equal applied.focusOrigin.region FocusRegion.Composer "confirmation restores composer focus"
 
                 Expect.equal
-                    (ClientState.conversation applied).workdir
+                    ((ClientState.conversation applied).Workdir(applied.sessions))
                     directory
                     "confirmation updates the draft directory"
 
@@ -2092,8 +2217,8 @@ let private unitTests =
 
                     Expect.equal
                         (panelSettings second |> Option.map _.version)
-                        (Some "second")
-                        "middle instance gets its refreshed reply"
+                        (Some "third")
+                        "middle panel reads the latest shared configuration"
 
                     let first =
                         second
@@ -2104,8 +2229,8 @@ let private unitTests =
 
                     Expect.equal
                         (panelSettings first |> Option.map _.version)
-                        (Some "first")
-                        "oldest instance still receives its reply"
+                        (Some "third")
+                        "oldest panel also reads the latest shared configuration"
 
                     Expect.isEmpty first.pending "all receipts retire independently"
 
@@ -2182,7 +2307,7 @@ let private unitTests =
 
                 let edited =
                     first
-                    |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                    |> QueryResponseFixtures.configured SettingsFixtures.defaults
                     |> act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false)))
                     |> fst
                     |> act (
@@ -2319,7 +2444,7 @@ let private unitTests =
                     [ ClientEffect.ApplyAvatar retryPrefs.avatar ]
                     "confirmed save requests live avatar reload"
 
-                let withRunning, _ = act (ClientAction.EnableAvatar retryPrefs.avatar.Value) enabled
+                let withRunning = enabled
 
                 let applySave state effects =
                     match effects with
@@ -2344,17 +2469,21 @@ let private unitTests =
                     "display changes alone"
 
                 let failedRuntime, _ =
-                    act (ClientAction.DisableAvatar "Avatar disabled: missing file") withDisplay
-
-                Expect.isNone failedRuntime.interaction.avatar "runtime failure disables active stage"
-                Expect.equal failedRuntime.preferences displayPrefs "runtime failure keeps saved config editable"
-
-                let _, reapplied = pick AvatarSettingField.Model modelA failedRuntime ||> applySave
+                    act (ClientAction.AvatarNotice "Avatar disabled: missing file") withDisplay
 
                 Expect.equal
-                    reapplied
-                    displayPrefs
-                    "resubmitting the same model retries the renderer after runtime failure"
+                    failedRuntime.interaction.avatar
+                    withDisplay.interaction.avatar
+                    "renderer feedback preserves interaction"
+
+                Expect.equal failedRuntime.preferences displayPrefs "runtime failure keeps saved config editable"
+
+                let _, retry = pick AvatarSettingField.Model modelA failedRuntime
+
+                Expect.equal
+                    retry
+                    [ ClientEffect.ApplyAvatar displayPrefs.avatar ]
+                    "reselecting the model retries the renderer"
 
                 let clearingSaving, clearingEffects = pick AvatarSettingField.Model "" withDisplay
 
@@ -2398,8 +2527,7 @@ let private unitTests =
                     ClientState.create root "main"
                     |> ClientTransition.update 0L (ClientEvent.PreferencesLoaded(Ok preferences))
                     |> fst
-                    |> act (ClientAction.EnableAvatar options)
-                    |> fst
+                    |> QueryResponseFixtures.withPmx options
                     |> act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
 
                 let pickModel =
@@ -2455,7 +2583,7 @@ module private Presentation =
                         let loaded = Config.load root |> Result.defaultWith failtest
 
                         let settings =
-                            ClientSettings.State(root, loaded).Get None |> Result.defaultWith failtest
+                            ClientSettings.State(root, loaded).Get(None, []) |> Result.defaultWith failtest
 
                         Expect.equal
                             settings.provider_models
@@ -2543,11 +2671,22 @@ module private PanelInteraction =
                     let state =
                         initial ()
                         |> openPanel PanelKind.Settings
-                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
-                        |> ClientConversations.change "root" (fun view ->
-                            view
-                            |> ConversationState.providerChoice (BindingChoice.Explicit "openai")
-                            |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-5.4"))
+                        |> QueryResponseFixtures.configured SettingsFixtures.defaults
+                        |> fun state ->
+                            let session = state.sessions.detail "root" |> Option.get
+
+                            let session =
+                                { session with
+                                    binding =
+                                        { session.binding with
+                                            provider = Some "openai"
+                                            model = "gpt-5.4"
+                                        }
+                                }
+
+                            { state with
+                                sessions = state.sessions.observe DetailSource.Read session
+                            }
 
                     let select field =
                         ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Config(ListInput.Select field))
@@ -2626,7 +2765,7 @@ module private PanelInteraction =
                     let state =
                         initial ()
                         |> openPanel PanelKind.Settings
-                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                        |> QueryResponseFixtures.configured SettingsFixtures.defaults
                         |> apply (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider None)))
 
                     let field = ConfigFieldId.Provider ProviderField.Kind
@@ -2659,7 +2798,7 @@ let private reasoningSummaryConfig =
                         """{"providers":{"p":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"p","model":"m"}}"""
                     |> ok
 
-                let profile = Config.snapshotModel config.model
+                let profile = Config.ModelBindings().Snapshot config.model
                 Expect.isFalse (profile.Value.Contains "reasoning_summary") "legacy snapshot shape"
 
                 let settings: Galatea.Agent.Settings =
@@ -2675,7 +2814,7 @@ let private reasoningSummaryConfig =
                         instructions = None
                     }
 
-                Expect.isNone ((Config.sessionModel settings |> ok).Value.reasoningSummary) "no synthetic value"
+                Expect.isNone ((Config.ModelBindings().Read settings |> ok).Value.reasoningSummary) "no synthetic value"
                 let raw = TestJson.text SettingsFixtures.defaults
                 Expect.isFalse (raw.Contains "reasoning_summary") "omitted over wire"
                 let decoded = (TestJson.decode ProtocolCodecs.settingsSnapshot) (request raw) |> ok
@@ -2694,7 +2833,7 @@ let private reasoningSummaryConfig =
                     (Some ReasoningSummary.Omitted)
                     "typed classifier summary"
 
-                let profile = Config.snapshotModel config.model
+                let profile = Config.ModelBindings().Snapshot config.model
 
                 let settings: Galatea.Agent.Settings =
                     {
@@ -2709,7 +2848,7 @@ let private reasoningSummaryConfig =
                         instructions = None
                     }
 
-                Expect.equal (Config.sessionModel settings |> ok) config.model "snapshot round trip"
+                Expect.equal (Config.ModelBindings().Read settings |> ok) config.model "snapshot round trip"
 
                 let switched =
                     Config.selectProvider Config.offlineWindow config config.model "a" (Some "other") None
@@ -2728,7 +2867,7 @@ let private reasoningSummaryConfig =
                         providerProfile = profile |> Option.map (fun raw -> raw.Replace("detailed", "omitted"))
                     }
 
-                Expect.isError (Config.sessionModel incompatible) "invalid snapshot"
+                Expect.isError (Config.ModelBindings().Read incompatible) "invalid snapshot"
 
                 let changed =
                     { SettingsFixtures.defaults with
@@ -2737,7 +2876,7 @@ let private reasoningSummaryConfig =
                             SettingsFixtures.defaults.saved
                             |> Option.map (fun saved ->
                                 { saved with
-                                    reasoning_summary = Some "detailed"
+                                    reasoning_summary = Some ReasoningSummary.Detailed
                                 })
                     }
 

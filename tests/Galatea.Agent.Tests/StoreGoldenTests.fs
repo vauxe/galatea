@@ -58,7 +58,9 @@ let private call =
 let private timeoutCall = { call with id = "c2" }
 let private waitingCall = { call with id = "c3" }
 let private timedOut = Outcome.Failed "timeout"
-let private waiting = TaskState.WaitingForPermission(Some "/work")
+
+let private waiting =
+    (TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work")))
 
 let private input = MessageBody.Input(Source.User, parts)
 
@@ -86,19 +88,21 @@ let private postMessage (store: Store) =
 let private write directory =
     use store = Store.Open directory
 
-    store.CreateSession(settings, None, None, now, id = id)
+    store.CreateSession(settings, SessionLineage.Root None, None, now, id = id)
     |> Result.defaultWith failtest
     |> ignore
 
     store.Append(id, input, now) |> ignore
     let turn = store.Append(id, assistant, now)
 
-    let task = store.CreateTask(id, call, TaskState.Running, turn.message.id)
+    let task =
+        store.CreateTask(id, call, (TaskState.Active ActiveTaskState.Running), turn.message.id)
 
     store.SetTaskState(task.id, TaskState.Done outcome, now, facts = facts)
     |> ignore
 
-    let timeout = store.CreateTask(id, timeoutCall, TaskState.Running, turn.message.id)
+    let timeout =
+        store.CreateTask(id, timeoutCall, (TaskState.Active ActiveTaskState.Running), turn.message.id)
 
     store.SetTaskState(timeout.id, TaskState.Done timedOut, now, facts = TaskFacts.Shell(None, true))
     |> ignore
@@ -116,15 +120,15 @@ let private write directory =
     Expect.equal (postMessage store) GroupPostChange.Posted "initial receipt"
 
 // Each test opens its own expanded copy. Store.Open can switch journal modes.
-let private withBaseline action =
-    let directory = Directory.CreateTempSubdirectory("galatea-v1-")
+let private withFrozen version action =
+    let directory = Directory.CreateTempSubdirectory("galatea-" + version + "-")
 
     try
         let path = Path.Combine(directory.FullName, "galatea.sqlite")
 
         do
             use compressed =
-                File.OpenRead(Path.Combine(__SOURCE_DIRECTORY__, "Golden", "v1.sqlite.gz"))
+                File.OpenRead(Path.Combine(__SOURCE_DIRECTORY__, "Golden", version + ".sqlite.gz"))
 
             use input = new GZipStream(compressed, CompressionMode.Decompress)
             use output = File.Create path
@@ -133,6 +137,8 @@ let private withBaseline action =
         action directory.FullName
     finally
         directory.Delete true
+
+let private withBaseline action = withFrozen "v2" action
 
 let private rows directory sql =
     let connectionString = SqliteConnectionStringBuilder()
@@ -152,8 +158,26 @@ let private rows directory sql =
 
 let tests =
     testList
-        "SQLite v1 golden/integration"
+        "SQLite v2 golden/integration"
         [
+            testCase "the frozen v1 database is rejected without modification"
+            <| fun () ->
+                withFrozen "v1" (fun directory ->
+                    let path = Path.Combine(directory, "galatea.sqlite")
+                    let before = File.ReadAllBytes path
+
+                    for openDatabase in [ Store.Validate; fun path -> use store = Store.Open path in () ] do
+                        try
+                            openDatabase directory
+                            failtest "A v1 store must be refused."
+                        with :? InvalidDataException as failure ->
+                            Expect.stringContains
+                                failure.Message
+                                "version 1 does not match this build (2)"
+                                "schema version mismatch"
+
+                    Expect.equal (File.ReadAllBytes path) before "the original SQLite bytes remain intact")
+
             testCase "deleting parents searches both foreign-key indexes on new and frozen stores"
             <| fun () ->
                 withBaseline (fun baseline ->
@@ -165,6 +189,7 @@ let tests =
                                 [
                                     "messages", "tasks", "tasks_turn"
                                     "sessions", "worktrees", "worktrees_owner"
+                                    "worktrees", "sessions", "sessions_worktree"
                                 ] do
                                 let plan =
                                     StoreSql.query
@@ -186,10 +211,10 @@ let tests =
                             Ok())
                         |> Result.defaultWith failtest)
 
-            testCase "open v1 history, tasks and Unicode post receipt"
+            testCase "open v2 history, tasks and Unicode post receipt"
             <| fun () ->
                 withBaseline (fun directory ->
-                    Expect.equal (rows directory "PRAGMA user_version") [ [ "1" ] ] "frozen schema"
+                    Expect.equal (rows directory "PRAGMA user_version") [ [ "2" ] ] "frozen schema"
                     use store = Store.Open directory
                     let session = store.Session id |> Option.get
                     Expect.equal (session.settings, session.spent) (settings, usage) "session settings and counters"
@@ -213,7 +238,7 @@ let tests =
 
                     Expect.equal
                         (summary.unfinishedTasks |> List.map (fun t -> t.callId, t.state, t.facts))
-                        [ waitingCall.id, waiting, None ]
+                        [ waitingCall.id, ActiveTaskState.WaitingForPermission(Some "/work"), None ]
                         "only the permission request remains unfinished"
 
                     let tasks =
@@ -261,7 +286,7 @@ let tests =
                         [ [ post; "77AEE9EBC8C28AA96DEB7772AE1F24F36A45D5CE541F345E96B930D4D5A9525B" ] ]
                         "Unicode receipt")
 
-            testCase "new writes match frozen v1 JSON and receipt bytes"
+            testCase "new writes match frozen v2 JSON and receipt bytes"
             <| fun () ->
                 withBaseline (fun baseline ->
                     let newStore = Path.Combine(baseline, "new")

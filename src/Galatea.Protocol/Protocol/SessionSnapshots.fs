@@ -47,18 +47,44 @@ module internal QuestionSnapshot =
 
     let isApproval (question: QuestionSnapshot) = question.kind = QuestionKind.Approval
 
-type TodoItemSnapshot = { title: string; status: string }
+[<RequireQualifiedAccess>]
+type TodoStatus =
+    | Pending
+    | InProgress
+    | Done
+    | Skipped
+    | Failed
+
+    member this.key =
+        match this with
+        | TodoStatus.Pending -> "pending"
+        | TodoStatus.InProgress -> "in_progress"
+        | TodoStatus.Done -> "done"
+        | TodoStatus.Skipped -> "skipped"
+        | TodoStatus.Failed -> "failed"
+
+module TodoStatus =
+    let internal values =
+        [
+            TodoStatus.Pending
+            TodoStatus.InProgress
+            TodoStatus.Done
+            TodoStatus.Skipped
+            TodoStatus.Failed
+        ]
+
+type TodoItemSnapshot = { title: string; status: TodoStatus }
 
 module internal TodoItemSnapshot =
     let summary (items: TodoItemSnapshot list) =
         let withStatus status =
             items |> List.filter (fun item -> item.status = status)
 
-        let doneCount = (withStatus "done").Length
+        let doneCount = (withStatus TodoStatus.Done).Length
         let total = items.Length
         let progress = $"%d{doneCount}/%d{total}"
 
-        match withStatus "in_progress", withStatus "pending" with
+        match withStatus TodoStatus.InProgress, withStatus TodoStatus.Pending with
         | active :: rest, _ ->
             let counts =
                 if rest.IsEmpty then
@@ -70,8 +96,8 @@ module internal TodoItemSnapshot =
         | [], pending :: _ -> "○", progress, Some pending.title
         | [], [] when doneCount = total -> "✓", progress + " done", None
         | [], [] ->
-            let failed = (withStatus "failed").Length
-            let skipped = (withStatus "skipped").Length
+            let failed = (withStatus TodoStatus.Failed).Length
+            let skipped = (withStatus TodoStatus.Skipped).Length
 
             let counts =
                 [

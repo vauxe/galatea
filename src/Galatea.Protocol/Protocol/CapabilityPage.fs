@@ -32,10 +32,27 @@ module internal CapabilityEntry =
         || contains source
         || contains (sourceLabel name source)
 
+[<RequireQualifiedAccess>]
 type CapabilityPage =
-    {
-        session_id: string option
-        entries: CapabilityEntry list
-        cursor: string option
-        inherited_tools: string list option
-    }
+    | Session of sessionId: string * entries: CapabilityEntry list * cursor: string option
+    | Draft of entries: CapabilityEntry list * cursor: string option * inheritedTools: string list option
+
+    member this.session_id =
+        match this with
+        | CapabilityPage.Session(id, _, _) -> Some id
+        | CapabilityPage.Draft _ -> None
+
+    member this.entries =
+        match this with
+        | CapabilityPage.Session(_, entries, _)
+        | CapabilityPage.Draft(entries, _, _) -> entries
+
+    member this.cursor =
+        match this with
+        | CapabilityPage.Session(_, _, cursor)
+        | CapabilityPage.Draft(_, cursor, _) -> cursor
+
+    member this.inherited_tools =
+        match this with
+        | CapabilityPage.Session _ -> None
+        | CapabilityPage.Draft(_, _, inherited) -> inherited

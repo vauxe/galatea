@@ -79,7 +79,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     terminal.Device
-                                    terminal.Attach
+                                    terminal.Attachments
                                     copyText
                                     "/tmp"
                                     "main"
@@ -203,7 +203,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     terminal.Device
-                                    terminal.Attach
+                                    terminal.Attachments
                                     (fun _ -> Ok())
                                     "/tmp"
                                     "main"
@@ -261,7 +261,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     terminal.Device
-                                    terminal.Attach
+                                    terminal.Attachments
                                     (fun _ -> Ok())
                                     "/tmp"
                                     "main"
@@ -364,7 +364,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     terminal.Device
-                                    terminal.Attach
+                                    terminal.Attachments
                                     (fun _ -> Ok())
                                     "/tmp"
                                     "main"

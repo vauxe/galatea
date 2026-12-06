@@ -40,14 +40,12 @@ type SessionEntry =
 
 type SessionIndex =
     {
-        instance: string option
         entries: Map<string, SessionEntry>
         detailedIds: Set<string>
     }
 
     static member Empty =
         {
-            instance = None
             entries = Map.empty
             detailedIds = Set.empty
         }
@@ -88,7 +86,6 @@ type SessionIndex =
                 source
 
         {
-            instance = Some detail.instance
             detailedIds = this.detailedIds.Add detail.session
             entries =
                 this.store
@@ -129,14 +126,13 @@ type SessionIndex =
         { this with entries = entries }
 
     member this.remove ids =
-        { this with
+        {
             entries = Set.fold (fun (entries: Map<_, _>) id -> entries.Remove id) this.entries ids
             detailedIds = Set.difference this.detailedIds ids
         }
 
     member this.disconnect() =
         {
-            instance = None
             detailedIds = this.detailedIds
             entries =
                 this.entries

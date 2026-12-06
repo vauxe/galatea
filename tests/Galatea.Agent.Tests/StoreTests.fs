@@ -11,6 +11,10 @@ open Microsoft.Data.Sqlite
 open Galatea.Agent
 open Galatea.TestSupport
 
+let private recoverHost (store: Store, config: HostConfig) =
+    StartupRecovery.run store (config.clock ()) ignore
+    Host.Start(store, config)
+
 let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
@@ -103,7 +107,17 @@ let private created (store: Store) (settings, parent, title, now, id) =
         parent
         |> Option.map (fun parent -> store.Append(parent, MessageBody.Notice "delegate", now).message.id)
 
-    match store.CreateSession(settings, parent, title, now, ?id = id, ?origin = origin) with
+    match
+        store.CreateSession(
+            settings,
+            (match parent, origin with
+             | Some parent, Some origin -> SessionLineage.Child(parent, origin)
+             | _ -> SessionLineage.Root None),
+            title,
+            now,
+            ?id = id
+        )
+    with
     | Ok session -> session
     | Error message -> failtest message
 
@@ -158,6 +172,62 @@ let private claimWake (store: Store) sid =
 
 let private storageRegressions =
     [
+        testCase "creating a Session with a missing writable worktree returns a refusal"
+        <| fun () ->
+            withDirectory (fun dir ->
+                use store = Store.Open dir
+
+                let wt: WorktreeRef =
+                    {
+                        id = "missing"
+                        repoRoot = "/repo"
+                        path = "/managed/missing"
+                        baseCommit = "base"
+                    }
+
+                let mounted =
+                    { settings with
+                        workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                    }
+
+                let created = store.CreateSession(mounted, SessionLineage.Root None, None, now)
+                Expect.equal created (Error "An unclaimed active worktree is required.") "missing worktree")
+
+        testCase "creating a Session with changed writable worktree identity leaves it unclaimed"
+        <| fun () ->
+            withDirectory (fun dir ->
+                use store = Store.Open dir
+
+                let wt: WorktreeRef =
+                    {
+                        id = "checkout"
+                        repoRoot = "/repo"
+                        path = "/managed/checkout"
+                        baseCommit = "base"
+                    }
+
+                store.RegisterWorktree(wt, None, now) |> Result.defaultWith failtest
+                store.ActivateWorktree(wt.id, now) |> Result.defaultWith failtest
+
+                for changed in
+                    [
+                        { wt with repoRoot = "/other-repo" }
+                        { wt with
+                            path = "/managed/other-checkout"
+                        }
+                        { wt with baseCommit = "other-base" }
+                    ] do
+                    let mounted =
+                        { settings with
+                            workspace = Workspace.Worktree(changed, WorkspaceAccess.ReadWrite)
+                        }
+
+                    let created = store.CreateSession(mounted, SessionLineage.Root None, None, now)
+                    Expect.equal created (Error "An unclaimed active worktree is required.") "changed worktree"
+                    let row = store.ListWorktrees() |> List.exactlyOne
+                    Expect.isNone row.ownerSession "worktree remains unclaimed"
+                    Expect.equal row.state WorktreeState.Active "worktree remains active")
+
         testCase "an unversioned foreign database is refused without touching its files"
         <| fun () ->
             for journal in [ "DELETE"; "WAL" ] do
@@ -240,7 +310,7 @@ let private storageRegressions =
                 "conflicting trigger", "CREATE TRIGGER tasks_turn AFTER INSERT ON tasks BEGIN SELECT 1; END"
                 "wrong optional index", "DROP INDEX tasks_turn; CREATE INDEX tasks_turn ON tasks(id)"
             ] do
-            testCase $"v1 validation rejects {name} before initialization"
+            testCase $"v2 validation rejects {name} before initialization"
             <| fun () ->
                 withDirectory (fun directory ->
                     use store = Store.Open directory
@@ -264,7 +334,7 @@ let private storageRegressions =
                 "ON DELETE SET NULL",
                 "ON DELETE SET NULL REFERENCES sessions(id) ON DELETE CASCADE"
             ] do
-            testCase $"v1 validation rejects {name}"
+            testCase $"v2 validation rejects {name}"
             <| fun () ->
                 withDirectory (fun directory ->
                     Directory.CreateDirectory directory |> ignore
@@ -273,7 +343,7 @@ let private storageRegressions =
                     connection.Open()
                     use tx = connection.BeginTransaction()
                     let schema = StoreSchema.schema.Replace(original, replacement)
-                    StoreSql.execute tx (schema + "PRAGMA user_version=1") [] |> ignore
+                    StoreSql.execute tx (schema + "PRAGMA user_version=2") [] |> ignore
                     tx.Commit()
 
                     Expect.throwsT<InvalidDataException> (fun () -> Store.Validate directory) "restore validation"
@@ -282,7 +352,7 @@ let private storageRegressions =
                         (fun () -> use _store = Store.Open directory in ())
                         "open validation")
 
-        testCase "v1 validation rejects a Root with an origin turn"
+        testCase "v2 validation rejects a Root with an origin turn"
         <| fun () ->
             withDirectory (fun directory ->
                 do
@@ -302,7 +372,7 @@ let private storageRegressions =
                     (fun () -> use _store = Store.Open directory in ())
                     "open validation")
 
-        testCase "v1 validation rejects a missing implicit unique index required for Group handles"
+        testCase "v2 validation rejects a missing implicit unique index required for Group handles"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -311,14 +381,14 @@ let private storageRegressions =
                 connection.Open()
                 use tx = connection.BeginTransaction()
                 let schema = StoreSchema.schema.Replace("UNIQUE (group_id, handle),", "")
-                StoreSql.execute tx (schema + "PRAGMA user_version=1") [] |> ignore
+                StoreSql.execute tx (schema + "PRAGMA user_version=2") [] |> ignore
                 tx.Commit()
 
                 Expect.throwsT<InvalidDataException>
                     (fun () -> Store.Validate directory)
                     "Group handle conflict target missing")
 
-        testCase "opening v1 rolls back optional indexes with inherited NOCASE collation"
+        testCase "opening v2 rolls back optional indexes with inherited NOCASE collation"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -329,7 +399,7 @@ let private storageRegressions =
 
                 cmd.CommandText <-
                     StoreSchema.schema.Replace("turn_id TEXT NOT NULL", "turn_id TEXT COLLATE NOCASE NOT NULL")
-                    + "PRAGMA user_version=1"
+                    + "PRAGMA user_version=2"
 
                 cmd.ExecuteNonQuery() |> ignore
 
@@ -342,7 +412,7 @@ let private storageRegressions =
                 cmd.CommandText <- "SELECT count(*) FROM sqlite_schema WHERE name IN ('tasks_turn','worktrees_owner')"
                 Expect.equal (cmd.ExecuteScalar()) (box 0L) "neither index was committed")
 
-        testCase "existing v1 accepts and reinstalls both absent foreign key indexes"
+        testCase "existing v2 accepts and reinstalls both absent foreign key indexes"
         <| fun () ->
             withDirectory (fun directory ->
                 use store = Store.Open directory
@@ -371,7 +441,7 @@ let private storageRegressions =
 
                 Expect.equal names [ "tasks_turn"; "worktrees_owner" ] "both optional indexes installed")
 
-        testCaseTask "opening v1 rechecks the schema after preflight in its write transaction"
+        testCaseTask "opening v2 rechecks the schema after preflight in its write transaction"
         <| fun () ->
             task {
                 let directory = temporaryDirectory ()
@@ -691,7 +761,7 @@ let private storageRegressions =
                     let model _ =
                         failtest "invalid rewind cannot call the model"
 
-                    use host = new Host(store, HostConfig.defaults store model [])
+                    use host = Host.Start(store, HostConfig.defaults store model [])
 
                     for id in [ foreign; pending; MessageId "missing" ] do
                         let! rewound = host.Rewind(root.id, Some id)
@@ -959,7 +1029,7 @@ let private storageRegressions =
                         (fun () -> use reopened = Store.Open directory in ())
                         "opening the dirty store must fail")
 
-        testCase "a fresh Session store has the schema v1 columns and indexes"
+        testCase "a fresh Session store has the schema v2 columns and indexes"
         <| fun () ->
             withDirectory (fun directory ->
                 use store = Store.Open directory
@@ -970,7 +1040,7 @@ let private storageRegressions =
                 use command = connection.CreateCommand()
 
                 command.CommandText <- "PRAGMA user_version;"
-                Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh database has schema v1"
+                Expect.equal (command.ExecuteScalar() :?> int64) 2L "a fresh database has schema v2"
 
                 let names sql =
                     command.CommandText <- sql
@@ -992,6 +1062,9 @@ let private storageRegressions =
                         "selector"
                         "head_id"
                         "settings"
+                        "worktree_id"
+                        "workspace_path"
+                        "workspace_access"
                         "spent"
                         "budget"
                         "closed"
@@ -1067,6 +1140,7 @@ let private storageRegressions =
                         "sessions_recovery"
                         "sessions_status"
                         "sessions_supplementary"
+                        "sessions_worktree"
                         "tasks_session"
                         "tasks_status"
                         "tasks_turn"
@@ -1148,7 +1222,7 @@ let private admissionAndPagingTests =
 
                 for result in
                     [
-                        store.CreateSession(settings, Some child.id, None, now, origin = reply.message.id)
+                        store.CreateSession(settings, SessionLineage.Child(child.id, reply.message.id), None, now)
                         store.SeedAgentChild(settings, child.id, reply.message.id, "nested", now, SpawnContext.Fork)
                     ] do
                     Expect.equal result (Error "Only a Root Session can create a child.") "grandchild refused"
@@ -1217,12 +1291,15 @@ let private admissionAndPagingTests =
             withDirectory (fun directory ->
                 use store = Store.Open directory
                 let session = created store (settings, None, None, now, None)
-                let old = issueTask store session.id (call "old") TaskState.Pending
+
+                let old =
+                    issueTask store session.id (call "old") (TaskState.Active ActiveTaskState.Pending)
 
                 for _ in 1..1000 do
                     store.Append(session.id, user "older", now) |> ignore
 
-                let recent = issueTask store session.id (call "recent") TaskState.Pending
+                let recent =
+                    issueTask store session.id (call "recent") (TaskState.Active ActiveTaskState.Pending)
 
                 let queued =
                     store.Queue(session.id, user "queued", now) |> Result.defaultWith failtest
@@ -1370,7 +1447,7 @@ let private admissionAndPagingTests =
 
 let private todoTests =
     [
-        testCase "SQLite v1 reopens existing messages, settings and branch state"
+        testCase "SQLite v2 reopens existing messages, settings and branch state"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -1386,12 +1463,16 @@ let private todoTests =
 
                     command.CommandText <-
                         schema
-                        + """PRAGMA user_version = 1;
-                           INSERT INTO sessions(id, root_id, head_id, settings, spent, created_at, last_activity_at, first_user_id)
-                           VALUES ('legacy', 'legacy', 'first', @settings, @spent, 0, 0, 'first');
+                        + """PRAGMA user_version = 2;
+                           INSERT INTO sessions(id, root_id, head_id, settings, spent, created_at, last_activity_at, first_user_id, workspace_path, workspace_access)
+                           VALUES ('legacy', 'legacy', 'first', @settings, @spent, 0, 0, 'first', @directory, @access);
                            INSERT INTO messages(id, session_id, kind, body, created_at, first_user_id)
                            VALUES ('first', 'legacy', 'user', @body, 0, 'first');
                            INSERT INTO messages_fts(rowid, body_text) VALUES (1, 'old input');"""
+
+                    for name, value in StoreSessions.workspaceParameters settings.workspace do
+                        if name <> "@worktree" then
+                            command.Parameters.AddWithValue(name, value) |> ignore
 
                     command.Parameters.AddWithValue("@settings", StoreJson.encodeSettings settings)
                     |> ignore
@@ -1415,9 +1496,9 @@ let private todoTests =
                 do
                     use store = Store.Open directory
                     let active, path = store.ObserveActive(session).Value
-                    Expect.equal (bodies path) [ user "old input" ] "v1 message survives"
-                    Expect.equal active.session.settings settings "v1 tool selection survives"
-                    Expect.isNone active.todos "v1 rows have no checklist"
+                    Expect.equal (bodies path) [ user "old input" ] "v2 message survives"
+                    Expect.equal active.session.settings settings "v2 tool selection survives"
+                    Expect.isNone active.todos "v2 rows have no checklist"
 
                     store.Append(
                         session,
@@ -1431,7 +1512,7 @@ let private todoTests =
                 Expect.equal
                     (reopened.ObserveActive(session).Value |> fst).todos
                     (Some items)
-                    "v1 writes survive reopen")
+                    "v2 writes survive reopen")
 
         testCase "todo state follows rewind, fork, queued attachment and Summary copies"
         <| fun () ->
@@ -1554,7 +1635,10 @@ let private todoTests =
                     |> ignore
 
                     let turn = store.Append(session.id, assistant [ request ], now).message.id
-                    let pending = store.CreateTask(session.id, request, TaskState.Pending, turn)
+
+                    let pending =
+                        store.CreateTask(session.id, request, (TaskState.Active ActiveTaskState.Pending), turn)
+
                     let outcome = Outcome.Returned [ Part.TodoList abandoned ]
 
                     store.AppendTurnResults(
@@ -1573,7 +1657,7 @@ let private todoTests =
                 let config =
                     HostConfig.defaults reopened (fun _ -> failtest "recovery must not call the model") []
 
-                use _host = new Host(reopened, config)
+                use _host = recoverHost (reopened, config)
 
                 Expect.equal
                     (reopened.Task pending).Value.state
@@ -1638,7 +1722,9 @@ let private unifiedStoreTests =
                 Expect.equal (store.ReadyGroupSessions()) [ SessionId "b" ] "caller order and distinct targets"
                 let first, _ = (claimWake store (SessionId "b")).Value
 
-                let pending = issueTask store (SessionId "a") (call "pending") TaskState.Approved
+                let pending =
+                    issueTask store (SessionId "a") (call "pending") (TaskState.Active ActiveTaskState.Approved)
+
                 let observed, facts, wakes = (store.ObserveGroup id).Value
                 Expect.equal (observed.members |> List.map _.handle) [ "a"; "b" ] "membership order"
                 let memberSession, tasks = facts[SessionId "a"]
@@ -2062,7 +2148,7 @@ let private unifiedStoreTests =
                 let issued = call "pending"
                 let turn = store.Append(parent.id, assistant [ issued ], now)
 
-                store.CreateTask(parent.id, issued, TaskState.Running, turn.message.id)
+                store.CreateTask(parent.id, issued, (TaskState.Active ActiveTaskState.Running), turn.message.id)
                 |> ignore
 
                 store.Append(parent.id, MessageBody.Notice "later", now) |> ignore
@@ -2131,7 +2217,7 @@ let tests =
         "store"
         [
             testList
-                "SQLite v1 JSON/unit"
+                "SQLite v2 JSON/unit"
                 [
                     testCase "agent post receipts retain escaped content, handles and routing order"
                     <| fun () ->
@@ -2148,7 +2234,7 @@ let tests =
                                 ("""["g","s","\u4E2D\uD83D\uDE00",""" + expected + "]")
                                 "receipt input bytes"
 
-                    testCase "v1 readers require complete fields and exact union arity"
+                    testCase "v2 readers require complete fields and exact union arity"
                     <| fun () ->
                         for body in
                             [
@@ -2160,7 +2246,7 @@ let tests =
                             ] do
                             Expect.throwsT<JsonException> (fun () -> StoreJson.decodeBody body |> ignore) body
 
-                    testCase "v1 records validate every occurrence of known fields"
+                    testCase "v2 records validate every occurrence of known fields"
                     <| fun () ->
                         let body model =
                             """{"Assistant":[{"""
@@ -2176,7 +2262,7 @@ let tests =
                             (body """"model":"m",""" |> StoreJson.decodeBody)
                             "valid duplicates keep the last value and unknown fields are ignored"
 
-                    testCase "v1 records reject malformed property names in any position"
+                    testCase "v2 records reject malformed property names in any position"
                     <| fun () ->
                         let usage = """"input":0,"output":0,"cacheRead":0,"cacheWrite":0"""
                         let invalid = """"\uD800":null"""
@@ -2258,7 +2344,12 @@ let tests =
                             let first = store.Append(session.id, assistant [ request ], now)
 
                             let pending =
-                                store.CreateTask(session.id, request, TaskState.Running, first.message.id)
+                                store.CreateTask(
+                                    session.id,
+                                    request,
+                                    (TaskState.Active ActiveTaskState.Running),
+                                    first.message.id
+                                )
 
                             store.Append(
                                 session.id,
@@ -2309,7 +2400,9 @@ let tests =
                             let both = append root.id "timeout retry"
                             let one = append child.id "retry only"
                             let unicode = append root.id "性能 F# é ꭰ"
-                            let pending = issueTask store root.id (call "work") TaskState.Pending
+
+                            let pending =
+                                issueTask store root.id (call "work") (TaskState.Active ActiveTaskState.Pending)
 
                             let query sql =
                                 let json =
@@ -2699,6 +2792,87 @@ let tests =
                                 cleanDirectory directory
                         }
 
+                    testCaseTask "store.lock remains held while a continuation reader drains"
+                    <| fun () ->
+                        task {
+                            let directory = temporaryDirectory ()
+
+                            try
+                                use store = Store.Open directory
+                                let session = created store (settings, None, None, now, None)
+
+                                let entered =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                use release = new ManualResetEventSlim()
+                                let deadline = TimeSpan.FromSeconds 5.
+
+                                let reader =
+                                    Task.Run(fun () ->
+                                        store.LatestStandaloneRoot(
+                                            (fun _ ->
+                                                entered.SetResult()
+                                                Expect.isTrue (release.Wait deadline) "the match was released"
+                                                true),
+                                            CancellationToken.None
+                                        ))
+
+                                do! entered.Task.WaitAsync deadline
+                                let close = Task.Run(fun () -> (store :> IDisposable).Dispose())
+
+                                try
+                                    let! closed =
+                                        Task.Run(fun () ->
+                                            SpinWait.SpinUntil(
+                                                (fun () ->
+                                                    store.QueryHistory(
+                                                        session,
+                                                        "SELECT 1",
+                                                        64,
+                                                        CancellationToken.None
+                                                    )
+                                                        =
+                                                        Error "Store is closed."),
+                                                deadline
+                                            ))
+
+                                    Expect.isTrue closed "the disposal admission gate closed"
+                                    Expect.isFalse close.IsCompleted "disposal waits for the continuation reader"
+
+                                    let canGetExclusive () =
+                                        use _lock =
+                                            File.Open(
+                                                Path.Combine(directory, "store.lock"),
+                                                FileMode.Open,
+                                                FileAccess.ReadWrite,
+                                                FileShare.None
+                                            )
+
+                                        ()
+
+                                    Expect.throwsT<IOException>
+                                        canGetExclusive
+                                        "maintenance cannot take the lock during the reader"
+                                finally
+                                    release.Set()
+
+                                let! selected = reader.WaitAsync deadline
+                                Expect.equal selected (Some session.id) "admitted reader was allowed to finish"
+                                do! close.WaitAsync deadline
+
+                                use held =
+                                    File.Open(
+                                        Path.Combine(directory, "store.lock"),
+                                        FileMode.Open,
+                                        FileAccess.ReadWrite,
+                                        FileShare.None
+                                    )
+
+                                Expect.isTrue held.CanRead "maintenance can take the lock after disposal"
+                            finally
+                                cleanDirectory directory
+                        }
+
                     testCaseTask "disposing the store interrupts active and queued history readers"
                     <| fun () ->
                         task {
@@ -2809,7 +2983,7 @@ let tests =
                             use store = Store.Open directory
 
                             let model _ : ModelAdapter = failtest "no model request is expected"
-                            use host = new Host(store, HostConfig.defaults store model [])
+                            use host = Host.Start(store, HostConfig.defaults store model [])
                             let root = host.CreateSession settings |> Result.defaultWith failtest
                             let child = created store (settings, Some root.id, None, now, None)
                             let closed = created store (settings, Some root.id, None, now, None)
@@ -2819,7 +2993,12 @@ let tests =
 
                             store.CloseSessions([ closed.id ], DateTimeOffset.UtcNow) |> ignore
 
-                            store.CreateTask(closed.id, call "closed", TaskState.Pending, closedTurn)
+                            store.CreateTask(
+                                closed.id,
+                                call "closed",
+                                (TaskState.Active ActiveTaskState.Pending),
+                                closedTurn
+                            )
                             |> ignore
 
                             let doneState = TaskState.Done(Outcome.Returned [])
@@ -2828,14 +3007,15 @@ let tests =
                             Expect.isFalse (store.HasUnfinishedTasks()) "closed and done tasks are ignored"
                             Expect.isFalse (host.Busy()) "the host ignores those tasks"
 
-                            let task = issueTask store child.id (call "child") TaskState.Pending
+                            let task =
+                                issueTask store child.id (call "child") (TaskState.Active ActiveTaskState.Pending)
 
                             for state in
                                 [
-                                    TaskState.Pending
-                                    TaskState.Running
-                                    TaskState.WaitingForPermission child.settings.directory
-                                    TaskState.WaitingForAnswer
+                                    (TaskState.Active ActiveTaskState.Pending)
+                                    (TaskState.Active ActiveTaskState.Running)
+                                    (TaskState.Active(ActiveTaskState.WaitingForPermission child.settings.directory))
+                                    (TaskState.Active ActiveTaskState.WaitingForAnswer)
                                 ] do
                                 store.SetTaskState(task.id, state, now) |> ignore
                                 Expect.isTrue (store.HasUnfinishedTasks()) "the child has unfinished work"
@@ -2980,11 +3160,11 @@ let tests =
                             Expect.equal session.id (SessionId "chosen") "chosen ID"
 
                             Expect.isError
-                                (store.CreateSession(settings, None, None, now, SessionId "../x"))
+                                (store.CreateSession(settings, SessionLineage.Root None, None, now, SessionId "../x"))
                                 "an ID that is not a plain file name is refused"
 
                             Expect.isError
-                                (store.CreateSession(settings, None, None, now, SessionId "chosen"))
+                                (store.CreateSession(settings, SessionLineage.Root None, None, now, SessionId "chosen"))
                                 "a used ID is refused"
 
                             let first = store.Append(session.id, user "one", now)
@@ -3022,7 +3202,12 @@ let tests =
                                 let issued = store.Append(session.id, assistant [ call "pending" ], now)
 
                                 let record =
-                                    store.CreateTask(session.id, call "pending", TaskState.Pending, issued.message.id)
+                                    store.CreateTask(
+                                        session.id,
+                                        call "pending",
+                                        (TaskState.Active ActiveTaskState.Pending),
+                                        issued.message.id
+                                    )
 
                                 let current = store.Session session.id |> Option.get
 
@@ -3096,7 +3281,12 @@ let tests =
                                 store.Queue(root.id, user "queued", now, client) |> Result.defaultWith failtest
 
                             let record =
-                                store.CreateTask(root.id, call "pending", TaskState.Pending, message.message.id)
+                                store.CreateTask(
+                                    root.id,
+                                    call "pending",
+                                    (TaskState.Active ActiveTaskState.Pending),
+                                    message.message.id
+                                )
 
                             let database = Path.Combine(directory, "galatea.sqlite")
                             use writer = new SqliteConnection($"Data Source=%s{database};Pooling=False")
@@ -3150,8 +3340,16 @@ let tests =
                                     .Append(session.id, assistant [ call "bg"; call "running"; call "waiting" ], now)
                                     .message.id
 
-                            let background = store.CreateTask(session.id, call "bg", TaskState.Running, issued)
-                            store.SetTaskState(background.id, TaskState.Running, now) |> ignore
+                            let background =
+                                store.CreateTask(
+                                    session.id,
+                                    call "bg",
+                                    (TaskState.Active ActiveTaskState.Running),
+                                    issued
+                                )
+
+                            store.SetTaskState(background.id, (TaskState.Active ActiveTaskState.Running), now)
+                            |> ignore
 
                             store.Append(
                                 session.id,
@@ -3161,12 +3359,17 @@ let tests =
                             |> ignore
 
                             let running =
-                                store.CreateTask(session.id, call "running", TaskState.Running, issued)
+                                store.CreateTask(
+                                    session.id,
+                                    call "running",
+                                    (TaskState.Active ActiveTaskState.Running),
+                                    issued
+                                )
 
                             store.CreateTask(
                                 session.id,
                                 call "waiting",
-                                TaskState.WaitingForPermission settings.directory,
+                                (TaskState.Active(ActiveTaskState.WaitingForPermission settings.directory)),
                                 issued
                             )
                             |> ignore
@@ -3245,7 +3448,9 @@ let tests =
                             store.Append(session.id, MessageBody.Summary "past background handles", now)
                             |> ignore
 
-                            let inlineTask = issueTask store session.id (call "latest") TaskState.Running
+                            let inlineTask =
+                                issueTask store session.id (call "latest") (TaskState.Active ActiveTaskState.Running)
+
                             store.SetTaskState(inlineTask.id, TaskState.Done result, now) |> ignore
 
                             Recovery.recover store [ session ] now
@@ -3352,7 +3557,10 @@ let tests =
                         withDirectory (fun directory ->
                             use store = Store.Open directory
                             let session = created store (settings, None, None, now, None)
-                            let running = issueTask store session.id (call "running") TaskState.Running
+
+                            let running =
+                                issueTask store session.id (call "running") (TaskState.Active ActiveTaskState.Running)
+
                             let before = store.Path session.id
 
                             use db =
@@ -3386,7 +3594,11 @@ let tests =
 
                             Expect.throwsT<SqliteException> recover "notice write fails"
 
-                            Expect.equal (store.Task running.id).Value.state TaskState.Running "settlement rolled back"
+                            Expect.equal
+                                (store.Task running.id).Value.state
+                                (TaskState.Active ActiveTaskState.Running)
+                                "settlement rolled back"
+
                             Expect.equal (store.Path session.id) before "inserted result and head update rolled back"
                             Expect.hasLength (store.Log session.id) before.Length "no detached result remains"
                             Expect.hasLength (store.RecoveryCandidates()) 1 "failed recovery left its marker"
@@ -3420,7 +3632,12 @@ let tests =
                                 )
 
                             let waiting =
-                                store.CreateTask(session.id, call "prompt", TaskState.WaitingForAnswer, issued.id)
+                                store.CreateTask(
+                                    session.id,
+                                    call "prompt",
+                                    (TaskState.Active ActiveTaskState.WaitingForAnswer),
+                                    issued.id
+                                )
 
                             let report = MessageBody.Input(Source.Task background.id, [ Part.Text "completed" ])
                             store.Queue(session.id, report, now) |> Result.defaultWith failtest |> ignore
@@ -3503,7 +3720,10 @@ let tests =
                             let keep = created store (settings, None, None, now, None)
                             Expect.equal child.root root.id "child shares the root"
                             store.Append(child.id, user "child", now) |> ignore
-                            issueTask store child.id (call "c") TaskState.Pending |> ignore
+
+                            issueTask store child.id (call "c") (TaskState.Active ActiveTaskState.Pending)
+                            |> ignore
+
                             let files = store.SessionDirectory child.id
                             Directory.CreateDirectory files |> ignore
 
@@ -3538,7 +3758,13 @@ let tests =
                             store.TryMarkClean(clean.id, unusedPlan)
                             Expect.isEmpty (candidates ()) "a plain assistant turn is clean"
 
-                            let pending = issueTask store unfinished.id (call "pending") TaskState.Pending
+                            let pending =
+                                issueTask
+                                    store
+                                    unfinished.id
+                                    (call "pending")
+                                    (TaskState.Active ActiveTaskState.Pending)
+
                             store.TryMarkClean(unfinished.id, unusedPlan)
                             let issued = store.Append(unpaired.id, assistant [ call "call" ], now).message
                             let finished = Outcome.Returned [ Part.Text "complete" ]
@@ -3598,7 +3824,7 @@ let tests =
                             let model _ : ModelAdapter =
                                 failtest "startup must not make a model request"
 
-                            use _host = new Host(store, HostConfig.defaults store model [])
+                            use _host = recoverHost (store, HostConfig.defaults store model [])
                             Expect.isEmpty (candidates ()) "startup skipped the clean Session and abandoned message"
 
                             Expect.equal
@@ -3673,11 +3899,20 @@ let tests =
                             |> ignore
 
                             let pending =
-                                store.CreateTask(root.id, call "wait", TaskState.WaitingForAnswer, answer.id)
+                                store.CreateTask(
+                                    root.id,
+                                    call "wait",
+                                    (TaskState.Active ActiveTaskState.WaitingForAnswer),
+                                    answer.id
+                                )
 
                             let doneState = TaskState.Done Outcome.Cancelled
                             store.CreateTask(root.id, call "done", doneState, answer.id) |> ignore
-                            Expect.equal (row root.id).unfinishedTasks [ pending ] "only unfinished tasks"
+
+                            Expect.equal
+                                ((row root.id).unfinishedTasks |> List.map TaskRecord.toTask)
+                                [ pending ]
+                                "only unfinished tasks"
 
                             Expect.equal
                                 (row root.id).firstUserParts
@@ -3842,7 +4077,7 @@ let tests =
                                 use store = Store.Open directory
 
                                 use host =
-                                    new Host(
+                                    Host.Start(
                                         store,
                                         HostConfig.defaults store (fun _ -> failtest "unexpected model call") []
                                     )
@@ -3868,17 +4103,20 @@ let tests =
                                 use store = Store.Open directory
 
                                 let parent =
-                                    store.CreateSession(settings, None, None, now) |> Result.defaultWith failtest
+                                    store.CreateSession(settings, SessionLineage.Root None, None, now)
+                                    |> Result.defaultWith failtest
 
                                 let child =
                                     store.CreateSession(
                                         { settings with
                                             workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly)
                                         },
-                                        Some parent.id,
+                                        SessionLineage.Child(
+                                            parent.id,
+                                            store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
+                                        ),
                                         None,
-                                        now,
-                                        origin = store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
+                                        now
                                     )
                                     |> Result.defaultWith failtest
 
@@ -3950,7 +4188,7 @@ let tests =
                             with :? InvalidDataException as error ->
                                 Expect.stringContains
                                     error.Message
-                                    "version 3 does not match this build (1)"
+                                    "version 3 does not match this build (2)"
                                     "version refusal"
 
                             Expect.equal

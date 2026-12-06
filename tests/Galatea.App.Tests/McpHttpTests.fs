@@ -19,7 +19,6 @@ let private mountOptions transport =
     {
         prefix = "fixture"
         required = true
-        auth = None
         discoveryTimeout = TimeSpan.FromSeconds 3.
         callTimeout = TimeSpan.FromSeconds 3.
         transport = transport
@@ -169,7 +168,7 @@ let private validateTool (tool: ToolAdapter) =
     Expect.equal tool.spec.schema """{"type":"object"}""" "input schema is normalized"
     Expect.equal tool.spec.description "Echo." "description is published"
     Expect.equal tool.kind ToolKind.External "MCP tools require external authority"
-    Expect.equal (tool.inlineWait "{}") (TimeSpan.FromSeconds 30.) "inline wait"
+    Expect.equal (tool.inlineWait "{}") (ToolInlineWait.milliseconds 30000u) "inline wait"
 
 let private stdioCases =
     [
@@ -402,9 +401,7 @@ let private streamableHttp withholdDelete =
 
         try
             let options =
-                { mountOptions (McpMountTransport.Http(maximum, url)) with
-                    auth = bearer authorization
-                }
+                mountOptions (McpMountTransport.Http(maximum, url, bearer authorization))
 
             let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
 

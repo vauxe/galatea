@@ -29,10 +29,13 @@ module internal ClientRuntime =
 
                     try
                         while events.Count > 0 do
-                            while events.Count > 0 && running () do
-                                handle (events.Dequeue())
+                            let mutable publish = false
 
-                            changed ()
+                            while events.Count > 0 && running () do
+                                publish <- handle (events.Dequeue()) || publish
+
+                            if publish then
+                                changed ()
 
                             if not (running ()) then
                                 events.Clear()
@@ -49,26 +52,25 @@ module internal ClientRuntime =
             workdir: string,
             selector: string,
             initialConnection: IClientConnection,
-            lifetime: CancellationTokenSource,
+            cancellation: CancellationToken,
             createAvatar: AvatarOptions -> (unit -> unit) -> AvatarView,
             ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>,
             ?runExternalEditor: (string * string) -> CancellationToken -> Task<Result<string, string>>,
             ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>,
             ?setupServices: SetupWizard.Services,
             ?autoSetup: bool,
-            ?companionGlyphAtlas: Lazy<GlyphFitter.Template array>
-        ) =
-        // Workers may finish after the caller disposes the cancellation source.
+            ?companionGlyphAtlas: Lazy<GlyphFitter.Template array>,
+            ?loadInitialSession: bool,
+            ?render: TerminalClientView.FrameInputs -> ClientSnapshot -> PreparedClientView,
+            ?frameCommitted: UiFrameTiming * PresentedLayout -> unit
+        ) as this =
+        let lifetime = CancellationTokenSource.CreateLinkedTokenSource cancellation
         let cancellation = lifetime.Token
 
         let mutable exitRejected = false
-        let mutable shutdownTask: Task option = None
 
         let mutable shutdownReply: (string * TaskCompletionSource<Result<unit, string>>) option =
             None
-
-        let mutable submit: ClientEvent -> unit =
-            fun _ -> invalidOp "Client has not started."
 
         let mutable stopped = false
 
@@ -77,18 +79,18 @@ module internal ClientRuntime =
                 BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
             )
 
-        let ready =
-            TaskCompletionSource<UiApp>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable started = 0
 
         let runExternalEditor = defaultArg runExternalEditor ClientExternalEditor.run
 
         let enqueue (token: CancellationToken) action =
             task {
                 try
-                    let! ui = ready.Task.WaitAsync token
+                    do! ready.Task.WaitAsync token
 
                     let! _ =
-                        ui.PostAsync(
+                        this.Ui.PostAsync(
                             (fun () ->
                                 if not stopped then
                                     action ()),
@@ -116,16 +118,25 @@ module internal ClientRuntime =
                 return! reply.Task.WaitAsync cancellation
             }
 
-        let post event = submit event
+        let post event = this.Dispatch event
         let act action = post (ClientEvent.Act action)
 
         let postAsync event =
             enqueue cancellation (fun () -> post event)
 
+        let loadInitialSession = defaultArg loadInitialSession false
+        let render = defaultArg render TerminalClientView.prepare
+
         let mutable state =
-            { ClientState.create workdir selector with
-                setupAutoOpen = defaultArg autoSetup false
-            }
+            let initial =
+                { ClientState.create workdir selector with
+                    setupAutoOpen = defaultArg autoSetup false
+                }
+
+            if loadInitialSession then
+                ClientConversations.change selector (ConversationState.bind selector) initial
+            else
+                initial
 
         let shells = ConcurrentDictionary<string, UserShell>(StringComparer.Ordinal)
         let shellTasks = ResizeArray<Task>()
@@ -173,18 +184,16 @@ module internal ClientRuntime =
             )
             |> trackBackground
 
-        let mutable app: UiApp option = None
+        let invalidate () =
+            if ready.Task.IsCompletedSuccessfully then
+                this.Ui.Invalidate()
 
-        let invalidate () = app |> Option.iter _.Invalidate()
+        let preferenceWriter = new ClientPreferences.Writer()
 
-        let preferenceWriter = ClientPreferences.Writer()
+        let clipboardWriter =
+            new ClientClipboard.ClipboardWriter((fun text token -> copyText this.Ui text token), cancellation)
 
-        let enqueueCopy =
-            ClientClipboard.orderedWrites (fun text token ->
-                task {
-                    let! ui = ready.Task.WaitAsync token
-                    return! copyText ui text token
-                })
+        let enqueueCopy text token = clipboardWriter.Write(text, token)
 
         let setupWorker =
             setupServices
@@ -192,9 +201,8 @@ module internal ClientRuntime =
                 SetupWizardRunner.Worker(
                     services,
                     (fun action token -> enqueue token action),
-                    (fun action -> app |> Option.exists (fun ui -> ui.TryPost action)),
+                    (fun action -> ready.Task.IsCompletedSuccessfully && this.Ui.TryPost action),
                     enqueueCopy,
-                    (ClientEvent.Setup >> post),
                     trackBackground,
                     cancellation,
                     preferenceWriter
@@ -272,13 +280,6 @@ module internal ClientRuntime =
                     }
                     |> trackBackground
 
-        let apply event =
-            let next, effects = ClientTransition.update Environment.TickCount64 event state
-            state <- next
-            paths.Reconcile(pathReadId next, next.interaction.reference |> Option.map _.queryId)
-            syncConfirmationTimer ()
-            effects
-
         let openLink target =
             match ConversationLinks.parse target with
             | Some(ConversationLink.Web uri) ->
@@ -293,48 +294,22 @@ module internal ClientRuntime =
                 act (ClientAction.Notice($"{path}:{line} · open it in your editor, or reference it with @{path}."))
             | None -> act (ClientAction.Notice "This link is not a web address or a file location.")
 
-        let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
+        let copyWithConfirmation (pending: ClipboardPending) text =
+            let copy = enqueueCopy text cancellation
 
-        let copyWithConfirmation target selection text settle =
-            // The committed snapshot owns single-flight clipboard admission.
-            if state.interaction.clipboardPending.IsSome || stopped then
-                post (ClientEvent.ClipboardBusy target)
+            task {
+                let! result =
+                    task {
+                        try
+                            return! copy
+                        // boundary: Report clipboard worker failures to the originating client action.
+                        with failure ->
+                            return Error failure.Message
+                    }
 
-                settle false
-            else
-                let id = Guid.NewGuid().ToString("N")
-                post (ClientEvent.ClipboardStarted(id, target, selection))
-
-                let copy = enqueueCopy text cancellation
-
-                task {
-                    let! result =
-                        task {
-                            try
-                                return! copy
-                            // boundary: Report clipboard worker failures to the originating client action.
-                            with failure ->
-                                return Error failure.Message
-                        }
-
-                    do!
-                        enqueue cancellation (fun () ->
-                            post (ClientEvent.ClipboardFinished(id, target, result))
-                            settle (Result.isOk result))
-                }
-                |> trackBackground
-
-        let mutable frameCopyAttempt = 0L
-
-        let copyClientFrameText text =
-            frameCopyAttempt <- frameCopyAttempt + 1L
-            let attempt = frameCopyAttempt
-            let target = state.active.target
-
-            copyWithConfirmation target None text (fun copied ->
-                if attempt = frameCopyAttempt then
-                    let retry = if copied then None else Some(target, text)
-                    post (ClientEvent.FrameCopyRetryChanged retry))
+                do! postAsync (ClientEvent.ClipboardFinished(pending.operation, pending.target, result))
+            }
+            |> trackBackground
 
         let exiting () = state.interaction.exiting
 
@@ -347,7 +322,6 @@ module internal ClientRuntime =
 
                 shutdownReply <- Some(id, reply)
                 act (ClientAction.SetExiting true)
-                let send = transport.ShutdownSender(Request.QuitAgent id)
                 act (ClientAction.Progress "Stopping the background host…")
 
                 let finish () =
@@ -358,7 +332,7 @@ module internal ClientRuntime =
                         let! result =
                             task {
                                 try
-                                    match! send deadline.Token with
+                                    match! transport.SendQuitAgent(id, deadline.Token) with
                                     | Ok() -> return! reply.Task.WaitAsync deadline.Token
                                     | Error problem -> return Error problem.text
                                 with
@@ -376,20 +350,20 @@ module internal ClientRuntime =
                                 match result with
                                 | Ok() when closeWindow ->
                                     stopped <- true
-                                    app |> Option.iter _.Stop()
+                                    this.Ui.Stop()
                                 | Ok() -> act (ClientAction.SetExiting false)
                                 | Error reason ->
                                     act (ClientAction.SetExiting false)
                                     act (ClientAction.Notice reason))
                     }
 
-                shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
+                finish () |> trackBackground
 
         let requestExit () =
             if not (exiting ()) then
                 if not state.connected then
                     stopped <- true
-                    app |> Option.iter _.Stop()
+                    this.Ui.Stop()
                 else
                     act (ClientAction.SetExiting true)
                     exitRejected <- false
@@ -446,7 +420,7 @@ module internal ClientRuntime =
                                         onLoop deadline.Token (fun () ->
                                             if not stopped && state.connected && transport.IsCurrent generation then
                                                 stopped <- true
-                                                app |> Option.iter _.Stop())
+                                                this.Ui.Stop())
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
                             // boundary: Exit-drain failure disconnects the transport and preserves drafts with a notice.
@@ -463,13 +437,13 @@ module internal ClientRuntime =
                             do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
                         }
 
-                    shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
+                    Task.Run(Func<Task>(fun () -> finish () :> Task)) |> trackBackground
 
         let execute effect =
             match effect with
             | ClientEffect.Setup work ->
                 match setupWorker with
-                | Some worker -> worker.Run work
+                | Some worker -> worker.Run(work, ClientEvent.Setup >> post)
                 | None ->
                     post (
                         ClientEvent.Setup(
@@ -490,16 +464,10 @@ module internal ClientRuntime =
                                 }
                         )
                     )
-            | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text ignore
-            | ClientEffect.CopyFrameText text -> copyClientFrameText text
-            | ClientEffect.CopySelection(key, snapshot) ->
-                let target =
-                    match key with
-                    | ReaderKey.Group cid -> cid
-                    | ReaderKey.Conversation target
-                    | ReaderKey.Panel(_, target, _, _) -> target
-
-                copyWithConfirmation target (Some(key, snapshot)) snapshot.SelectedText ignore
+            | ClientEffect.Copy(_, text)
+            | ClientEffect.CopyFrameText text -> copyWithConfirmation state.interaction.clipboardPending.Value text
+            | ClientEffect.CopySelection(_, snapshot) ->
+                copyWithConfirmation state.interaction.clipboardPending.Value snapshot.SelectedText
             | ClientEffect.ReadGitBranch(target, id, directory) ->
                 let running =
                     Task.Run<unit>(
@@ -553,24 +521,20 @@ module internal ClientRuntime =
                         | Ok() -> ()
                         | Error error -> act (ClientAction.Notice("Could not remove staged image. " + error.Message))
             | ClientEffect.OpenExternalEditor(target, version, text, extension) ->
-                app
-                |> Option.iter (fun ui ->
-                    ui.Suspend(fun token ->
-                        task {
-                            let! result = runExternalEditor (text, extension) token
-                            return fun () -> post (ClientEvent.ExternalEditFinished(target, version, result))
-                        })
-                    |> ignore)
+                this.Ui.Suspend(fun token ->
+                    task {
+                        let! result = runExternalEditor (text, extension) token
+                        return fun () -> post (ClientEvent.ExternalEditFinished(target, version, result))
+                    })
+                |> ignore
             | ClientEffect.Reconnect -> transport.Reconnect()
-            | ClientEffect.FocusNext -> app |> Option.iter _.FocusNext()
+            | ClientEffect.FocusNext -> this.Ui.FocusNext()
             | ClientEffect.NotifyAttention message ->
-                app
-                |> Option.iter (fun ui ->
-                    ui.NotifyAttention(
-                        "galatea",
-                        message,
-                        forceBell = (state.preferences.notifications = NotificationMode.Bell)
-                    ))
+                this.Ui.NotifyAttention(
+                    "galatea",
+                    message,
+                    forceBell = (state.preferences.notifications = NotificationMode.Bell)
+                )
             | ClientEffect.PanAvatar(width, height, dx, dy) -> stage.Pan(state, width, height, dx, dy)
             | ClientEffect.SavePreferences(id, updated) ->
                 let baseline = state.preferences
@@ -580,10 +544,9 @@ module internal ClientRuntime =
                     | Some path -> ClientPreferences.updateAsync path (ClientPreferences.mergeEdit baseline updated)
                     | None -> Task.FromResult(Error "Preferences file path is unavailable.")
 
-                preferenceWriter.EnqueueAsync(write, fun result -> postAsync (ClientEvent.PreferencesSaved(id, result)))
+                preferenceWriter.Enqueue(write, fun result -> postAsync (ClientEvent.PreferencesSaved(id, result)))
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> stage.ApplyAvatar target
-            | ClientEffect.RefreshAvatarOptions options -> stage.RefreshAvatarOptions options
             | ClientEffect.ReloadThemes -> stage.ReloadThemes()
             | ClientEffect.ReloadCompanionPacks -> stage.Reload()
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
@@ -599,7 +562,7 @@ module internal ClientRuntime =
                     let request = makeRequest id desired
 
                     if transport.TrySend request then
-                        state <- ClientRequests.registerSubscription request state
+                        post (ClientEvent.SubscriptionRegistered request)
                         desired
                     else
                         transport.Disconnect(transport.Generation, "Could not synchronize live subscriptions.")
@@ -672,16 +635,31 @@ module internal ClientRuntime =
 
             let connected = state.connected
             let groupOpenVersion = state.groupOpenVersion
-            let effects = apply event
+            let next, effects = ClientTransition.update Environment.TickCount64 event state
+            state <- next
 
             match event with
-            | ClientEvent.Act ClientAction.ReloadSettings -> stage.Reload()
-            | _ -> ()
+            | ClientEvent.ReadersPrepared _
+            | ClientEvent.SubscriptionRegistered _ -> false
+            | ClientEvent.StageFeedbackChanged _ ->
+                syncConfirmationTimer ()
+                false
+            | _ ->
+                paths.Reconcile(pathReadId next, next.interaction.reference |> Option.map _.queryId)
+                syncConfirmationTimer ()
 
-            syncSubscription (not connected && state.connected) (groupOpenVersion <> state.groupOpenVersion)
-            List.iter execute effects
+                match event with
+                | ClientEvent.Act ClientAction.ReloadSettings -> stage.Reload()
+                | _ -> ()
 
-        let loadConfiguration () = post ClientEvent.LoadConfiguration
+                syncSubscription (not connected && state.connected) (groupOpenVersion <> state.groupOpenVersion)
+                List.iter execute effects
+
+                match event with
+                | ClientEvent.Tick ->
+                    pulseTick <- pulseTick + 1
+                    false
+                | _ -> true
 
         let syncPulseActivity () =
             let active = (ClientChrome.activity state).IsSome
@@ -691,19 +669,13 @@ module internal ClientRuntime =
                 pulseWake.Writer.TryWrite() |> ignore
 
 
-        member _.Start() =
-            submit <-
-                eventHandler (fun () -> not stopped && not lifetime.IsCancellationRequested) handle (fun () ->
-                    pendingChanged.Writer.TryWrite() |> ignore
+        let dispatch =
+            eventHandler (fun () -> not stopped && not cancellation.IsCancellationRequested) handle (fun () ->
+                pendingChanged.Writer.TryWrite() |> ignore
+                syncPulseActivity ()
+                invalidate ())
 
-                    syncPulseActivity ()
-                    invalidate ())
-
-            transport.Start()
-            syncSubscription true false
-            stage.Reload()
-
-        member _.LoadPreferences() =
+        let loadPreferences () =
             preferencesPath
             |> Option.iter (fun path ->
                 let loaded =
@@ -715,153 +687,100 @@ module internal ClientRuntime =
 
                 post (ClientEvent.PreferencesLoaded loaded))
 
-        member _.LoadStartup packet = post (ClientEvent.Received packet)
-
-        member _.LoadInitialSession() = post ClientEvent.LoadInitialSession
-
-        member _.LoadConfiguration() = loadConfiguration ()
-
-
-        member _.Receive() = transport.Receive()
-
-        member private _.PrepareView(render, drawing) =
-            preparedReaders <- Map.empty
-            let struct (columns, lines) = device.Size
-
-            let applyTheme framePalette =
-                app
-                |> Option.iter (fun ui ->
-                    ui.Theme <- TerminalTheme.theme framePalette
-                    ui.SelectionStyle <- TerminalTheme.selectionStyle framePalette)
+        let frameView () =
+            let frame palette element layoutPrepared =
+                {
+                    Element = element
+                    Theme = TerminalTheme.theme palette
+                    SelectionStyle = TerminalTheme.selectionStyle palette
+                    LayoutPrepared = layoutPrepared
+                }
 
             match state.setup with
             | Some wizard ->
-                let current, screen =
-                    stage.PrepareSetup(drawing, ClientEvent.Setup >> post, state, wizard)
+                let palette, screen = stage.PrepareSetup(ClientEvent.Setup >> post, state, wizard)
 
-                applyTheme current
-                screen
+                frame palette screen ignore
             | None ->
-                let framePalette, terminalLink, companionDisplays, nextCompanionCharacter, renderAvatar =
-                    stage.PrepareFrame(state, drawing)
+                let struct (columns, lines) = device.Size
 
-                applyTheme framePalette
+                let palette, terminalLink, displays, character, renderAvatar =
+                    stage.PrepareFrame state
 
-                let inputs: TerminalClientView.FrameInputs =
-                    {
-                        columns = columns
-                        lines = lines
-                        palette = framePalette
-                        terminalLink = terminalLink
-                        pulse = pulseTick
-                        dispatch = act
-
-                        nextCompanionDisplay = fun mode -> companionDisplays[mode]
-                        nextCompanionCharacter = nextCompanionCharacter
-                        renderAvatar = renderAvatar
-                    }
-
-                let prepared = render inputs state
-                preparedReaders <- prepared.readers
-                prepared.element
-
-        member this.PrepareLayout(render) = this.PrepareView(render, false)
-        member this.PrepareFrame(render) = this.PrepareView(render, true)
-
-        member this.CreateUi(render) =
-            let mutable firstFrame = true
-
-            let ui =
-                UiApp(
-                    device,
-                    (fun () -> this.PrepareLayout render),
-                    frameView = (fun () -> this.PrepareFrame render),
-                    themeFor = (fun capabilities -> stage.ConfigureTerminal(state, capabilities)),
-                    interaction = (fun () -> state.interaction.terminal),
-                    // Frame preparation and input resolve focus and scroll positions.
-                    // These owner-loop messages use the same pure transition without
-                    // requesting another frame during preparation.
-                    onInteractionChange = (fun value -> state <- ClientTransition.commitTerminal value state),
-                    onCopyFrameText =
-                        (fun text ->
-                            if state.setup.IsSome then
-                                post (ClientEvent.Setup(SetupWizard.Msg.CopyFrameText text))
-                            else
-                                copyClientFrameText text),
-                    pointerScope =
-                        (fun () ->
-                            struct (state.active,
-                                    state.setup |> Option.map SetupWizard.pointerScope,
-                                    state.panel |> Option.map _.scope,
-                                    state.interaction.omniPalette.IsSome,
-                                    state.interaction.avatar
-                                    |> Option.map (fun avatar -> struct (avatar.uiHidden, avatar.display)))
-                            :> obj)
-                )
-
-            ui.AfterUpdate <-
-                fun () ->
-                    reconcileSize ()
-                    stage.Publish state
-
-
-            ui.FocusChanged <- ClientEvent.TerminalFocusChanged >> post
-
-            ui.UserActivity <- stage.NotifyUserActivity
-            ui.FrameDrawn <- stage.FrameDrawn
-            ui.FrameCompleted <- stage.FrameCompleted
-
-            ui.BeforeFrame <-
-                fun () ->
-                    if firstFrame then
-                        firstFrame <- false
-                        state.preferences.avatar |> Option.iter (Some >> stage.ApplyAvatar)
-
-                    if Interlocked.Exchange(&pulsePending, 0) = 1 then
-                        pulseTick <- pulseTick + 1
-                        apply ClientEvent.Tick |> List.iter execute
-
-                    stage.BeforeFrame state
-
-                    let feedback = stage.UpdateFeedback state.feedback
-
-                    if not (obj.ReferenceEquals(feedback, state.feedback)) then
-                        state <- { state with feedback = feedback }
-                        syncConfirmationTimer ()
-
-            // A control that disappears hands focus to its region, then to the composer.
-            ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
-
-            // Reader geometry derives from the arranged canvas bounds of this frame.
-            ui.LayoutPrepared <-
-                fun bounds ->
-                    let targets = Set.add state.readerKey (preparedReaders |> Map.keys |> Set.ofSeq)
-
-                    let layoutConversation (viewport: Rect) reader =
-                        (TranscriptPane.conversationLayout state viewport.Width viewport.Height reader).reader
-
-                    let prepared =
+                let prepared =
+                    render
+                        {
+                            columns = columns
+                            lines = lines
+                            palette = palette
+                            terminalLink = terminalLink
+                            pulse = pulseTick
+                            dispatch = act
+                            nextCompanionDisplay = fun mode -> displays[mode]
+                            nextCompanionCharacter = character
+                            renderAvatar = renderAvatar
+                        }
                         state
-                        |> ClientTransition.commitPreparedReaders preparedReaders
-                        |> ClientPresentation.prepareReaderLayouts layoutConversation targets bounds
 
-                    preparedReaders <- Map.empty
+                frame palette prepared.element (fun bounds ->
+                    post (ClientEvent.ReadersPrepared(prepared.readers, bounds)))
 
-                    if not (obj.ReferenceEquals(state.interaction.readers, prepared.interaction.readers)) then
-                        state <- ClientTransition.commitReaders prepared.interaction.readers state
+        let mutable firstFrame = true
 
-            ui
+        let ui =
+            UiApp(
+                device,
+                frameView,
+                interaction = (fun () -> state.interaction.terminal),
+                onInteractionChange = (fun interaction -> state <- ClientTransition.commitTerminal interaction state),
+                onCopyFrameText =
+                    (fun text ->
+                        if state.setup.IsSome then
+                            post (ClientEvent.Setup(SetupWizard.Msg.CopyFrameText text))
+                        else
+                            post (ClientEvent.FrameCopyRequested text)),
+                pointerScope =
+                    (fun () ->
+                        struct (state.active,
+                                state.setup |> Option.map SetupWizard.pointerScope,
+                                state.panel |> Option.map _.scope,
+                                state.interaction.omniPalette.IsSome,
+                                state.interaction.avatar
+                                |> Option.map (fun avatar -> struct (avatar.uiHidden, state.stageDisplay)))
+                        :> obj),
+                capabilitiesChanged =
+                    (fun capabilities ->
+                        stage.ConfigureTerminal capabilities
 
-        member _.Attach(ui, attach) =
-            reconcile ()
-            app <- Some ui
-            attach ui
-            syncPulseActivity ()
-            act ClientAction.RefreshGitBranch
+                        post (
+                            ClientEvent.TerminalGraphicsChanged(
+                                AvatarInteraction.automaticGraphics (Some capabilities)
+                            )
+                        )),
+                afterUpdate = reconcileSize,
+                focusChanged = (ClientEvent.TerminalFocusChanged >> post),
+                userActivity = stage.NotifyUserActivity,
+                frameDrawn = stage.FrameDrawn,
+                frameCompleted = stage.FrameCompleted,
+                ?frameCommitted = frameCommitted,
+                beforeFrame =
+                    (fun () ->
+                        if firstFrame then
+                            firstFrame <- false
+                            state.preferences.avatar |> Option.iter (Some >> stage.ApplyAvatar)
 
+                        if Interlocked.Exchange(&pulsePending, 0) = 1 then
+                            post ClientEvent.Tick
 
-        member _.CreateGitClock() =
-            let timer = new PeriodicTimer(TimeSpan.FromSeconds 10.)
+                        stage.BeforeFrame state
+                        let feedback = stage.UpdateFeedback state.feedback
+
+                        if not (obj.ReferenceEquals(feedback, state.feedback)) then
+                            post (ClientEvent.StageFeedbackChanged feedback)),
+                fallback = (fun region targets -> ClientNavigation.fallback state region targets)
+            )
+
+        let startGitClock (timer: PeriodicTimer) =
 
             let clock =
                 task {
@@ -879,9 +798,8 @@ module internal ClientRuntime =
                 }
 
             trackBackground clock
-            timer
 
-        member _.CreatePulseClock() =
+        let startPulseClock () =
             let clock =
                 task {
                     try
@@ -899,14 +817,15 @@ module internal ClientRuntime =
             trackBackground clock
 
 
-        member private _.RunUi(ui: UiApp) =
-            ui.FocusBy(ClientNavigation.resolveFocus state { state.focusOrigin with key = None })
-            let running = ui.RunAsync cancellation
-            ready.TrySetResult ui |> ignore
-            running
+        member private _.Ui: UiApp = ui
+        member private _.Dispatch(event: ClientEvent) = dispatch event
 
-        member private _.RunWithCleanup(start: (Task<unit> -> unit) -> Task) =
+        member _.Run(attach, startup) =
             task {
+                if Interlocked.Exchange(&started, 1) <> 0 then
+                    invalidOp "A client run can only start once."
+
+                use _lifetime = lifetime
                 let mutable receive = Task.CompletedTask
                 let mutable failure: exn option = None
 
@@ -932,7 +851,26 @@ module internal ClientRuntime =
                         remember error
 
                 try
-                    do! start (fun reader -> receive <- reader)
+                    for packet in startup do
+                        post (ClientEvent.Received packet)
+
+                    loadPreferences ()
+
+                    if loadInitialSession then
+                        post ClientEvent.LoadInitialSession
+
+                    post ClientEvent.LoadConfiguration
+                    stage.Reload()
+                    act ClientAction.RefreshGitBranch
+                    attach ui
+                    ui.FocusBy(ClientNavigation.resolveFocus state { state.focusOrigin with key = None })
+                    use timer = new PeriodicTimer(TimeSpan.FromSeconds 10.)
+                    startGitClock timer
+                    startPulseClock ()
+                    receive <- transport.Receive()
+                    let running = ui.RunAsync cancellation
+                    ready.SetResult()
+                    do! running
                 with
                 | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
                 // boundary: Preserve the UI failure while cancelling and joining owned effects.
@@ -948,13 +886,10 @@ module internal ClientRuntime =
                 for shell in shells.Values do
                     release shell.Stop
 
-                for running in
-                    [
-                        yield receive
-                        yield! Option.toList shutdownTask
-                        yield! shellTasks
-                        yield! backgroundTasks.Keys
-                    ] do
+                do! join clipboardWriter.Close
+                do! join preferenceWriter.Close
+
+                for running in [ yield receive; yield! shellTasks; yield! backgroundTasks.Keys ] do
                     do! join (fun () -> running)
 
                 do! join (fun () -> paths.Completion)
@@ -969,37 +904,6 @@ module internal ClientRuntime =
                 for error in Option.toList failure do
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw()
             }
-
-        member this.Run(ui, receive) =
-            this.RunWithCleanup(fun trackReceive ->
-                trackReceive receive
-                this.RunUi ui)
-
-        member this.RunClient(attach, startup, loadInitialSession) =
-            if loadInitialSession then
-                state <- ClientConversations.change selector (ConversationState.bind selector) state
-
-            this.RunWithCleanup(fun trackReceive ->
-                task {
-                    this.Start()
-
-                    for packet in startup do
-                        this.LoadStartup packet
-
-                    this.LoadPreferences()
-
-                    if loadInitialSession then
-                        this.LoadInitialSession()
-
-                    this.LoadConfiguration()
-                    trackReceive (this.Receive())
-
-                    let ui = this.CreateUi TerminalClientView.prepare
-                    this.Attach(ui, attach)
-                    use _gitClock = this.CreateGitClock()
-                    this.CreatePulseClock()
-                    do! this.RunUi ui
-                })
 
         member _.State = state
         member _.Act action = act action

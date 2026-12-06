@@ -3,10 +3,53 @@ namespace Galatea.Tui
 open Galatea.Protocol
 open Galatea.Terminal
 
+type GroupCreation =
+    {
+        presets: string list option
+        selectedPreset: GroupPreset option
+        confirmPresetDelete: bool
+    }
+
+    static member Empty =
+        {
+            presets = None
+            selectedPreset = None
+            confirmPresetDelete = false
+        }
+
+type GroupManagement =
+    {
+        snapshot: GroupSnapshot
+        coordinatorChange: Change<string>
+        memberEdits: Map<string, GroupMemberEdit>
+    }
+
+    static member Create snapshot =
+        {
+            snapshot = snapshot
+            coordinatorChange = Change.Keep
+            memberEdits = Map.empty
+        }
+
 [<RequireQualifiedAccess>]
 type GroupEditorMode =
-    | Create
-    | Manage of GroupSnapshot
+    | Create of GroupCreation
+    | Manage of GroupManagement
+
+[<RequireQualifiedAccess>]
+type GroupCandidates =
+    | Unloaded
+    | Loaded of entries: SessionListEntry list * next: string option
+
+    member this.Entries =
+        match this with
+        | GroupCandidates.Unloaded -> []
+        | GroupCandidates.Loaded(entries, _) -> entries
+
+    member this.Next =
+        match this with
+        | GroupCandidates.Unloaded -> None
+        | GroupCandidates.Loaded(_, next) -> next
 
 [<RequireQualifiedAccess>]
 type GroupEditorSelection =
@@ -23,15 +66,8 @@ type GroupEditorModel =
         drafts: int list
         nextDraft: int
         existing: string list
-        coordinatorChange: Change<string>
-        members: Map<string, GroupMemberEdit>
-        presets: string list option
-        selectedPreset: GroupPreset option
-        confirmPresetDelete: bool
         profiles: string list option
-        candidatesLoaded: bool
-        candidates: SessionListEntry list
-        nextSession: string option
+        candidates: GroupCandidates
         pendingDirectory: (PanelId * GroupField) option
     }
 
@@ -43,15 +79,8 @@ type GroupEditorModel =
             drafts = []
             nextDraft = 0
             existing = []
-            coordinatorChange = Change.Keep
-            members = Map.empty
-            presets = None
-            selectedPreset = None
-            confirmPresetDelete = false
             profiles = None
-            candidatesLoaded = false
-            candidates = []
-            nextSession = None
+            candidates = GroupCandidates.Unloaded
             pendingDirectory = None
         }
 
@@ -103,7 +132,14 @@ module GroupEditorModel =
 
         { model with fields = fields }
 
+    let workspace =
+        function
+        | "none" -> GroupWorkspace.None
+        | "dir_ro" -> GroupWorkspace.DirRo
+        | "worktree" -> GroupWorkspace.Worktree
+        | _ -> GroupWorkspace.DirRw
+
     let supportsWorkdir index (model: GroupEditorModel) =
         List.contains index model.drafts
         && (model.fields.TryFind(GroupField.Member(index, GroupMemberField.Workspace))
-            |> Option.forall (fun editor -> editor.Text <> "none"))
+            |> Option.forall (fun editor -> workspace editor.Text <> GroupWorkspace.None))

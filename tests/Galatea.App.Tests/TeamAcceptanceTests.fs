@@ -54,7 +54,10 @@ let private withTeamAsync respond body =
             let config = Config.parse json |> ok
             let configuration = ClientSettings.State(data, config)
             use store = Store.Open(Config.storeDirectory data)
-            use transport = SocketInput.create data HostLimits.maxClients ignore
+
+            use transport =
+                SocketInput.create data HostLimits.maxClients ignore CancellationToken.None
+
             let! composed = Composition.services data configuration CancellationToken.None
 
             let adapter =
@@ -98,7 +101,7 @@ let private withTeamAsync respond body =
 
             let settings =
                 {
-                    providerProfile = Config.snapshotModel config.model
+                    providerProfile = Config.ModelBindings().Snapshot config.model
                     model = "fixture"
                     effort = None
                     instructions = None
@@ -417,18 +420,23 @@ let private writers =
                 | other -> failtestf "writer query failed %O" other
 
                 let! refused =
-                    service.WorktreeRequest(WorktreeRequest.Reclaim aid, CancellationToken.None)
+                    service.WorktreeRequest(WorktreeRequest.Reclaim(WorktreeId.create aid), CancellationToken.None)
 
                 Expect.isError refused "open reviewer protects the checkout"
 
                 let! protectedApply =
-                    service.WorktreeRequest(WorktreeRequest.Apply(aid, repo, true), CancellationToken.None)
+                    service.WorktreeRequest(
+                        WorktreeRequest.Apply(WorktreeId.create aid, AbsolutePath.create (repo), true),
+                        CancellationToken.None
+                    )
 
                 Expect.isError protectedApply "open reviewer prevents apply with reclaim"
                 Expect.isFalse (File.Exists(Path.Combine(repo, "alpha"))) "reclaim refusal precedes apply"
                 service.CloseSession child
                 let history = store.Path alpha
-                let! reclaimed = request (Request.Worktree("reclaim", WorktreeRequest.Reclaim aid))
+
+                let! reclaimed =
+                    request (Request.Worktree("reclaim", WorktreeRequest.Reclaim(WorktreeId.create aid)))
 
                 match reclaimed with
                 | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt)) ->
@@ -475,7 +483,12 @@ let private presetEffort =
                 )
 
                 let launch name =
-                    request (Request.Group(name, GroupRequest.CreateFromPreset(name, repo)))
+                    request (
+                        Request.Group(
+                            name,
+                            GroupRequest.CreateFromPreset(ProfileName.create name, AbsolutePath.create repo)
+                        )
+                    )
 
                 let settings (member_: GroupMember) =
                     (store.Session(SessionId member_.session_id)).Value.settings
@@ -496,7 +509,9 @@ let private presetEffort =
                 Expect.isNone (settings lead).effort "the source member explicitly cleared its effort"
 
                 let! _ =
-                    request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("cleared", group)))
+                    request (
+                        Request.GroupPreset("save", GroupPresetRequest.SaveGroup(ProfileName.create "cleared", group))
+                    )
 
                 use saved =
                     JsonDocument.Parse(File.ReadAllText(Path.Combine(presets.FullName, "cleared.json")))
@@ -538,10 +553,17 @@ let private presetDefaultPrompt =
                 Expect.stringContains original "You are Galatea" "attached Root uses the default persona"
 
                 let! _ =
-                    request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("ordinary", group)))
+                    request (
+                        Request.GroupPreset("save", GroupPresetRequest.SaveGroup(ProfileName.create "ordinary", group))
+                    )
 
                 let! reopened =
-                    request (Request.Group("launch", GroupRequest.CreateFromPreset("ordinary", repo)))
+                    request (
+                        Request.Group(
+                            "launch",
+                            GroupRequest.CreateFromPreset(ProfileName.create "ordinary", AbsolutePath.create repo)
+                        )
+                    )
 
                 let! _, member_ = onlyGroupMember request reopened
                 let clone = (store.Session(SessionId member_.session_id)).Value
@@ -614,7 +636,7 @@ let private team =
                 Expect.isTrue (File.Exists(Path.Combine(data, "groups", "team.json"))) "plain JSON preset on disk"
 
                 let! loaded =
-                    request (Request.GroupPreset("get", GroupPresetRequest.Get preset.name))
+                    request (Request.GroupPreset("get", GroupPresetRequest.Get(ProfileName.create preset.name)))
 
                 Expect.equal
                     loaded
@@ -622,12 +644,22 @@ let private team =
                     "preset roundtrip"
 
                 let! created =
-                    request (Request.Group("create", GroupRequest.CreateFromPreset(preset.name, repo)))
+                    request (
+                        Request.Group(
+                            "create",
+                            GroupRequest.CreateFromPreset(ProfileName.create preset.name, AbsolutePath.create repo)
+                        )
+                    )
 
                 let! group = readGroup request (groupReceipt created)
 
                 let! copied =
-                    request (Request.GroupPreset("copy", GroupPresetRequest.SaveGroup("from-team", group.group_id)))
+                    request (
+                        Request.GroupPreset(
+                            "copy",
+                            GroupPresetRequest.SaveGroup(ProfileName.create "from-team", group.group_id)
+                        )
+                    )
 
                 match copied with
                 | ServerFrame.Reply(HostReply.GroupPreset("copy", GroupPresetReply.Saved snapshot)) ->
@@ -750,8 +782,7 @@ let private peerRelay =
                                     role_prompt = Some name
                                     is_coordinator = false
                                     profile = None
-                                    workspace = GroupWorkspace.None
-                                    workdir = None
+                                    workspace = InlineWorkspace.None
                                     provider = None
                                     model = None
                                     reasoning_effort = Galatea.Protocol.Change.Keep
@@ -849,7 +880,7 @@ let private creating =
                 Expect.isFalse (Directory.Exists empty.path) "empty directory removed"
 
                 let! result =
-                    WorktreeHost.acquireWorktree data store None (SessionId "writer") root CancellationToken.None
+                    WorktreeHost.acquireWorktree data store store.ReserveWorktree root CancellationToken.None
 
                 Expect.isError result "non-Git directory"
             })
@@ -896,7 +927,13 @@ let private restored =
                             mode = PermissionMode.Ask
                         }
 
-                    store.CreateSession(settings, None, None, DateTimeOffset.UtcNow, id = SessionId "owner")
+                    store.CreateSession(
+                        settings,
+                        SessionLineage.Root None,
+                        None,
+                        DateTimeOffset.UtcNow,
+                        id = SessionId "owner"
+                    )
                     |> ok
                     |> ignore
 
@@ -907,7 +944,11 @@ let private restored =
                 let! notices = WorktreeHost.reconcileStartup other restored CancellationToken.None
 
                 let admission =
-                    HostWorktrees(restored, HostConfig.defaults restored (fun _ -> failtest "no model") [])
+                    HostWorktrees(
+                        restored,
+                        HostConfig.defaults restored (fun _ -> failtest "no model") [],
+                        SessionCoordinator(ignore)
+                    )
 
                 for wt in refs do
                     Expect.equal (restored.GetWorktree wt.id).Value.state WorktreeState.Sealed "foreign tree sealed"
@@ -920,10 +961,10 @@ let private restored =
 
                 let config =
                     { HostConfig.defaults restored (fun _ -> failtest "no model") [] with
-                        reclaimWorktree = WorktreeHost.reclaimWorktree other
+                        worktrees.reclaim = WorktreeHost.reclaimWorktree other
                     }
 
-                use host = new Host(restored, config)
+                use host = Host.Start(restored, config)
                 let! deleted = host.Delete(SessionId "owner", true)
                 Expect.isOk deleted "restored owner deleted"
                 Expect.isNone (restored.Session(SessionId "owner")) "Session deleted"
@@ -949,7 +990,7 @@ let private siblingWorktrees =
                 let child (parent: Session) source =
                     task {
                         let! acquired =
-                            WorktreeHost.acquireWorktree data store None parent.id source CancellationToken.None
+                            WorktreeHost.acquireWorktree data store store.ReserveWorktree source CancellationToken.None
 
                         let wt = ok acquired
 
@@ -966,10 +1007,9 @@ let private siblingWorktrees =
                                 { parent.settings with
                                     workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                                 },
-                                Some parent.id,
+                                SessionLineage.Child(parent.id, origin),
                                 None,
-                                DateTimeOffset.UtcNow,
-                                origin = origin
+                                DateTimeOffset.UtcNow
                             )
                             |> ok
 
@@ -1157,7 +1197,12 @@ let private peerFiles =
                     "borrowed workspace projects as read-only"
 
                 Expect.equal
-                    (GroupPresets.request data host store (GroupPresetRequest.SaveGroup("borrowed", "files")))
+                    (GroupPresets.request
+                        (Config.ModelBindings().Read)
+                        data
+                        host
+                        store
+                        (GroupPresetRequest.SaveGroup(ProfileName.create "borrowed", "files")))
                     (Error "Borrowed read-only worktree members cannot be saved in a Group preset.")
                     "cannot promote a reviewer in a preset"
 
@@ -1215,7 +1260,7 @@ let private peerFiles =
                         store.Tasks other.id
                         |> List.exists (fun t ->
                             match t.state with
-                            | TaskState.WaitingForPermission _ -> true
+                            | (TaskState.Active(ActiveTaskState.WaitingForPermission _)) -> true
                             | _ -> false))
 
                 let approval = store.Tasks other.id |> List.find (fun t -> t.callId = "read-peer")
@@ -1228,7 +1273,7 @@ let private peerFiles =
                     store.Tasks peer.id
                     |> List.tryFind (fun t ->
                         match t.state with
-                        | TaskState.WaitingForPermission _ -> t.callId = "read-peer"
+                        | (TaskState.Active(ActiveTaskState.WaitingForPermission _)) -> t.callId = "read-peer"
                         | _ -> false)
 
                 do!
@@ -1425,8 +1470,7 @@ let private groupRollback =
                         {
                             handle = name
                             is_coordinator = false
-                            workspace = GroupWorkspace.Worktree
-                            workdir = Some path
+                            workspace = InlineWorkspace.Worktree(AbsolutePath.create path)
                             role_prompt = Some "review"
                             profile = None
                             provider = None
@@ -1457,7 +1501,7 @@ let private pruneMatrix =
 
                 let acquire () =
                     task {
-                        let! wt = WorktreeHost.acquireWorktree data store None root.id repo ct
+                        let! wt = WorktreeHost.acquireWorktree data store store.ReserveWorktree repo ct
                         return ok wt
                     }
 
@@ -1546,14 +1590,17 @@ let private pruneMatrix =
                         { root.settings with
                             workspace = Workspace.Worktree(borrowed, WorkspaceAccess.ReadOnly)
                         },
-                        None,
+                        SessionLineage.Root None,
                         None,
                         now ()
                     )
                     |> ok
 
                 let! _ = setSealed borrowed
-                let! refused = service.WorktreeRequest(WorktreeRequest.Reclaim borrowed.id, ct)
+
+                let! refused =
+                    service.WorktreeRequest(WorktreeRequest.Reclaim(WorktreeId.create borrowed.id), ct)
+
                 Expect.isError refused "open borrower"
 
                 let foreign =
@@ -1615,7 +1662,10 @@ let private pruneMatrix =
                 service.CloseSession borrower.id
                 do! prune false [ borrowed.id ] [ foreign.id ]
                 service.CloseSession root.id
-                let! _ = request (Request.Worktree("explicit", WorktreeRequest.Reclaim foreign.id))
+
+                let! _ =
+                    request (Request.Worktree("explicit", WorktreeRequest.Reclaim(WorktreeId.create foreign.id)))
+
                 Expect.isTrue (File.Exists(Path.Combine(repo, "baseline"))) "foreign checkout untouched"
                 let! notices = WorktreeHost.reconcileStartup data store CancellationToken.None
                 Expect.isEmpty notices "reclaimed rows produce no startup notices"
@@ -1987,12 +2037,18 @@ let private worktreePages =
 let private controlledApply =
     testCaseTask "controlled apply preserves the sealed index and refuses unsafe targets and oversized patches"
     <| fun () ->
-        withTeam (fun _ _ -> []) (fun data repo root store service _ request ->
+        withTeam (fun _ _ -> []) (fun data repo _ store service _ request ->
             task {
                 let ct = CancellationToken.None
 
                 let acquire () =
-                    WorktreeHost.acquireWorktree data store (Some 1) root.id repo ct
+                    task {
+                        match service.Host.Runtime.ReserveCheckout(store, Some 1) with
+                        | Error reason -> return Error reason
+                        | Ok lease ->
+                            use lease = lease
+                            return! WorktreeHost.acquireWorktree data store lease.Register repo ct
+                    }
 
                 let! reservations = Task.WhenAll [| acquire (); acquire () |]
                 let wt = reservations |> Array.choose Result.toOption |> Array.exactlyOne
@@ -2003,7 +2059,10 @@ let private controlledApply =
                     "one reservation wins the shared limit"
 
                 let apply dir reclaim =
-                    service.WorktreeRequest(WorktreeRequest.Apply(wt.id, dir, reclaim), ct)
+                    service.WorktreeRequest(
+                        WorktreeRequest.Apply(WorktreeId.create wt.id, AbsolutePath.create (dir), reclaim),
+                        ct
+                    )
 
                 let! active = apply repo false
                 Expect.isError active "only a sealed checkout may be applied"
@@ -2064,7 +2123,10 @@ let private controlledApply =
                 do! rejectManaged ()
 
                 let! unchanged =
-                    service.WorktreeRequest(WorktreeRequest.Apply(empty.id, repo, false), ct)
+                    service.WorktreeRequest(
+                        WorktreeRequest.Apply(WorktreeId.create empty.id, AbsolutePath.create (repo), false),
+                        ct
+                    )
 
                 Expect.equal unchanged (Error "No non-ignored changes to apply.") "empty sealed checkout"
 
@@ -2120,7 +2182,12 @@ let private controlledApply =
                 commit repo
 
                 let! applied =
-                    request (Request.Worktree("apply", WorktreeRequest.Apply(wt.id, repo, false)))
+                    request (
+                        Request.Worktree(
+                            "apply",
+                            WorktreeRequest.Apply(WorktreeId.create wt.id, AbsolutePath.create (repo), false)
+                        )
+                    )
 
                 match applied with
                 | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(row, dir, stat))) ->
@@ -2141,10 +2208,10 @@ let private controlledApply =
 let private gitlinkApply =
     testCaseTask "gitlink changes refuse apply and reclaim without altering either checkout"
     <| fun () ->
-        withTeam (fun _ _ -> []) (fun data repo root store service _ _ ->
+        withTeam (fun _ _ -> []) (fun data repo _ store service _ _ ->
             task {
                 let ct = CancellationToken.None
-                let! acquired = WorktreeHost.acquireWorktree data store None root.id repo ct
+                let! acquired = WorktreeHost.acquireWorktree data store store.ReserveWorktree repo ct
                 let wt = ok acquired
                 let git = Galatea.GitFixture.run wt.path
                 Directory.CreateDirectory(Path.Combine(wt.path, "module")) |> ignore
@@ -2164,7 +2231,11 @@ let private gitlinkApply =
                     if not present then
                         Directory.Delete(Path.Combine(wt.path, "module"))
 
-                    let! applied = service.WorktreeRequest(WorktreeRequest.Apply(wt.id, repo, true), ct)
+                    let! applied =
+                        service.WorktreeRequest(
+                            WorktreeRequest.Apply(WorktreeId.create wt.id, AbsolutePath.create (repo), true),
+                            ct
+                        )
 
                     Expect.equal
                         applied
@@ -2190,7 +2261,7 @@ let private ignoredApply =
     testCaseTask
         "apply with reclaim preserves a force-added ignored file and applies contextual hunks under local diff settings"
     <| fun () ->
-        withTeam (fun _ _ -> []) (fun data repo root store service _ _ ->
+        withTeam (fun _ _ -> []) (fun data repo _ store service _ _ ->
             task {
                 let git = Galatea.GitFixture.run repo
                 let original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n"
@@ -2211,7 +2282,7 @@ let private ignoredApply =
                     ]
 
                 let ct = CancellationToken.None
-                let! acquired = WorktreeHost.acquireWorktree data store None root.id repo ct
+                let! acquired = WorktreeHost.acquireWorktree data store store.ReserveWorktree repo ct
                 let wt = ok acquired
                 File.WriteAllText(Path.Combine(wt.path, "baseline"), changed)
                 File.WriteAllText(Path.Combine(wt.path, "forced.txt"), "preserved")
@@ -2227,7 +2298,13 @@ let private ignoredApply =
                     git [ "config"; key; value ]
 
                 store.SealWorktree(wt.id, Some "changes", DateTimeOffset.UtcNow) |> ok
-                let! applied = service.WorktreeRequest(WorktreeRequest.Apply(wt.id, repo, true), ct)
+
+                let! applied =
+                    service.WorktreeRequest(
+                        WorktreeRequest.Apply(WorktreeId.create wt.id, AbsolutePath.create (repo), true),
+                        ct
+                    )
+
                 Expect.isOk applied "apply followed by reclaim"
                 Expect.equal (File.ReadAllText(Path.Combine(repo, "baseline"))) changed "interior hunk applied"
 
@@ -2264,10 +2341,10 @@ fi
         testCaseTask
             "cancellation during check leaves the target clean and cancellation after Git writes returns success"
         <| fun () ->
-            withTeam (fun _ _ -> []) (fun data repo root store service _ _ ->
+            withTeam (fun _ _ -> []) (fun data repo _ store service _ _ ->
                 task {
                     let! acquired =
-                        WorktreeHost.acquireWorktree data store None root.id repo CancellationToken.None
+                        WorktreeHost.acquireWorktree data store store.ReserveWorktree repo CancellationToken.None
 
                     let wt = ok acquired
                     File.WriteAllText(Path.Combine(wt.path, "baseline"), "landed")
@@ -2326,7 +2403,10 @@ fi
                             use cancel = new CancellationTokenSource()
 
                             let pending =
-                                service.WorktreeRequest(WorktreeRequest.Apply(wt.id, repo, false), cancel.Token)
+                                service.WorktreeRequest(
+                                    WorktreeRequest.Apply(WorktreeId.create wt.id, AbsolutePath.create (repo), false),
+                                    cancel.Token
+                                )
 
                             try
                                 do! eventually 10. phase (fun () -> File.Exists(Path.Combine(bin, "entered-" + phase)))
@@ -2374,7 +2454,11 @@ let private concurrentApply =
 
                 let! results =
                     ids
-                    |> Array.map (fun id -> service.WorktreeRequest(WorktreeRequest.Apply(id, repo, false), ct))
+                    |> Array.map (fun id ->
+                        service.WorktreeRequest(
+                            WorktreeRequest.Apply(WorktreeId.create id, AbsolutePath.create (repo), false),
+                            ct
+                        ))
                     |> Task.WhenAll
 
                 Expect.hasLength (results |> Array.filter Result.isOk) 1 "one winner"

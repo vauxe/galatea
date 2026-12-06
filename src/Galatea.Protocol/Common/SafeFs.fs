@@ -22,10 +22,6 @@ module internal SafeFs =
         [<DllImport("libc")>]
         extern int close(int fd)
 
-    // The runtime shim passes the variadic mode argument correctly on Darwin arm64.
-    [<DllImport("System.Native", SetLastError = true)>]
-    extern nativeint private SystemNative_OpenAt(nativeint parent, string path, int flags, int mode)
-
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
 
@@ -40,10 +36,6 @@ module internal SafeFs =
 
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int private unlinkat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
-
-    // Uses F_GETFL/F_SETFL and preserves the other descriptor status flags.
-    [<DllImport("System.Native", SetLastError = true)>]
-    extern int private SystemNative_FcntlSetIsNonBlocking(nativeint fd, int value)
 
     let private fail = Galatea.UnixFileStatus.failIo
 
@@ -63,7 +55,7 @@ module internal SafeFs =
             if Galatea.UnixFileStatus.handleType handle <> 0x8000 then
                 raise (NotSupportedException "bounded file input must be seekable")
 
-            if SystemNative_FcntlSetIsNonBlocking(nativeint fd, 0) <> 0 then
+            if Galatea.UnixFileStatus.setNonBlocking fd false <> 0 then
                 fail "set blocking file input" (Marshal.GetLastPInvokeError())
 
             new FileStream(handle, FileAccess.Read)
@@ -165,13 +157,23 @@ module internal SafeFs =
 
     let private withTemporary parent createMode action =
         let temporary = Guid.NewGuid().ToString("N") + ".galatea.tmp"
-        // PAL_O_WRONLY | PAL_O_CLOEXEC | PAL_O_CREAT | PAL_O_EXCL
-        let fd = SystemNative_OpenAt(nativeint parent, temporary, 0x71, createMode)
+        let flags = Galatea.UnixFileStatus.openFlags ()
 
-        if fd < 0n then
+        let fd =
+            Galatea.UnixFileStatus.openAtCreate
+                parent
+                temporary
+                (flags.writeOnly
+                 ||| flags.closeOnExec
+                 ||| flags.create
+                 ||| flags.exclusive
+                 ||| flags.noFollow)
+                createMode
+
+        if fd < 0 then
             fail "create temporary file" (Marshal.GetLastPInvokeError())
 
-        use handle = new SafeFileHandle(fd, true)
+        use handle = new SafeFileHandle(nativeint fd, true)
         use output = new FileStream(handle, FileAccess.Write)
 
         let created =

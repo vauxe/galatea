@@ -18,6 +18,19 @@ module internal StoreSessions =
         else
             settings
 
+    let workspaceParameters workspace =
+        let tree, directory, access =
+            match workspace with
+            | Workspace.None -> None, None, None
+            | Workspace.Dir(path, access) -> None, Some path, Some access
+            | Workspace.Worktree(tree, access) -> Some tree.id, None, Some access
+
+        [
+            "@worktree", optional tree
+            "@directory", optional directory
+            "@access", optional (Option.map StoreWorktrees.accessKey access)
+        ]
+
     let readSession (reader: SqliteDataReader) : Session =
         let id = SessionId(reader.GetString 0)
         let parent = text reader 1 |> Option.map SessionId
@@ -32,12 +45,30 @@ module internal StoreSessions =
                 SessionLineage.Child(parent, turn)
             | _ -> raise (InvalidDataException "Invalid stored Session lineage.")
 
+        let workspace =
+            match text reader 14, text reader 15, text reader 16 with
+            | None, None, None -> Workspace.None
+            | None, Some path, Some access -> Workspace.Dir(path, StoreWorktrees.readAccess access)
+            | Some tree, None, Some access ->
+                Workspace.Worktree(
+                    {
+                        id = tree
+                        repoRoot = reader.GetString 17
+                        path = reader.GetString 18
+                        baseCommit = reader.GetString 19
+                    },
+                    StoreWorktrees.readAccess access
+                )
+            | _ -> raise (InvalidDataException "Invalid stored Session workspace.")
+
         {
             id = id
             lineage = lineage
             title = text reader 3
             head = text reader 4 |> Option.map MessageId
-            settings = StoreJson.decodeSettings (reader.GetString 5) |> sessionSettings parent
+            settings =
+                StoreJson.decodeSettings workspace (reader.GetString 5)
+                |> sessionSettings parent
             spent = StoreJson.decodeUsage (reader.GetString 6)
             budget = integer reader 7
             autoClose = reader.GetBoolean 12
@@ -47,7 +78,17 @@ module internal StoreSessions =
         }
 
     let sessionColumns =
-        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, origin_turn_id, auto_close, activated_tools"
+        """id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, origin_turn_id, auto_close, activated_tools,
+           worktree_id, workspace_path, workspace_access,
+           (SELECT repo_root FROM worktrees WHERE id=sessions.worktree_id),
+           (SELECT path FROM worktrees WHERE id=sessions.worktree_id),
+           (SELECT base_commit FROM worktrees WHERE id=sessions.worktree_id)"""
+
+    [<Literal>]
+    let sessionColumnCount = 20
+
+    let workspaceDirectory =
+        "coalesce(workspace_path,(SELECT path FROM worktrees WHERE id=sessions.worktree_id))"
 
     let sessionIn transaction (SessionId id) =
         query transaction $"SELECT %s{sessionColumns} FROM sessions WHERE id = @id;" [ "@id", box id ] readSession
@@ -104,9 +145,9 @@ module internal StoreSessions =
 
     let readSummaryRow (reader: SqliteDataReader) =
         readSession reader,
-        ofUnix (reader.GetInt64 14),
-        (text reader 15 |> Option.map StoreJson.readParts),
-        (text reader 16 |> readTodos)
+        ofUnix (reader.GetInt64 sessionColumnCount),
+        (text reader (sessionColumnCount + 1) |> Option.map StoreJson.readParts),
+        (text reader (sessionColumnCount + 2) |> readTodos)
 
     let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
         {
@@ -120,26 +161,23 @@ module internal StoreSessions =
     let createSession
         transaction
         settings
-        parent
+        lineage
         (title: string option)
         now
         chosenId
-        (selector: string option)
-        origin
         (budget: int64 option)
         (autoClose: bool)
         activatedTools
         =
-        let root =
-            match parent with
-            | None when Option.isSome origin -> Error "A root Session cannot have an origin turn."
-            | None -> Ok None
-            | Some _ when Option.isNone origin -> Error "A child Session requires an origin turn."
-            | Some _ when Option.isSome selector -> Error "Only a root Session can have a selector."
-            | Some parentId ->
-                let (SessionId sid) = parentId
-                let (MessageId turn) = Option.get origin
+        let parent, selector, origin =
+            match lineage with
+            | SessionLineage.Root selector -> None, selector, None
+            | SessionLineage.Child(parent, origin) -> Some parent, None, Some origin
 
+        let root =
+            match lineage with
+            | SessionLineage.Root _ -> Ok None
+            | SessionLineage.Child((SessionId sid as parentId), MessageId turn) ->
                 let attached =
                     query
                         transaction
@@ -174,25 +212,26 @@ module internal StoreSessions =
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, budget, created_at, last_activity_at, origin_turn_id, auto_close, activated_tools) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"
-                [
-                    "@id", box id
-                    "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
-                    "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
-                    "@title", optional title
-                    "@selector", optional selector
-                    "@settings", box (StoreJson.encodeSettings (sessionSettings parent settings))
-                    "@spent", box (StoreJson.encodeUsage Usage.zero)
-                    "@budget", optional budget
-                    "@activated", box (StoreJson.strings (Set.toList activatedTools))
-                    "@autoClose", box autoClose
-                    "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
-                    "@at", box (toUnix now)
-                ]
+                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, worktree_id, workspace_path, workspace_access, spent, budget, created_at, last_activity_at, origin_turn_id, auto_close, activated_tools) VALUES (@id, @parent, @root, @title, @selector, @settings, @worktree, @directory, @access, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"
+                (workspaceParameters settings.workspace
+                 @ [
+                     "@id", box id
+                     "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
+                     "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
+                     "@title", optional title
+                     "@selector", optional selector
+                     "@settings", box (StoreJson.encodeSettings (sessionSettings parent settings))
+                     "@spent", box (StoreJson.encodeUsage Usage.zero)
+                     "@budget", optional budget
+                     "@activated", box (StoreJson.strings (Set.toList activatedTools))
+                     "@autoClose", box autoClose
+                     "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
+                     "@at", box (toUnix now)
+                 ])
             |> ignore
 
             sessionIn transaction (SessionId id) |> Option.get)
         |> Result.bind (fun child ->
-            match Workspace.ownedWorktree child.settings.workspace with
+            match Workspace.ownedWorktree settings.workspace with
             | Some wt -> StoreWorktrees.claim transaction child.id wt now |> Result.map (fun () -> child)
             | None -> Ok child)

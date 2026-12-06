@@ -305,7 +305,7 @@ let tests =
                         oldListener.Dispose()
                         dropped.Dispose()
 
-                        use transport = SocketInput.create directory 2 ignore
+                        use transport = SocketInput.create directory 2 ignore stop.Token
 
                         let handling request _ =
                             Task.FromResult(ServerFrame.Reply(HostReply.Quitting(Request.id request)))
@@ -313,7 +313,8 @@ let tests =
                         let server =
                             transport.Run(
                                 {
-                                    withSessionDetail = fun (_, register) -> register None
+                                    sessionSnapshot = fun _ target -> target, None
+                                    groupSnapshot = fun _ -> Ok None
                                     request = handling
                                     failed = ignore
                                     stop = stop.Cancel
@@ -328,8 +329,7 @@ let tests =
                                                         }
                                                 )
                                             ]
-                                },
-                                stop.Token
+                                }
                             )
 
                         do!

@@ -253,7 +253,7 @@ module ClientPresentation =
                 && (target.entry |> Option.forall ((=) item.id)))
             |> Option.map _.id)
 
-    let private orderedItems conversation = ConversationItems.ordered conversation
+    let private orderedItems (conversation: ConversationState) = conversation.timeline.Ordered
 
     let private projectItems selected (project: ClientItem -> TranscriptEntry) (conversation: ConversationState) =
         let revealed = revealEntry conversation
@@ -496,7 +496,7 @@ module ClientPresentation =
             | None -> not conversation.items.IsEmpty
             | Some prior ->
                 not (obj.ReferenceEquals(prior.items, conversation.items))
-                || not (obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder))
+                || not (obj.ReferenceEquals(prior.timeline.Order, conversation.timeline.Order))
 
         let unchanged =
             not sourceChanged

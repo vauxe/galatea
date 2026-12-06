@@ -6,16 +6,29 @@ open System.Text.Json.Nodes
 open Galatea.Protocol
 open Galatea.Tui
 
+let provider kind endpoint keyEnv keyFile authFile =
+    ProviderDto.ofFields kind endpoint keyEnv keyFile authFile
+    |> Result.defaultWith failwith
+
+let changeProvider (original: ProviderDto) kind endpoint keyEnv keyFile authFile =
+    provider
+        (defaultArg kind original.kind)
+        (defaultArg endpoint original.base_url)
+        (defaultArg keyEnv original.key_env)
+        (defaultArg keyFile original.key_file)
+        (defaultArg authFile original.auth_file)
+
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
         {
             provider = "openai"
-            kind = Galatea.App.Common.ProviderKind.OpenAi
+            connection =
+                ProviderConnection.ApiKey(
+                    ApiKeyDialect.OpenAi,
+                    ProviderKind.OpenAi.defaultBaseUrl,
+                    CredentialSource.Environment "OPENAI_API_KEY"
+                )
             model = "echo"
-            base_url = "https://api.openai.com/v1"
-            key_env = None
-            key_file = None
-            auth_file = None
             context_window = 32_768L
             max_tokens = 4096L
             reasoning_effort = None
@@ -102,9 +115,9 @@ let handle directory startup request =
     let state = ClientSettings.State(directory, startup)
 
     match request with
-    | SettingsRequest.Get workdir -> state.Get workdir
+    | SettingsRequest.Get workdir -> state.Get(workdir, [])
     | SettingsRequest.Update(expectedVersion, sections) ->
-        state.Update(expectedVersion, sections) |> Result.mapError _.text
-    | SettingsRequest.Reload -> state.Get None
+        state.Update(expectedVersion, sections, []) |> Result.mapError _.text
+    | SettingsRequest.Reload -> state.Get(None, [])
     | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."
     | SettingsRequest.AvailableModels _ -> Error "Available models use the async handler."

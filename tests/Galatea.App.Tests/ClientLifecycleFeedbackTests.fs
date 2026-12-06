@@ -390,7 +390,7 @@ let tests =
                 omits "More results" loading
                 let after, stale = act (ClientAction.SearchHistory cursor) loading
                 Expect.isEmpty stale "old cursor ignored while searching"
-                Expect.equal after.panel.Value.requestId (Some(requestId sent)) "beta remains pending"
+                Expect.equal after.panel.Value.request (Some(requestId sent)) "beta remains pending"
                 let betaCursor = Some "beta-cursor"
                 let beta = receive (page (requestId sent) betaCursor) after
                 shows "More results" beta
@@ -428,11 +428,12 @@ let tests =
                 let fresh =
                     effects
                     |> List.pick (function
-                        | ClientEffect.Send(Request.Profile(id, ProfileRequest.Get "tester")) -> Some id
+                        | ClientEffect.Send(Request.Profile(id, ProfileRequest.Get name)) when name.value = "tester" ->
+                            Some id
                         | _ -> None)
 
                 Expect.notEqual fresh (requestId sent) "new request"
-                Expect.equal exposed.panel.Value.requestId (Some fresh) "uncovered page owns new read"
+                Expect.equal exposed.panel.Value.request (Some fresh) "uncovered page owns new read"
 
             testCase "Hub opened offline requests Groups and filtered Sessions on reconnect"
             <| fun () ->
@@ -501,7 +502,10 @@ let tests =
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
-                    Expect.equal (local.candidates |> List.map _.snapshot.session) [ root.session ] "eligible Sessions"
+                    Expect.equal
+                        (local.candidates.Entries |> List.map _.snapshot.session)
+                        [ root.session ]
+                        "eligible Sessions"
                 | _ -> failtest "Expected group editor"
 
             testCase "successful Group preset list retry clears its feedback error"
@@ -526,7 +530,7 @@ let tests =
 
             testCase "Group editor loads offline-expanded session candidates on reconnect"
             <| fun () ->
-                let editor = GroupEditorModel.Empty GroupEditorMode.Create
+                let editor = GroupEditorModel.Empty(GroupEditorMode.Create GroupCreation.Empty)
 
                 let offline =
                     initial ()
@@ -554,7 +558,7 @@ let tests =
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
-                    Expect.isTrue local.candidatesLoaded "an empty page is loaded"
+                    Expect.equal local.candidates (GroupCandidates.Loaded([], None)) "an empty page is loaded"
                 | _ -> failtest "Expected group editor"
 
                 Expect.isEmpty (snd (ClientState.initializePanel loaded.panel.Value loaded)) "already loaded"
@@ -610,6 +614,6 @@ let tests =
             <| fun () ->
                 let loading = ClientState.create "/project" "draft" |> openPanel PanelKind.Status
                 shows "Loading host status…" loading
-                let failed = refuse loading.panel.Value.requestId.Value loading
+                let failed = refuse loading.panel.Value.request.Value loading
                 shows "Host status unavailable." failed
         ]

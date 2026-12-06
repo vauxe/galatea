@@ -22,11 +22,12 @@ let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
     {
         provider = kind.key
         definition =
-            {
-                kind = kind
-                baseUrl = ProviderKinds.normalizeEndpoint baseUrl |> Option.get
-                auth = ProviderAuth.ApiKeyEnv "GALATEA_ADAPTER_TEST_UNSET"
-            }
+            let endpoint = ProviderKinds.normalizeEndpoint baseUrl |> Option.get
+
+            match ApiKeyDialect.tryOfKind kind with
+            | Some dialect ->
+                ProviderDefinition.ApiKey(dialect, endpoint, CredentialSource.Environment "GALATEA_ADAPTER_TEST_UNSET")
+            | None -> ProviderDefinition.ChatGpt(endpoint, "/tmp/fixture.json")
         model = "fixture-model"
         maxOutputTokens = 1000L
         window = ContextWindow.Explicit 100_000L
@@ -34,6 +35,27 @@ let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
         reasoningSummary = None
         maxResponseBytes = 4_194_304
     }
+
+let private replaceCredential auth (definition: ProviderDefinition) =
+    match auth with
+    | ProviderAuth.ChatGptAuthFile file -> ProviderDefinition.ChatGpt(definition.baseUrl, file)
+    | ProviderAuth.ApiKeyEnv name ->
+        ProviderDefinition.ApiKey(
+            ApiKeyDialect.tryOfKind definition.kind |> Option.get,
+            definition.baseUrl,
+            CredentialSource.Environment name
+        )
+    | ProviderAuth.ApiKeyFile file ->
+        ProviderDefinition.ApiKey(
+            ApiKeyDialect.tryOfKind definition.kind |> Option.get,
+            definition.baseUrl,
+            CredentialSource.File file
+        )
+
+let private replaceEndpoint url =
+    function
+    | ProviderDefinition.ApiKey(dialect, _, source) -> ProviderDefinition.ApiKey(dialect, url, source)
+    | ProviderDefinition.ChatGpt(_, file) -> ProviderDefinition.ChatGpt(url, file)
 
 let private settings model : Settings =
     {
@@ -95,8 +117,7 @@ let private testScope config =
 
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
-let private parseRendered (value: JsonObject) =
-    JsonNode.Parse(ReadOnlySpan(TestJson.bytes value)) |> nonNull
+let private parseRendered = RequestPayload.toJson >> JsonNode.Parse >> nonNull
 
 /// The node at a dotted path; numeric segments index arrays.
 let private at (path: string) (value: JsonNode) : JsonNode | null =
@@ -232,10 +253,10 @@ let private renderingTests =
                             use store = Store.Open(Path.Combine(directory, kind.key))
 
                             use host =
-                                new Host(
+                                Host.Start(
                                     store,
                                     { HostConfig.defaults store (fun _ -> adapter) [] with
-                                        instructions = fun _ _ -> "frozen system text"
+                                        instructions = fun _ -> "frozen system text"
                                     }
                                 )
 
@@ -272,7 +293,8 @@ let private renderingTests =
                                         prefix
                                         "native replay, tools and instructions are identical"
 
-                                    let before, after = render model noImages prefix, render model noImages side
+                                    let before = render model noImages prefix |> parseRendered
+                                    let after = render model noImages side |> parseRendered
 
                                     let field =
                                         if kind = ProviderKind.OpenAi || kind = ProviderKind.ChatGpt then
@@ -402,8 +424,8 @@ let private renderingTests =
                     let model = resolved kind "fixture-model"
 
                     Expect.equal
-                        ((render model noImages preview).ToJsonString())
-                        ((render model noImages plain).ToJsonString())
+                        ((render model noImages preview |> RequestPayload.toJson))
+                        ((render model noImages plain |> RequestPayload.toJson))
                         "diff adds no request content"
 
                 Expect.equal (Context.estimate None preview) (Context.estimate None plain) "diff adds no context weight"
@@ -431,11 +453,11 @@ let private renderingTests =
                         ProviderKind.OpenAiCompat, ChatDialect.render
                     ] do
                     let model = resolved kind "fixture-model"
-                    let rendered = (render model noImages diff).ToJsonString()
+                    let rendered = (render model noImages diff |> RequestPayload.toJson)
 
                     Expect.equal
                         rendered
-                        ((render model noImages empty).ToJsonString())
+                        ((render model noImages empty |> RequestPayload.toJson))
                         "diff-only matches empty-result text"
 
                     Expect.stringContains rendered Presentation.emptyResult "the provider receives a non-empty result"
@@ -2185,7 +2207,7 @@ let private httpTests =
                                                 { Galatea.Protocol.SessionSetup.empty with
                                                     provider = Some "responses"
                                                     model = Some "tts-private"
-                                                    workdir = Some directory
+                                                    workdir = Some(Galatea.Protocol.AbsolutePath.create directory)
                                                 }
                                         )
 
@@ -2213,7 +2235,7 @@ let private httpTests =
                                 store.Session(Backend.Selectors.session "discovery") |> Option.get |> _.settings
 
                             let persisted =
-                                Config.sessionModel frozen |> Result.defaultWith failtest |> Option.get
+                                Config.ModelBindings().Read frozen |> Result.defaultWith failtest |> Option.get
 
                             Expect.equal frozen.effort (Some "high") "effort-only rebind applied"
 
@@ -2233,9 +2255,9 @@ let private httpTests =
                         let config =
                             { configuration ProviderKind.Anthropic endpoint with
                                 definition =
-                                    { (configuration ProviderKind.Anthropic endpoint).definition with
-                                        auth = ProviderAuth.ApiKeyEnv key
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ApiKeyEnv key)
+                                        (configuration ProviderKind.Anthropic endpoint).definition
                             }
 
                         let server =
@@ -2293,9 +2315,9 @@ let private httpTests =
                         let config =
                             { configuration ProviderKind.OpenAi endpoint with
                                 definition =
-                                    { (configuration ProviderKind.OpenAi endpoint).definition with
-                                        auth = ProviderAuth.ApiKeyEnv key
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ApiKeyEnv key)
+                                        (configuration ProviderKind.OpenAi endpoint).definition
                             }
 
                         let server =
@@ -2368,9 +2390,9 @@ let private httpTests =
                         let config =
                             { configuration ProviderKind.OpenAiCompat endpoint with
                                 definition =
-                                    { (configuration ProviderKind.OpenAiCompat endpoint).definition with
-                                        auth = ProviderAuth.ApiKeyEnv key
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ApiKeyEnv key)
+                                        (configuration ProviderKind.OpenAiCompat endpoint).definition
                             }
 
                         let server =
@@ -2475,10 +2497,7 @@ let private httpTests =
 
                             let config =
                                 { config with
-                                    definition =
-                                        { config.definition with
-                                            auth = ProviderAuth.ApiKeyEnv key
-                                        }
+                                    definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
                                 }
 
                             let adapter = testScope config (settings "fixture-model")
@@ -2521,9 +2540,9 @@ let private httpTests =
                         let config =
                             { configuration ProviderKind.OpenAiCompat endpoint with
                                 definition =
-                                    { (configuration ProviderKind.OpenAiCompat endpoint).definition with
-                                        auth = ProviderAuth.ApiKeyEnv key
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ApiKeyEnv key)
+                                        (configuration ProviderKind.OpenAiCompat endpoint).definition
                                 maxResponseBytes = 2048
                                 maxOutputTokens = 100L
                             }
@@ -2605,9 +2624,9 @@ let private httpTests =
                         let config =
                             { configuration ProviderKind.ChatGpt "http://127.0.0.1:9" with
                                 definition =
-                                    { (configuration ProviderKind.ChatGpt "http://127.0.0.1:9").definition with
-                                        auth = ProviderAuth.ChatGptAuthFile path
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ChatGptAuthFile path)
+                                        (configuration ProviderKind.ChatGpt "http://127.0.0.1:9").definition
                             }
 
                         ChatGptCredentials.write path registration
@@ -2673,9 +2692,9 @@ let private credentialRegressionTests =
                     let config =
                         { configuration ProviderKind.ChatGpt "https://example.test" with
                             definition =
-                                { (configuration ProviderKind.ChatGpt "https://example.test").definition with
-                                    auth = ProviderAuth.ChatGptAuthFile "/tmp/fixture.json"
-                                }
+                                replaceCredential
+                                    (ProviderAuth.ChatGptAuthFile "/tmp/fixture.json")
+                                    (configuration ProviderKind.ChatGpt "https://example.test").definition
                         }
 
                     let scope =
@@ -2803,9 +2822,9 @@ let private credentialRegressionTests =
                         let config =
                             { configuration ProviderKind.ChatGpt "https://example.test" with
                                 definition =
-                                    { (configuration ProviderKind.ChatGpt "https://example.test").definition with
-                                        auth = ProviderAuth.ChatGptAuthFile "/tmp/fixture.json"
-                                    }
+                                    replaceCredential
+                                        (ProviderAuth.ChatGptAuthFile "/tmp/fixture.json")
+                                        (configuration ProviderKind.ChatGpt "https://example.test").definition
                             }
 
                         let source: ChatGptAuth.Source =
@@ -2842,10 +2861,7 @@ let private apiKeyConfiguration kind endpoint key =
     let config = configuration kind endpoint
 
     { config with
-        definition =
-            { config.definition with
-                auth = ProviderAuth.ApiKeyEnv key
-            }
+        definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
     }
 
 let private testAdapterFor client clock config =
@@ -2885,10 +2901,7 @@ let private wireCompatibilityTest =
 
                     let config =
                         { config with
-                            definition =
-                                { config.definition with
-                                    auth = ProviderAuth.ApiKeyEnv key
-                                }
+                            definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
                         }
 
                     let transport =
@@ -3026,7 +3039,7 @@ let private deadlineTests =
 
                             let adapter = testAdapter client clock key
                             use store = Store.Open directory
-                            use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [])
+                            use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                             let root =
                                 host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
@@ -3442,7 +3455,7 @@ let private anthropicRegressionTests =
             <| fun () ->
                 let strict field =
                     let schema =
-                        parse (
+                        RequestPayload.parse (
                             """{"type":"object","properties":{"f":"""
                             + field
                             + """},"additionalProperties":false}"""
@@ -3768,15 +3781,15 @@ let private scopeTests =
 
                     { config with
                         provider = "shared"
-                        definition = { config.definition with auth = auth }
+                        definition = replaceCredential auth config.definition
                     }
 
                 let send (config: ProviderConfiguration) account bearer modelRequest =
                     task {
                         let mutable sent = ""
 
-                        let transport _ _ _ { json = body } (event: JsonElement -> Next) _ =
-                            sent <- body.ToJsonString()
+                        let transport _ _ _ body (event: JsonElement -> Next) _ =
+                            sent <- (RequestPayload.toJson body)
 
                             let raw =
                                 match config.kind with
@@ -3832,10 +3845,7 @@ let private scopeTests =
 
                     let moved =
                         { config with
-                            definition =
-                                { config.definition with
-                                    baseUrl = "https://provider.invalid/case"
-                                }
+                            definition = replaceEndpoint "https://provider.invalid/case" config.definition
                         }
 
                     let! _, differentName = send renamed "subject" "initial-token" replay
@@ -3888,16 +3898,13 @@ let private persistentScopeTests =
 
                         let config =
                             { baseConfig with
-                                definition =
-                                    { baseConfig.definition with
-                                        auth = ProviderAuth.ApiKeyFile path
-                                    }
+                                definition = replaceCredential (ProviderAuth.ApiKeyFile path) baseConfig.definition
                             }
 
                         let sent = ResizeArray<_>()
 
-                        let transport _ _ headers { json = body } onEvent _ =
-                            sent.Add(headers, body.ToJsonString())
+                        let transport _ _ headers body onEvent _ =
+                            sent.Add(headers, (RequestPayload.toJson body))
 
                             match onEvent (element responsesTurn) with
                             | Next.Fail failure -> Task.FromResult(Error failure)
@@ -4004,10 +4011,7 @@ let private persistentScopeTests =
 
                                 let config =
                                     { config with
-                                        definition =
-                                            { config.definition with
-                                                auth = ProviderAuth.ApiKeyEnv key
-                                            }
+                                        definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
                                     }
 
                                 let send home (history: ModelRequest) =
@@ -4017,8 +4021,8 @@ let private persistentScopeTests =
 
                                         let mutable submitted = ""
 
-                                        let transport _ _ _ { json = body } onEvent _ =
-                                            submitted <- body.ToJsonString()
+                                        let transport _ _ _ body onEvent _ =
+                                            submitted <- (RequestPayload.toJson body)
 
                                             match onEvent (element raw) with
                                             | Next.Fail failure -> Task.FromResult(Error failure)
@@ -4261,7 +4265,10 @@ let private boundaryRegressionTests =
                         "no native tool block"
 
                     let history = [ user "start"; MessageBody.Assistant turn; user "continue" ]
-                    let replay = renderMessages model noImages (request model.model history)
+
+                    let replay =
+                        renderMessages model noImages (request model.model history) |> parseRendered
+
                     let assistant = (nonNull (at "messages.1.content" replay)).ToJsonString()
                     Expect.stringContains assistant "visible" "validated text is replayed"
                     Expect.stringContains assistant "signed" "validated thinking is replayed"
@@ -4473,22 +4480,23 @@ let private boundaryRegressionTests =
 
                             let config =
                                 { config with
-                                    definition =
-                                        { config.definition with
-                                            auth = ProviderAuth.ApiKeyEnv key
-                                        }
+                                    definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
                                 }
 
                             let configured = settings "fixture-model"
                             let model = RequestModel.resolve config configured fixtureScope
                             let history = ChatDialect.decode model (element chatTurn) |> decoded
 
-                            let transport _ _ _ { json = body } onEvent _ =
+                            let transport _ _ _ body onEvent _ =
                                 Expect.isFalse
-                                    (body.ToJsonString().Contains "marker-thought")
+                                    ((RequestPayload.toJson body).Contains "marker-thought")
                                     "credential failure renders neutral history"
 
-                                Expect.stringContains (body.ToJsonString()) "Checking" "visible history remains"
+                                Expect.stringContains
+                                    ((RequestPayload.toJson body))
+                                    "Checking"
+                                    "visible history remains"
+
                                 onEvent (element chatTurn) |> ignore
                                 Task.FromResult(Ok())
 
@@ -4579,8 +4587,8 @@ let private boundaryRegressionTests =
 
                             let mutable bodies = []
 
-                            let transport _ _ _ { json = body } onEvent _ =
-                                bodies <- body :: bodies
+                            let transport _ _ _ body onEvent _ =
+                                bodies <- parseRendered body :: bodies
                                 onEvent (element chatTurn) |> ignore
                                 Task.FromResult(Ok())
 
@@ -4645,10 +4653,7 @@ let private boundaryRegressionTests =
                                 model
                                 "http://provider.invalid"
                                 []
-                                {
-                                    json = JsonObject()
-                                    hasImages = false
-                                }
+                                (RequestPayload.Object [])
                                 (fun _ -> failtest "Malformed JSON reached the consumer")
                                 CancellationToken.None
 
@@ -4980,12 +4985,12 @@ let private boundaryRegressionTests =
                                         kind = ToolKind.Read
                                         source = ToolSource.Local "test"
                                         target = fun _ _ -> Ok(Target.Path "/tmp")
-                                        inlineWait = fun _ -> TimeSpan.FromSeconds 1.
+                                        inlineWait = fun _ -> ToolInlineWait.milliseconds 1000u
                                         run = fun _ _ _ -> failtest "terminal call was executed"
                                     }
 
                                 use store = Store.Open(Path.Combine(directory, name))
-                                use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
+                                use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
 
                                 let root =
                                     host.CreateSession
@@ -5033,7 +5038,7 @@ let private boundaryRegressionTests =
 
                             let adapter = testAdapter client TimeProvider.System key
                             use store = Store.Open directory
-                            use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [])
+                            use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                             let root =
                                 host.CreateSession(settings "fixture-model") |> Fixtures.requireOk "session"
@@ -5127,6 +5132,7 @@ let private boundaryRegressionTests =
 
                     let display model =
                         renderMessages model noImages request
+                        |> parseRendered
                         |> at "thinking.display"
                         |> Option.ofObj
                         |> Option.map str
@@ -5150,6 +5156,23 @@ let private modelReasoningTests =
     testList
         "model discovery"
         [
+            testCase "Claude gateway aliases preserve reasoning without an official context window"
+            <| fun () ->
+                let kind = ProviderKind.Anthropic
+                let endpoint = kind.defaultBaseUrl
+
+                let cases =
+                    [
+                        "claude-opus-4-6-latest", ReasoningSupport.Supported([ "low"; "medium"; "high"; "max" ], "high")
+                        "claude-sonnet-4-5-v1", ReasoningSupport.Unsupported
+                        "claude-haiku-5-5-latest",
+                        ReasoningSupport.Supported([ "low"; "medium"; "high"; "xhigh"; "max" ], "medium")
+                    ]
+
+                for alias, reasoning in cases do
+                    Expect.equal (ModelRegistry.reasoning kind (Some endpoint) alias) reasoning alias
+                    Expect.equal (ModelRegistry.window kind endpoint alias) None "alias has no official window"
+
             testCase "catalogs resolve vendor models and live capabilities take precedence"
             <| fun () ->
                 let standard = [ "low"; "medium"; "high" ]
@@ -5225,6 +5248,7 @@ let private modelReasoningTests =
                         "deepseek-flash", "none" :: lowHighMax, "high"
                         "deepseek-v4", "none" :: lowHighMax, "high"
                         "qwen/qwen3", optional, "medium"
+                        "qwen3.5-plus", optional, "medium"
                         "qwen3.8-max", extended, "xhigh"
                         "qwen4", extended, "xhigh"
                         "moonshotai/kimi-k2.5", lowHighMax, "high"
@@ -5232,8 +5256,10 @@ let private modelReasoningTests =
                         "z-ai/glm-5.4", lowHighMax, "max"
                         "glm-5.3", lowHighMax, "max"
                         "glm-4.7", "none" :: lowHighMax, "high"
+                        "glm-4.5", "none" :: lowHighMax, "high"
                         "x-ai/grok-3-mini", [ "low"; "high" ], "low"
                         "grok-4.3", [ "none"; "low"; "medium" ], "low"
+                        "grok-4.20-multi-agent", extended, "medium"
                         "grok-4.6", extended, "high"
                         "grok-4.7", extended, "high"
                         "grok-4.5", standard, "high"
@@ -5250,6 +5276,7 @@ let private modelReasoningTests =
                         "claude-haiku-4-5"
                         "deepseek-chat"
                         "gemini-2.0-flash"
+                        "grok-4.20-0309-reasoning"
                     ] do
                     Expect.equal
                         (ModelReasoning.resolve None None ProviderKind.OpenAiCompat None model)

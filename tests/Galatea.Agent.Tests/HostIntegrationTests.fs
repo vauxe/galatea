@@ -67,7 +67,12 @@ let tests =
                             use store = Store.Open directory
 
                             let create () =
-                                store.CreateSession(settings PermissionMode.Ask, None, None, DateTimeOffset.UtcNow)
+                                store.CreateSession(
+                                    settings PermissionMode.Ask,
+                                    SessionLineage.Root None,
+                                    None,
+                                    DateTimeOffset.UtcNow
+                                )
                                 |> Result.defaultWith failtest
 
                             let first, second = create (), create ()
@@ -83,18 +88,28 @@ let tests =
                                 store.Append(second.id, MessageBody.Assistant(turn "go" [ queued ]), now)
 
                             let started =
-                                store.CreateTask(first.id, running, TaskState.Running, firstTurn.message.id)
+                                store.CreateTask(
+                                    first.id,
+                                    running,
+                                    (TaskState.Active ActiveTaskState.Running),
+                                    firstTurn.message.id
+                                )
 
                             let waiting =
                                 store.CreateTask(
                                     first.id,
                                     permission,
-                                    TaskState.WaitingForPermission(Some directory),
+                                    (TaskState.Active(ActiveTaskState.WaitingForPermission(Some directory))),
                                     firstTurn.message.id
                                 )
 
                             let pending =
-                                store.CreateTask(second.id, queued, TaskState.Pending, secondTurn.message.id)
+                                store.CreateTask(
+                                    second.id,
+                                    queued,
+                                    (TaskState.Active ActiveTaskState.Pending),
+                                    secondTurn.message.id
+                                )
 
                             started, waiting, pending, [ first.id; second.id ]
 
@@ -106,7 +121,8 @@ let tests =
                         let snapshot () =
                             use store = Store.Open directory
                             let config = HostConfig.defaults store (fun _ -> fake.Adapter) [ adapter ]
-                            use host = new Host(store, config)
+                            StartupRecovery.run store (config.clock ()) ignore
+                            use host = Host.Start(store, config)
                             Expect.isFalse (host.Busy()) "startup returns with interrupted work settled"
 
                             let read (task: TaskRecord) =

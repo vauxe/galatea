@@ -2,11 +2,11 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
-The current [client protocol](client.md) returns whole Group directory summaries, adds `session.continue`, and requires a four-byte minimum record-text window. Clients and hosts must use the same wire version. SQLite retains its version 1 storage baseline.
+The current [client protocol](client.md) (version 4) returns whole Group directory summaries, adds `session.continue`, enforces tightened DTO shapes, and requires a four-byte minimum record-text window. Clients and hosts must use the same wire version. SQLite uses the version 2 storage baseline.
 
 ## Compatibility
 
-- `galatea.sqlite` uses SQLite `user_version` 1 as the unified single-database store (combining Sessions, messages, tasks with structured facts, managed worktrees, and Groups). Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh. Unknown future schema versions are rejected.
+- `galatea.sqlite` uses SQLite `user_version` 2 as the unified single-database store (combining Sessions with normalized workspace columns, messages, tasks with structured facts, managed worktrees, and Groups). Earlier v1 stores and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
 - Legacy inline provider configurations must be converted to named `providers` entries.
 
 ## Agent core
@@ -61,7 +61,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
 
-The Linux artifact gate opens the frozen v1 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+The Linux artifact gate opens the frozen v2 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
 
 Local Linux x64 / WSL2 measurements from one Release run:
 

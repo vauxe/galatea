@@ -343,12 +343,19 @@ module JsonCodec =
         Constraint(string, (fun value -> Utf8.byteCount value <= maximum), schema)
         |> refineWith $"must fit within {maximum} UTF-8 bytes."
 
+    let internal patternedValue pattern schemaBase parse print =
+        let value = tryMap parse print string
+
+        { value with
+            schema = (stringPattern pattern schemaBase).schema
+        }
+
     /// Application checks run after structural decoding. Arbitrary predicates have no general JSON Schema translation.
     let validate check codec element =
         decode codec element
         |> Result.bind (fun x -> check x |> Result.mapError (fun msg -> { path = "$"; message = msg }))
 
-    let enumeration entries =
+    let internal enumerationWithError message entries =
         let keys = Dictionary<string, _>(StringComparer.Ordinal)
 
         let values =
@@ -376,10 +383,13 @@ module JsonCodec =
             |> Result.bind (fun key ->
                 match byKey.TryGetValue key with
                 | true, x -> Ok x
-                | _ -> error p "is not a known value")
+                | _ -> error p message)
 
         codec write read (fun _ ->
             schemaObject [ "enum", JsonArray(entries |> List.map (snd >> textNode) |> List.toArray) ])
+
+    let enumeration entries =
+        enumerationWithError "is not a known value" entries
 
     let option inner =
         let write (w: Utf8JsonWriter) =
@@ -659,6 +669,44 @@ module JsonCodec =
             [
                 "not", schemaObject [ "required", JsonArray(textNode first, textNode second) ]
             ])
+
+    let internal objectVariants cases inner =
+        { inner with
+            schema =
+                fun defs ->
+                    let shape = inner.schema defs
+
+                    let strings keys =
+                        JsonArray(keys |> List.map textNode |> List.toArray)
+
+                    let variant (tags, required, absent) =
+                        schemaObject
+                            [
+                                if not (List.isEmpty required) then
+                                    "required", strings required
+                                if not (List.isEmpty absent) then
+                                    "not",
+                                    schemaObject
+                                        [
+                                            "anyOf",
+                                            JsonArray(
+                                                absent
+                                                |> List.map (fun key -> schemaObject [ "required", strings [ key ] ])
+                                                |> List.toArray
+                                            )
+                                        ]
+                                if not (List.isEmpty tags) then
+                                    "properties",
+                                    schemaObject (
+                                        tags
+                                        |> List.map (fun (key, allowed) ->
+                                            key, schemaObject [ "enum", strings allowed ])
+                                    )
+                            ]
+
+                    shape.AsObject().Add("oneOf", JsonArray(cases |> List.map variant |> List.toArray))
+                    shape
+        }
 
     let requiresTrue field flag valid =
         objectRule valid ($"{field} requires {flag} to be true.") (fun () ->

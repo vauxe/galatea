@@ -6,14 +6,59 @@ open System.Text.Json
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
+[<RequireQualifiedAccess>]
 type ProviderDto =
-    {
-        kind: string
-        base_url: string option
-        key_env: string option
-        key_file: string option
-        auth_file: string option
-    }
+    | ApiKey of dialect: ApiKeyDialect * endpoint: string option * source: CredentialSource
+    | ChatGpt of authFile: string option
+
+    member this.kind =
+        match this with
+        | ProviderDto.ApiKey(dialect, _, _) -> dialect.kind
+        | ProviderDto.ChatGpt _ -> ProviderKind.ChatGpt
+
+    member this.base_url =
+        match this with
+        | ProviderDto.ApiKey(_, endpoint, _) -> endpoint
+        | ProviderDto.ChatGpt _ -> None
+
+    member this.key_env =
+        match this with
+        | ProviderDto.ApiKey(_, _, source) -> CredentialSource.environment source
+        | ProviderDto.ChatGpt _ -> None
+
+    member this.key_file =
+        match this with
+        | ProviderDto.ApiKey(_, _, source) -> CredentialSource.file source
+        | ProviderDto.ChatGpt _ -> None
+
+    member this.auth_file =
+        match this with
+        | ProviderDto.ApiKey _ -> None
+        | ProviderDto.ChatGpt file -> file
+
+module internal ProviderDto =
+    let ofFields
+        (kind: ProviderKind)
+        endpoint
+        (keyEnv: string option)
+        (keyFile: string option)
+        (authFile: string option)
+        =
+        match ApiKeyDialect.tryOfKind kind with
+        | None when keyEnv.IsSome -> Error "key_env is not used by this provider."
+        | None when keyFile.IsSome -> Error "key_file is not used by this provider."
+        | None ->
+            if
+                endpoint
+                |> Option.forall (fun url -> ProviderKind.matchesOfficialEndpoint url kind.defaultBaseUrl)
+            then
+                Ok(ProviderDto.ChatGpt authFile)
+            else
+                Error "base_url must be https://api.openai.com/v1 for chatgpt."
+        | Some _ when authFile.IsSome -> Error "auth_file is not used by this provider."
+        | Some dialect ->
+            CredentialSource.tryOfFields keyEnv keyFile
+            |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
 
 type ModelDto =
     {
@@ -22,29 +67,57 @@ type ModelDto =
         max_tokens: int64 option
         context_window: int64 option
         reasoning_effort: string option
-        reasoning_summary: string option
+        reasoning_summary: ReasoningSummary option
     }
 
-type McpAuthDto =
-    {
-        env: string option
-        file: string option
-    }
-
+[<RequireQualifiedAccess>]
 type McpMountDto =
-    {
-        prefix: string
-        required: bool option
-        auth: McpAuthDto option
-        command: string option
-        args: string list option
+    | Stdio of
+        prefix: string *
+        required: bool option *
+        command: string *
+        args: string list option *
         env: string list option
-        url: string option
-    }
+    | Http of prefix: string * required: bool option * url: string * auth: CredentialSource option
+
+    member this.prefix =
+        match this with
+        | McpMountDto.Stdio(prefix, _, _, _, _)
+        | McpMountDto.Http(prefix, _, _, _) -> prefix
+
+    member this.required =
+        match this with
+        | McpMountDto.Stdio(_, required, _, _, _)
+        | McpMountDto.Http(_, required, _, _) -> required
+
+    member this.command =
+        match this with
+        | McpMountDto.Stdio(_, _, command, _, _) -> Some command
+        | McpMountDto.Http _ -> None
+
+    member this.args =
+        match this with
+        | McpMountDto.Stdio(_, _, _, args, _) -> args
+        | McpMountDto.Http _ -> None
+
+    member this.env =
+        match this with
+        | McpMountDto.Stdio(_, _, _, _, env) -> env
+        | McpMountDto.Http _ -> None
+
+    member this.url =
+        match this with
+        | McpMountDto.Http(_, _, url, _) -> Some url
+        | McpMountDto.Stdio _ -> None
+
+    member this.auth =
+        match this with
+        | McpMountDto.Http(_, _, _, auth) -> auth
+        | McpMountDto.Stdio _ -> None
 
 type PermissionsDto =
     {
-        mode: string option
+        mode: SessionPermissionMode option
         allow_unsandboxed: bool option
         allow: string list option
         ask: string list option
@@ -122,9 +195,7 @@ module internal ProtocolFields =
 
     let identity = boundedNonblank 256
 
-    let profileName =
-        JsonCodec.string
-        |> JsonCodec.stringPattern (@"^(?!all(?![\s\S]))" + RequestChecks.profileNamePattern)
+    let profileName = JsonCodec.string |> JsonCodec.stringPattern ProfileName.pattern
 
     let sizedPage maximum =
         JsonCodec.intRange 1 maximum |> JsonCodec.refine
@@ -181,7 +252,7 @@ type SettingsRequest =
     | Update of expectedVersion: string * sections: ConfigurationSection list
     | Reload
     | Capabilities of CapabilityQuery
-    | AvailableModels of provider: string option
+    | AvailableModels of provider: ProviderName option
 
 module SettingsRequest =
     let operation =
@@ -192,39 +263,52 @@ module SettingsRequest =
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
         | SettingsRequest.AvailableModels _ -> SettingsOperation.AvailableModels
 
-    let validate request =
-        result {
-            match request with
-            | SettingsRequest.Update(expected, sections) ->
-                do! check (not (RequestChecks.isBlank expected)) "$.expected_version must not be empty."
-                do! check (not sections.IsEmpty) "$.values must contain at least one section."
-            | SettingsRequest.AvailableModels(Some provider) ->
-                do!
-                    check
-                        (provider.Length >= 1
-                         && provider.Length <= 64
-                         && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') provider)
-                        "$.provider must name a configured ChatGPT or Anthropic provider."
-            | _ -> ()
+[<RequireQualifiedAccess>]
+type ProviderConnection =
+    | ApiKey of dialect: ApiKeyDialect * base_url: string * source: CredentialSource
+    | ChatGpt of authFile: string option
 
-            return request
-        }
-
+    static member internal Resolve(registration: ProviderDto) =
+        match registration with
+        | ProviderDto.ApiKey(dialect, endpoint, source) ->
+            ProviderConnection.ApiKey(dialect, defaultArg endpoint dialect.kind.defaultBaseUrl, source)
+        | ProviderDto.ChatGpt file -> ProviderConnection.ChatGpt file
 
 type ProviderSettings =
     {
         provider: string
-        kind: ProviderKind
+        connection: ProviderConnection
         model: string
-        base_url: string
-        key_env: string option
-        key_file: string option
-        auth_file: string option
         context_window: int64
         max_tokens: int64
         reasoning_effort: string option
-        reasoning_summary: string option
+        reasoning_summary: ReasoningSummary option
     }
+
+    member this.kind =
+        match this.connection with
+        | ProviderConnection.ApiKey(dialect, _, _) -> dialect.kind
+        | ProviderConnection.ChatGpt _ -> ProviderKind.ChatGpt
+
+    member this.base_url =
+        match this.connection with
+        | ProviderConnection.ApiKey(_, endpoint, _) -> endpoint
+        | ProviderConnection.ChatGpt _ -> ProviderKind.ChatGpt.defaultBaseUrl
+
+    member this.key_env =
+        match this.connection with
+        | ProviderConnection.ApiKey(_, _, source) -> CredentialSource.environment source
+        | ProviderConnection.ChatGpt _ -> None
+
+    member this.key_file =
+        match this.connection with
+        | ProviderConnection.ApiKey(_, _, source) -> CredentialSource.file source
+        | ProviderConnection.ChatGpt _ -> None
+
+    member this.auth_file =
+        match this.connection with
+        | ProviderConnection.ApiKey _ -> None
+        | ProviderConnection.ChatGpt file -> file
 
 type ProjectSettings =
     {

@@ -8,12 +8,10 @@ open Galatea.Terminal
 open ClientRuntime
 
 module TerminalClient =
-    let internal eventHandler = ClientRuntime.eventHandler
-
     let private runClient
         (createAvatar: Galatea.Avatar.AvatarOptions -> (unit -> unit) -> AvatarView)
         (device: ITerminalDevice)
-        (attach: UiApp -> unit)
+        (attach, frameCommitted)
         (copyText: UiApp -> string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>)
         runExternalEditor
         readClipboardImage
@@ -27,27 +25,23 @@ module TerminalClient =
         startup
         (cancellation: CancellationToken)
         =
-        task {
-            use lifetime = CancellationTokenSource.CreateLinkedTokenSource cancellation
-
-            let run =
-                ClientRun(
-                    device,
-                    copyText,
-                    preferencesPath,
-                    workdir,
-                    selector,
-                    initialConnection,
-                    lifetime,
-                    createAvatar,
-                    ?runExternalEditor = runExternalEditor,
-                    ?readClipboardImage = readClipboardImage,
-                    ?setupServices = setupServices,
-                    autoSetup = autoSetup
-                )
-
-            do! run.RunClient(attach, startup, loadInitialSession)
-        }
+        ClientRun(
+            device,
+            copyText,
+            preferencesPath,
+            workdir,
+            selector,
+            initialConnection,
+            cancellation,
+            createAvatar,
+            ?runExternalEditor = runExternalEditor,
+            ?readClipboardImage = readClipboardImage,
+            ?setupServices = setupServices,
+            autoSetup = autoSetup,
+            loadInitialSession = loadInitialSession,
+            frameCommitted = frameCommitted
+        )
+            .Run(attach, startup)
 
     let internal runWithAvatar
         createAvatar
@@ -84,7 +78,7 @@ module TerminalClient =
         runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation
 
     /// Uses the same view and event loop with an injected terminal device.
-    let runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =
+    let internal runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =
         runWithPreferences device attach copyText None workdir selector connection cancellation
 
     let internal runWithEffects
@@ -118,48 +112,44 @@ module TerminalClient =
             Seq.empty
             cancellation
 
-    let internal runWithStartup
-        startup
-        setupServices
-        autoSetup
-        preferencesPath
-        workdir
-        (session: string option)
-        connection
-        cancellation
-        =
-        let selector =
-            session
-            |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N"))
-
+    let internal runWithStartup setupServices autoSetup preferencesPath workdir connect cancellation =
         match TerminalDevice.console () with
         | Error problem -> Task.FromResult(Error problem)
         | Ok device ->
             task {
                 use _device = device :?> IDisposable
 
-                do!
-                    runClient
-                        AvatarView.create
-                        device
-                        ignore
-                        (fun ui ->
-                            ClientClipboard.copyText (TerminalCapabilities.environment device None) ui.ClipboardWriter)
-                        None
-                        None
-                        (Some preferencesPath)
-                        workdir
-                        selector
-                        session.IsSome
-                        (Some setupServices)
-                        autoSetup
-                        connection
-                        startup
-                        cancellation
+                match! connect () with
+                | Error problem -> return Error problem
+                | Ok(connection, startup, session: string option) ->
+                    let selector =
+                        session
+                        |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N"))
 
-                return Ok()
+                    try
+                        do!
+                            runClient
+                                AvatarView.create
+                                device
+                                (ignore, ignore)
+                                (fun ui ->
+                                    ClientClipboard.copyText
+                                        (TerminalCapabilities.environment device None)
+                                        ui.ClipboardWriter)
+                                None
+                                None
+                                (Some preferencesPath)
+                                workdir
+                                selector
+                                session.IsSome
+                                (Some setupServices)
+                                autoSetup
+                                connection
+                                startup
+                                cancellation
+
+                        return Ok()
+                    // boundary: ClientRun releases the attached transport before reporting a terminal failure.
+                    with failure ->
+                        return Error failure.Message
             }
-
-
-    let run setupServices preferencesPath workdir session connection cancellation =
-        runWithStartup Seq.empty setupServices false preferencesPath workdir session connection cancellation

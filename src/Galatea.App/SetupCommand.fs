@@ -44,7 +44,7 @@ module internal SetupCommand =
                 || File.Exists(Config.configurationPath directory)
             then
                 Config.load directory
-                |> Result.bind (fun config -> ClientSettings.State(directory, config).Get None)
+                |> Result.bind (fun config -> ClientSettings.State(directory, config).Get(None, []))
             else
                 ClientSettings.initial directory)
 
@@ -114,7 +114,7 @@ module internal SetupCommand =
                         Config.load directory
                         |> Result.mapError SettingsWriteError.Refused
                         |> Result.bind (fun config ->
-                            ClientSettings.State(directory, config).Update(version, sections)))
+                            ClientSettings.State(directory, config).Update(version, sections, [])))
 
                 return classifySave (fun () -> offlineSettings directory) outcome
         }
@@ -212,19 +212,25 @@ module internal SetupCommand =
             try
                 match source with
                 | HostRegistration provider ->
-                    return!
-                        withRunning directory deadline.Token (fun connection cancellation ->
-                            task {
-                                let! reply =
-                                    querySettings connection (SettingsRequest.AvailableModels provider) cancellation
+                    match ProviderName.tryOption provider with
+                    | Error reason -> return Error reason
+                    | Ok provider ->
+                        return!
+                            withRunning directory deadline.Token (fun connection cancellation ->
+                                task {
+                                    let! reply =
+                                        querySettings
+                                            connection
+                                            (SettingsRequest.AvailableModels provider)
+                                            cancellation
 
-                                return
-                                    reply
-                                    |> Result.bind (function
-                                        | ServerFrame.Reply(HostReply.AvailableModels(_, available)) ->
-                                            Ok available.models
-                                        | _ -> Error "Expected a model list.")
-                            })
+                                    return
+                                        reply
+                                        |> Result.bind (function
+                                            | ServerFrame.Reply(HostReply.AvailableModels(_, available)) ->
+                                                Ok available.models
+                                            | _ -> Error "Expected a model list.")
+                                })
                 | LocalRegistration custom ->
                     let! models = ChatGptLogin.models (path custom) deadline.Token
                     return models |> Result.mapError (fun (error, _) -> error.message)

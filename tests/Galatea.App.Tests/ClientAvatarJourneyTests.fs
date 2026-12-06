@@ -39,7 +39,7 @@ let private parkedPmx display =
                 |> ignore
 
             use view =
-                new AvatarView(
+                PmxScenario.Create(
                     options,
                     renderer,
                     (fun () -> Interlocked.Increment(&invalidations) |> ignore),
@@ -50,7 +50,7 @@ let private parkedPmx display =
             let snapshot = state false
 
             let avatar =
-                { AvatarInteraction.create options with
+                { AvatarInteraction.initial with
                     diagnostics = true
                 }
 
@@ -153,18 +153,22 @@ let private parkedPmx display =
             Expect.equal resized.Columns 81 "the refresh uses the new viewport"
             Expect.equal resized.Scrims [ resizedScrim ] "the refresh includes the resized layout's scrims"
 
-            let monochrome = { avatar with color = StageColor.Mono }
+            let monochrome = StageColor.Mono
 
             let! _ =
-                refresh (fun () -> task { view.PublishScenario(81, 24, monochrome, snapshot) }) "visual refresh"
+                refresh
+                    (fun () -> task { view.PublishScenario(81, 24, avatar, snapshot, color = monochrome) })
+                    "visual refresh"
 
             let! _ =
                 refresh (fun () -> task { view.PublishScrims(81, 24, [ scrim ]) }) "scrim refresh"
 
-            let camera = AvatarInteraction.update (AvatarAction.Drag(24, 2, 1)) monochrome
+            let camera = AvatarInteraction.update (AvatarAction.Drag(24, 2, 1)) avatar
 
             let! _ =
-                refresh (fun () -> task { view.PublishScenario(81, 24, camera, snapshot) }) "camera refresh"
+                refresh
+                    (fun () -> task { view.PublishScenario(81, 24, camera, snapshot, color = monochrome) })
+                    "camera refresh"
 
             view.PublishScenario(19, 24, camera, snapshot, scrimsFollow = true)
             Expect.isTrue (diagnosticsParked ()) "unsupported viewport parks immediately"
@@ -225,6 +229,18 @@ let private journeys =
                     use peer = new ClientConnectionFixture()
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
+                    let recovered =
+                        TaskCompletionSource<ClientFeedback>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let mutable snapshot = fun () -> Unchecked.defaultof<ClientSnapshot>
+
+                    let observe (frame: UiFrameTiming * PresentedLayout) =
+                        terminal.CommitFrame frame
+                        let state = snapshot ()
+
+                        if state.companionPacks |> List.exists (fun pack -> pack.Id = "qwen") then
+                            recovered.TrySetResult state.feedback |> ignore
+
                     let owner =
                         ClientRuntime.ClientRun(
                             terminal.Device,
@@ -233,26 +249,14 @@ let private journeys =
                             packs.Root,
                             "main",
                             peer.Connection,
-                            lifetime,
-                            (fun _ _ -> failtest "PMX is disabled")
+                            lifetime.Token,
+                            (fun _ _ -> failtest "PMX is disabled"),
+                            frameCommitted = observe
                         )
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi TerminalClientView.prepare
-
-                    let recovered =
-                        TaskCompletionSource<ClientFeedback>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    ui.FrameCompleted <-
-                        fun _ ->
-                            let snapshot = owner.State
-
-                            if List.contains "qwen" snapshot.companionPacks then
-                                recovered.TrySetResult snapshot.feedback |> ignore
-
-                    owner.Attach(ui, terminal.Attach)
-                    let running = owner.Run(ui, owner.Receive())
+                    snapshot <- fun () -> owner.State
+                    let running = owner.Run(terminal.Attach, Seq.empty)
+                    let ui = terminal.App.Value
 
                     let reload () =
                         task {
@@ -344,22 +348,19 @@ let private journeys =
                             packs.Root,
                             "main",
                             peer.Connection,
-                            lifetime,
+                            lifetime.Token,
                             (fun _ _ -> failtest "PMX is disabled"),
-                            companionGlyphAtlas = atlas
+                            companionGlyphAtlas = atlas,
+                            frameCommitted = terminal.CommitFrame
                         )
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi TerminalClientView.prepare
-                    owner.Attach(ui, terminal.Attach)
-                    let running = owner.Run(ui, owner.Receive())
+                    let running = owner.Run(terminal.Attach, Seq.empty)
 
                     let waitForCharacter id =
                         task {
                             do!
                                 waitFor $"selected character %s{id}" (fun () ->
-                                    owner.State.companionCharacter = Some id)
+                                    (DirectorInput.resolveCompanion owner.State |> Option.map _.Id) = Some id)
 
                             Expect.equal
                                 (ClientPreferences.load packs.Preferences |> ok).companion.Mode
@@ -415,6 +416,31 @@ let private journeys =
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                     let failure = InvalidOperationException "unexpected companion atlas failure"
 
+                    let joined =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let closed =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let connection =
+                        { new IClientConnection with
+                            member _.Read token =
+                                task {
+                                    try
+                                        do! Task.Delay(Timeout.Infinite, token)
+                                        return None
+                                    finally
+                                        joined.SetResult()
+                                }
+
+                            member _.Send(request, token) = peer.Connection.Send(request, token)
+                            member _.Reconnect token = peer.Connection.Reconnect token
+
+                            member _.Close() =
+                                closed.SetResult()
+                                peer.Connection.Close()
+                        }
+
                     let owner =
                         ClientRuntime.ClientRun(
                             terminal.Device,
@@ -422,36 +448,21 @@ let private journeys =
                             Some packs.Preferences,
                             packs.Root,
                             "main",
-                            peer.Connection,
-                            lifetime,
+                            connection,
+                            lifetime.Token,
                             (fun _ _ -> failtest "PMX is disabled"),
                             companionGlyphAtlas = lazy (raise failure)
                         )
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi TerminalClientView.prepare
-                    owner.Attach(ui, terminal.Attach)
-                    owner.CreatePulseClock()
-                    let mutable joined = false
-
-                    let receive =
-                        task {
-                            try
-                                do! Task.Delay(Timeout.Infinite, lifetime.Token)
-                            finally
-                                joined <- true
-                        }
-
                     try
-                        do! owner.Run(ui, receive).WaitAsync(TimeSpan.FromSeconds 5.)
+                        do! owner.Run(terminal.Attach, Seq.empty).WaitAsync(TimeSpan.FromSeconds 5.)
                         failtest "runtime should report the render failure"
                     with :? InvalidOperationException as error ->
                         Expect.isTrue (obj.ReferenceEquals(error, failure)) "runtime retains the original fault"
 
-                    Expect.isTrue lifetime.IsCancellationRequested "shutdown cancels the runtime lifetime"
-                    Expect.isTrue joined "remaining owned tasks finish before shutdown reports the fault"
-                    Expect.isTrue receive.IsCompleted "the receive task is joined"
+                    Expect.isFalse lifetime.IsCancellationRequested "shutdown leaves the caller's token alone"
+                    Expect.isTrue joined.Task.IsCompleted "the receive loop is joined"
+                    Expect.isTrue closed.Task.IsCompleted "the initial connection is closed"
                 }
             testCaseTask "hidden Braille survives a failed Chars atlas and cycles to Pixel"
             <| fun () ->
@@ -478,23 +489,10 @@ let private journeys =
                     let firstNativePalette =
                         TaskCompletionSource<TerminalPalette>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let owner =
-                        ClientRuntime.ClientRun(
-                            terminal.Device,
-                            (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
-                            Some packs.Preferences,
-                            packs.Root,
-                            "main",
-                            peer.Connection,
-                            lifetime,
-                            (fun _ _ -> failtest "PMX is disabled"),
-                            companionGlyphAtlas = brokenAtlas
-                        )
-
                     let avatarIs display hidden (snapshot: ClientSnapshot) =
                         snapshot.interaction.avatar
                         |> Option.exists (fun interaction ->
-                            interaction.display = StageDisplay.Companion display
+                            snapshot.stageDisplay = StageDisplay.Companion display
                             && interaction.uiHidden = hidden)
 
                     let render (inputs: TerminalClientView.FrameInputs) snapshot =
@@ -503,11 +501,22 @@ let private journeys =
 
                         TerminalClientView.prepare inputs snapshot
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi render
-                    owner.Attach(ui, terminal.Attach)
-                    let running = owner.Run(ui, owner.Receive())
+                    let owner =
+                        ClientRuntime.ClientRun(
+                            terminal.Device,
+                            (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                            Some packs.Preferences,
+                            packs.Root,
+                            "main",
+                            peer.Connection,
+                            lifetime.Token,
+                            (fun _ _ -> failtest "PMX is disabled"),
+                            companionGlyphAtlas = brokenAtlas,
+                            render = render,
+                            frameCommitted = terminal.CommitFrame
+                        )
+
+                    let running = owner.Run(terminal.Attach, Seq.empty)
 
                     let exercise () =
                         task {
@@ -589,15 +598,12 @@ let private journeys =
                             packs.Root,
                             "main",
                             peer.Connection,
-                            lifetime,
-                            (fun _ _ -> failtest "PMX is disabled")
+                            lifetime.Token,
+                            (fun _ _ -> failtest "PMX is disabled"),
+                            frameCommitted = terminal.CommitFrame
                         )
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi TerminalClientView.prepare
-                    owner.Attach(ui, terminal.Attach)
-                    let running = owner.Run(ui, owner.Receive())
+                    let running = owner.Run(terminal.Attach, Seq.empty)
 
                     let exercise () =
                         task {
@@ -690,15 +696,13 @@ let private journeys =
                             packs.Root,
                             "main",
                             peer.Connection,
-                            lifetime,
-                            create
+                            lifetime.Token,
+                            create,
+                            frameCommitted = terminal.CommitFrame
                         )
 
-                    owner.Start()
-                    owner.LoadPreferences()
-                    let ui = owner.CreateUi TerminalClientView.prepare
-                    owner.Attach(ui, terminal.Attach)
-                    let running = owner.Run(ui, owner.Receive())
+                    let running = owner.Run(terminal.Attach, Seq.empty)
+                    let ui = terminal.App.Value
 
                     let invoke action =
                         task {
@@ -835,7 +839,7 @@ let private journeys =
                     let running =
                         TerminalClient.runWithPreferences
                             presentation.Device
-                            presentation.Attach
+                            presentation.Attachments
                             (fun _ -> Ok())
                             (Some packs.Preferences)
                             packs.Root
@@ -1126,7 +1130,7 @@ let private journeys =
                     let restartedRun =
                         TerminalClient.runWithPreferences
                             restarted.Device
-                            restarted.Attach
+                            restarted.Attachments
                             (fun _ -> Ok())
                             (Some packs.Preferences)
                             packs.Root
@@ -1178,7 +1182,7 @@ let tests =
                     testCaseTask "idle companion async disposal completes and is idempotent"
                     <| fun () ->
                         task {
-                            let view = new CompanionView(None, ignore, discoverOnCreate = false)
+                            let view = new CompanionScenario(None, ignore, discoverOnCreate = false)
                             let first = (view :> IAsyncDisposable).DisposeAsync().AsTask()
                             let second = (view :> IAsyncDisposable).DisposeAsync().AsTask()
                             Expect.isTrue (obj.ReferenceEquals(first, second)) "both callers await the same cleanup"
@@ -1189,7 +1193,7 @@ let tests =
                     testCaseTask "concurrent companion async disposal shares cleanup"
                     <| fun () ->
                         task {
-                            use view = new CompanionView(None, ignore, discoverOnCreate = false)
+                            use view = new CompanionScenario(None, ignore, discoverOnCreate = false)
 
                             let! disposals =
                                 [|
@@ -1215,7 +1219,7 @@ let tests =
                             use release = new ManualResetEventSlim(false)
 
                             let view =
-                                new CompanionView(
+                                new CompanionScenario(
                                     Some packs.Directory,
                                     ignore,
                                     renderFrame =
@@ -1287,7 +1291,7 @@ let tests =
 
                                      CompanionEncoder.packagedAtlas.Value)
 
-                            use view = new CompanionView(Some packs.Directory, ignore, glyphAtlas = atlas)
+                            use view = new CompanionScenario(Some packs.Directory, ignore, glyphAtlas = atlas)
 
                             try
                                 view.PublishScenario(80, 24, interaction, state false)

@@ -98,9 +98,14 @@ module internal HubActions =
             | Some(HubConfirmation.CloseSession session) when canClose session state ->
                 send (fun id -> Request.Control(id, ControlRequest.Close session)) state
             | Some(HubConfirmation.ApplyWorktree(session, wt, dir)) when applyTarget session state = Some(wt, dir) ->
-                send (fun id -> Request.Worktree(id, WorktreeRequest.Apply(wt, dir, false))) state
+                match WorktreeId.tryCreate wt, AbsolutePath.tryCreate dir with
+                | Ok worktree, Ok target when Galatea.App.Common.Utf8.byteCount target.value <= 4096 ->
+                    send (fun id -> Request.Worktree(id, WorktreeRequest.Apply(worktree, target, false))) state
+                | _ -> state, []
             | Some(HubConfirmation.ReclaimWorktree(session, wt)) when reclaimable session state = Some wt ->
-                send (fun id -> Request.Worktree(id, WorktreeRequest.Reclaim wt)) state
+                match WorktreeId.tryCreate wt with
+                | Ok worktree -> send (fun id -> Request.Worktree(id, WorktreeRequest.Reclaim worktree)) state
+                | Error _ -> state, []
             | Some(HubConfirmation.DeleteSession(target, force)) when
                 session target state
                 |> Option.exists (fun s -> (s.state <> SessionRunState.Closed) = force)

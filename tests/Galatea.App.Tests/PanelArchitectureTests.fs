@@ -507,7 +507,7 @@ let tests =
                 let config =
                     receive
                         (ServerFrame.Reply(
-                            HostReply.Settings(loading.panel.Value.requestId.Value, SettingsFixtures.defaults)
+                            HostReply.Settings(loading.panel.Value.request.Value, SettingsFixtures.defaults)
                         ))
                         loading
 
@@ -534,8 +534,7 @@ let tests =
                 let model = config |> apply ClientAction.OpenModelSettings
 
                 let setup =
-                    model
-                    |> apply (panelMessage (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Setup)) model)
+                    model |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.Setup) model)
 
                 Expect.isSome setup.setup "Setup opens"
                 Expect.equal setup.panel.Value.scope config.panel.Value.scope "Config remains underneath the wizard"
@@ -708,7 +707,7 @@ let tests =
                     refreshed
                     |> receive (ServerFrame.Reply(HostReply.HostStatus(statusRequest effects, statusWithSession)))
 
-                Expect.equal (statusState received.panel.Value).request None "the matching reply retires the request"
+                Expect.equal received.panel.Value.request None "the matching reply retires the request"
 
                 Expect.equal
                     received.focusOrigin.key
@@ -881,7 +880,7 @@ let tests =
                 let fresh = statusRequest effects
                 let stale, effects = refreshed |> deliver nextId (page "stale" (Some "bad"))
                 Expect.isEmpty effects "obsolete page cannot schedule another request"
-                Expect.equal stale.panel.Value.requestId (Some fresh) "refresh owns panel"
+                Expect.equal stale.panel.Value.request (Some fresh) "refresh owns panel"
                 let final, _ = stale |> deliver fresh (page "fresh" None)
 
                 Expect.equal
@@ -905,7 +904,7 @@ let tests =
                     |> receive (ServerFrame.Reply(HostReply.HostStatus(firstId, statusWithSession)))
 
                 Expect.isNone (statusState stale.panel.Value).snapshot "the obsolete reply leaves the new panel empty"
-                Expect.equal stale.panel.Value.requestId (Some secondId) "the current request remains in flight"
+                Expect.equal stale.panel.Value.request (Some secondId) "the current request remains in flight"
 
                 let accepted =
                     stale
@@ -993,7 +992,7 @@ let tests =
 
                 let stale, effects = ClientTransition.update 0L (reply readB "B" "Second") preparing
                 Expect.isEmpty effects "the late draft cannot commit B"
-                Expect.equal stale.panel.Value.requestId (Some readA) "the current preparation stays active"
+                Expect.equal stale.panel.Value.request (Some readA) "the current preparation stays active"
 
                 let _, effects = ClientTransition.update 0L (reply readA "A" "First") stale
 
@@ -1348,7 +1347,7 @@ let tests =
                         [ "input:older-hit" ]
                         "the second page lands"
 
-                    Expect.isNone secondPage.panel.Value.requestId "the search request settles"
+                    Expect.isNone secondPage.panel.Value.request "the search request settles"
                 | page -> failtestf "Expected Search, got %O" page
 
             testCase "composer trays own their selection and input without allocating panel instances"
@@ -1454,17 +1453,21 @@ let tests =
                 let closed = opened |> apply ClientAction.CloseComposerTray
                 Expect.equal closed.interaction.composerTray ComposerTray.None "finalization keeps the tray closed"
 
-            testCase "clearing a hidden stage returns focus to the covered panel"
+            testCase "catalog removal keeps the hidden stage dismissible and restores the covered panel"
             <| fun () ->
                 let panel = initial () |> openPanel PanelKind.Rename
 
                 let hidden =
                     panel
-                    |> apply (ClientAction.EnableCompanion Galatea.Avatar.CompanionOptions.defaults)
+                    |> QueryResponseFixtures.withCompanion Galatea.Avatar.CompanionOptions.defaults
                     |> apply (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
 
                 Expect.equal hidden.focusOrigin.region FocusRegion.Avatar "the stage owns focus while hidden"
-                let cleared = hidden |> apply ClientAction.ClearStage
+
+                let removed, _ =
+                    ClientTransition.update 0L (ClientEvent.CompanionPacksDiscovered []) hidden
+
+                let cleared = removed |> apply ClientAction.Escape
                 Expect.isFalse (Stage.hidden cleared) "clearing the stage reveals the UI"
                 Expect.equal cleared.focusOrigin panel.focusOrigin "the covered panel regains its focus"
 
@@ -1475,7 +1478,7 @@ let tests =
 
                 let hidden =
                     panel
-                    |> apply (ClientAction.EnableCompanion Galatea.Avatar.CompanionOptions.defaults)
+                    |> QueryResponseFixtures.withCompanion Galatea.Avatar.CompanionOptions.defaults
                     |> apply (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
 
                 let blocked, effects = hidden |> act (ClientAction.TypeComposerText "x")

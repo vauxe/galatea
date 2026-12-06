@@ -353,7 +353,7 @@ module internal WorktreeHost =
                         |> Result.mapError _.Message)
         }
 
-    let acquireWorktree data (store: Store) (maxActive: int option) (_: SessionId) repo ct =
+    let acquireWorktree data (store: Store) reserve repo ct =
         task {
             match! git repo [ "rev-parse"; "--show-toplevel" ] ct with
             | Error reason -> return Error("A Git working tree is required. " + reason)
@@ -395,7 +395,7 @@ module internal WorktreeHost =
                                     (not (Path.Exists wt.path) && isNull (FileInfo(wt.path).LinkTarget))
                                     "The managed worktree path already exists."
 
-                            do! store.ReserveWorktree(wt, DateTimeOffset.UtcNow, ?maxActive = maxActive)
+                            do! reserve (wt, DateTimeOffset.UtcNow)
                             return wt
                         }
 
@@ -453,13 +453,9 @@ module internal WorktreeHost =
             | Error reason -> return Error reason
         }
 
-    // Different sealed worktrees can apply concurrently to the same repository checkout.
-    let private applyingTargets =
-        ConcurrentDictionary<string, byte>(StringComparer.FromComparison Galatea.HostPaths.comparison)
-
-    let private applyPatch (wt: WorktreeRef) target patch ct =
+    let private applyPatch (targets: ConcurrentDictionary<string, byte>) (wt: WorktreeRef) target patch ct =
         task {
-            if not (applyingTargets.TryAdd(target, 0uy)) then
+            if not (targets.TryAdd(target, 0uy)) then
                 return Error "Another worktree is being applied to the target repository."
             else
                 try
@@ -497,10 +493,10 @@ module internal WorktreeHost =
                                 ct.ThrowIfCancellationRequested()
                                 return! apply [] CancellationToken.None
                 finally
-                    applyingTargets.TryRemove target |> ignore
+                    targets.TryRemove target |> ignore
         }
 
-    let private applyChanges (wt: WorktreeRef) path target ct =
+    let private applyChanges targets (wt: WorktreeRef) path target ct =
         task {
             let temp = Directory.CreateTempSubdirectory("galatea-apply-")
             let index = Path.Combine(temp.FullName, "index")
@@ -585,13 +581,13 @@ module internal WorktreeHost =
                         match! staged None (diff [ "--stat" ]) with
                         | Error reason -> return Error reason
                         | Ok stat ->
-                            let! applied = applyPatch wt target patch ct
+                            let! applied = applyPatch targets wt target patch ct
                             return applied |> Result.map (fun _ -> stat)
             finally
                 temp.Delete true
         }
 
-    let applyWorktree data (wt: WorktreeRef) (targetDir: string) (ct: CancellationToken) =
+    let private applyWorktree targets data (wt: WorktreeRef) (targetDir: string) (ct: CancellationToken) =
         task {
             let paths =
                 result {
@@ -641,11 +637,17 @@ module internal WorktreeHost =
                             | Error reason -> return Error reason
                             | Ok() ->
                                 try
-                                    return! applyChanges wt path target ct
+                                    return! applyChanges targets wt path target ct
                                 with
                                 | :? IOException
                                 | :? UnauthorizedAccessException as error -> return Error error.Message
         }
+
+    let createApply data =
+        let targets =
+            ConcurrentDictionary<string, byte>(StringComparer.FromComparison Galatea.HostPaths.comparison)
+
+        applyWorktree targets data
 
     let sealWorktree data (wt: WorktreeRef) ct =
         task {

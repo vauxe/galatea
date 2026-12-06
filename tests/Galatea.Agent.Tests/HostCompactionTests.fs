@@ -20,7 +20,7 @@ let compactionTests =
             use f =
                 fixture (fun config ->
                     { config with
-                        instructions = (fun _ _ -> prefix)
+                        instructions = fun _ -> prefix
                         contextWindow = fun _ -> 12L
                     })
 
@@ -291,7 +291,7 @@ let compactionTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            instructions = fun s _ -> prefix + defaultArg s.settings.instructions ""
+                            instructions = fun key -> prefix + defaultArg key.instructions ""
                         })
 
                 let s =
@@ -322,7 +322,10 @@ let compactionTests =
                     let expected =
                         Context.estimateInput
                             None
-                            (f.config.instructions current (tools |> List.map _.name |> Set.ofList)).Length
+                            (f.config.instructions (
+                                InstructionKey.create current.settings (tools |> List.map _.name |> Set.ofList)
+                            ))
+                                .Length
                             tools
                             path
 
@@ -439,7 +442,7 @@ let compactionTests =
                     use reopened = Store.Open f.directory
 
                     use host =
-                        new Host(
+                        Host.Start(
                             reopened,
                             { f.config with
                                 contextWindow = fun _ -> window
@@ -578,9 +581,9 @@ let compactionTests =
                     fixture (fun c ->
                         { c with
                             instructions =
-                                fun current _ ->
+                                fun current ->
                                     reads <- reads + 1
-                                    prefix + " " + current.settings.directory.Value
+                                    prefix + " " + current.directory.Value
                         })
 
                 let s = createdIn f (settings PermissionMode.Ask)
@@ -900,7 +903,7 @@ let compactionFallbackTests =
                         { c with
                             contextWindow = fun _ -> 1_000L
                             reservedOutput = fun _ -> 100L
-                            instructions = fun _ _ -> instructions
+                            instructions = fun _ -> instructions
                         })
 
                 let s =
@@ -1150,7 +1153,7 @@ let compactionFallbackTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            instructions = fun _ _ -> rendered
+                            instructions = fun _ -> rendered
                             contextWindow = fun _ -> window
                             reservedOutput = fun _ -> 0L
                         })
@@ -1220,7 +1223,7 @@ let compactionFallbackTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                instructions = fun _ _ -> instructions
+                                instructions = fun _ -> instructions
                             })
 
                     let s = createdIn f (settings PermissionMode.Ask)

@@ -213,21 +213,17 @@ module internal GroupRows =
                     [ "@chain", box chain; "@step", box step ]
             | _ -> execute tx "DELETE FROM group_wakes WHERE input_id=@input" [ input wake.inputId ]
 
-        if
-            removed > 0
-            && (recovery
-                || (match wake.kind with
-                    | GroupWakeKind.Serial _ -> true
-                    | _ -> false))
-        then
-            let key, notice =
-                if recovery then
-                    "recover:" + receipt, "An agent turn may have been interrupted before the host restarted."
-                else
-                    match wake.kind with
-                    | GroupWakeKind.Serial(chain, _) -> "cancel:" + chain, "The serial Group conversation was stopped."
-                    | _ -> invalidOp "A stopped chain requires a serial wake."
+        let notification =
+            match recovery, wake.kind with
+            | _, _ when removed = 0 -> None
+            | true, _ ->
+                Some("recover:" + receipt, "An agent turn may have been interrupted before the host restarted.")
+            | false, GroupWakeKind.Serial(chain, _) ->
+                Some("cancel:" + chain, "The serial Group conversation was stopped.")
+            | false, _ -> None
 
+        notification
+        |> Option.bind (fun (key, notice) ->
             let canPost =
                 query
                     tx
@@ -238,9 +234,7 @@ module internal GroupRows =
             if canPost.IsEmpty then
                 None
             else
-                Some(append tx wake.groupId "system" None "System" notice (Some { id = key; digest = notice }) now)
-        else
-            None
+                Some(append tx wake.groupId "system" None "System" notice (Some { id = key; digest = notice }) now))
 
     let cancelWhere tx predicate args now =
         wakes tx predicate args |> List.choose (fun w -> cancel tx w false now)

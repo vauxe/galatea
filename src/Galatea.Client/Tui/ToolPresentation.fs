@@ -160,7 +160,7 @@ module ToolPresentation =
             parts
             |> List.mapi (fun index part ->
                 let exactOr preview =
-                    item.fullText.TryFind(RecordField.Part index) |> Option.defaultValue preview
+                    item.fullText.TryFind(RecordField.part index) |> Option.defaultValue preview
 
                 match part with
                 | HistoryPart.Text text ->
@@ -173,7 +173,7 @@ module ToolPresentation =
             item.fullText
             |> Map.toList
             |> List.choose (function
-                | RecordField.Part index, text when index >= parts.Length -> Some(renderText index text)
+                | RecordField.Part index, text when index.value >= parts.Length -> Some(renderText index.value text)
                 | _ -> None)
 
         retained @ remaining

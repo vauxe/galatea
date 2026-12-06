@@ -135,7 +135,7 @@ let tests =
                             inlineWait =
                                 fun _ ->
                                     Interlocked.Increment(&admitted) |> ignore
-                                    Timeout.InfiniteTimeSpan
+                                    ToolInlineWait.Infinite
                         }
 
                     use f =
@@ -152,8 +152,9 @@ let tests =
                                         c.publish event
 
                                         match event with
-                                        | Event.TaskChanged({ state = TaskState.WaitingForAnswer } as task) ->
-                                            prompt.TrySetResult(task) |> ignore
+                                        | Event.TaskChanged({
+                                                                state = (TaskState.Active ActiveTaskState.WaitingForAnswer)
+                                                            } as task) -> prompt.TrySetResult(task) |> ignore
                                         | _ -> ()
                             })
 
@@ -207,7 +208,7 @@ let tests =
                             inlineWait =
                                 fun args ->
                                     admissions.Enqueue(Stopwatch.GetTimestamp())
-                                    if args = "0" then shortWait else longWait
+                                    toolWait (if args = "0" then shortWait else longWait)
                         }
 
                     use f =
@@ -280,7 +281,12 @@ let tests =
                         calls
                         |> List.map (fun c ->
                             let record = queued[c.id]
-                            Expect.equal record.state TaskState.Pending "the slot is still occupied"
+
+                            Expect.equal
+                                record.state
+                                (TaskState.Active ActiveTaskState.Pending)
+                                "the slot is still occupied"
+
                             c.id, TaskReply.Started(record.id, record.output))
 
                     Expect.equal results expected "each call returns its own handle in submission order"
@@ -335,7 +341,11 @@ let tests =
                     let tasks = f.store.Tasks s.id
                     Expect.hasLength tasks 1 "only the first call was admitted"
                     let running = tasks.Head
-                    Expect.equal running.state TaskState.Running "the started task continues in the background"
+
+                    Expect.equal
+                        running.state
+                        (TaskState.Active ActiveTaskState.Running)
+                        "the started task continues in the background"
 
                     let tail = f.Bodies s.id |> List.skip 2
 

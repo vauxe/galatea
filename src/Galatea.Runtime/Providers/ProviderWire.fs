@@ -446,7 +446,7 @@ module internal Blocks =
         |> String.concat "\n"
 
     let dataUrl mediaType (data: byte array) =
-        RequestImage.node $"data:%s{mediaType};base64," data
+        RequestPayload.Image($"data:%s{mediaType};base64,", data)
 
     /// Blocks of an input-like message: user input, summary, or notice.
     let ofInput imageDetail images session body =
@@ -563,10 +563,13 @@ module internal Calls =
         calls.notes |> List.rev |> List.map Part.Text
 
     /// The object form of validated arguments, for dialects that embed them as JSON.
-    let objectNode (arguments: string) : JsonNode =
-        match JsonNode.Parse arguments with
-        | :? JsonObject as value -> value
-        | _ -> JsonObject()
+    let requestArguments (arguments: string) =
+        let value = RequestPayload.parse arguments
+
+        if value.ValueKind = JsonValueKind.Object then
+            RequestPayload.Json value
+        else
+            RequestPayload.node []
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]

@@ -209,7 +209,7 @@ let private existingTests =
 
                     match effects with
                     | [ ClientEffect.Send(Request.HostStatus(id, None, None)) ] ->
-                        Expect.equal (accepted.panel |> Option.bind _.requestId) (Some id) "Status owns its host query"
+                        Expect.equal (accepted.panel |> Option.bind _.request) (Some id) "Status owns its host query"
                     | other -> failtestf "Expected a host status query, got %O" other
 
                 testCase "composer Enter accepts a slash command using a repeatable conversation identity"
@@ -584,10 +584,7 @@ let private existingTests =
 
                     let restarted =
                         { cached with
-                            sessions =
-                                { cached.sessions with
-                                    instance = Some "restarted-host"
-                                }
+                            host = Some { instance = "restarted-host" }
                         }
 
                     let _, effects = apply ClientAction.RefreshSelectedSessionMetadata restarted
@@ -1249,7 +1246,7 @@ let private existingTests =
                             @ [ "local" ]
 
                         Expect.equal
-                            (Seq.toList view.displayOrder)
+                            (Seq.toList view.timeline.Order)
                             expected
                             "rows appear once in order before the existing local tail"
 
@@ -2619,10 +2616,7 @@ let private existingTests =
                         (Some Response.mismatch)
                         "wrong target is diagnosed"
 
-                    let malformed =
-                        { QueryResponseFixtures.capabilities "s" with
-                            inherited_tools = Some []
-                        }
+                    let malformed = CapabilityPage.Draft([], None, Some [])
 
                     let rejected, _ =
                         ClientTransition.update
@@ -2663,17 +2657,7 @@ let private existingTests =
                         "a new panel requested the same draft"
 
                     let reply id names =
-                        ServerFrame.Reply(
-                            HostReply.Capabilities(
-                                id,
-                                {
-                                    session_id = None
-                                    entries = []
-                                    cursor = None
-                                    inherited_tools = Some names
-                                }
-                            )
-                        )
+                        ServerFrame.Reply(HostReply.Capabilities(id, CapabilityPage.Draft([], None, Some names)))
                         |> ClientEvent.Received
                         |> fun event state -> ClientTransition.update 0L event state |> fst
 
@@ -2821,7 +2805,7 @@ let private existingTests =
                     Expect.equal payload "archived" "exact Session identity is queried"
 
                     Expect.equal
-                        (ClientState.conversation selected).workdir
+                        ((ClientState.conversation selected).Workdir(selected.sessions))
                         ""
                         "client cwd is not used as archived metadata"
 
@@ -2864,7 +2848,7 @@ let private existingTests =
                         "snapshot is exact"
 
                     Expect.equal
-                        (ClientState.conversation hydrated).workdir
+                        ((ClientState.conversation hydrated).Workdir(hydrated.sessions))
                         (absolutePath "/archived-work")
                         "binding reaches conversation"
 
@@ -3085,7 +3069,10 @@ let private existingTests =
 
                         match (message effects).target with
                         | MessageTarget.Selector(_, setup) ->
-                            Expect.equal setup.workdir (Some initial.workdir) "new Session uses the startup directory"
+                            Expect.equal
+                                setup.workdir
+                                (Some(AbsolutePath.create initial.workdir))
+                                "new Session uses the startup directory"
                         | _ -> failtest "expected a new Session selector"
 
                 testCase "panel focus intent and origin are restored by pure navigation"

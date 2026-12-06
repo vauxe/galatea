@@ -20,7 +20,6 @@ type StatusMsg =
 type StatusPanelState =
     {
         snapshot: HostStatusSnapshot option
-        request: string option
         selected: Map<StatusList, string>
     }
 
@@ -28,7 +27,6 @@ module internal StatusPanelState =
     let init =
         {
             snapshot = None
-            request = None
             selected = Map.empty
         }
 
@@ -74,11 +72,7 @@ module internal StatusPanelState =
                 }
             | _ -> status
 
-        let next =
-            { state with
-                snapshot = Some snapshot
-                request = None
-            }
+        let next = { state with snapshot = Some snapshot }
 
         let outcome =
             if

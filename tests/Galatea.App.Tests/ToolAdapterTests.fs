@@ -344,6 +344,86 @@ let private atomicWriteTests =
                 })
         )
 
+        testSequenced (
+            fileCase "libc creation and status flags preserve file boundary semantics" (fun h ->
+                task {
+                    let path = Path.Combine(h.directory, "native")
+                    let link = Path.Combine(h.directory, "link")
+                    let flags = Galatea.UnixFileStatus.openFlags ()
+
+                    let create =
+                        flags.writeOnly ||| flags.closeOnExec ||| flags.create ||| flags.noFollow
+
+                    let mode = 0o600
+                    let original = umask 0u
+
+                    try
+                        let fd = Galatea.UnixFileStatus.openCreate path (create ||| flags.exclusive) mode
+                        Expect.isGreaterThanOrEqual fd 0 "open accepts variadic mode"
+                        use _handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
+                        Expect.equal (int (File.GetUnixFileMode path)) mode "open creates owner-only files"
+
+                        let initial = Galatea.UnixFileStatus.statusFlags fd
+                        Expect.isGreaterThanOrEqual initial 0 "F_GETFL succeeds"
+                        Expect.equal (initial &&& flags.nonBlock) 0 "initially blocking"
+                        Expect.equal (Galatea.UnixFileStatus.setNonBlocking fd true) 0 "F_SETFL enables nonblocking"
+
+                        Expect.equal
+                            (Galatea.UnixFileStatus.statusFlags fd)
+                            (initial ||| flags.nonBlock)
+                            "only O_NONBLOCK is added"
+
+                        Expect.equal (Galatea.UnixFileStatus.setNonBlocking fd false) 0 "F_SETFL clears nonblocking"
+
+                        Expect.equal
+                            (Galatea.UnixFileStatus.statusFlags fd)
+                            initial
+                            "other flags survive the round trip"
+
+                        File.CreateSymbolicLink(link, path) |> ignore
+
+                        let rejected result errno =
+                            let observed = Marshal.GetLastPInvokeError()
+
+                            if result >= 0 then
+                                use unexpected =
+                                    new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint result, true)
+
+                                failtest "The libc open unexpectedly succeeded."
+
+                            Expect.equal observed errno "native refusal"
+
+                        Galatea.UnixFileStatus.openCreate path (create ||| flags.exclusive) mode
+                        |> fun fd -> rejected fd 17
+
+                        let loop = if OperatingSystem.IsMacOS() then 62 else 40
+                        Galatea.UnixFileStatus.openCreate link create mode |> fun fd -> rejected fd loop
+
+                        Galatea.UnixFileStatus.withSyncDirectory h.directory (fun parent ->
+                            let openAt name flags =
+                                Galatea.UnixFileStatus.openAtCreate parent name flags mode
+
+                            let fd = openAt "child" (create ||| flags.exclusive ||| flags.nonBlock)
+                            Expect.isGreaterThanOrEqual fd 0 "openat accepts variadic mode"
+                            use child = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
+
+                            Expect.equal
+                                (int (File.GetUnixFileMode(Path.Combine(h.directory, "child"))))
+                                mode
+                                "openat mode"
+
+                            Expect.equal
+                                (Galatea.UnixFileStatus.statusFlags fd &&& flags.nonBlock)
+                                flags.nonBlock
+                                "openat uses O_NONBLOCK"
+
+                            openAt "child" (create ||| flags.exclusive) |> fun fd -> rejected fd 17
+                            openAt "link" create |> fun fd -> rejected fd loop)
+                    finally
+                        umask original |> ignore
+                })
+        )
+
         fileCase "buffered writes retain both set-ID bits after the last kernel write"
         <| fun h ->
             task {
@@ -833,7 +913,7 @@ let private readTests =
                 | Ok _ -> failtest "unconfigured host returned a model reply"
 
                 let read =
-                    services.toolSnapshot.adapters
+                    (services.tools.snapshot ()).adapters
                     |> List.find (fun tool -> tool.spec.name = "read")
 
                 let! outcome = run read h (TestJson.objectValue [ "path", box ("pixel.png") ])
@@ -2155,7 +2235,6 @@ let private mountPolicyTests =
                     {
                         prefix = "fixture"
                         required = false
-                        auth = None
                         discoveryTimeout = TimeSpan.FromSeconds 3.
                         callTimeout = TimeSpan.FromSeconds 3.
                         transport = McpMountTransport.Stdio(4_194_304, "/bin/sh", [ "-c"; "exit 1" ], Set.empty)
@@ -2163,6 +2242,7 @@ let private mountPolicyTests =
 
                 let options =
                     {
+                        directory = h.directory
                         shell = sandbox
                         allowUnsandboxed = fun () -> true
                         shellEnvironment = fun _ -> Set.empty, Set.empty
@@ -2173,7 +2253,7 @@ let private mountPolicyTests =
                         prepareImage = fun _ -> failtest "The mount has no tools."
                         mcp = [ invalid ]
                         providerName =
-                            Config.sessionModel
+                            Config.ModelBindings().Read
                             >> Result.toOption
                             >> Option.flatten
                             >> Option.map _.provider
@@ -2270,6 +2350,7 @@ let private optionalToolTests =
 
                 let options =
                     {
+                        directory = h.directory
                         shell = sandbox
                         allowUnsandboxed = fun () -> true
                         shellEnvironment = fun _ -> Set.empty, Set.empty
@@ -2280,7 +2361,7 @@ let private optionalToolTests =
                         prepareImage = fun _ -> failwith "No MCP tools were mounted."
                         mcp = []
                         providerName =
-                            Config.sessionModel
+                            Config.ModelBindings().Read
                             >> Result.toOption
                             >> Option.flatten
                             >> Option.map _.provider
@@ -2363,7 +2444,7 @@ let private shellPassEnvironment =
                 }
 
             let shell =
-                services.toolSnapshot.shell.Value(capabilities false WorkspaceAccess.ReadWrite)
+                (services.tools.snapshot ()).shell.Value(capabilities false WorkspaceAccess.ReadWrite)
 
             let allowed = "GALATEA_SHELL_TEST_ALLOWED"
             let hidden = "GALATEA_SHELL_TEST_HIDDEN"
@@ -2381,13 +2462,15 @@ let private shellPassEnvironment =
                 let! before = run shell h (TestJson.objectValue [ "command", box (absent) ])
                 Expect.stringContains (returnedText before) "Exit code: 0" "credentials are stripped by default"
 
-                let initial = configuration.Get None |> requireOk "settings"
+                let initial =
+                    configuration.Get(None, services.tools.loadedMcp ()) |> requireOk "settings"
 
                 configuration.Update(
                     initial.version,
                     [
                         Galatea.Protocol.ConfigurationSection.Shell(Some { pass_env = Some [ allowed ] })
-                    ]
+                    ],
+                    services.tools.loadedMcp ()
                 )
                 |> requireOk "shell update"
                 |> ignore
@@ -2417,7 +2500,9 @@ let private shellPassEnvironment =
 
                 Expect.equal (returnedText direct) "(no output)\nExit code: 0" "configured pass_env is sandbox-only"
 
-                let view = configuration.Get None |> requireOk "settings with shell"
+                let view =
+                    configuration.Get(None, services.tools.loadedMcp ())
+                    |> requireOk "settings with shell"
 
                 let blocked: Galatea.Protocol.HookCommandDto =
                     {
@@ -2437,7 +2522,8 @@ let private shellPassEnvironment =
                                     stop = None
                                 }
                         )
-                    ]
+                    ],
+                    services.tools.loadedMcp ()
                 )
                 |> requireOk "hook update"
                 |> ignore
@@ -2579,7 +2665,10 @@ let private shellTests =
             task {
                 use store = Store.Open(Path.Combine(h.sessionDirectory, "store"))
                 let now = DateTimeOffset.UtcNow
-                let session = store.CreateSession(h.context.settings, None, None, now) |> ok
+
+                let session =
+                    store.CreateSession(h.context.settings, SessionLineage.Root None, None, now)
+                    |> ok
 
                 let call =
                     {
@@ -2604,7 +2693,9 @@ let private shellTests =
                         now
                     )
 
-                let row = store.CreateTask(session.id, call, TaskState.Running, message.message.id)
+                let row =
+                    store.CreateTask(session.id, call, (TaskState.Active ActiveTaskState.Running), message.message.id)
+
                 let config = HostConfig.defaults store (fun _ -> failtest "unused") []
                 let owner = ScheduleOwner()
 
@@ -3443,7 +3534,7 @@ let private propertyTests =
                         (Ok(Target.Command(CommandScope.Unsandboxed, "pwd")))
                         "host target"
 
-                    Expect.equal (adapter.inlineWait input) TimeSpan.Zero "background host command"
+                    Expect.equal (adapter.inlineWait input) ToolInlineWait.Background "background host command"
                 else
                     Expect.equal
                         (ShellTool.target false access input)
@@ -3554,9 +3645,9 @@ let private propertyTests =
 
                 let wait =
                     if background then
-                        TimeSpan.Zero
+                        ToolInlineWait.Background
                     else
-                        TimeSpan.FromSeconds 3.
+                        ToolInlineWait.milliseconds 3000u
 
                 Expect.equal (adapter.inlineWait arguments) wait "the wait follows the request"
 

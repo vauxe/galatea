@@ -22,16 +22,12 @@ module internal ClientSettings =
     let private modelView lookup (model: ProviderConfiguration) : ProviderSettings =
         {
             provider = model.provider
-            kind = model.kind
+            connection = ProviderConnection.Resolve model.definition.toDto
             model = model.model
-            base_url = model.baseUrl
-            key_env = model.keyEnvironment
-            key_file = model.keyFile
-            auth_file = model.authFile
             context_window = Config.previewWindow lookup model
             max_tokens = model.maxOutputTokens
             reasoning_effort = model.reasoningEffort
-            reasoning_summary = model.reasoningSummary |> Option.map _.key
+            reasoning_summary = model.reasoningSummary
         }
 
     let private envPresent name =
@@ -145,7 +141,7 @@ module internal ClientSettings =
                     ]
                     |> List.distinct
                 | None -> []
-            restart_required = saved.mcp <> loadedMcp
+            restart_required = Set.ofList saved.mcp <> Set.ofList loadedMcp
             notices = None
         }
 
@@ -258,11 +254,11 @@ module internal ClientSettings =
                 |> Option.map (fun _ -> DiscoveryIdentity.ChatGpt(registration.clientId, registration.subject)))
 
     type State(directory: string, startup: HostConfiguration, readConfig) =
+        let bindings = Config.ModelBindings()
         let configFile = Lock()
         let gate = Lock()
         let path = Config.configurationPath directory
         let mutable current = startup
-        let mutable loadedMcp = startup.mcp
 
         let mutable generation = 0L
         let mutable revision = 0L
@@ -307,9 +303,9 @@ module internal ClientSettings =
                 |> Result.map (fun (configuration, version) ->
                     Galatea.Sync.withLock gate (fun () ->
                         publish version configuration
-                        current, version, revision, loadedMcp)))
+                        current, version, revision)))
 
-        let replace (saved: HostConfiguration, previous, expected, mounts) edit =
+        let replace mounts (saved: HostConfiguration, previous, expected) edit =
             result {
                 let! next = Config.validate edit |> Result.mapError SettingsWriteError.Refused
 
@@ -368,9 +364,11 @@ module internal ClientSettings =
 
         new(directory, startup) = State(directory, startup, Config.read)
 
+        member internal _.Bindings = bindings
+
         member _.LookupWindow = lookup
 
-        member _.BeginModelDiscovery(definition) =
+        member _.BeginModelDiscovery(definition: ProviderDefinition) =
             let revision = Galatea.Sync.withLock gate (fun () -> generation)
 
             fun identity (models: AvailableModel list) ->
@@ -390,15 +388,15 @@ module internal ClientSettings =
 
         member _.Current = Volatile.Read(&current)
 
-        member _.MarkMcpLoaded(mounts) =
-            Galatea.Sync.withLock gate (fun () -> loadedMcp <- mounts)
+        member _.AllowUnsandboxed() =
+            (Volatile.Read(&current)).permissions.allowUnsandboxed
 
         member _.Reload() =
-            read () |> Result.map (fun (saved, _, _, _) -> saved)
+            read () |> Result.map (fun (saved, _, _) -> saved)
 
-        member _.Get workdir =
+        member _.Get(workdir, loadedMcp) =
             result {
-                let! saved, previous, _, mounts = read ()
+                let! saved, previous, _ = read ()
 
                 let! project =
                     workdir
@@ -410,15 +408,15 @@ module internal ClientSettings =
                         })
 
                 return!
-                    snapshot lookup directory mounts saved previous (Option.flatten project)
+                    snapshot lookup directory loadedMcp saved previous (Option.flatten project)
                     |> checkReply
             }
 
         member _.WithReloadNotices(view, notices) =
             withReloadNotices view notices |> checkReply
 
-        member _.Update(expectedVersion, sections) =
-            write (fun ((configuration, previous, _, _) as observed) ->
+        member _.Update(expectedVersion, sections, loadedMcp) =
+            write (fun ((configuration, previous, _) as observed) ->
                 let saved = configuration.document
 
                 result {
@@ -431,11 +429,11 @@ module internal ClientSettings =
                             ((Set.ofList keys).Count = keys.Length)
                             (SettingsWriteError.Refused "Duplicate settings section.")
 
-                    return! List.fold apply saved sections |> replace observed
+                    return! List.fold apply saved sections |> replace loadedMcp observed
                 })
 
         member _.AllowAlways(added: string list) =
-            write (fun ((configuration, _, _, _) as observed) ->
+            write (fun ((configuration, _, _) as observed) ->
                 let saved = configuration.document
 
                 let existing =
@@ -457,6 +455,7 @@ module internal ClientSettings =
                     }
 
                 replace
+                    []
                     observed
                     { saved with
                         permissions = Some permissions

@@ -793,21 +793,28 @@ let private cancelledClipboardWaiter =
             let thirdStarted =
                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+            let thirdAdmitted =
+                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
             let deadline = TimeSpan.FromSeconds 5.
 
-            let copy =
-                ClientClipboard.orderedWrites (fun text _ ->
-                    task {
-                        match text with
-                        | "first" ->
-                            firstStarted.SetResult()
-                            do! releaseFirst.Task
-                        | "third" -> thirdStarted.SetResult()
-                        | _ -> failtest "The cancelled copy must never start."
+            let writer =
+                new ClientClipboard.ClipboardWriter(
+                    (fun text _ ->
+                        task {
+                            match text with
+                            | "first" ->
+                                firstStarted.SetResult()
+                                do! releaseFirst.Task
+                            | "third" -> thirdStarted.SetResult()
+                            | _ -> failtest "The cancelled copy must never start."
 
-                        return Ok ClipboardDelivery.Native
-                    })
+                            return Ok ClipboardDelivery.Native
+                        }),
+                    CancellationToken.None
+                )
 
+            let copy text token = writer.Write(text, token)
             let first = copy "first" CancellationToken.None
             do! firstStarted.Task.WaitAsync deadline
             let middle = copy "middle" middleCancellation.Token
@@ -821,20 +828,35 @@ let private cancelledClipboardWaiter =
                     with :? OperationCanceledException ->
                         ()
 
-                    return! copy "third" CancellationToken.None
+                    let work = copy "third" CancellationToken.None
+                    thirdAdmitted.SetResult()
+                    return! work
                 }
 
+            let mutable closing = Task.CompletedTask
+
             try
+                do! thirdAdmitted.Task.WaitAsync deadline
+
                 try
                     do! thirdStarted.Task.WaitAsync(TimeSpan.FromMilliseconds 100.)
                     failtest "The third copy entered while the first still held the writer."
                 with :? TimeoutException ->
                     ()
+
+                closing <- writer.Close()
+                Expect.isFalse closing.IsCompleted "close waits for admitted writes"
+
+                do!
+                    Galatea.TestSupport.throwsTask<OperationCanceledException>
+                        (fun () -> task { let! _ = copy "late" CancellationToken.None in return () })
+                        "close refuses new clipboard writes"
             finally
                 releaseFirst.SetResult()
 
             let! firstResult = first.WaitAsync deadline
             let! thirdResult = third.WaitAsync deadline
+            do! closing.WaitAsync deadline
             Expect.equal firstResult (Ok ClipboardDelivery.Native) "first copy finishes"
             Expect.equal thirdResult (Ok ClipboardDelivery.Native) "third copy finishes after the first"
         }
@@ -854,11 +876,14 @@ let private preferenceWriterRecovers =
             let mutable confirmed = None
 
             let first =
-                writer.Enqueue((fun () -> Ok ClientPreferences.defaults), (fun _ -> Task.FromException<unit> rejected))
+                writer.Enqueue(
+                    (fun () -> Task.FromResult(Ok ClientPreferences.defaults)),
+                    (fun _ -> Task.FromException<unit> rejected)
+                )
 
             let second =
                 writer.Enqueue(
-                    (fun () -> Ok expected),
+                    (fun () -> Task.FromResult(Ok expected)),
                     (fun receipt ->
                         confirmed <- Some receipt
                         Task.FromResult())
@@ -870,6 +895,7 @@ let private preferenceWriterRecovers =
             with :? InvalidOperationException as failure ->
                 Expect.equal failure rejected "the first receipt preserves the failure"
 
+            do! writer.Close()
             do! second
             Expect.equal confirmed (Some(Ok expected)) "the next write and its delivery both run"
         }

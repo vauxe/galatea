@@ -53,6 +53,8 @@ module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
 
+    let internal inlineChars = Galatea.ContentLimits.inlineChars
+
     let maxFocusUtf8Bytes = 4_096
 
     let maxInstructionsUtf8Bytes = 65_536
@@ -143,13 +145,29 @@ type SessionPermissionMode =
     static member tryOfKey value = SessionPermissionMode.ofWireKey value
 
 
+[<Struct>]
+type PartIndex =
+    private
+    | PartIndex of int
+
+    member this.value = let (PartIndex value) = this in value
+
+    static member tryCreate value =
+        if value < 0 then
+            Error "Part index must be nonnegative."
+        else
+            Ok(PartIndex value)
+
+    static member internal create value =
+        PartIndex.tryCreate value |> Result.defaultWith (invalidArg (nameof value))
+
 [<RequireQualifiedAccess>]
 type RecordField =
     | Text
     | Reasoning
     | Arguments
     | Diff
-    | Part of index: int
+    | Part of PartIndex
 
     member this.key =
         match this with
@@ -157,5 +175,9 @@ type RecordField =
         | RecordField.Reasoning -> "reasoning"
         | RecordField.Arguments -> "arguments"
         | RecordField.Diff -> "diff"
-        | RecordField.Part index when index >= 0 -> "part:" + string<int> index
-        | RecordField.Part _ -> invalidOp "Part index is invalid."
+        | RecordField.Part index -> "part:" + string<int> index.value
+
+
+module RecordField =
+    let internal part index =
+        RecordField.Part(PartIndex.create index)

@@ -34,7 +34,7 @@ let runCrashHost directory =
     model.Reply respond
 
     use host =
-        new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [ probe ])
+        Host.Start(store, HostConfig.defaults store (fun _ -> model.Adapter) [ probe ])
 
     let parent =
         host.CreateSession(settings PermissionMode.Bypass, id = SessionId "parent")
@@ -48,7 +48,7 @@ let runCrashHost directory =
         store.DirectChildren parent.id
         |> List.exists (fun child ->
             (store.Tasks child.id
-             |> List.exists (fun t -> t.name = "probe" && t.state = TaskState.Running))
+             |> List.exists (fun t -> t.name = "probe" && t.state = (TaskState.Active ActiveTaskState.Running)))
             && (store.UnfinishedTasks parent.id).IsEmpty
             && (store.RecoveryCandidates() |> List.map _.id) = [ child.id ]
             && hasResult
@@ -87,7 +87,7 @@ let private crashRecoveryTest =
                     use store = Store.Open directory
 
                     let clean =
-                        store.CreateSession(currentSettings, None, None, DateTimeOffset.UnixEpoch)
+                        store.CreateSession(currentSettings, SessionLineage.Root None, None, DateTimeOffset.UnixEpoch)
                         |> Result.defaultWith failtest
 
                     clean, store.Log clean.id
@@ -114,7 +114,7 @@ let private crashRecoveryTest =
 
                 let childTask =
                     store.Tasks child.id
-                    |> List.find (fun t -> t.name = "probe" && t.state = TaskState.Running)
+                    |> List.find (fun t -> t.name = "probe" && t.state = (TaskState.Active ActiveTaskState.Running))
 
                 Expect.equal
                     (store.RecoveryCandidates() |> List.map _.id)
@@ -142,7 +142,7 @@ let private crashRecoveryTest =
                     tool "probe" ToolKind.Read within (fun _ _ -> failtest "the interrupted effect was replayed")
 
                 use host =
-                    new Host(store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
+                    recoverHost (store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
 
                 Expect.isTrue child.autoClose "the interrupted researcher was one-shot"
                 Expect.isFalse (store.Session child.id).Value.closed "startup leaves the researcher available for retry"
@@ -166,7 +166,7 @@ let private crashRecoveryTest =
 
                 do
                     use again =
-                        new Host(store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
+                        Host.Start(store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
 
                     Expect.equal
                         (store.Log parentId, store.Log child.id)
@@ -281,7 +281,7 @@ let tests =
                     use f =
                         fixture (fun config ->
                             { config with
-                                instructions = fun _ _ -> instructions.Value
+                                instructions = fun _ -> instructions.Value
                             })
 
                     let defaults = settings PermissionMode.Ask
@@ -446,7 +446,9 @@ let tests =
                             | _ -> None)
                         |> Option.defaultWith (fun () -> failtest "no permission prompt")
 
-                    let waiting = TaskState.WaitingForPermission s.settings.directory
+                    let waiting =
+                        (TaskState.Active(ActiveTaskState.WaitingForPermission s.settings.directory))
+
                     Expect.equal prompt.state waiting "task waits in the reviewed directory"
                     Expect.equal f.model.Requests.Length 1 "the permission prompt parks the model loop"
                     Expect.isFalse (f.host.IsStepping s.id) "the host released the model step"
@@ -585,7 +587,7 @@ let tests =
 
                     Expect.equal
                         refused.state
-                        (TaskState.WaitingForPermission s.settings.directory)
+                        ((TaskState.Active(ActiveTaskState.WaitingForPermission s.settings.directory)))
                         "blocked call prompts"
 
                     Expect.equal f.model.Requests.Length 1 "no request while blocked"
@@ -642,7 +644,10 @@ let tests =
                                     (fun () ->
                                         f.store.Tasks session.id
                                         |> List.exists (fun task ->
-                                            task.state = TaskState.WaitingForPermission session.settings.directory))
+                                            task.state =
+                                                (TaskState.Active(
+                                                    ActiveTaskState.WaitingForPermission session.settings.directory
+                                                ))))
                                     "the user receives the call before physical classifier completion"
 
                             Expect.equal f.model.Requests.Length 1 "the model stays parked"
@@ -861,7 +866,7 @@ let tests =
                                     f.store.CreateTask(
                                         session.id,
                                         question,
-                                        TaskState.WaitingForAnswer,
+                                        (TaskState.Active ActiveTaskState.WaitingForAnswer),
                                         issued.message.id
                                     )
 
@@ -933,7 +938,7 @@ let tests =
                         let anotherRoot = createdIn f root.settings
 
                         let foreign =
-                            f.store.CreateSession(root.settings, None, None, DateTimeOffset.UtcNow)
+                            f.store.CreateSession(root.settings, SessionLineage.Root None, None, DateTimeOffset.UtcNow)
                             |> Result.defaultWith failtest
 
                         let waiting (owner: Session) =
@@ -950,7 +955,7 @@ let tests =
                                 .CreateTask(
                                     owner.id,
                                     toolCall,
-                                    TaskState.WaitingForPermission owner.settings.directory,
+                                    (TaskState.Active(ActiveTaskState.WaitingForPermission owner.settings.directory)),
                                     issued.message.id
                                 )
                                 .id
@@ -1001,7 +1006,7 @@ let tests =
                         for id in unauthorized do
                             Expect.equal
                                 (f.store.Task id).Value.state
-                                (TaskState.WaitingForPermission root.settings.directory)
+                                ((TaskState.Active(ActiveTaskState.WaitingForPermission root.settings.directory)))
                                 "unrelated task untouched"
                     }
 
@@ -1044,7 +1049,7 @@ let tests =
 
                     Expect.equal
                         pending.state
-                        (TaskState.WaitingForPermission s.settings.directory)
+                        ((TaskState.Active(ActiveTaskState.WaitingForPermission s.settings.directory)))
                         "the new permission mode asks"
 
                     Expect.isNone pending.startedAt "the adapter did not start"
@@ -1285,7 +1290,7 @@ let tests =
                     use f =
                         fixtureWithStore (fun store config ->
                             { config with
-                                discardWorktree =
+                                worktrees.discard =
                                     fun wt ->
                                         task {
                                             do! Task.Yield()
@@ -1297,11 +1302,11 @@ let tests =
                                                         (store.RemoveReclaimedWorktree wt.id)
                                                         "registration reclaimed")
                                         }
-                                acquireWorktree =
-                                    fun child repo token ->
+                                worktrees.acquire =
+                                    fun child repo lease token ->
                                         preparing.SetResult()
                                         release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                        acquireWorktree store child repo token
+                                        acquireWorktree store child repo (Some lease) token
                             })
 
                     let root = createdIn f (settings PermissionMode.Ask)
@@ -1361,7 +1366,7 @@ let tests =
                     use f =
                         fixtureWithStore (fun store config ->
                             { config with
-                                discardWorktree =
+                                worktrees.discard =
                                     fun wt ->
                                         task {
                                             do! Task.Yield()
@@ -1373,11 +1378,11 @@ let tests =
                                                         (store.RemoveReclaimedWorktree wt.id)
                                                         "registration reclaimed")
                                         }
-                                acquireWorktree =
-                                    fun child repo token ->
+                                worktrees.acquire =
+                                    fun child repo lease token ->
                                         preparing.SetResult()
                                         release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                        acquireWorktree store child repo token
+                                        acquireWorktree store child repo (Some lease) token
                             })
 
                     let root = createdIn f (settings PermissionMode.Ask)
@@ -1407,22 +1412,46 @@ let tests =
             testCaseTask "final deletion rechecks the subtree after the initial idle wait"
             <| fun () ->
                 task {
-                    use f = fixture id
-                    let root = createdIn f (settings PermissionMode.Ask)
+                    let entered, release = signal (), signal ()
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+                                worktrees.reclaim =
+                                    fun _ _ ->
+                                        task {
+                                            entered.SetResult()
+                                            do! release.Task.WaitAsync within
+                                            return Ok()
+                                        }
+                            })
+
+                    let! acquired =
+                        acquireWorktree f.store (SessionId "writer") "/repo" None CancellationToken.None
+
+                    let tree = acquired |> Result.defaultWith failtest
+
+                    let root =
+                        createdIn
+                            f
+                            { settings PermissionMode.Ask with
+                                workspace = Workspace.Worktree(tree, WorkspaceAccess.ReadWrite)
+                            }
+
                     f.host.Close root.id
+                    do! settle f
 
-                    let! deletion =
-                        f.host.Delete(
-                            root.id,
-                            false,
-                            finalizeDeletion =
-                                (fun _ remove ->
-                                    f.store.UpdateSession(root.id, fun old -> { old with closed = false }) |> ignore
+                    let deleting = f.host.Delete(root.id, false)
 
-                                    childOf f root |> ignore
-                                    remove () |> Task.FromResult)
-                        )
+                    try
+                        do! entered.Task.WaitAsync within
+                        f.store.UpdateSession(root.id, fun old -> { old with closed = false }) |> ignore
+                        childOf f root |> ignore
+                    finally
+                        release.TrySetResult() |> ignore
 
+                    let! deletion = deleting.WaitAsync within
                     Expect.equal deletion (Error DeleteSessionError.Stopping) "new open work blocks row removal"
                     Expect.isSome (f.store.Session root.id) "the parent row is preserved"
                     Expect.hasLength (f.store.Descendants root.id) 1 "the new child row is preserved"
@@ -1737,7 +1766,7 @@ let tests =
                     let! idle = f.host.WhenStepsIdle within
                     Expect.isTrue idle "the first step ends"
                     let kept = f.store.Tasks s.id |> List.exactlyOne
-                    Expect.equal kept.state TaskState.Running "the first task remains active"
+                    Expect.equal kept.state (TaskState.Active ActiveTaskState.Running) "the first task remains active"
 
                     f.model.Reply(fun _ -> turn "summary" [])
                     Expect.isOk (f.host.Compact s.id) "the first call is behind a summary"
@@ -1769,7 +1798,10 @@ let tests =
 
                     let waiting = f.store.Tasks s.id |> List.find (fun task -> task.name = "ask_user")
 
-                    Expect.equal abandoned.state TaskState.Running "interrupt leaves the background task running"
+                    Expect.equal
+                        abandoned.state
+                        (TaskState.Active ActiveTaskState.Running)
+                        "interrupt leaves the background task running"
 
                     Expect.equal waiting.state (TaskState.Done Outcome.Cancelled) "interrupt settles the question"
 
@@ -1791,7 +1823,10 @@ let tests =
                                 | _ -> false)
                             "the abandoned running task stops"
 
-                    Expect.equal (f.store.Task kept.id).Value.state TaskState.Running "pre-summary ancestor kept"
+                    Expect.equal
+                        (f.store.Task kept.id).Value.state
+                        (TaskState.Active ActiveTaskState.Running)
+                        "pre-summary ancestor kept"
 
                     f.model.Reply(fun _ -> turn "received the kept task" [])
                     f.release.SetResult()
@@ -1811,12 +1846,12 @@ let tests =
             testCaseTask "a pending task cannot start after rewind moves the head and before cancellation reaches it"
             <| fun () ->
                 task {
-                    use finishCancellation = new ManualResetEventSlim()
+                    use continueRewind = new ManualResetEventSlim()
 
                     let started =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let cancelling =
+                    let committed =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let releaseSlot =
@@ -1825,14 +1860,9 @@ let tests =
                     let mutable ranPending = false
                     let mutable committedObservation = false
 
-                    let run arguments (token: CancellationToken) =
+                    let run arguments (_: CancellationToken) =
                         task {
                             if arguments = "hold slot" then
-                                token.Register(fun () ->
-                                    cancelling.SetResult()
-                                    finishCancellation.Wait within |> ignore)
-                                |> ignore
-
                                 started.SetResult()
                                 do! releaseSlot.Task.WaitAsync within
                             else
@@ -1858,6 +1888,10 @@ let tests =
                         fixture (fun c ->
                             { c with
                                 maxTasks = 1
+                                onSessionCleared =
+                                    fun _ ->
+                                        if committed.TrySetResult() then
+                                            Expect.isTrue (continueRewind.Wait within) "rewind settlement released"
                                 toolSnapshot =
                                     fun () ->
                                         { c.toolSnapshot () with
@@ -1880,7 +1914,7 @@ let tests =
                     Expect.isTrue idle "the second turn left a pending task"
 
                     let pending = f.store.Tasks s.id |> List.find (fun task -> task.callId = "second")
-                    Expect.equal pending.state TaskState.Pending "the only slot is occupied"
+                    Expect.equal pending.state (TaskState.Active ActiveTaskState.Pending) "the only slot is occupied"
 
                     let abandoned = childOf f s
 
@@ -1890,10 +1924,10 @@ let tests =
                     f.store.AttachQueued abandoned.id |> ignore
                     let mutable deletion: Task<Result<SessionId list, DeleteSessionError>> option = None
 
-                    let rewinding = f.host.Rewind(s.id, None)
+                    let rewinding = (dedicated (fun () -> f.host.Rewind(s.id, None))).Unwrap()
 
                     try
-                        do! cancelling.Task.WaitAsync within
+                        do! committed.Task.WaitAsync within
                         Expect.isNone (f.store.Session s.id).Value.head "rewind already moved the head"
 
                         let deleting =
@@ -1919,9 +1953,9 @@ let tests =
                                     match (f.store.Task pending.id).Value.state with
                                     | TaskState.Done _ -> true
                                     | _ -> false)
-                                "the pending task settles while rewind is still cancelling the first task"
+                                "the pending task settles before rewind reaches cancellation"
 
-                        Expect.isFalse rewinding.IsCompleted "cancellation has not reached the pending task"
+                        Expect.isFalse rewinding.IsCompleted "rewind is still between commit and cancellation"
 
                         Expect.equal
                             (f.store.Task pending.id).Value.state
@@ -1931,7 +1965,7 @@ let tests =
                         Expect.isFalse ranPending "the abandoned tool never ran"
                     finally
                         releaseSlot.TrySetResult() |> ignore
-                        finishCancellation.Set()
+                        continueRewind.Set()
 
                     let! rewound = rewinding.WaitAsync within
                     Expect.isOk rewound "rewind succeeds"
@@ -1948,25 +1982,45 @@ let tests =
             testCaseTask "rewind refuses while a child deletion owns its rows"
             <| fun () ->
                 task {
-                    use f = fixture id
-                    let parent = createdIn f (settings PermissionMode.Ask)
-                    let child = childOf f parent
-                    f.host.Close child.id
-                    let head = (f.store.Session parent.id).Value.head
                     let entered, release = signal (), signal ()
 
-                    let deleting =
-                        f.host.Delete(
-                            child.id,
-                            false,
-                            finalizeDeletion =
-                                fun _ remove ->
-                                    task {
-                                        entered.SetResult()
-                                        do! release.Task.WaitAsync within
-                                        return remove ()
-                                    }
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+                                worktrees.reclaim =
+                                    fun _ _ ->
+                                        task {
+                                            entered.SetResult()
+                                            do! release.Task.WaitAsync within
+                                            return Ok()
+                                        }
+                            })
+
+                    let parent = createdIn f (settings PermissionMode.Ask)
+                    let childId = SessionId "writer"
+                    let! acquired = acquireWorktree f.store childId "/repo" None CancellationToken.None
+                    let tree = acquired |> Result.defaultWith failtest
+
+                    let origin =
+                        f.store.Append(parent.id, MessageBody.Notice "delegate", DateTimeOffset.UtcNow).message.id
+
+                    let child =
+                        f.store.CreateSession(
+                            { parent.settings with
+                                workspace = Workspace.Worktree(tree, WorkspaceAccess.ReadWrite)
+                            },
+                            SessionLineage.Child(parent.id, origin),
+                            None,
+                            DateTimeOffset.UtcNow,
+                            id = childId
                         )
+                        |> Result.defaultWith failtest
+
+                    f.host.Close child.id
+                    do! settle f
+                    let head = (f.store.Session parent.id).Value.head
+                    let deleting = f.host.Delete(child.id, false)
 
                     try
                         do! entered.Task.WaitAsync within
@@ -2088,7 +2142,7 @@ let tests =
 
                     Expect.equal
                         prompt.state
-                        (TaskState.WaitingForPermission root.settings.directory)
+                        ((TaskState.Active(ActiveTaskState.WaitingForPermission root.settings.directory)))
                         "waiting for an answer"
 
                     enabled <- false
@@ -2238,7 +2292,9 @@ let tests =
 
                     Expect.equal
                         (f.store.Tasks s.id |> List.map _.state)
-                        (List.replicate 2 (TaskState.WaitingForPermission s.settings.directory))
+                        (List.replicate
+                            2
+                            ((TaskState.Active(ActiveTaskState.WaitingForPermission s.settings.directory))))
                         "both actions require manual approval"
 
                     let! rejected =

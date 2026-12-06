@@ -74,7 +74,7 @@ let private backpressure =
             let mutable invalidate = ignore
 
             use companion =
-                new CompanionView(
+                new CompanionScenario(
                     Some packs.Directory,
                     (fun () -> invalidate ()),
                     getTimestamp = (fun () -> 0L),
@@ -107,9 +107,17 @@ let private backpressure =
                         yield! companion.LayoutBackdrop(40, 10, interaction, ignore) |> Option.toList
                     ]
 
-            let app = UiApp(device, element, frameInterval = TimeSpan.Zero)
+            let frameCompleted = fun _ -> committed.TrySetResult() |> ignore
+
+            let app =
+                UiApp(
+                    device,
+                    (fun () -> UiFrame.Plain(element ())),
+                    frameInterval = TimeSpan.Zero,
+                    frameCompleted = frameCompleted
+                )
+
             invalidate <- app.Invalidate
-            app.FrameCompleted <- fun _ -> committed.TrySetResult() |> ignore
 
             let stage id =
                 let snapshot = state false |> selectCompanion (CompanionMode.Character id)
@@ -205,7 +213,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let snapshot = state false
                     let avatar = interaction
                     view.PublishScenario(80, 24, avatar, snapshot)
@@ -274,7 +282,7 @@ let private companionTests =
                     let struct (lightBackdrop, _) = TerminalTheme.stageColors light
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             ignore,
                             getTimestamp = (fun () -> 0L),
@@ -295,6 +303,7 @@ let private companionTests =
                     Expect.isSome ready "old theme is ready"
 
                     try
+                        view.PublishScenario(80, 24, interaction, snapshot, palette = light)
                         let pending = view.RenderBackdrop(80, 24, interaction, ignore, light) |> Option.get
                         do! started.Task.WaitAsync lifetime.Token
 
@@ -334,7 +343,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
 
                     for model, id in
                         [
@@ -366,7 +375,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs(installed = false)
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
 
                     let next id =
                         view.NextCharacter(state false |> selectCompanion (CompanionMode.Character id))
@@ -421,7 +430,7 @@ let private companionTests =
 
                     let first, second = load "deepseek", load "duplicate"
                     let claude, qwen = load "claude", load "qwen"
-                    use view = new CompanionView(None, ignore)
+                    use view = new CompanionScenario(None, ignore)
                     view.SetPacks([ claude; first; second; qwen ], [])
 
                     let choose id =
@@ -455,7 +464,7 @@ let private companionTests =
                     let moved = Path.Combine(packs.Directory, "moved")
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             ignore,
                             renderFrame =
@@ -500,7 +509,7 @@ let private companionTests =
                     let mutable timestamp = 0L
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             ignore,
                             getTimestamp = (fun () -> Interlocked.Read(&timestamp)),
@@ -537,10 +546,20 @@ let private companionTests =
                             Interlocked.Exchange(&timestamp, int64 (now * float Stopwatch.Frequency))
                             |> ignore
 
-                            view.Publish(80, 24, avatar, snapshot, palette)
-                            Expect.equal view.Output.Value.Lip expectedLip "the director keeps its original lip cadence"
                             let before = requests.Count
-                            let! _ = view.RenderBackdropReadyAsync(80, 24, avatar, ignore, palette)
+
+                            view.PublishScenario(
+                                80,
+                                24,
+                                interaction,
+                                snapshot,
+                                palette = palette,
+                                appearance = avatar,
+                                advanceSignals = false
+                            )
+
+                            Expect.equal view.Output.Value.Lip expectedLip "the director keeps its original lip cadence"
+                            let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
 
                             let faces =
                                 requests.ToArray() |> Array.skip before |> Array.map _.FaceKey |> Array.toList
@@ -549,7 +568,7 @@ let private companionTests =
                         }
 
                     let at now snapshot lip expected =
-                        check now interaction snapshot lip expected
+                        check now CompanionOptions.defaults snapshot lip expected
 
                     do! at 0. idle LipStep.Closed (Some "calm_open")
                     do! at 1. (stream 1 0L) LipStep.Small (Some "cheerful_lip_small")
@@ -570,16 +589,16 @@ let private companionTests =
                     Expect.isTrue view.Output.Value.Speaking "emotion changes during the same stream"
 
                     let mono =
-                        { interaction with
-                            color = StageColor.Mono
+                        { CompanionOptions.defaults with
+                            Color = StageColor.Mono
                         }
 
                     do! at 4.68 (stream 7 900L) LipStep.HappyOpen None
                     do! check 4.70 mono (stream 7 900L) LipStep.HappyOpen (Some "calm_lip_happy_open")
                     do! check 5.01 mono (stream 8 900L) LipStep.Closed (Some "calm_open")
                     do! check 5.02 mono (stream 9 900L) LipStep.Small None
-                    do! check 5.35 interaction (stream 9 900L) LipStep.Small (Some "calm_lip_small")
-                    do! check 5.371 interaction (stream 9 900L) LipStep.Closed (Some "calm_open")
+                    do! check 5.35 CompanionOptions.defaults (stream 9 900L) LipStep.Small (Some "calm_lip_small")
+                    do! check 5.371 CompanionOptions.defaults (stream 9 900L) LipStep.Closed (Some "calm_open")
                     Expect.isTrue view.Output.Value.Speaking "a quiet stream closes before it completes"
 
                     do! at 5.39 (stream 9 900L |> withItems []) LipStep.Closed None
@@ -601,7 +620,7 @@ let private companionTests =
                         let mutable timestamp = 0L
 
                         use view =
-                            new CompanionView(
+                            new CompanionScenario(
                                 Some packs.Directory,
                                 ignore,
                                 getTimestamp = (fun () -> Interlocked.Read(&timestamp)),
@@ -620,8 +639,10 @@ let private companionTests =
                             }
                             |> ClientConversations.change
                                 snapshot.active.target
-                                (ConversationItems.put (
-                                    item "stream" ItemKind.Assistant ItemState.Streaming "text" None
+                                (ConversationState.updateTimeline (
+                                    ConversationTimeline.put (
+                                        item "stream" ItemKind.Assistant ItemState.Streaming "text" None
+                                    )
                                 ))
 
                         let renderAt milliseconds snapshot face =
@@ -629,7 +650,15 @@ let private companionTests =
                                 Interlocked.Exchange(&timestamp, milliseconds * Stopwatch.Frequency / 1000L)
                                 |> ignore
 
-                                view.Publish(80, 24, interaction, snapshot, palette)
+                                view.PublishScenario(
+                                    80,
+                                    24,
+                                    interaction,
+                                    snapshot,
+                                    palette = palette,
+                                    advanceSignals = false
+                                )
+
                                 let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
                                 Expect.isTrue view.Output.Value.Speaking "the director still observes streaming"
                                 Expect.equal view.Output.Value.FaceKey face "the director selects the expected face"
@@ -656,13 +685,11 @@ let private companionTests =
                 <| fun () ->
                     task {
                         use packs = new Packs()
-                        use view = new CompanionView(Some packs.Directory, ignore)
+                        use view = new CompanionScenario(Some packs.Directory, ignore)
                         let snapshot = state false
                         let! natural = renderAsync view interaction snapshot 84 24
                         Expect.isSome natural "valid natural pose cached"
                         Expect.isTrue (view.Poke(42, 12)) "trigger proud pose"
-                        view.PublishScenario(84, 24, interaction, snapshot)
-                        Expect.equal view.Output.Value.Pose PoseSlot.Proud "uncached pose selected"
                         let path = Path.Combine(packs.Directory, "deepseek", "proud.png")
                         Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
                         view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
@@ -671,6 +698,9 @@ let private companionTests =
                             File.WriteAllBytes(path, [| 1uy |])
                         else
                             File.Delete path
+
+                        view.PublishScenario(84, 24, interaction, snapshot)
+                        Expect.equal view.Output.Value.Pose PoseSlot.Proud "uncached pose selected"
 
                         let! faulted = view.RenderBackdropReadyAsync(84, 24, interaction, ignore, palette)
                         Expect.isNone faulted "expected image failure returns native backdrop"
@@ -731,7 +761,7 @@ let private companionTests =
                         let mutable requests = 0
 
                         use view =
-                            new CompanionView(
+                            new CompanionScenario(
                                 Some packs.Directory,
                                 ignore,
                                 renderFrame =
@@ -796,7 +826,7 @@ let private companionTests =
                     let actions = ResizeArray<ClientAction>()
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             ignore,
                             renderFrame =
@@ -818,8 +848,8 @@ let private companionTests =
                     let snapshot = state false
 
                     let mono =
-                        { interaction with
-                            color = StageColor.Mono
+                        { CompanionOptions.defaults with
+                            Color = StageColor.Mono
                         }
 
                     let backdrop avatar =
@@ -832,14 +862,14 @@ let private companionTests =
                     try
                         let! initial = renderAsync view interaction snapshot 80 24
                         let original = center initial.Value
-                        view.PublishScenario(80, 24, mono, snapshot)
-                        let prior = backdrop mono
+                        view.PublishScenario(80, 24, interaction, snapshot, appearance = mono)
+                        let prior = backdrop interaction
                         do! oldStarted.Task.WaitAsync(TimeSpan.FromSeconds 5.)
                         let pending = view.WaitForRenderAsync()
 
                         view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
-                        view.PublishScenario(80, 24, mono, snapshot)
-                        Expect.equal (center (backdrop mono)) original "rescan keeps the original pixels"
+                        view.PublishScenario(80, 24, interaction, snapshot, appearance = mono)
+                        Expect.equal (center (backdrop interaction)) original "rescan keeps the original pixels"
 
                         Expect.isTrue
                             (obj.ReferenceEquals(view.WaitForRenderAsync(), pending))
@@ -849,8 +879,8 @@ let private companionTests =
                         Expect.isTrue (view.Poke(40, 12)) "rescan keeps current character picking"
 
                         let next = selectCompanion (CompanionMode.Character "claude") snapshot
-                        view.PublishScenario(80, 24, mono, next)
-                        let retained = backdrop mono
+                        view.PublishScenario(80, 24, interaction, next, appearance = mono)
+                        let retained = backdrop interaction
                         Expect.equal (center retained) original "old pixels stay visible across selection"
                         Expect.isFalse (view.Poke(40, 12)) "retained pixels cannot poke the new character"
 
@@ -874,11 +904,12 @@ let private companionTests =
                         releaseOld.Set()
                         do! newStarted.Task.WaitAsync(TimeSpan.FromSeconds 5.)
                         Expect.isNone (view.BeforeFrame()) "obsolete completion has no feedback"
-                        Expect.equal (center (backdrop mono)) original "obsolete Mono frame is discarded"
+                        Expect.equal (center (backdrop interaction)) original "obsolete Mono frame is discarded"
 
                         releaseNew.Set()
                         do! view.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 5.)
-                        let rendered = backdrop mono
+                        Expect.isNone (view.BeforeFrame()) "replacement frame completes"
+                        let rendered = backdrop interaction
                         Expect.notEqual (center rendered) original "current request replaces the retained frame"
                         Expect.isTrue (view.Poke(40, 12)) "new character is pickable"
                     finally
@@ -889,7 +920,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let snapshot = { state true with nowMs = 1000L }
                     let! _ = renderAsync view interaction snapshot 84 24
 
@@ -910,8 +941,8 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs(installed = false)
-                    use view = new CompanionView(Some packs.Directory, ignore)
-                    use isolated = new CompanionView(None, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
+                    use isolated = new CompanionScenario(None, ignore)
                     let! stage = renderAsync view interaction (state false) 80 24
                     Expect.isNone stage "empty native canvas"
                     packs.Add "deepseek"
@@ -924,7 +955,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs(installed = false)
-                    use view = new CompanionView(None, ignore)
+                    use view = new CompanionScenario(None, ignore)
                     let first = Path.Combine(packs.Directory, "broken-a")
                     let second = Path.Combine(packs.Directory, "broken-b")
 
@@ -998,16 +1029,15 @@ let private companionTests =
                 <| fun () ->
                     task {
                         use packs = new Packs()
-                        use view = new CompanionView(Some packs.Directory, ignore)
+                        use view = new CompanionScenario(Some packs.Directory, ignore)
 
-                        let avatar =
-                            AvatarInteraction.createCompanion
-                                { CompanionOptions.defaults with
-                                    Display = mode
-                                }
+                        let appearance =
+                            { CompanionOptions.defaults with
+                                Display = mode
+                            }
 
-                        let snapshot = state false
-                        let! element = renderAsync view avatar snapshot 80 24
+                        let snapshot = state false |> QueryResponseFixtures.withCompanion appearance
+                        let! element = renderAsync view interaction snapshot 80 24
                         let element = Option.get element
                         let cells = draw 80 24 element
                         Expect.equal (cells.Width, cells.Height) (80, 24) "viewport"
@@ -1032,9 +1062,10 @@ let private companionTests =
                         Expect.isFalse (view.Poke(0, 0)) "transparent cells remain unpickable"
                         Expect.isTrue (view.Poke(40, 12)) "visible art remains pickable"
 
-                        view.PublishScenario(80, 24, avatar, snapshot)
-                        let! _ = view.RenderBackdropReadyAsync(80, 24, avatar, ignore, palette)
-                        let! _ = view.RenderBackdropReadyAsync(80, 24, avatar, ignore, palette)
+                        view.PublishScenario(80, 24, interaction, snapshot)
+                        let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
+                        view.PublishScenario(80, 24, interaction, snapshot)
+                        let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
                         Expect.isGreaterThan view.CacheHits 0L "same frame cached"
                     }
             for corrupt in [ false; true ] do
@@ -1049,7 +1080,7 @@ let private companionTests =
                             File.WriteAllBytes(path, [| 0uy |])
 
                         let atlas = CompanionEncoder.atlas (fun () -> GlyphCatalog.read path)
-                        use view = new CompanionView(Some packs.Directory, ignore, glyphAtlas = atlas)
+                        use view = new CompanionScenario(Some packs.Directory, ignore, glyphAtlas = atlas)
                         let snapshot = state false
                         let! chars = renderAsync view interaction snapshot 80 24
                         Expect.isNone chars "Chars yields native backdrop"
@@ -1068,13 +1099,19 @@ let private companionTests =
                         Expect.isNone (view.BeforeFrame()) "only one notice"
 
                         for mode in [ CellDisplay.Pixel; CellDisplay.Braille ] do
-                            let avatar =
-                                AvatarInteraction.createCompanion
-                                    { CompanionOptions.defaults with
-                                        Display = mode
-                                    }
+                            let appearance =
+                                { CompanionOptions.defaults with
+                                    Display = mode
+                                }
 
-                            let! stage = renderAsync view avatar snapshot 80 24
+                            let! stage =
+                                renderAsync
+                                    view
+                                    interaction
+                                    (snapshot |> QueryResponseFixtures.withCompanion appearance)
+                                    80
+                                    24
+
                             Expect.isSome stage "same pack still renders"
                             Expect.isTrue (view.Poke(40, 12)) "same pack still responds to pokes"
                             Expect.isNone (view.BeforeFrame()) "other modes never consult the atlas"
@@ -1087,15 +1124,9 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
 
-                    let avatar =
-                        { AvatarInteraction.createCompanion
-                              { CompanionOptions.defaults with
-                                  Display = CellDisplay.Braille
-                              } with
-                            color = StageColor.Mono
-                        }
+                    let avatar = AvatarInteraction.initial
 
                     let snapshot = state false
                     let preferences = snapshot.preferences
@@ -1103,6 +1134,7 @@ let private companionTests =
                     let mono =
                         { preferences.companion with
                             Color = StageColor.Mono
+                            Display = CellDisplay.Braille
                         }
 
                     view.PublishScenario(
@@ -1153,7 +1185,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
 
                     let widthAt cellWidth =
                         task {
@@ -1189,7 +1221,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let snapshot = state false
                     let! _ = renderAsync view interaction snapshot 80 24
                     Expect.isFalse (view.Poke(0, 0)) "transparent"
@@ -1204,7 +1236,7 @@ let private companionTests =
                     use packs = new Packs()
 
                     use view =
-                        new CompanionView(Some packs.Directory, ignore, inactivitySleepSeconds = 0.)
+                        new CompanionScenario(Some packs.Directory, ignore, inactivitySleepSeconds = 0.)
 
                     let snapshot = state false
                     let! _ = renderAsync view interaction snapshot 80 24
@@ -1218,7 +1250,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let snapshot = state false
                     let resize = renderAsync view interaction snapshot
                     let! active = resize 80 24
@@ -1237,7 +1269,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
 
                     let! stage = renderAsync view interaction (state false) 20 8
                     Expect.isSome stage "minimum active viewport"
@@ -1282,7 +1314,7 @@ let private companionTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let snapshot = state false
 
                     view.PublishScenario(80, 24, interaction, snapshot)
@@ -1383,7 +1415,7 @@ let private cadenceTests =
                     let mutable invalidations = 0
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             (fun () -> Interlocked.Increment(&invalidations) |> ignore),
                             getTimestamp = (fun () -> 0L),
@@ -1445,6 +1477,7 @@ let private cadenceTests =
                         releaseLatest.Set()
                         do! originalWaiter.WaitAsync lifetime.Token
                         do! idle.WaitAsync lifetime.Token
+                        view.BeforeFrame() |> ignore
 
                         Expect.isSome
                             (view.RenderBackdrop(80, 24, interaction, ignore, palette))
@@ -1478,7 +1511,7 @@ let private cadenceTests =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             ignore,
                             renderFrame =
@@ -1514,14 +1547,17 @@ let private cadenceTests =
                     let mutable invalidations = 0
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             fun () -> Interlocked.Increment(&invalidations) |> ignore
                         )
 
                     view.PublishScenario(80, 24, interaction, state false)
+                    do! view.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
+                    view.BeforeFrame() |> ignore
+                    let rendered = Volatile.Read(&invalidations)
                     do! Task.Delay 250
-                    Expect.equal (Volatile.Read(&invalidations)) 0 "no frame tick before the first blink"
+                    Expect.equal (Volatile.Read(&invalidations)) rendered "no animation tick before the first blink"
                 }
             testCaseTask "the cache cue comes from a scheduled frame and leaves the status text unchanged"
             <| fun () ->
@@ -1530,7 +1566,7 @@ let private cadenceTests =
                     use wakeups = new SemaphoreSlim(0)
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             (fun () -> wakeups.Release() |> ignore),
                             inactivitySleepSeconds = 2.
@@ -1538,8 +1574,8 @@ let private cadenceTests =
 
                     let snapshot =
                         state false
-                        |> act (ClientAction.EnableCompanion CompanionOptions.defaults)
                         |> act (ClientAction.InsertComposerText "draft")
+                        |> QueryResponseFixtures.withCompanion CompanionOptions.defaults
 
                     let datum () =
                         task {
@@ -1602,13 +1638,12 @@ let private cadenceTests =
                 task {
                     use packs = new Packs()
 
-                    let invalidated =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                    use invalidated = new SemaphoreSlim(0)
 
                     use view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
-                            (fun () -> invalidated.TrySetResult() |> ignore),
+                            (fun () -> invalidated.Release() |> ignore),
                             inactivitySleepSeconds = 0.3
                         )
 
@@ -1618,8 +1653,12 @@ let private cadenceTests =
                     do! Task.Delay 400
                     view.PublishScenario(80, 24, interaction, idle)
                     Expect.equal view.Output.Value.Pose PoseSlot.Natural "closing the panel starts the timer"
-                    do! invalidated.Task.WaitAsync(TimeSpan.FromSeconds 3.)
-                    view.PublishScenario(80, 24, interaction, idle)
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 3.)
+
+                    while view.Output.Value.Pose <> PoseSlot.Doze do
+                        do! invalidated.WaitAsync timeout.Token
+                        view.PublishScenario(80, 24, interaction, idle)
+
                     Expect.equal view.Output.Value.Pose PoseSlot.Doze "scheduled sleep after the renewed interval"
 
                     for focused in [ false; true ] do
@@ -1637,7 +1676,7 @@ let private cadenceTests =
                     let fired = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let view =
-                        new CompanionView(
+                        new CompanionScenario(
                             Some packs.Directory,
                             (fun () ->
                                 fired.TrySetResult() |> ignore
@@ -1666,7 +1705,7 @@ let private cadenceTests =
                         let mutable invalidations = 0
 
                         use view =
-                            new CompanionView(
+                            new CompanionScenario(
                                 Some packs.Directory,
                                 (fun () -> Interlocked.Increment(&invalidations) |> ignore),
                                 inactivitySleepSeconds = 0.1
@@ -1691,7 +1730,7 @@ let private cadenceTests =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    use view = new CompanionView(Some packs.Directory, ignore)
+                    use view = new CompanionScenario(Some packs.Directory, ignore)
                     let! _ = renderAsync view interaction (companionState "claude") 80 24
                     Expect.isNone (view.RenderDiagnostics(interaction, palette)) "hidden by default"
 
@@ -1728,8 +1767,10 @@ let private pmxTests =
                             Color = StageColor.Color
                         }
 
-                    use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.2)
-                    let avatar = AvatarInteraction.create options
+                    use view =
+                        PmxScenario.Create(options, renderer, ignore, inactivitySleepSeconds = 0.2)
+
+                    let avatar = AvatarInteraction.initial
                     view.PublishScenario(80, 24, avatar, state false)
                     view.Start()
                     do! waitFor "parked" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
@@ -1754,7 +1795,7 @@ let private pmxTests =
                         }
 
                     use view = new AvatarView(options, renderer, ignore)
-                    let avatar = AvatarInteraction.create options
+                    let avatar = AvatarInteraction.initial
                     let draft = state false |> act (ClientAction.InsertComposerText "draft")
                     view.PublishScenario(80, 24, avatar, draft)
                     view.Start()
@@ -1811,7 +1852,7 @@ let private pmxTests =
                         }
 
                     use view = new AvatarView(options, renderer, ignore)
-                    let avatar = AvatarInteraction.create options
+                    let avatar = AvatarInteraction.initial
                     view.PublishScenario(80, 24, avatar, state true)
                     view.Start()
 
@@ -1871,7 +1912,7 @@ let private pmxTests =
                         }
 
                     use view = new AvatarView(options, renderer, ignore)
-                    let avatar = AvatarInteraction.create options
+                    let avatar = AvatarInteraction.initial
                     let snapshot = state true
 
                     let tired =
@@ -1952,7 +1993,7 @@ let private pmxTests =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     use view =
-                        new AvatarView(
+                        PmxScenario.Create(
                             options,
                             renderer,
                             ignore,
@@ -1970,7 +2011,7 @@ let private pmxTests =
                                     elapsed * Stopwatch.Frequency / 1000L)
                         )
 
-                    let avatar = AvatarInteraction.create options
+                    let avatar = AvatarInteraction.initial
                     let running = AvatarDirectorFixture.advance 0L None (state true)
                     let idle = AvatarDirectorFixture.advance 0L (Some running) (state false)
 
@@ -1985,9 +2026,15 @@ let private pmxTests =
                                 lastModelActivityMs = idle.director.lastModelActivityMs |> Option.map ((+) origin)
                             }
 
-                        view.Publish(width, height, avatar, { idle with director = director })
+                        view.PublishScenario(
+                            width,
+                            height,
+                            avatar,
+                            { idle with director = director },
+                            advanceSignals = false
+                        )
 
-                    view.Publish(80, 24, avatar, running)
+                    view.PublishScenario(80, 24, avatar, running, advanceSignals = false)
                     publishIdleAt 0L 80 24
                     publishIdleAt 0L 19 5
                     Volatile.Write(&elapsedMs, cacheCueMs)

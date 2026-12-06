@@ -242,51 +242,52 @@ module RecordProjection =
         let item =
             baseItem entry.assistant ("call:" + key) ItemKind.Tool entry.call.name text true
 
-        ({ item with
+        let toolSummary =
+            match entry.task |> Option.bind _.facts, entry.reply, outcome |> Option.bind _.summary with
+            | Some facts, _, _ ->
+                Some
+                    {
+                        action = entry.call.name
+                        subject = entry.call.subject
+                        outcome =
+                            Some(
+                                factRows facts
+                                |> List.map (fun (label, value) -> label + "=" + value)
+                                |> String.concat " · "
+                            )
+                    }
+            | None, Some(_, ToolReply.Finished _), Some text ->
+                Some
+                    {
+                        action = entry.call.name
+                        subject = entry.call.subject
+                        outcome = Some text
+                    }
+            | _ ->
+                entry.task
+                |> Option.map _.summary
+                |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
+
+        { item with
             record = Some(RecordId.create key)
             source = ClientItemSource.Record sequence
             state = state
             call = Some key
             turn = Some(turnAfter entry.assistant.session entry.assistant.parent)
             availability = Some(availability (outcome |> Option.forall _.complete))
-         }
-         |> ClientItem.setFieldAvailability RecordField.Arguments (availability entry.call.arguments_complete)
-         |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
-         |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
-         |> ClientItem.summary (
-             match entry.task |> Option.bind _.facts, entry.reply, outcome |> Option.bind _.summary with
-             | Some facts, _, _ ->
-                 Some
-                     {
-                         action = entry.call.name
-                         subject = entry.call.subject
-                         outcome =
-                             Some(
-                                 factRows facts
-                                 |> List.map (fun (label, value) -> label + "=" + value)
-                                 |> String.concat " · "
-                             )
-                     }
-             | None, Some(_, ToolReply.Finished _), Some text ->
-                 Some
-                     {
-                         action = entry.call.name
-                         subject = entry.call.subject
-                         outcome = Some text
-                     }
-             | _ ->
-                 entry.task
-                 |> Option.map _.summary
-                 |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
-         )
-         |> ClientItem.diff (outcome |> Option.bind _.diff)
-         |> fun item ->
-             match item.body with
-             | ClientItemBody.Tool tool when state = ItemState.Blocked ->
-                 { item with
-                     body = ClientItemBody.Tool { tool with awaitingApproval = true }
-                 }
-             | _ -> item)
+            body =
+                ClientItemBody.Tool
+                    {
+                        identity = ToolIdentity.ofName entry.call.name
+                        arguments = Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments)
+                        summary = toolSummary
+                        diff = outcome |> Option.bind _.diff
+                        awaitingApproval = state = ItemState.Blocked
+                        fieldAvailability =
+                            Map.ofList [ RecordField.Arguments, availability entry.call.arguments_complete ]
+                        output = ToolOutput.Text
+                    }
+        }
 
     let internal messageItems (message: MessageSnapshot) =
         [

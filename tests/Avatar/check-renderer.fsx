@@ -138,10 +138,15 @@ let checkAlphaBounds () =
 
 checkAlphaBounds ()
 
+let words =
+    function
+    | RenderedViewport.Frame frame -> frame.Words.ToArray()
+    | RenderedViewport.Unavailable -> failwith "Expected a renderable avatar viewport."
+
 let render model =
     use renderer = new StageRenderer.Renderer(model)
     use frame = renderer.RenderFrame(state, 80, 24)
-    frame.Words.ToArray()
+    words frame
 
 let hits (words: uint32 array) =
     words |> Array.chunkBySize 5 |> Array.filter (fun cell -> cell[3] <> 0u)
@@ -210,12 +215,12 @@ check "double-sided back surface casts a visible shadow on the receiver" (change
 let checkBudget () =
     use bounded = new StageRenderer.Renderer(model false 1.f false)
 
+    use viewport = bounded.RenderFrame(state, 512, 512)
+
     let rejected =
-        try
-            use frame = bounded.RenderFrame(state, 512, 512)
-            false
-        with :? InvalidOperationException as error ->
-            error.Message.Contains("512 MiB", StringComparison.Ordinal)
+        match viewport with
+        | RenderedViewport.Unavailable -> true
+        | RenderedViewport.Frame _ -> false
 
     check "frame budget rejects excessive targets before allocation" rejected
 
@@ -225,12 +230,12 @@ let checkHistory () =
     use renderer = new StageRenderer.Renderer(model true 1.f false)
     use first = renderer.RenderFrame(state, 80, 24)
     use repeated = renderer.RenderFrame(state, 80, 24)
-    check "unchanged input retains identical characters and colors" (first.Words.ToArray() = repeated.Words.ToArray())
+    check "unchanged input retains identical characters and colors" (words first = words repeated)
     renderer.Reset()
     use reset = renderer.RenderFrame(state, 80, 24)
-    check "history reset reproduces the independent fit" (first.Words.ToArray() = reset.Words.ToArray())
+    check "history reset reproduces the independent fit" (words first = words reset)
     use changed = renderer.RenderFrame({ state with Yaw = state.Yaw + 0.5f }, 80, 24)
-    check "camera changes replace historical output" (first.Words.ToArray() <> changed.Words.ToArray())
+    check "camera changes replace historical output" (words first <> words changed)
 
 checkHistory ()
 
@@ -239,7 +244,7 @@ let checkCapture () =
     use baseline = renderer.RenderFrame(state, 80, 24)
     renderer.Reset()
     let capture = renderer.CaptureFrame(state, 80, 24)
-    check "diagnostic capture preserves fitted cells" (baseline.Words.ToArray() = capture.Cells)
+    check "diagnostic capture preserves fitted cells" (words baseline = capture.Cells)
     check "diagnostic capture includes every resolved sample" (capture.Samples.Length = 80 * 24 * 128 * 2)
 
     check
@@ -260,7 +265,7 @@ let checkCapture () =
         check "pixel output matches diagnostic source samples" (pixels.Words.ToArray() = capture.Samples)
 
     use ordinary = renderer.RenderFrame(state, 80, 24)
-    check "ordinary rendering works after capture" (ordinary.Words.ToArray() = capture.Cells)
+    check "ordinary rendering works after capture" (words ordinary = capture.Cells)
     use cancelled = new System.Threading.CancellationTokenSource()
     cancelled.Cancel()
 
@@ -1649,8 +1654,8 @@ let checkAnimeAndPipelineExtensions () =
                 20
             )
 
-        let fw = fullCells.Words.ToArray()
-        let bw = brailleCells.Words.ToArray()
+        let fw = words fullCells
+        let bw = words brailleCells
         let mutable occupiedBraille = 0
         let mutable warmCount = 0
         let mutable coolCount = 0

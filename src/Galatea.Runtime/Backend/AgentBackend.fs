@@ -31,22 +31,18 @@ module internal AgentRequests =
     let private usable (session: Session) =
         check (not session.closed) "The Session is closed."
 
-    let private existingDirectory (workdir: string) =
+    let private existingDirectory (workdir: AbsolutePath) =
         result {
-            do!
-                check
-                    (Path.IsPathFullyQualified workdir && Directory.Exists workdir)
-                    "workdir must be an existing absolute directory."
+            do! check (Directory.Exists workdir.value) "workdir must be an existing absolute directory."
 
-            return! HostFilePath.resolveRealPath workdir
+            return! HostFilePath.resolveRealPath workdir.value
         }
 
     let private prepareSession (service: AgentService) (setup: SessionSetup) =
         result {
-            do! SessionSetup.validate setup
             let! full = traverseOption existingDirectory setup.workdir
             let! profile = traverseOption service.GetProfile setup.profile
-            let! config = service.Configuration.Reload()
+            let! config = service.RefreshConfiguration()
 
             let! defaults =
                 match full with
@@ -76,7 +72,7 @@ module internal AgentRequests =
 
             let settings =
                 {
-                    providerProfile = Config.snapshotModel selected
+                    providerProfile = service.Configuration.Bindings.Snapshot selected
                     instructions = choose setup.instructions (fun role -> Some role.system_prompt)
                     model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
                     effort =
@@ -134,11 +130,7 @@ module internal AgentRequests =
                     { SessionSetup.empty with
                         profile = spec.profile
                         instructions = spec.role_prompt
-                        workdir =
-                            if spec.workspace = GroupWorkspace.None then
-                                None
-                            else
-                                spec.workdir
+                        workdir = spec.workspace.directory
                         provider = spec.provider
                         model = spec.model
                         reasoning_effort = spec.reasoning_effort
@@ -151,7 +143,7 @@ module internal AgentRequests =
                     Ok(MemberWorkspace.Prepared(GroupMemberSession.Create(id, { settings with workspace = workspace })))
 
                 let! workspace =
-                    match spec.workspace, settings.directory with
+                    match spec.workspace.kind, settings.directory with
                     | GroupWorkspace.None, _ -> prepared Workspace.None
                     | GroupWorkspace.DirRo, Some path -> prepared (Workspace.Dir(path, WorkspaceAccess.ReadOnly))
                     | GroupWorkspace.DirRw, Some path -> prepared (Workspace.Dir(path, WorkspaceAccess.ReadWrite))
@@ -187,7 +179,7 @@ module internal AgentRequests =
                     | Some value -> writer.WriteString("reasoning_effort", value)
                     | None -> writer.WriteNull "reasoning_effort")
 
-                text "workdir" binding.workdir
+                text "workdir" (binding.workdir |> Option.map _.value)
 
                 binding.tools
                 |> Option.iter (fun tools ->
@@ -226,7 +218,7 @@ module internal AgentRequests =
         | MessageTarget.Selector(selector, setup) ->
             number 0
             stringValue selector
-            optional stringValue setup.workdir
+            optional stringValue (setup.workdir |> Option.map _.value)
             optional stringValue setup.model
             // Keep existing request digests for omissions and values. Explicit null has its own tag.
             match setup.reasoning_effort with
@@ -299,7 +291,7 @@ module internal AgentRequests =
             let! provider =
                 change.provider
                 |> traverseOption (fun name ->
-                    service.Configuration.Reload() |> Result.map (fun config -> config, name))
+                    service.RefreshConfiguration() |> Result.map (fun config -> config, name))
 
             let apply current =
                 let updated = applyBinding current
@@ -308,7 +300,7 @@ module internal AgentRequests =
                 | None, None -> Ok updated
                 | _ ->
                     result {
-                        let! profile = Config.sessionModel current
+                        let! profile = service.Configuration.Bindings.Read current
 
                         let config, selection =
                             match provider with
@@ -329,7 +321,7 @@ module internal AgentRequests =
                         | Some model ->
                             return
                                 { updated with
-                                    providerProfile = Config.snapshotModel selected
+                                    providerProfile = service.Configuration.Bindings.Snapshot selected
                                     model = model.model
                                     effort = model.reasoningEffort
                                 }
@@ -664,14 +656,7 @@ module internal AgentRequests =
                     service.ContextBreakdown session.id
                     |> Result.map (BackendProjection.contextBreakdown >> HistoryReply.Context >> reply)
             | HistoryReadView.Conversation query ->
-                match
-                    BackendProjection.readPage
-                        service.Store
-                        service.Context
-                        (service.FileLength session.id)
-                        session.id
-                        query
-                with
+                match service.ConversationPage(session.id, query) with
                 | Ok page -> return reply (HistoryReply.Conversation page)
                 | Error(code, reason) ->
                     return
@@ -911,17 +896,14 @@ module internal AgentRequests =
                     service.Resolve target
                     |> Result.bind (fun session ->
                         Capabilities.page (service.ToolCatalog session) session.settings.tools query
-                        |> Result.map (fun page ->
-                            { page with
-                                session_id = Some(text session.id)
-                            }))
+                        |> Result.map (fun page -> CapabilityPage.Session(text session.id, page.entries, page.cursor)))
                 | None ->
                     service.DraftToolCatalog query.profile
                     |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
                 |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page))))
         | Request.Settings(id, SettingsRequest.Get workdir) ->
             runSync (fun () ->
-                service.Configuration.Get workdir
+                service.GetSettings workdir
                 |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output))))
         | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
             runAsync (fun () ->
@@ -942,6 +924,8 @@ module internal AgentRequests =
                 })
         | Request.Settings(id, SettingsRequest.Reload) -> settings id (fun () -> service.ReloadSettings cancellation)
         | Request.Settings(id, SettingsRequest.AvailableModels provider) ->
+            let provider = provider |> Option.map _.value
+
             runAsync (fun () ->
                 task {
                     let! models = service.AvailableModels(provider, cancellation)
@@ -1047,7 +1031,7 @@ module internal AgentBackend =
         idleExit
         beforeStart
         ready
-        cancellation
+        (cancellation: CancellationToken)
         =
         let admissions = SocketInput.Admissions()
 
@@ -1072,7 +1056,9 @@ module internal AgentBackend =
                     | Ok config ->
                         let configuration = ClientSettings.State(directory, config)
 
-                        match! factory directory configuration cancellation with
+                        use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
+
+                        match! factory directory configuration shutdown.Token with
                         | Error detail -> return Error detail
                         | Ok services ->
                             use _services =
@@ -1080,27 +1066,41 @@ module internal AgentBackend =
                                     member _.DisposeAsync() = ValueTask(services.close ())
                                 }
 
-                            use store = Store.Open(Config.storeDirectory directory)
-                            store.RecoverSessionDirectories()
+                            use store =
+                                Store.Open(Config.storeDirectory directory, cancellation = shutdown.Token)
 
                             let transport =
-                                new SocketInput.SocketTransport(directory, maximumClients, onListen, admissions)
+                                new SocketInput.SocketTransport(
+                                    directory,
+                                    maximumClients,
+                                    onListen,
+                                    admissions,
+                                    shutdown.Token
+                                )
 
                             use _transport = transport :> IAsyncDisposable
-
-                            use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
                             let! service =
                                 AgentService.Open(directory, configuration, store, transport, services, shutdown.Token)
 
                             use _service = service :> IAsyncDisposable
 
+                            let snapshot read =
+                                // The admission and read are synchronous inside the publication order.
+                                service
+                                    .UseRequest(shutdown.Token, fun _ -> Task.FromResult(read ()))
+                                    .GetAwaiter()
+                                    .GetResult()
+
                             let handlers =
                                 {
                                     request = ClientHandlers.respond (AgentRequests.handle service)
                                     failed = fun _ -> shutdown.Cancel()
                                     stop = shutdown.Cancel
-                                    withSessionDetail = service.WithSessionDetail
+                                    sessionSnapshot =
+                                        fun request target ->
+                                            snapshot (fun () -> service.SubscribeSession request target)
+                                    groupSnapshot = fun target -> snapshot (fun () -> service.SubscribeGroup target)
                                     snapshots = AgentRequests.snapshots service
                                 }
 
@@ -1123,7 +1123,7 @@ module internal AgentBackend =
                                 task {
                                     try
                                         try
-                                            return! transport.Run(handlers, shutdown.Token)
+                                            return! transport.Run handlers
                                         with :? OperationCanceledException when shutdown.IsCancellationRequested ->
                                             return Ok()
                                     finally

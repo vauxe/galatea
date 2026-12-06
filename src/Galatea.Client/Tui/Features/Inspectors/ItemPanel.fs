@@ -196,12 +196,12 @@ module internal ItemPanel =
                 for item in Option.toList retained do
                     for index, part in List.indexed item.parts do
                         match part with
-                        | HistoryPart.Saved _ when not (item.fullText.ContainsKey(RecordField.Part index)) ->
+                        | HistoryPart.Saved _ when not (item.fullText.ContainsKey(RecordField.part index)) ->
                             yield
                                 (button
                                     (partKey "view" item.id index)
                                     "View full text attachment"
-                                    (ItemMsg.LoadText(item.id, RecordField.Part index)))
+                                    (ItemMsg.LoadText(item.id, RecordField.part index)))
                         | _ -> ()
         }
 
@@ -354,7 +354,7 @@ module internal ItemPanel =
                     match item.parts[index] with
                     | HistoryPart.Text preview
                     | HistoryPart.Saved(_, preview, _) ->
-                        let field = RecordField.Part index
+                        let field = RecordField.part index
 
                         yield
                             (buttons

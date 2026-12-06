@@ -292,7 +292,7 @@ module internal TranscriptPane =
             |> Option.bind (fun panel ->
                 match panel.state.meta.transcriptOverlay with
                 | TranscriptOverlay.GhostAfter target ->
-                    ConversationItems.ordered (ClientState.conversation snapshot)
+                    (ClientState.conversation snapshot).timeline.Ordered
                     |> List.skipWhile (fun item -> item.id <> target)
                     |> function
                         | _ :: later -> Some(target, later |> List.map _.id |> Set.ofList)
@@ -358,7 +358,7 @@ module internal TranscriptPane =
         let model, effort =
             match ClientState.selectedSession snapshot with
             | Some session -> Some session.binding.model, session.binding.reasoning_effort
-            | None -> view.model, view.effort
+            | None -> (view.Model(snapshot.sessions)), (view.Effort(snapshot.sessions))
 
         let span color text =
             Ui.span text (TerminalTheme.foreground color)
@@ -371,7 +371,7 @@ module internal TranscriptPane =
                 [
                     span
                         palette.Muted
-                        (workspaceName view.workdir
+                        (workspaceName (view.Workdir(snapshot.sessions))
                          + (ClientState.gitBranch snapshot
                             |> Option.map (fun branch -> " · ⌥ " + branch)
                             |> Option.defaultValue ""))

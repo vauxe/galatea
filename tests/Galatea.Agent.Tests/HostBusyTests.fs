@@ -1,6 +1,8 @@
 module internal Galatea.Agent.HostBusyTests
 
 open System
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Agent
 open Galatea.TestSupport
@@ -24,5 +26,49 @@ let tests =
                     f.host.Interrupt s.id
                     do! settle f
                     Expect.isFalse (f.host.Busy()) "interruption ends the step"
+                }
+            testCaseTask "a rewind awaiting publication is busy and has cleared the Session counters"
+            <| fun () ->
+                task {
+                    let entered = signal ()
+                    use release = new ManualResetEventSlim()
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                onSessionCleared =
+                                    fun _ ->
+                                        entered.SetResult()
+                                        Expect.isTrue (release.Wait within) "rewind publication released"
+                            })
+
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    f.host.Runtime.ModelStepped session.id
+                    f.host.Runtime.IncrementStopBlocks session.id
+                    f.host.Runtime.RecordToolOutcome(session.id, Outcome.Failed "fixture")
+                    Expect.equal (f.host.SessionMetrics session.id) (1, 1) "established metrics"
+
+                    let rewind =
+                        Task.Factory
+                            .StartNew(
+                                Func<Task<Result<unit, string>>>(fun () -> f.host.Rewind(session.id, None)),
+                                CancellationToken.None,
+                                TaskCreationOptions.LongRunning,
+                                TaskScheduler.Default
+                            )
+                            .Unwrap()
+
+                    try
+                        do! entered.Task.WaitAsync within
+                        Expect.isTrue (f.host.Busy()) "pending lifecycle counts even when no worker or task exists"
+                        Expect.equal (f.host.SessionMetrics session.id) (0, 0) "rewind cleared Session metrics"
+                        Expect.equal (f.host.Runtime.StopBlocks session.id) 0 "rewind cleared stop blocks"
+                        Expect.isFalse (f.host.Runtime.IsIdle session.id) "session stays reserved through publication"
+                    finally
+                        release.Set()
+
+                    let! finished = rewind.WaitAsync within
+                    Expect.isOk finished "rewind completed"
+                    Expect.isFalse (f.host.Busy()) "the last lifecycle reservation was released"
                 }
         ]

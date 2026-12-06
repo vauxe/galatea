@@ -71,7 +71,6 @@ type ProfileDetail =
 type SettingsModel =
     {
         fields: Map<FormField, TextEditor>
-        settings: SettingsSnapshot option
         filter: TextEditor
         selected: string option
         pendingPick: (PanelId * FormField) option
@@ -82,7 +81,6 @@ type SettingsModel =
     static member Empty =
         {
             fields = Map.empty
-            settings = None
             filter = EmptyEditor.value
             selected = None
             pendingPick = None
@@ -93,69 +91,63 @@ type ConfigDetailModel =
     {
         selected: string option
         detail: SettingsDetail
-        settings: SettingsSnapshot option
+        baseVersion: string option
         fields: Map<FormField, TextEditor>
         pendingPathField: (PanelId * ConfigFieldId) option
     }
 
     member this.Select value = { this with selected = Some value }
 
-    static member Create(detail, settings) =
+    static member Create(detail, baseVersion) =
         {
             selected = None
             detail = detail
-            settings = settings
+            baseVersion = baseVersion
             fields = Map.empty
             pendingPathField = None
         }
 
+[<RequireQualifiedAccess>]
+type ModelSelection =
+    | Model of provider: string option * slug: string
+    | Custom of provider: string option
+    | Advanced
+
 [<NoComparison>]
 type ModelPickerModel =
     {
-        settings: SettingsSnapshot option
         effort: string option
         customModel: (string option * TextEditor) option
         saveDefault: bool
-        selected: string option
+        selected: ModelSelection option
         filter: TextEditor
-        availableModels: Map<string option, AvailableModelState>
     }
 
-    static member Create settings =
+    static member Empty =
         {
-            settings = settings
             effort = None
             customModel = None
             saveDefault = true
             selected = None
             filter = EmptyEditor.value
-            availableModels = Map.empty
         }
 
 module internal ModelPickerModel =
-    let modelKey provider model =
-        defaultArg provider "" + ":model:" + model
-
-    let customKey provider = defaultArg provider "" + ":custom"
-
     let select value model =
         { model with
             selected = Some value
             customModel =
                 model.customModel
-                |> Option.filter (fun (provider, _) -> value = customKey provider)
+                |> Option.filter (fun (provider, _) -> value = ModelSelection.Custom provider)
         }
 
     let highlighted (settings: SettingsSnapshot option) activeProvider activeModel (model: ModelPickerModel) =
         match model.customModel, model.selected with
         | Some(provider, editor), _ -> provider, Some(editor.Text.Trim())
-        | None, Some key ->
-            match key.Split(':', 3) with
-            | [| provider; "model"; slug |] -> (if provider = "" then None else Some provider), Some slug
-            | [| provider; "custom" |] ->
-                let provider = if provider = "" then None else Some provider
-                provider, (if provider = activeProvider then activeModel else None)
-            | _ -> None, None
+        | None, Some(ModelSelection.Model(provider, slug)) -> provider, Some slug
+        | None, Some(ModelSelection.Custom provider) ->
+            provider, (if provider = activeProvider then activeModel else None)
+        | None, Some ModelSelection.Advanced -> None, None
         | None, None when activeModel.IsNone ->
             let first =
                 settings
@@ -187,15 +179,16 @@ module internal ModelPickerModel =
         let selected =
             match provider, outcome with
             | Some _, AvailableModelState.Ready models ->
-                let keys = models |> List.map (fun item -> modelKey provider item.slug)
+                let keys =
+                    models |> List.map (fun item -> ModelSelection.Model(provider, item.slug))
 
                 let active =
                     if currentProvider = provider then
-                        Option.map (modelKey provider) currentModel
+                        Option.map (fun slug -> ModelSelection.Model(provider, slug)) currentModel
                     else
                         None
 
-                let custom = customKey provider
+                let custom = ModelSelection.Custom provider
 
                 match model.selected with
                 | Some key when key = custom || Some key = active || List.contains key keys -> model.selected
@@ -203,10 +196,7 @@ module internal ModelPickerModel =
                 | _ -> Some(keys |> List.tryHead |> Option.defaultValue custom)
             | _ -> model.selected
 
-        { model with
-            selected = selected
-            availableModels = model.availableModels.Add(provider, outcome)
-        }
+        { model with selected = selected }
 
 [<NoComparison>]
 type ProfilesModel =

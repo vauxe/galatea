@@ -161,7 +161,7 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
             let running =
                 TerminalClient.runWithPreferences
                     presentation.Device
-                    presentation.Attach
+                    presentation.Attachments
                     (fun text ->
                         copies.Enqueue text
                         Ok())
@@ -275,7 +275,7 @@ let private todoJourney =
                         [
                             {
                                 title = title
-                                status = "in_progress"
+                                status = Galatea.Protocol.TodoStatus.InProgress
                             }
                         ]
 
@@ -609,7 +609,9 @@ let tests =
                                 | other -> failtestf "Expected model picker settings, got %O" other
 
                                 match! read reader cancellation with
-                                | Request.Settings(id, SettingsRequest.AvailableModels(Some "openai")) ->
+                                | Request.Settings(id, SettingsRequest.AvailableModels(Some provider)) when
+                                    provider.value = "openai"
+                                    ->
                                     do!
                                         send
                                             writer

@@ -135,10 +135,7 @@ let private existingTests =
                 <| fun () ->
                     let state = draft ""
 
-                    let avatar =
-                        Path.Combine(Path.GetTempPath(), "avatar.pmx")
-                        |> AvatarSettingFields.defaultsForModel
-                        |> AvatarInteraction.create
+                    let avatar = AvatarInteraction.initial
 
                     let active =
                         { state with
@@ -478,7 +475,7 @@ module private Presentation =
 
 let private todoTests =
     let item title status : TodoItemSnapshot = { title = title; status = status }
-    let doneItem = item "Finished" "done"
+    let doneItem = item "Finished" TodoStatus.Done
 
     let stateWith items =
         ClientViewTestFixture.ready ()
@@ -501,14 +498,24 @@ let private todoTests =
             <| fun () ->
                 let cases =
                     [
-                        [ doneItem; item "Implement storage" "in_progress" ], "▸ 1/2 · Implement storage"
-                        [ doneItem; item "Implement storage" "in_progress"; item "Build" "in_progress" ],
+                        [ doneItem; item "Implement storage" TodoStatus.InProgress ], "▸ 1/2 · Implement storage"
+                        [
+                            doneItem
+                            item "Implement storage" TodoStatus.InProgress
+                            item "Build" TodoStatus.InProgress
+                        ],
                         "▸ 1/3 · 2 active · Implement storage"
-                        [ doneItem; item "Write integration tests" "pending" ], "○ 1/2 · Write integration tests"
+                        [ doneItem; item "Write integration tests" TodoStatus.Pending ],
+                        "○ 1/2 · Write integration tests"
                         [ doneItem; doneItem ], "✓ 2/2 done"
-                        [ doneItem; item "Blocked" "failed"; item "Optional" "skipped" ], "✗ 1/3 · 1 failed · 1 skipped"
-                        [ doneItem; item "Optional" "skipped" ], "– 1/2 · 1 skipped"
-                        [ item "Blocked" "failed" ], "✗ 0/1 · 1 failed"
+                        [
+                            doneItem
+                            item "Blocked" TodoStatus.Failed
+                            item "Optional" TodoStatus.Skipped
+                        ],
+                        "✗ 1/3 · 1 failed · 1 skipped"
+                        [ doneItem; item "Optional" TodoStatus.Skipped ], "– 1/2 · 1 skipped"
+                        [ item "Blocked" TodoStatus.Failed ], "✗ 0/1 · 1 failed"
                     ]
 
                 let empty = stateWith []
@@ -532,7 +539,7 @@ let private todoTests =
             <| fun () ->
                 let items =
                     [
-                        for index in 1..12 -> item (string<int> index + String.replicate 20 "中文") "in_progress"
+                        for index in 1..12 -> item (string<int> index + String.replicate 20 "中文") TodoStatus.InProgress
                     ]
 
                 let state =
@@ -562,7 +569,7 @@ let private todoTests =
 
             testCase "todo hides under trays, docked gates, panels and Group main views"
             <| fun () ->
-                let state = stateWith [ item "Track progress" "pending" ]
+                let state = stateWith [ item "Track progress" TodoStatus.Pending ]
                 let active = ClientViewTestFixture.act
                 let focused = focus FocusRegion.Composer.key state
 

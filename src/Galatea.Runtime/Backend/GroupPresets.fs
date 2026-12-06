@@ -16,19 +16,9 @@ module internal GroupPresets =
             PresetFiles.folder "groups" data
             |> Result.map (PresetFiles.names ".json" >> Seq.sort >> Seq.toList))
 
-    let private workspace =
-        [
-            GroupWorkspace.None
-            GroupWorkspace.DirRo
-            GroupWorkspace.DirRw
-            GroupWorkspace.Worktree
-        ]
-        |> List.map (fun value -> value, value.key)
-        |> JsonCodec.enumeration
-
     let private memberFile: JsonCodec.Codec<GroupPresetMember> =
         JsonCodec.record (fun handle role_prompt profile is_coordinator workspace provider model reasoning_effort ->
-            {
+            ({
                 handle = handle
                 role_prompt = role_prompt
                 profile = profile
@@ -37,7 +27,8 @@ module internal GroupPresets =
                 provider = provider
                 model = model
                 reasoning_effort = Change.ofOverride reasoning_effort
-            })
+            }
+            : GroupPresetMember))
         |> JsonCodec.req "handle" ProtocolCodecs.handleName (fun (value: GroupPresetMember) -> value.handle)
         |> JsonCodec.opt
             "role_prompt"
@@ -45,7 +36,7 @@ module internal GroupPresets =
             _.role_prompt
         |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
         |> JsonCodec.req "is_coordinator" JsonCodec.bool _.is_coordinator
-        |> JsonCodec.req "workspace" workspace _.workspace
+        |> JsonCodec.req "workspace" ProtocolCodecs.groupWorkspace _.workspace
         |> JsonCodec.opt "provider" ProtocolFields.identity _.provider
         |> JsonCodec.opt "model" ProtocolFields.identity _.model
         |> JsonCodec.opt
@@ -66,7 +57,7 @@ module internal GroupPresets =
         |> JsonCodec.req "members" (JsonCodec.list memberFile) _.members
         |> JsonCodec.objectCodec
 
-    let private read data name =
+    let private read data (name: ProfileName) =
         PresetFiles.guard (fun () ->
             result {
                 let! _, path = target data name
@@ -75,7 +66,7 @@ module internal GroupPresets =
                 let! preset =
                     JsonCodec.decodeText presetFile (Utf8.decode bytes) |> Result.mapError string
 
-                do! check (preset.name = name) "Group preset name must match its filename."
+                do! check (preset.name = name.value) "Group preset name must match its filename."
                 return preset
             })
 
@@ -94,28 +85,35 @@ module internal GroupPresets =
     let save data (preset: GroupPreset) =
         PresetFiles.guard (fun () ->
             result {
-                let! folder, path = target data preset.name
+                let! name = ProfileName.tryCreate preset.name
+                let! folder, path = target data name
                 let text = JsonCodec.encodeToString presetFile preset
                 do! check (Utf8.byteCount text <= maximumBytes) "Group preset exceeds the file size limit."
                 do! PresetFiles.write folder path text
                 return preset
             })
 
-    let delete data name =
+    let delete data (name: ProfileName) =
         PresetFiles.guard (fun () ->
             result {
                 let! _, path = target data name
                 do! check (File.Exists path) "Group preset is unavailable."
                 File.Delete path
-                return name
+                return name.value
             })
 
-    let private fromGroup (host: Galatea.Agent.Host) (store: Galatea.Agent.Store) name id =
+    let private fromGroup
+        (readModel: Galatea.Agent.Settings -> Result<Galatea.App.Providers.ProviderConfiguration option, string>)
+        (host: Galatea.Agent.Host)
+        (store: Galatea.Agent.Store)
+        name
+        id
+        =
         result {
             let! group =
                 host.GetGroup(Galatea.Agent.GroupId id) |> ofOption "Group is unavailable."
 
-            let memberSpec (member_: Galatea.Agent.GroupMemberRecord) =
+            let memberSpec (member_: Galatea.Agent.GroupMemberRecord) : Result<GroupPresetMember, string> =
                 result {
                     let! session =
                         store.Session member_.sessionId |> ofOption "Member Session is unavailable."
@@ -127,7 +125,7 @@ module internal GroupPresets =
                             (not (Galatea.Agent.Workspace.isBlindReview settings.workspace))
                             "Borrowed read-only worktree members cannot be saved in a Group preset."
 
-                    let! binding = Config.sessionModel settings
+                    let! binding = readModel settings
 
                     return
                         {
@@ -156,10 +154,10 @@ module internal GroupPresets =
                 }
         }
 
-    let request data host store =
+    let request readModel data host store =
         function
         | GroupPresetRequest.SaveGroup(name, id) ->
-            fromGroup host store name id
+            fromGroup readModel host store name.value id
             |> Result.bind GroupPreset.validate
             |> Result.bind (save data)
             |> Result.map GroupPresetReply.Saved

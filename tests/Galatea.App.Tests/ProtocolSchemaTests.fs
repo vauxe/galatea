@@ -18,6 +18,38 @@ let tests =
     testList
         "protocol schema/unit"
         [
+            testCase "resolved ProviderSettings round-trip with the v4 wire fields"
+            <| fun () ->
+                let settings = SettingsFixtures.defaults.saved.Value
+                let codec = ProtocolCodecs.providerSettings
+
+                for connection in
+                    [
+                        settings.connection
+                        ProviderConnection.ApiKey(
+                            ApiKeyDialect.OpenAi,
+                            "https://gateway.example/v1",
+                            CredentialSource.File "/keys/api"
+                        )
+                        ProviderConnection.ChatGpt None
+                        ProviderConnection.ChatGpt(Some "/keys/chatgpt")
+                    ] do
+                    let value =
+                        { settings with
+                            connection = connection
+                        }
+
+                    let encoded =
+                        JsonCodec.writeString JsonCodec.compact (fun writer -> JsonCodec.encode codec writer value)
+
+                    Expect.equal (JsonCodec.decodeText codec encoded) (Ok value) "the connection survives the wire"
+                    use json = JsonDocument.Parse encoded
+
+                    Expect.equal
+                        (json.RootElement.GetProperty("base_url").GetString())
+                        value.base_url
+                        "mandatory resolved URL"
+
             testCase "the checked-in schema is the schema of the frame codec"
             <| fun () ->
                 let schema = JsonCodec.toJsonSchema FrameCodec.frame
@@ -32,6 +64,40 @@ let tests =
                     (File.ReadAllText(schemaPath).Replace("\r\n", "\n"))
                     expected
                     "regenerate using GALATEA_UPDATE_SCHEMA=1"
+
+            testCase "provider and MCP alternatives reject conflicting authority before host settings"
+            <| fun () ->
+                let refuses codec invalid =
+                    for raw in invalid do
+                        Expect.isError (JsonCodec.decodeText codec raw) raw
+
+                refuses
+                    ProtocolCodecs.providerDto
+                    [
+                        """{"kind":"openai"}"""
+                        """{"kind":"openai","key_env":"KEY","key_file":"/key"}"""
+                        """{"kind":"anthropic","key_env":"KEY","auth_file":"/login"}"""
+                        """{"kind":"chatgpt","key_env":"KEY"}"""
+                        """{"kind":"chatgpt","base_url":"https://other.example/v1"}"""
+                    ]
+
+                refuses
+                    ProtocolCodecs.mcpMountDto
+                    [
+                        """{"prefix":"tool"}"""
+                        """{"prefix":"tool","command":"mcp","url":"https://tool.example"}"""
+                        """{"prefix":"tool","command":"mcp","auth":{"env":"TOKEN"}}"""
+                        """{"prefix":"tool","url":"https://tool.example","env":["TOKEN"]}"""
+                        """{"prefix":"tool","url":"https://tool.example","auth":{"env":"TOKEN","file":"/token"}}"""
+                    ]
+
+                Expect.isError
+                    (JsonCodec.decodeText ProtocolCodecs.permissionsDto """{"mode":"unknown"}""")
+                    "permission modes are typed at the configuration boundary"
+
+                Expect.isError
+                    (JsonCodec.decodeText ProtocolCodecs.todoItemSnapshot """{"title":"Task","status":"unknown"}""")
+                    "todo state is typed at the reply boundary"
 
             testCase "invalid record identities cannot reach the client projection"
             <| fun () ->
@@ -332,11 +398,9 @@ let tests =
                 let groupMessage =
                     {
                         group_id = "B"
-                        session_id = None
                         seq = 1L
                         id = "m"
-                        sender_kind = GroupActorKind.User
-                        handle = "user"
+                        sender = GroupSender.User
                         content = "foreign"
                         created_at = 0L
                     }

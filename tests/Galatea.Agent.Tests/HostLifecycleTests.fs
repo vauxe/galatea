@@ -22,7 +22,7 @@ let inlineDeadlineTest =
                         callId = "call"
                         name = "probe"
                         arguments = "{}"
-                        state = TaskState.Running
+                        state = (TaskState.Active ActiveTaskState.Running)
                         facts = None
                         output = FileRef "tasks/inline.out"
                         startedAt = None
@@ -162,7 +162,7 @@ let lifecycleRegressions =
 
                 let question =
                     f.store.UnfinishedTasks session.id
-                    |> List.find (fun task -> task.state = TaskState.WaitingForAnswer)
+                    |> List.find (fun task -> task.state = ActiveTaskState.WaitingForAnswer)
 
                 f.host.Respond(question.id, "yes") |> Result.defaultWith failtest
                 do! stopEntered.Task.WaitAsync within
@@ -295,13 +295,13 @@ let lifecycleRegressions =
                         do! settle f
 
                         let question = f.store.UnfinishedTasks session.id |> List.exactlyOne
-                        Expect.equal question.state TaskState.WaitingForAnswer "parked"
+                        Expect.equal question.state ActiveTaskState.WaitingForAnswer "parked"
 
                         f.host.Interrupt(session.id, input = unrelated)
 
                         Expect.equal
                             (f.store.Task question.id).Value.state
-                            question.state
+                            (TaskState.Active question.state)
                             "wrong receipt leaves the question open"
                     else
                         let! token = entered.Task.WaitAsync within
@@ -456,7 +456,7 @@ let lifecycleRegressions =
                 let receipt = (accept f.host).message.id
                 f.CloseStore()
                 use reopened = Store.Open f.directory
-                use restarted = new Host(reopened, f.config)
+                use restarted = HostTestSupport.recoverHost (reopened, f.config)
                 Expect.isTrue (reopened.HasAttachedInput(session.id, receipt)) "startup preserves the receipt"
                 Expect.equal (accept restarted).message.id receipt "redelivery can find the original input"
             }
@@ -528,7 +528,12 @@ let lifecycleRegressions =
                     f.store.Append(session.id, MessageBody.Assistant(turn "" [ pending ]), DateTimeOffset.UtcNow)
 
                 let record =
-                    f.store.CreateTask(session.id, pending, TaskState.Pending, issued.message.id)
+                    f.store.CreateTask(
+                        session.id,
+                        pending,
+                        (TaskState.Active ActiveTaskState.Pending),
+                        issued.message.id
+                    )
 
                 f.events.Clear()
 
@@ -813,10 +818,9 @@ let lifecycleRegressions =
                                         | Event.MessageAppended {
                                                                     message = { body = MessageBody.Assistant _ }
                                                                 } when boundary = "assistant event" -> fail boundary
-                                        | Event.TaskChanged { state = TaskState.WaitingForAnswer } when
-                                            boundary = "prompt event"
-                                            ->
-                                            fail boundary
+                                        | Event.TaskChanged {
+                                                                state = (TaskState.Active ActiveTaskState.WaitingForAnswer)
+                                                            } when boundary = "prompt event" -> fail boundary
                                         | _ -> c.publish event
                             })
 
@@ -902,7 +906,11 @@ let lifecycleRegressions =
                 Expect.isTrue idle "the failing admission releases the sibling inline wait"
 
                 let started = f.store.Tasks s.id |> List.find (fun task -> task.callId = "started")
-                Expect.equal started.state TaskState.Running "the started tool still runs as background work"
+
+                Expect.equal
+                    started.state
+                    (TaskState.Active ActiveTaskState.Running)
+                    "the started tool still runs as background work"
 
                 match List.skip 2 (f.Bodies s.id) with
                 | [ MessageBody.Result("question", TaskReply.Finished Outcome.Cancelled)
@@ -1178,7 +1186,7 @@ let lifecycleRegressions =
                     fixture (fun c ->
                         { c with
                             instructions =
-                                fun _ _ ->
+                                fun _ ->
                                     entered.SetResult()
                                     release.Task.WaitAsync(within).GetAwaiter().GetResult()
                                     "instructions"
@@ -1497,12 +1505,16 @@ let yieldTests =
                         if permission then
                             Expect.equal
                                 waiting.state
-                                (TaskState.WaitingForPermission(Some "/work"))
+                                ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work"))))
                                 "approval is pending"
 
                             f.host.Answer(waiting.id, true) |> Result.defaultWith failtest
                         else
-                            Expect.equal waiting.state TaskState.WaitingForAnswer "the question is pending"
+                            Expect.equal
+                                waiting.state
+                                (TaskState.Active ActiveTaskState.WaitingForAnswer)
+                                "the question is pending"
+
                             f.host.Respond(waiting.id, "approved") |> Result.defaultWith failtest
 
                         do! settle f
@@ -1588,7 +1600,7 @@ let retirementTests =
                     let! idle = f.host.WhenStepsIdle within
                     Expect.isTrue idle "the tool no longer has an active model step"
 
-                let drained =
+                let drained, _ =
                     f.host.ReplaceToolSnapshot([ adapter.spec ], fun () -> catalog <- { catalog with adapters = [] })
 
                 Expect.isFalse drained.IsCompleted "the retired mount stays live"

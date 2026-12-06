@@ -150,7 +150,11 @@ let tests =
                                     for index in 1..12 ->
                                         {
                                             title = sprintf "Checklist %02d" index
-                                            status = if index = 1 then "in_progress" else "pending"
+                                            status =
+                                                if index = 1 then
+                                                    TodoStatus.InProgress
+                                                else
+                                                    TodoStatus.Pending
                                         }
                                 ]
 
@@ -185,7 +189,16 @@ let tests =
                                     }
                                     state
 
-                            let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                            let app =
+                                UiApp(
+                                    presentation.Device,
+                                    (fun () ->
+                                        { UiFrame.Plain(view ()) with
+                                            Theme = TerminalTheme.theme palette
+                                        }),
+                                    frameCommitted = presentation.CommitFrame
+                                )
+
                             redraw <- app.Invalidate
                             presentation.Attach app
                             let running = app.RunAsync token
@@ -325,7 +338,16 @@ let tests =
                                     }
                                     state
 
-                            let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                            let app =
+                                UiApp(
+                                    presentation.Device,
+                                    (fun () ->
+                                        { UiFrame.Plain(view ()) with
+                                            Theme = TerminalTheme.theme palette
+                                        }),
+                                    frameCommitted = presentation.CommitFrame
+                                )
+
                             presentation.Attach app
                             let running = app.RunAsync token
 
@@ -412,7 +434,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     presentation.Device
-                                    presentation.Attach
+                                    presentation.Attachments
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "main"
@@ -477,7 +499,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     presentation.Device
-                                    presentation.Attach
+                                    presentation.Attachments
                                     (fun _ -> Ok())
                                     (Path.GetTempPath())
                                     "main"

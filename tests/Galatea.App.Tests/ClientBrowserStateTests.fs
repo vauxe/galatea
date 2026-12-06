@@ -522,10 +522,11 @@ let tests =
                             let app =
                                 UiApp(
                                     terminal.Device,
-                                    view,
+                                    (fun () -> UiFrame.Plain(view ())),
                                     interaction = (fun () -> state.interaction.terminal),
                                     onInteractionChange =
-                                        (fun terminal -> state <- ClientTransition.commitTerminal terminal state)
+                                        (fun terminal -> state <- ClientTransition.commitTerminal terminal state),
+                                    frameCommitted = terminal.CommitFrame
                                 )
 
                             terminal.Attach app

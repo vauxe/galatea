@@ -89,7 +89,8 @@ module internal GroupEditor =
         ]
 
 
-    let private liveMembers frame (editor: GroupEditorModel) (group: GroupSnapshot) =
+    let private liveMembers frame (editor: GroupEditorModel) (managing: GroupManagement) =
+        let group = managing.snapshot
         let command = command frame
         let button = renderButton frame
 
@@ -98,7 +99,7 @@ module internal GroupEditor =
                 let id = member_.session_id
 
                 let removed, muted =
-                    match editor.members.TryFind id with
+                    match managing.memberEdits.TryFind id with
                     | Some(GroupMemberEdit.Remove _) -> true, member_.muted
                     | Some(GroupMemberEdit.SetMuted(_, muted)) -> false, muted
                     | _ -> false, member_.muted
@@ -106,7 +107,7 @@ module internal GroupEditor =
                 let coordinator =
                     Change.apply
                         (group.members |> List.tryFind _.is_coordinator |> Option.map _.session_id)
-                        editor.coordinatorChange
+                        managing.coordinatorChange
                         =
                         Some id
 
@@ -151,7 +152,7 @@ module internal GroupEditor =
         frame.state.sessions.detail id
         |> Option.map SessionSummary.ofDetail
         |> Option.orElseWith (fun () ->
-            editor.candidates
+            editor.candidates.Entries
             |> List.tryFind (fun row -> row.snapshot.session = id)
             |> Option.map _.snapshot)
         |> Option.map (fun s -> SessionDisplay.name s.title s.preview)
@@ -161,7 +162,7 @@ module internal GroupEditor =
         let baseline =
             match editor.mode with
             | GroupEditorMode.Manage group -> Some group
-            | GroupEditorMode.Create -> None
+            | GroupEditorMode.Create _ -> None
 
         PanelContent.build {
             yield! GroupForms.groupFields baseline.IsSome |> List.map (fieldView frame)
@@ -218,7 +219,7 @@ module internal GroupEditor =
                                         (TerminalTheme.foreground frame.palette.Attention)
                                 ]
                             ]
-                elif editor.candidates.IsEmpty then
+                elif editor.candidates.Entries.IsEmpty then
                     let label =
                         if frame.panel.request.IsSome then
                             "Loading open sessions…"
@@ -227,20 +228,21 @@ module internal GroupEditor =
 
                     yield mutedNote frame label
 
-                for entry in editor.candidates do
+                for entry in editor.candidates.Entries do
                     let id = entry.snapshot.session
                     let marker = if List.contains id editor.existing then "✓ " else "○ "
                     yield session id (marker + SessionDisplay.listed entry)
 
-                for cursor in Option.toList editor.nextSession do
+                for cursor in Option.toList editor.candidates.Next do
                     yield command "group-session-more" "More sessions…" (GroupAction.PickExisting(Some cursor))
 
             yield renderSectionHeader frame "Group presets"
             yield fieldView frame (DetailForms.text (GroupField.Group GroupHeaderField.PresetName) "Preset name")
 
-            if baseline.IsSome then
+            match editor.mode with
+            | GroupEditorMode.Manage _ ->
                 yield command "preset-save" "Save current Group as preset" GroupAction.SavePreset
-            else
+            | GroupEditorMode.Create creation ->
                 yield
                     buttons
                         [
@@ -248,7 +250,7 @@ module internal GroupEditor =
                             command "preset-list" "Load presets" GroupAction.ListPresets
                         ]
 
-                match editor.presets with
+                match creation.presets with
                 | Some [] -> yield mutedNote frame "No saved presets."
                 | Some names ->
                     yield
@@ -258,7 +260,7 @@ module internal GroupEditor =
                             ]
                 | None -> ()
 
-                for preset in Option.toList editor.selectedPreset do
+                for preset in Option.toList creation.selectedPreset do
                     yield mutedNote frame preset.title
 
                     for member_ in preset.members do
@@ -280,7 +282,7 @@ module internal GroupEditor =
                                 command "preset-use" "Create from preset" GroupAction.UsePreset
                                 command
                                     "preset-delete"
-                                    (if editor.confirmPresetDelete then
+                                    (if creation.confirmPresetDelete then
                                          "Confirm deletion"
                                      else
                                          "Delete preset…")
@@ -371,7 +373,7 @@ module internal GroupEditor =
     let presentation frame detail =
         let title =
             match detail with
-            | GroupDetail.Edit { mode = GroupEditorMode.Create } -> "New group"
+            | GroupDetail.Edit { mode = GroupEditorMode.Create _ } -> "New group"
             | GroupDetail.Edit _ -> "Manage group"
             | GroupDetail.Loading _ -> "Open group"
             | GroupDetail.ConfirmDelete _ -> "Delete group"

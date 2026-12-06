@@ -36,25 +36,27 @@ module internal ClientManagementReplies =
         finish id (fun pending state ->
             let apply (panel: ClientPanel) =
                 match panel.state with
-                | PanelPage.GroupEditor(GroupDetail.Edit editor) ->
+                | PanelPage.GroupEditor(GroupDetail.Edit({
+                                                             mode = GroupEditorMode.Create creation
+                                                         } as editor)) ->
                     let changed, message =
                         match reply with
-                        | GroupPresetReply.Listed names -> { editor with presets = Some names }, None
+                        | GroupPresetReply.Listed names -> { creation with presets = Some names }, None
                         | GroupPresetReply.Found preset ->
-                            { editor with
+                            { creation with
                                 selectedPreset = Some preset
                             },
                             None
                         | GroupPresetReply.Saved preset ->
-                            { editor with
+                            { creation with
                                 presets =
-                                    Some(preset.name :: defaultArg editor.presets [] |> List.distinct |> List.sort)
+                                    Some(preset.name :: defaultArg creation.presets [] |> List.distinct |> List.sort)
                                 selectedPreset = Some preset
                             },
                             Some("Saved preset " + preset.name)
                         | GroupPresetReply.Deleted name ->
-                            { editor with
-                                presets = editor.presets |> Option.map (List.filter ((<>) name))
+                            { creation with
+                                presets = creation.presets |> Option.map (List.filter ((<>) name))
                                 selectedPreset = None
                             },
                             Some("Deleted preset " + name)
@@ -65,11 +67,23 @@ module internal ClientManagementReplies =
                         state =
                             PanelPage.GroupEditor(
                                 GroupDetail.Edit
-                                    { changed with
-                                        confirmPresetDelete = false
+                                    { editor with
+                                        mode =
+                                            GroupEditorMode.Create
+                                                { changed with
+                                                    confirmPresetDelete = false
+                                                }
                                     }
                             )
                     }
+                | PanelPage.GroupEditor(GroupDetail.Edit { mode = GroupEditorMode.Manage _ }) ->
+                    match reply with
+                    | GroupPresetReply.Saved preset ->
+                        { panel with
+                            request = None
+                            notice = Some(PanelNotice.Info("Saved preset " + preset.name))
+                        }
+                    | _ -> { panel with request = None }
                 | _ -> panel
 
             PanelRouter.reply pending id apply state, [])
@@ -335,7 +349,17 @@ module internal ClientManagementReplies =
                 sessions = state.sessions.remove ids
                 turnTimings = state.turnTimings |> Map.filter (fun id _ -> keepSession id)
                 records = state.records |> Map.filter (fun id _ -> keepSession id)
-                attention = Set.difference state.attention ids
+                groupReturn =
+                    state.groupReturn
+                    |> Option.filter (fun returning -> keepSession returning.session)
+                director =
+                    if
+                        (state.director.session |> Option.exists ids.Contains)
+                        || (state.director.session.IsNone && selectedDeleted)
+                    then
+                        DirectorSignals.empty
+                    else
+                        state.director
                 presentationUpdates = Set.difference state.presentationUpdates targets
                 pending = pending
                 messageOrder = state.messageOrder |> List.filter (retired.ContainsKey >> not)
@@ -357,7 +381,6 @@ module internal ClientManagementReplies =
                                 | ReaderKey.Group _ -> true
                                 | ReaderKey.Conversation target
                                 | ReaderKey.Panel(_, target, _, _) -> keep target)
-                        clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
                         historyPositions = Map.filter keepEditor interaction.historyPositions
                     }
                 feedback =

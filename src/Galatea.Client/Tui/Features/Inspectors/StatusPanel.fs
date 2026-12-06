@@ -45,39 +45,35 @@ module internal StatusPanel =
     let private draftContext (settings: SettingsSnapshot) workdir name slug (state: ClientSnapshot) =
         settings.config.providers
         |> Option.bind (Map.tryFind name)
-        |> Option.bind (fun dto ->
-            ProviderKind.tryParse dto.kind
-            |> Result.toOption
-            |> Option.map (fun kind ->
-                let defaults =
-                    settings.config.model |> Option.filter (fun model -> model.provider = name)
+        |> Option.map (fun dto ->
+            let kind = dto.kind
 
-                let window =
-                    settings.project
-                    |> Option.filter (fun model ->
-                        model.workdir = workdir && model.provider = name && model.model = slug)
-                    |> Option.bind _.context_window
-                    |> Option.orElseWith (fun () ->
-                        settings.saved
-                        |> Option.filter (fun model -> model.provider = name && model.model = slug)
-                        |> Option.map _.context_window)
-                    |> Option.orElseWith (fun () -> defaults |> Option.bind _.context_window)
-                    |> Option.orElseWith (fun () ->
-                        state.modelCapabilities.TryFind name
-                        |> Option.bind (fun (owner, models) -> if owner = dto then models.TryFind slug else None)
-                        |> Option.bind _.context_window)
-                    |> Option.defaultWith (fun () ->
-                        ModelWindows.officialDefault kind (defaultArg dto.base_url kind.defaultBaseUrl) slug)
+            let defaults =
+                settings.config.model |> Option.filter (fun model -> model.provider = name)
 
-                let reserved =
-                    defaults
-                    |> Option.bind _.max_tokens
-                    |> Option.defaultValue ModelWindows.defaultOutput
+            let window =
+                settings.project
+                |> Option.filter (fun model -> model.workdir = workdir && model.provider = name && model.model = slug)
+                |> Option.bind _.context_window
+                |> Option.orElseWith (fun () ->
+                    settings.saved
+                    |> Option.filter (fun model -> model.provider = name && model.model = slug)
+                    |> Option.map _.context_window)
+                |> Option.orElseWith (fun () -> defaults |> Option.bind _.context_window)
+                |> Option.orElseWith (fun () ->
+                    ClientState.availableModel name dto slug state |> Option.bind _.context_window)
+                |> Option.defaultWith (fun () ->
+                    ModelWindows.officialDefault kind (defaultArg dto.base_url kind.defaultBaseUrl) slug)
 
-                {
-                    estimated_tokens = None
-                    window_tokens = max 0L (window - reserved)
-                }))
+            let reserved =
+                defaults
+                |> Option.bind _.max_tokens
+                |> Option.defaultValue ModelWindows.defaultOutput
+
+            {
+                estimated_tokens = None
+                window_tokens = max 0L (window - reserved)
+            })
 
     let sections palette (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
@@ -86,10 +82,12 @@ module internal StatusPanel =
         let defaults = settings |> Option.bind _.saved
 
         let draftProvider, draftModel, _ =
-            ClientState.draftDefaults state conversation.workdir
+            ClientState.draftDefaults state (conversation.Workdir(state.sessions))
 
         let selectedProvider =
-            session |> Option.bind _.binding.provider |> Option.orElse conversation.provider
+            session
+            |> Option.bind _.binding.provider
+            |> Option.orElse (conversation.Provider(state.sessions))
 
         let provider =
             if session.IsNone then
@@ -133,10 +131,10 @@ module internal StatusPanel =
                 | None, Some id -> "Session", emphasized id
                 | None, None -> ()
                 "Directory",
-                (if conversation.workdir = "" then
+                (if (conversation.Workdir(state.sessions)) = "" then
                      attention "Unavailable"
                  else
-                     plain conversation.workdir)
+                     plain (conversation.Workdir(state.sessions)))
                 for branch in ClientState.gitBranch state |> Option.toList do
                     "Git branch", emphasized branch
                 "Connection",
@@ -170,15 +168,15 @@ module internal StatusPanel =
             match session with
             | Some snapshot -> Some snapshot.binding.model, snapshot.binding.reasoning_effort, Some snapshot.context
             | None ->
-                let model = conversation.model |> Option.orElse draftModel
+                let model = (conversation.Model(state.sessions)) |> Option.orElse draftModel
 
                 let context =
                     match settings, provider, model with
                     | Some settings, Some name, Some slug when conversation.session.IsNone ->
-                        draftContext settings conversation.workdir name slug state
+                        draftContext settings (conversation.Workdir(state.sessions)) name slug state
                     | _ -> None
 
-                model, conversation.effort, context
+                model, (conversation.Effort(state.sessions)), context
 
         let effortValue tier label =
             panelValue (PanelTone.Styled(TerminalTheme.reasoningEffortStyle palette tier)) label
@@ -344,7 +342,12 @@ module internal StatusPanel =
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min 10 (min actions.Length (context.height - 6))))
 
-    let private host (context: PanelRenderContext<StatusMsg>) (local: StatusPanelState) (status: HostStatusSnapshot) =
+    let private host
+        (context: PanelRenderContext<StatusMsg>)
+        pending
+        (local: StatusPanelState)
+        (status: HostStatusSnapshot)
+        =
         let rows =
             [
                 for session in status.sessions do
@@ -390,7 +393,7 @@ module internal StatusPanel =
                         )
                     ]
             yield sectionHeader context.palette context.width "Active sessions and unfinished tasks"
-            if status.cursor.IsSome && local.request.IsSome then
+            if status.cursor.IsSome && pending then
                 yield
                     Ui.spans
                         Wrap
@@ -403,7 +406,7 @@ module internal StatusPanel =
                 yield menu context local StatusList.Sessions rows
         ]
 
-    let view (context: PanelRenderContext<StatusMsg>) (state: ClientSnapshot) (local: StatusPanelState) =
+    let view (context: PanelRenderContext<StatusMsg>) (state: ClientSnapshot) pending (local: StatusPanelState) =
         let button key label message =
             Ui.button label (fun () -> context.dispatch message)
             |> Ui.key (context.scope.key key)
@@ -420,14 +423,14 @@ module internal StatusPanel =
                     yield button "open-parent" "Open parent" (StatusMsg.VisitSession parent)
                 if not state.connected then
                     yield button "reconnect" "Reconnect" StatusMsg.Reconnect
-                if conversation.workdir <> "" then
-                    yield copy "copy-path" "Copy full path" conversation.workdir
+                if (conversation.Workdir(state.sessions)) <> "" then
+                    yield copy "copy-path" "Copy full path" (conversation.Workdir(state.sessions))
                 for id in Option.toList conversation.session do
                     yield copy "copy-session-id" "Copy session ID" id
                 for id in
                     selectedSession
                     |> Option.map _.binding.model
-                    |> Option.orElse conversation.model
+                    |> Option.orElse (conversation.Model(state.sessions))
                     |> Option.toList do
                     yield copy "copy-model-id" "Copy model ID" id
             ]
@@ -470,13 +473,13 @@ module internal StatusPanel =
 
                 if state.connected then
                     match local.snapshot with
-                    | Some status -> yield! host context local status
+                    | Some status -> yield! host context pending local status
                     | None ->
                         yield sectionHeader context.palette context.width "Host"
 
                         yield
                             Ui.text (
-                                if local.request.IsSome then
+                                if pending then
                                     "Loading host status…"
                                 else
                                     "Host status unavailable."

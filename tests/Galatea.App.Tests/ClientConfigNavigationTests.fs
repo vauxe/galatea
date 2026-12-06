@@ -7,6 +7,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
+open Galatea.App.Common
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
@@ -288,7 +289,7 @@ let tests =
                         let state =
                             session ()
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> QueryResponseFixtures.configured settings
 
                         for id in
                             [
@@ -366,7 +367,7 @@ let tests =
                             let state =
                                 state
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                                |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                                |> QueryResponseFixtures.configured settings
                                 |> set FormField.SettingsFilter "Token budget"
 
                             let screen, _ = frame 84 24 ignore state
@@ -427,7 +428,7 @@ let tests =
                             let state =
                                 withSession root
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                                |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                                |> QueryResponseFixtures.configured settings
                                 |> detail SettingsDetail.TokenBudget
 
                             let saved, effects =
@@ -462,7 +463,7 @@ let tests =
                             let state =
                                 withSession root
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                                |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                                |> QueryResponseFixtures.configured settings
                                 |> detail SettingsDetail.TokenBudget
                                 |> set (field ConfigFieldId.TokenBudget) value
 
@@ -492,7 +493,7 @@ let tests =
                             "persistent partial success outlives connection notice"
 
                         Expect.equal
-                            (ClientState.conversation reconnected).model
+                            ((ClientState.conversation reconnected).Model(reconnected.sessions))
                             (Some "next")
                             "draft keeps selected model"
 
@@ -539,7 +540,7 @@ let tests =
                             other
                             |> apply (ClientAction.SelectSession "other")
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> QueryResponseFixtures.configured settings
 
                         let bound, effects =
                             receive
@@ -582,13 +583,24 @@ let tests =
                             sprintf "Model picker shows provider, model and checked save-default active=%b" active
                         )
                         <| fun () ->
-                            let state = if active then session () else initial ()
+                            let state =
+                                if active then
+                                    let current = QueryResponseFixtures.snapshot "root"
 
-                            let picker =
-                                state
-                                |> ClientConversations.change state.selected (fun view ->
-                                    ConversationState.modelChoice (BindingChoice.Explicit "chat-override") view)
-                                |> openPicker
+                                    withSession
+                                        { current with
+                                            binding =
+                                                { current.binding with
+                                                    model = "chat-override"
+                                                }
+                                        }
+                                else
+                                    initial ()
+                                    |> ClientConversations.change
+                                        "draft"
+                                        (ConversationState.modelChoice (BindingChoice.Explicit "chat-override"))
+
+                            let picker = openPicker state
 
                             let screen, _ = frame 84 24 ignore picker
 
@@ -603,10 +615,13 @@ let tests =
                         let original = settings.config.providers.Value["openai"]
 
                         let gateway =
-                            { original with
-                                kind = "openai-compat"
-                                base_url = Some "https://gateway.test/v1"
-                            }
+                            SettingsFixtures.changeProvider
+                                original
+                                (Some ProviderKind.OpenAiCompat)
+                                (Some(Some "https://gateway.test/v1"))
+                                None
+                                None
+                                None
 
                         let config =
                             { settings with
@@ -637,7 +652,7 @@ let tests =
                                 effects
                                 |> List.pick (function
                                     | ClientEffect.Send(Request.Settings(id, SettingsRequest.AvailableModels target)) when
-                                        target = Some provider
+                                        Option.map (fun (name: ProviderName) -> name.value) target = Some provider
                                         ->
                                         Some id
                                     | _ -> None)
@@ -656,18 +671,12 @@ let tests =
                             |> fst
 
                         let select key (state: ClientSnapshot) =
-                            act
-                                (ClientAction.PanelMessage(
-                                    state.panel.Value.scope,
-                                    PanelMsg.ModelPicker(ListInput.Select key)
-                                ))
-                                state
+                            act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.SelectModel key)) state
 
                         let otherPending, routerRequests =
-                            select (ModelPickerModel.customKey (Some "router")) picker
+                            select (ModelSelection.Custom(Some "router")) picker
 
-                        let back, duplicate =
-                            select (ModelPickerModel.customKey (Some "openai")) otherPending
+                        let back, duplicate = select (ModelSelection.Custom(Some "openai")) otherPending
 
                         Expect.isEmpty duplicate "switching back shares the original discovery"
                         let background = complete "router" [ listed "Remote" "remote" ] routerRequests back
@@ -678,16 +687,17 @@ let tests =
                             "off-screen reply preserves highlight"
 
                         Expect.isTrue
-                            (background.modelCapabilities["router"] |> snd |> Map.containsKey "remote")
+                            (background.availableModels[Some "router"].state.models
+                             |> Option.exists (List.exists (fun model -> model.slug = "remote")))
                             "off-screen capabilities cached"
 
                         Expect.equal
-                            background.panel.Value.availableModels[Some "router"]
+                            background.availableModels[Some "router"].state
                             (AvailableModelState.Ready [ listed "Remote" "remote" ])
                             "off-screen catalog cached"
 
                         let first = complete "openai" [ listed "Alpha" "a" ] requests background
-                        let _, cached = select (ModelPickerModel.customKey (Some "router")) first
+                        let _, cached = select (ModelSelection.Custom(Some "router")) first
                         Expect.isEmpty cached "returning uses off-screen reply"
 
                         let singleProvider, originalRequests = act ClientAction.OpenModelSettings initial
@@ -697,8 +707,7 @@ let tests =
 
                         let discovered = complete "openai" catalog originalRequests singleProvider
 
-                        let ready, _ =
-                            select (ModelPickerModel.modelKey (Some "openai") "model-01") discovered
+                        let ready, _ = select (ModelSelection.Model(Some "openai", "model-01")) discovered
 
                         let readyScreen, tree = frame 110 40 ignore ready
                         Expect.isFalse (readyScreen.Contains "model-01 · model-01") "matching slug and name appear once"
@@ -720,7 +729,7 @@ let tests =
                             "ready catalog gains one visible list row"
 
                         let first = complete "openai" [ listed "Alpha" "a" ] requests picker
-                        let other, requests = select (ModelPickerModel.customKey (Some "router")) first
+                        let other, requests = select (ModelSelection.Custom(Some "router")) first
 
                         let second =
                             complete
@@ -731,13 +740,12 @@ let tests =
                                 requests
                                 other
 
-                        let advanced, requests = select "advanced" second
+                        let advanced, requests = select ModelSelection.Advanced second
                         Expect.isEmpty requests "advanced does not query"
 
-                        let again, requests =
-                            select (ModelPickerModel.modelKey (Some "openai") "a") advanced
+                        let again, requests = select (ModelSelection.Model(Some "openai", "a")) advanced
 
-                        Expect.equal again.panel.Value.availableModels.Count 2 "both catalogs retained"
+                        Expect.equal again.availableModels.Count 2 "both catalogs retained"
                         Expect.isEmpty requests "revisiting a loaded provider is local"
                         let filtered = set FormField.ModelFilter "LOCAL 405" again
                         let screen, _ = frame 110 40 ignore filtered
@@ -752,8 +760,7 @@ let tests =
                         let cleared = apply ClientAction.Escape filtered
                         Expect.equal cleared.panel.Value.name PanelKind.ModelPicker "first Escape clears filter"
 
-                        let chosen, _ =
-                            select (ModelPickerModel.modelKey (Some "router") "vendor/405") cleared
+                        let chosen, _ = select (ModelSelection.Model(Some "router", "vendor/405")) cleared
 
                         for suffix in [ "save-as-default"; "reasoning" ] do
                             let actions = ResizeArray<ClientAction>()
@@ -777,13 +784,15 @@ let tests =
                         let id =
                             effects
                             |> List.pick (function
-                                | ClientEffect.Send(Request.Settings(id, SettingsRequest.AvailableModels(Some "router"))) ->
+                                | ClientEffect.Send(Request.Settings(id, SettingsRequest.AvailableModels(Some provider))) when
+                                    provider.value = "router"
+                                    ->
                                     Some id
                                 | _ -> None)
 
                         Expect.equal
-                            refreshing.panel.Value.availableModels[Some "openai"]
-                            first.panel.Value.availableModels[Some "openai"]
+                            refreshing.availableModels[Some "openai"]
+                            first.availableModels[Some "openai"]
                             "unrelated catalog preserved"
 
                         Expect.isEmpty (snd (act ClientAction.RefreshAvailableModels refreshing)) "single flight"
@@ -853,7 +862,7 @@ let tests =
                                                 PanelPage.ModelPicker
                                                     { local with
                                                         effort = Some "high"
-                                                        selected = Some(ModelPickerModel.customKey (Some "openai"))
+                                                        selected = Some(ModelSelection.Custom(Some "openai"))
                                                     }
                                         }
                                     | _ -> failtest "Expected picker")
@@ -900,8 +909,7 @@ let tests =
                         let bound =
                             withSession original
                             |> openPicker
-                            |> PanelRouter.update (
-                                ClientPanel.acceptSettings
+                            |> (QueryResponseFixtures.configured
                                     { settings with
                                         config =
                                             { settings.config with
@@ -913,8 +921,7 @@ let tests =
                                                         )
                                                     )
                                             }
-                                    }
-                            )
+                                    })
                             |> apply (ClientAction.ModelPicker ModelPickerAction.ToggleDefault)
 
                         let switching, _ =
@@ -1012,14 +1019,17 @@ let tests =
                             (Some "Applied to this chat; saving global default failed: version conflict")
                             "explicit partial success"
 
-                        Expect.equal (ClientState.conversation failed).model (Some "next") "chat binding retained"
+                        Expect.equal
+                            ((ClientState.conversation failed).Model(failed.sessions))
+                            (Some "next")
+                            "chat binding retained"
                     testCase "Permission mode writes the default only after Bind and preserves rules"
                     <| fun () ->
                         let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
 
                         let permissions =
                             { ConfigForms.emptyPermissions with
-                                mode = Some "bypass"
+                                mode = Some SessionPermissionMode.Bypass
                                 allow_unsandboxed = Some false
                                 deny = Some [ "file.write" ]
                             }
@@ -1035,7 +1045,7 @@ let tests =
                         let openMode source =
                             source
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings config)
+                            |> QueryResponseFixtures.configured config
                             |> apply (ClientAction.OpenSettingChoice field)
 
                         let choose mode =
@@ -1075,7 +1085,12 @@ let tests =
                         Expect.equal
                             sections
                             [
-                                ConfigurationSection.Permissions(Some { permissions with mode = Some "auto" })
+                                ConfigurationSection.Permissions(
+                                    Some
+                                        { permissions with
+                                            mode = Some SessionPermissionMode.Auto
+                                        }
+                                )
                             ]
                             "all other policy fields survive"
 
@@ -1114,12 +1129,17 @@ let tests =
                     <| fun () ->
                         let state = config () |> openPicker
                         let pending, effects = act choose state
-                        Expect.equal (ClientState.conversation pending).model (Some "next") "draft updates immediately"
+
+                        Expect.equal
+                            ((ClientState.conversation pending).Model(pending.sessions))
+                            (Some "next")
+                            "draft updates immediately"
+
                         let id, _, _ = defaultSave effects
                         let failed, _ = refuse id "disk full" pending
 
                         Expect.equal
-                            (ClientState.conversation failed).model
+                            ((ClientState.conversation failed).Model(failed.sessions))
                             (Some "next")
                             "failed save keeps draft binding"
 
@@ -1153,7 +1173,7 @@ let tests =
                         let picker =
                             draft
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> QueryResponseFixtures.configured settings
                             |> apply (ClientAction.OpenSettingChoice field)
 
                         match picker.panel.Value.state with
@@ -1273,7 +1293,7 @@ let tests =
                                     |> fst
                                 else
                                     Expect.equal
-                                        (ClientState.conversation applied).model
+                                        ((ClientState.conversation applied).Model(applied.sessions))
                                         (Some "next")
                                         "draft applied before busy save refusal"
 
@@ -1291,7 +1311,7 @@ let tests =
                             let state =
                                 state
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                                |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                                |> QueryResponseFixtures.configured settings
 
                             let selected, effects =
                                 state
@@ -1302,7 +1322,10 @@ let tests =
                             if active then
                                 binding effects |> ignore
                             else
-                                Expect.equal (ClientState.conversation selected).model (Some "next") "draft binding"
+                                Expect.equal
+                                    ((ClientState.conversation selected).Model(selected.sessions))
+                                    (Some "next")
+                                    "draft binding"
 
                             Expect.isFalse
                                 (requests effects
@@ -1332,7 +1355,7 @@ let tests =
                             let state =
                                 state
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                                |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                                |> QueryResponseFixtures.configured settings
 
                             let picker = openPicker state
                             let screen, _ = frame 110 40 ignore picker
@@ -1433,7 +1456,7 @@ let tests =
                                 Expect.isEmpty effects "unchecked custom model applies locally"
 
                             Expect.equal
-                                (ClientState.conversation applied).model
+                                ((ClientState.conversation applied).Model(applied.sessions))
                                 (Some "custom-s")
                                 "explicit draft model"
                     testCase "Model picker keeps advanced limits available without configured providers"
@@ -1441,7 +1464,7 @@ let tests =
                         let state =
                             config ()
                             |> openPicker
-                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
+                            |> QueryResponseFixtures.configured SettingsFixtures.unconfigured
 
                         let screen, _ = frame 110 40 ignore state
                         Expect.stringContains screen "Setup…" "setup remains available"
@@ -1454,7 +1477,11 @@ let tests =
                         match state.panel.Value.state with
                         | PanelPage.SettingsDetail local ->
                             Expect.equal local.detail (SettingsDetail.Model false) "advanced form opens"
-                            Expect.equal local.settings (Some settings) "advanced form uses the original configuration"
+
+                            Expect.equal
+                                local.baseVersion
+                                (Some settings.version)
+                                "advanced form uses the original configuration"
                         | _ -> failtest "Expected the advanced form"
 
                         Expect.equal

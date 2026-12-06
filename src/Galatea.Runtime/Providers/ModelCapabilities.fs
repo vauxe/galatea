@@ -6,7 +6,7 @@ open Galatea.App.Common
 module internal ModelCapabilities =
     let private catalog =
         lazy
-            ModelCatalog.models.Value
+            ModelRegistry.catalogModels
             |> Seq.map (fun model -> model.slug, (model.acceptsImages, model.originalImageDetail))
             |> Map.ofSeq
 

@@ -3,15 +3,14 @@ namespace Galatea.App.Providers
 open System
 open Galatea.App.Common
 open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.Agent
-open ProviderJson
+open RequestPayload
 open Galatea.App.Common.ResultWorkflow
 
 /// OpenAI-compatible Chat Completions requests and streams.
 /// Native data: plaintext reasoning and signed extensions, replayed at their original levels.
 module internal ChatDialect =
-    let private chatBlock (block: Block) : JsonNode =
+    let private chatBlock (block: Block) : RequestPayload =
         match block with
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
         | Block.Image(mediaType, data, detail) ->
@@ -21,7 +20,7 @@ module internal ChatDialect =
                     "image_url", node [ "url", Blocks.dataUrl mediaType data; "detail", text detail ]
                 ]
 
-    let private userMessage blocks : JsonNode =
+    let private userMessage blocks : RequestPayload =
         let content =
             if Blocks.hasImage blocks then
                 blocks |> List.map chatBlock |> array
@@ -30,7 +29,7 @@ module internal ChatDialect =
 
         node [ "role", text "user"; "content", content ]
 
-    let private assistant (model: RequestModel) (turn: AssistantTurn) : JsonNode =
+    let private assistant (model: RequestModel) (turn: AssistantTurn) : RequestPayload =
         let replay =
             match Native.matching model turn.native with
             | Some(NativeData.ChatContent chat) -> Some chat
@@ -53,10 +52,9 @@ module internal ChatDialect =
                                 "type", text "function"
                                 "function", node [ "name", text call.name; "arguments", text call.arguments ]
                                 match replay |> Option.bind (fun chat -> chat.toolExtras.TryFind call.id) with
-                                | Some extra -> "extra_content", valueNode extra
+                                | Some extra -> "extra_content", RequestPayload.Json extra
                                 | None -> ()
-                            ]
-                        :> JsonNode)
+                            ])
                     |> array
                 match replay with
                 | Some chat ->
@@ -64,16 +62,16 @@ module internal ChatDialect =
                         "reasoning_content", text chat.reasoning
 
                     match chat.messageExtra with
-                    | Some extra -> "extra_content", valueNode extra
+                    | Some extra -> "extra_content", RequestPayload.Json extra
                     | None -> ()
                 | None -> ()
             ]
 
     /// Rendered messages and the tool-result images waiting for the next non-result message (newest first).
-    [<NoComparison>]
+    [<NoEquality; NoComparison>]
     type private Rendering =
         {
-            messages: JsonNode list
+            messages: RequestPayload list
             images: Block list
         }
 
@@ -132,7 +130,7 @@ module internal ChatDialect =
         let instructions =
             [
                 if not (String.IsNullOrWhiteSpace request.instructions) then
-                    node [ "role", text "system"; "content", text request.instructions ] :> JsonNode
+                    node [ "role", text "system"; "content", text request.instructions ]
             ]
 
         let rendered =
@@ -151,10 +149,9 @@ module internal ChatDialect =
                             [
                                 "name", text tool.name
                                 "description", text tool.description
-                                "parameters", JsonNode.Parse tool.schema
+                                "parameters", RequestPayload.Json(parse tool.schema)
                             ]
-                    ]
-                :> JsonNode)
+                    ])
 
         node
             [

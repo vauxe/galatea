@@ -209,7 +209,7 @@ let routeFocused key state =
         UiDefaults.bind
             (fun () -> render 110 40 dispatch current)
             (fun () -> current.interaction.terminal)
-            (fun () -> current.interaction.terminal.View)
+            current.interaction.terminal.View
             updateInteraction
             node
             bindings
@@ -273,7 +273,7 @@ let clickAt column row tree state =
             View = UiPrepare.update state.interaction.terminal.View tree
         }
 
-    UiDefaults.bind (fun () -> tree.Element) (fun () -> interaction) (fun () -> interaction.View) ignore node bindings
+    UiDefaults.bind (fun () -> tree.Element) (fun () -> interaction) interaction.View ignore node bindings
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
 
     let args =
@@ -482,18 +482,19 @@ let rewind () =
     initial ()
     |> openPanel PanelKind.Rewind
     |> ClientConversations.change "root" (fun view ->
-        ConversationItems.put
-            ({ ClientConversations.item
-                   "input:prompt"
-                   ItemKind.User
-                   "You"
-                   "Original prompt"
-                   (ClientItemSource.Record 1L)
-                   ItemState.Included with
+        let item =
+            { ClientConversations.item
+                  "input:prompt"
+                  ItemKind.User
+                  "You"
+                  "Original prompt"
+                  (ClientItemSource.Record 1L)
+                  ItemState.Included with
                 record = Some(RecordId.create "prompt")
-             }
-             |> fun item ->
-                 { item with
-                     body = ClientItemBody.User(Some true)
-                 })
-            { view with cursor = Some "older" })
+                body = ClientItemBody.User(Some true)
+            }
+
+        { view with
+            cursor = Some "older"
+            timeline = ConversationTimeline.put item view.timeline
+        })

@@ -51,23 +51,29 @@ module internal StoreWorktrees =
     let overlaps first second =
         Permissions.within first second || Permissions.within second first
 
+    let accessKey =
+        function
+        | WorkspaceAccess.ReadOnly -> "read_only"
+        | WorkspaceAccess.ReadWrite -> "read_write"
+
+    let readAccess =
+        function
+        | "read_only" -> WorkspaceAccess.ReadOnly
+        | "read_write" -> WorkspaceAccess.ReadWrite
+        | value -> raise (InvalidDataException $"Invalid workspace access '%s{value}'.")
+
     let openBorrowers tx worktreeId excludeSessions =
-        let tree = get tx worktreeId
-
-        query tx "SELECT id,settings FROM sessions WHERE closed=0" [] (fun r ->
-            let id = SessionId(r.GetString 0)
-
-            if
-                Set.contains id excludeSessions
-                || (tree |> Option.bind _.ownerSession) = Some id
-            then
-                None
-            else
-                match (StoreJson.decodeSettings (r.GetString 1)).workspace with
-                | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) when wt.id = worktreeId -> Some id
-                | Workspace.Dir(path, _) when tree |> Option.exists (fun wt -> overlaps path wt.path) -> Some id
-                | _ -> None)
-        |> List.choose id
+        query
+            tx
+            """SELECT s.id FROM worktrees w JOIN sessions s ON s.worktree_id=w.id
+               WHERE w.id=@id AND s.closed=0 AND s.workspace_access='read_only' AND s.id IS NOT w.owner_session_id
+               UNION ALL
+               SELECT s.id FROM worktrees w JOIN sessions s ON s.workspace_path IS NOT NULL
+               WHERE w.id=@id AND s.closed=0 AND s.id IS NOT w.owner_session_id
+                 AND workspace_overlaps(s.workspace_path,w.path)"""
+            [ "@id", box worktreeId ]
+            (fun r -> SessionId(r.GetString 0))
+        |> List.filter (fun id -> not (Set.contains id excludeSessions))
 
     let openWorktreeBorrowerCount tx id =
         openBorrowers tx id Set.empty |> List.length
@@ -103,7 +109,16 @@ module internal StoreWorktrees =
                     Ok()
                 else
                     Error "The worktree reference has changed.")
-        | _ -> Ok()
+        | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) ->
+            match get tx wt.id with
+            | Some row when
+                row.state = WorktreeState.Active
+                && row.ownerSession.IsNone
+                && row.reference = wt
+                ->
+                Ok()
+            | _ -> Error "An unclaimed active worktree is required."
+        | Workspace.None -> Ok()
 
     let register tx (wt: WorktreeRef) owner now =
         checkPath tx wt.path
@@ -144,6 +159,22 @@ module internal StoreWorktrees =
             Ok()
         else
             Error "The worktree state changed or the worktree is unavailable."
+
+    let removeUnowned tx id =
+        let eligible =
+            """id=@id AND owner_session_id IS NULL AND state IN ('reclaim_pending', 'reclaimed')
+               AND NOT EXISTS(SELECT 1 FROM sessions WHERE worktree_id=@id AND closed=0)"""
+
+        // Closed borrowers keep the path in history after the managed registration is deleted.
+        execute
+            tx
+            ($"""UPDATE sessions SET worktree_id=NULL, workspace_access='read_only',
+                       workspace_path=(SELECT path FROM worktrees WHERE id=@id)
+                   WHERE worktree_id=@id AND closed=1 AND EXISTS(SELECT 1 FROM worktrees WHERE {eligible});""")
+            [ "@id", box id ]
+        |> ignore
+
+        execute tx ("DELETE FROM worktrees WHERE " + eligible) [ "@id", box id ] = 1
 
     let claim tx (SessionId session) (wt: WorktreeRef) now =
         let changed =

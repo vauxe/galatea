@@ -47,7 +47,10 @@ type internal TerminalPresentation<'Layout>() =
     let mutable cursorColor = Default
     let mutable restoreCursor = false
     let mutable baselineVersion = 0L
+
+    [<VolatileField>]
     let mutable displayed: (int64 * Frame * 'Layout) option = None
+
     let first = CellBuffer(0, 0)
     let second = CellBuffer(0, 0)
     let mutable writing: PresentationWrite<'Layout> option = None

@@ -6,7 +6,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let cached (details: (string * SessionDetail) list) =
-    { SessionIndex.Empty with
+    {
         detailedIds = details |> Seq.map fst |> Set.ofSeq
         entries =
             details
@@ -67,12 +67,7 @@ let snapshot session : SessionDetail =
     }
 
 let capabilities session : CapabilityPage =
-    {
-        session_id = Some session
-        entries = []
-        cursor = None
-        inherited_tools = None
-    }
+    CapabilityPage.Session(session, [], None)
 
 let hostStatus: HostStatusSnapshot =
     {
@@ -232,3 +227,33 @@ let notification (kind, id, data: JsonElement) =
                 code = ProblemCode.Refused
                 text = error
             }
+
+let configured settings (state: ClientSnapshot) =
+    { ClientState.invalidateModelCapabilities settings state with
+        conversationDefaults = Some settings
+    }
+
+let withPmx options (state: ClientSnapshot) =
+    { state with
+        preferences =
+            { state.preferences with
+                avatar = Some options
+            }
+        interaction =
+            { state.interaction with
+                avatar = Some AvatarInteraction.initial
+            }
+    }
+
+let withCompanion options (state: ClientSnapshot) =
+    { state with
+        preferences =
+            { state.preferences with
+                avatar = None
+                companion = options
+            }
+        interaction =
+            { state.interaction with
+                avatar = Some AvatarInteraction.initial
+            }
+    }

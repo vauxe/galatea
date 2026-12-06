@@ -157,7 +157,7 @@ module internal SettingsPanel =
                 row
                     (session SettingField.Model)
                     "Model"
-                    (match view.provider, view.model with
+                    (match (view.Provider(state.sessions)), (view.Model(state.sessions)) with
                      | Some provider, Some model -> provider + " / " + model
                      | _, model -> defaultArg model "Not set")
                     picker
@@ -191,7 +191,7 @@ module internal SettingsPanel =
                 row
                     (session SettingField.Workdir)
                     "Working directory"
-                    view.workdir
+                    (view.Workdir(state.sessions))
                     (path (session SettingField.Workdir))
 
                 allowedTools
@@ -371,9 +371,13 @@ module internal SettingsPanel =
                              if state.companionPacks.IsEmpty then
                                  "auto (no packs installed)"
                              else
-                                 "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
+                                 "auto ("
+                                 + defaultArg
+                                     (DirectorInput.resolveCompanion state |> Option.map _.Id)
+                                     "no matching pack"
+                                 + ")"
                          | Galatea.Avatar.CompanionMode.Character id ->
-                             if List.contains id state.companionPacks then
+                             if List.exists (fun (pack: CompanionPack) -> pack.Id = id) state.companionPacks then
                                  id
                              else
                                  id + " (not installed)"
@@ -516,7 +520,7 @@ module internal SettingsPanel =
             |> Ui.fixedHeight 1
 
     let view (frame: PanelRenderFrame) (local: SettingsModel) =
-        let settings = local.settings
+        let settings = frame.state.conversationDefaults
         let select = ListInput.Select >> PanelMsg.Config >> send frame
         let slot = PanelList.SettingsFields
         let rows = filtered frame settings |> flattenMenuGroups
@@ -663,7 +667,7 @@ module internal SettingsPanel =
         }
 
     let presentation (frame: PanelRenderFrame) width (local: SettingsModel) =
-        let settings = local.settings
+        let settings = frame.state.conversationDefaults
         let header = PanelHeader.FilterBar(heading { frame with width = width } settings)
 
         view frame local

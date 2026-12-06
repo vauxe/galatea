@@ -1,6 +1,8 @@
 namespace Galatea.App
 
 open System
+open System.Collections.Generic
+open System.Threading
 open System.IO
 open System.Text
 open Galatea.Protocol
@@ -78,7 +80,7 @@ type ProviderProfile =
         maxTokens: int64
         contextWindow: int64
         contextWindowAuto: bool option
-        reasoningSummary: string option
+        reasoningSummary: ReasoningSummary option
     }
 
 module Config =
@@ -113,7 +115,7 @@ module Config =
         |> JsonCodec.req "max_tokens" JsonCodec.int64 _.maxTokens
         |> JsonCodec.req "context_window" JsonCodec.int64 _.contextWindow
         |> JsonCodec.opt "context_window_auto" JsonCodec.bool _.contextWindowAuto
-        |> JsonCodec.opt "reasoning_summary" JsonCodec.string _.reasoningSummary
+        |> JsonCodec.opt "reasoning_summary" ProtocolCodecs.reasoningSummary _.reasoningSummary
         |> JsonCodec.objectCodec
 
     let internal storeDirectory directory = Path.Combine(directory, "agent")
@@ -147,54 +149,36 @@ module Config =
             fail path "must be nonempty and at most 256 UTF-8 bytes."
         | other -> Ok other
 
-    let private validateProvider path (provider: ProviderDto) =
-        result {
-            let! kind =
-                ProviderKind.tryParse provider.kind
-                |> Result.mapError (fun _ -> path + ".kind must be a known model dialect.")
+    let private validateProvider validateKeyPath path =
+        function
+        | ProviderDto.ChatGpt authFile ->
+            let file = Option.defaultWith ChatGptCredentials.defaultAuthPath authFile
 
-            let! auth =
-                match kind, provider.key_env, provider.key_file, provider.auth_file with
-                | ProviderKind.ChatGpt, Some _, _, _ -> fail (path + ".key_env") "is not used by this provider."
-                | ProviderKind.ChatGpt, _, Some _, _ -> fail (path + ".key_file") "is not used by this provider."
-                | ProviderKind.ChatGpt, None, None, file ->
-                    let file = Option.defaultWith ChatGptCredentials.defaultAuthPath file
+            absolute (path + ".auth_file") file
+            |> Result.map (fun () -> ProviderDefinition.ChatGpt(ProviderKind.ChatGpt.defaultBaseUrl, file))
+        | ProviderDto.ApiKey(dialect, endpoint, source) ->
+            result {
+                let! source =
+                    match source with
+                    | CredentialSource.Environment name when environmentName name -> Ok source
+                    | CredentialSource.Environment _ -> fail (path + ".key_env") "must name an environment variable."
+                    | CredentialSource.File file ->
+                        validateKeyPath file
+                        |> Result.map CredentialSource.File
+                        |> Result.mapError (fun reason -> path + ".key_file " + reason)
 
-                    absolute (path + ".auth_file") file
-                    |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile file)
-                | _, _, _, Some _ -> fail (path + ".auth_file") "is not used by this provider."
-                | _, Some name, None, None when environmentName name -> Ok(ProviderAuth.ApiKeyEnv name)
-                | _, Some _, None, None -> fail (path + ".key_env") "must name an environment variable."
-                | _, None, Some file, None ->
-                    ApiKeyStore.validatePath file
-                    |> Result.map ProviderAuth.ApiKeyFile
-                    |> Result.mapError (fun reason -> path + ".key_file " + reason)
-                | _ -> fail path "requires exactly one of key_env or key_file."
+                let! baseUrl =
+                    match endpoint with
+                    | None -> Ok dialect.kind.defaultBaseUrl
+                    | Some endpoint ->
+                        ProviderKinds.normalizeEndpoint endpoint
+                        |> ofOption (
+                            path
+                            + ".base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
+                        )
 
-            let! baseUrl =
-                match provider.base_url with
-                | None -> Ok(ProviderKinds.defaultBaseUrl kind)
-                | Some endpoint ->
-                    ProviderKinds.normalizeEndpoint endpoint
-                    |> ofOption (
-                        path
-                        + ".base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
-                    )
-
-            do!
-                require
-                    (path + ".base_url")
-                    "must be https://api.openai.com/v1 for chatgpt."
-                    (not (ProviderKinds.isSubscription kind)
-                     || ProviderKinds.isDefaultEndpoint kind baseUrl)
-
-            return
-                {
-                    kind = kind
-                    baseUrl = baseUrl
-                    auth = auth
-                }
-        }
+                return ProviderDefinition.ApiKey(dialect, baseUrl, source)
+            }
 
     let private provider path name (providers: Map<string, ProviderDefinition>) =
         providers.TryFind name |> ofOption (path + " must name a configured provider.")
@@ -202,11 +186,8 @@ module Config =
     let private validateSummary path kind =
         function
         | None -> Ok None
-        | Some key ->
-            ReasoningSummary.allowed kind
-            |> List.tryFind (fun value -> value.key = key)
-            |> Option.map Some
-            |> ofOption (path + " is not supported by provider kind " + kind.key + ".")
+        | Some summary when ReasoningSummary.allowed kind |> List.contains summary -> Ok(Some summary)
+        | Some _ -> fail path ("is not supported by provider kind " + kind.key + ".")
 
     let private modelConfiguration name (definition: ProviderDefinition) model effort summary contextWindow maxTokens =
         {
@@ -277,31 +258,12 @@ module Config =
                 |> validateLimits path
         }
 
-    let snapshotModel =
-        Option.map (fun (model: ProviderConfiguration) ->
-            let profile =
-                {
-                    name = model.provider
-                    definition =
-                        {
-                            kind = model.kind.key
-                            base_url = Some model.baseUrl
-                            key_env = model.keyEnvironment
-                            key_file = model.keyFile
-                            auth_file = model.authFile
-                        }
-                    maxTokens = model.maxOutputTokens
-                    contextWindowAuto = if (explicitWindow model).IsNone then Some true else None
-                    contextWindow = model.contextWindow
-                    reasoningSummary = model.reasoningSummary |> Option.map _.key
-                }
-
-            JsonCodec.encodeToString profileFile profile)
-
     let private readProfile raw =
         result {
             let! profile = JsonCodec.decodeText profileFile raw |> Result.mapError string
-            let! definition = validateProvider "$.provider" profile.definition
+            // The binding contains a path, while each credential read enforces the current filesystem authority.
+            let! definition =
+                validateProvider ApiKeyStore.normalizePath "$.provider" profile.definition
 
             let! summary =
                 validateSummary "$.reasoning_summary" definition.kind profile.reasoningSummary
@@ -309,22 +271,82 @@ module Config =
             return profile, definition, summary
         }
 
-    let sessionModel (settings: Galatea.Agent.Settings) =
-        settings.providerProfile
-        |> traverseOption (fun raw ->
-            readProfile raw
-            |> Result.map (fun (profile, definition, summary) ->
-                modelConfiguration
-                    profile.name
-                    definition
-                    settings.model
-                    settings.effort
-                    summary
-                    (if profile.contextWindowAuto = Some true then
-                         ContextWindow.Automatic profile.contextWindow
-                     else
-                         ContextWindow.Explicit profile.contextWindow)
-                    profile.maxTokens))
+    type internal ModelBindings() =
+        let gate = Lock()
+
+        let profiles =
+            Dictionary<string, Result<ProviderConfiguration, string>>(StringComparer.Ordinal)
+
+        let order = Queue<string>()
+
+        let remember key value =
+            // Stored bindings can outlive the host. Bound the retained payloads while sharing reads of active bindings.
+            if profiles.Count = 128 then
+                profiles.Remove(order.Dequeue()) |> ignore
+
+            profiles.Add(key, value)
+            order.Enqueue key
+            value
+
+        member _.Snapshot(model: ProviderConfiguration option) =
+            model
+            |> Option.map (fun model ->
+                let profile =
+                    {
+                        name = model.provider
+                        definition = model.definition.toDto
+                        maxTokens = model.maxOutputTokens
+                        contextWindowAuto = if (explicitWindow model).IsNone then Some true else None
+                        contextWindow = model.contextWindow
+                        reasoningSummary = model.reasoningSummary
+                    }
+
+                let key = JsonCodec.encodeToString profileFile profile
+
+                Galatea.Sync.withLock gate (fun () ->
+                    if not (profiles.ContainsKey key) then
+                        remember
+                            key
+                            (Ok
+                                { model with
+                                    maxResponseBytes = HostLimits.providerResponseBytes
+                                })
+                        |> ignore)
+
+                key)
+
+        member _.Read(settings: Galatea.Agent.Settings) =
+            settings.providerProfile
+            |> traverseOption (fun key ->
+                let binding =
+                    Galatea.Sync.withLock gate (fun () ->
+                        match profiles.TryGetValue key with
+                        | true, binding -> binding
+                        | _ ->
+                            readProfile key
+                            |> Result.map (fun (profile, definition, summary) ->
+                                let window =
+                                    if profile.contextWindowAuto = Some true then
+                                        ContextWindow.Automatic profile.contextWindow
+                                    else
+                                        ContextWindow.Explicit profile.contextWindow
+
+                                modelConfiguration
+                                    profile.name
+                                    definition
+                                    settings.model
+                                    settings.effort
+                                    summary
+                                    window
+                                    profile.maxTokens)
+                            |> remember key)
+
+                binding
+                |> Result.map (fun model ->
+                    { model with
+                        model = settings.model
+                        reasoningEffort = settings.effort
+                    }))
 
     let secretEnvironment (config: HostConfiguration) =
         [
@@ -333,8 +355,8 @@ module Config =
                 | ProviderAuth.ApiKeyEnv name -> name
                 | _ -> ()
             for mount in config.mcp do
-                match mount.auth with
-                | Some(McpAuth.Environment name) -> name
+                match mount.transport with
+                | McpMountTransport.Http(_, _, Some(McpAuth.Environment name)) -> name
                 | _ -> ()
         ]
         |> List.map (fun name -> name.ToUpperInvariant())
@@ -359,19 +381,17 @@ module Config =
                     "must use 1 to 32 ASCII letters, digits, or underscores."
                     (isName mount.prefix && mount.prefix.Length <= 32)
 
-            let! transport, auth =
-                match mount.command, mount.url with
-                | Some command, None ->
+            let! transport =
+                match mount with
+                | McpMountDto.Stdio(_, _, command, args, env) ->
                     result {
-                        do! require (path + ".auth") "is only supported for HTTP MCP." mount.auth.IsNone
-
                         do!
                             require
                                 (path + ".command")
                                 "must be non-blank and contain no NUL characters."
                                 (not (String.IsNullOrWhiteSpace command) && not (command.Contains '\u0000'))
 
-                        let args = defaultArg mount.args []
+                        let args = defaultArg args []
 
                         do!
                             require
@@ -379,14 +399,11 @@ module Config =
                                 "must not contain NUL characters."
                                 (List.forall (fun (arg: string) -> not (arg.Contains '\u0000')) args)
 
-                        let! env = environmentNames (path + ".env") mount.env
-                        return McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, args, env), None
+                        let! env = environmentNames (path + ".env") env
+                        return McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, args, env)
                     }
-                | None, Some url ->
+                | McpMountDto.Http(_, _, url, auth) ->
                     result {
-                        do! require (path + ".args") "is not accepted by HTTP MCP." mount.args.IsNone
-                        do! require (path + ".env") "is not accepted by HTTP MCP." mount.env.IsNone
-
                         do!
                             require
                                 (path + ".url")
@@ -395,22 +412,21 @@ module Config =
                                  |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
 
                         let! auth =
-                            mount.auth
-                            |> traverseOption (fun value ->
-                                match value.env, value.file with
-                                | Some name, None when environmentName name -> Ok(McpAuth.Environment name)
-                                | None, Some file when Path.IsPathFullyQualified file -> Ok(McpAuth.File file)
+                            auth
+                            |> traverseOption (function
+                                | CredentialSource.Environment name when environmentName name ->
+                                    Ok(McpAuth.Environment name)
+                                | CredentialSource.File file when Path.IsPathFullyQualified file ->
+                                    Ok(McpAuth.File file)
                                 | _ -> fail (path + ".auth") "needs one environment name or absolute token-file path.")
 
-                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url), auth
+                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url, auth)
                     }
-                | _ -> fail path "needs exactly one of command or url."
 
             return
                 {
                     prefix = mount.prefix
                     required = mount.required |> Option.defaultValue false
-                    auth = auth
                     transport = transport
                     discoveryTimeout = HostLimits.mcpDiscoveryTimeout
                     callTimeout = HostLimits.mcpCallTimeout
@@ -427,13 +443,11 @@ module Config =
                 |> Result.mapError (fun reason -> $"$.permissions.%s{name}[%d{index}] %s{reason}"))
 
         result {
-            let! mode =
-                match dto |> Option.bind _.mode with
-                | None -> Ok Galatea.Agent.PermissionMode.Auto
-                | Some key ->
-                    match SessionPermissionMode.tryOfKey key |> Option.map PermissionModes.toCore with
-                    | Some mode -> Ok mode
-                    | None -> fail "$.permissions.mode" "must be auto, ask, plan, or bypass."
+            let mode =
+                dto
+                |> Option.bind _.mode
+                |> Option.map PermissionModes.toCore
+                |> Option.defaultValue Galatea.Agent.PermissionMode.Auto
 
             let! allow = rules "allow" (dto |> Option.bind _.allow)
             let! ask = rules "ask" (dto |> Option.bind _.ask)
@@ -521,7 +535,9 @@ module Config =
                                 "names must use 1 to 64 ASCII letters, digits, underscores, or hyphens."
                                 (AgentDirectory.validProviderName name)
 
-                        let! validated = validateProvider ("$.providers." + name) definition
+                        let! validated =
+                            validateProvider ApiKeyStore.validatePath ("$.providers." + name) definition
+
                         return name, validated
                     })
 

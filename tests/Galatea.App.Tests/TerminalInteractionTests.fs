@@ -220,6 +220,7 @@ type TestPresentation(device: TestTerminalDevice) =
     let mutable app: UiApp option = None
 
     let published = Event<TestFrame>()
+    let mutable nextActivity: Action | null = null
 
     [<VolatileField>]
     let mutable frame: TestFrame option = None
@@ -248,15 +249,22 @@ type TestPresentation(device: TestTerminalDevice) =
 
     member _.Device = device :> ITerminalDevice
 
-    member _.Attach(ui: UiApp) =
-        ui.FrameCommitted <-
-            fun (timing, layout) ->
-                device.ReadFrame(timing, layout.Root.Bounds, fun screen -> TestFrame(timing, layout, screen))
-                |> Option.iter (fun next ->
-                    frame <- Some next
-                    published.Trigger next)
+    member internal _.CommitFrame(timing, layout: PresentedLayout) =
+        device.ReadFrame(timing, layout.Root.Bounds, fun screen -> TestFrame(timing, layout, screen))
+        |> Option.iter (fun next ->
+            frame <- Some next
+            published.Trigger next)
 
-        app <- Some ui
+    member _.Attach(ui: UiApp) = app <- Some ui
+    member internal this.Attachments = this.Attach, this.CommitFrame
+
+    member _.OnNextActivity action =
+        Volatile.Write(&nextActivity, Action action)
+
+    member _.Activity() =
+        Interlocked.Exchange(&nextActivity, null)
+        |> Option.ofObj
+        |> Option.iter _.Invoke()
 
     member _.App = app
     member _.Frame = frame
@@ -511,7 +519,14 @@ type TestPresentation(device: TestTerminalDevice) =
 
 /// Run a view on a test terminal until the token is cancelled.
 let startView (presentation: TestPresentation) (view: unit -> Element) (cancellation: CancellationToken) =
-    let app = UiApp(presentation.Device, view)
+    let app =
+        UiApp(
+            presentation.Device,
+            (fun () -> UiFrame.Plain(view ())),
+            frameCommitted = presentation.CommitFrame,
+            userActivity = presentation.Activity
+        )
+
     presentation.Attach app
     app, app.RunAsync cancellation
 
@@ -592,7 +607,8 @@ let private replyToModelDiscovery reader (writer: ClientConnectionFixture) prese
     task {
         let! request =
             expectRequest reader writer presentation cancellation "OpenAI model discovery" (function
-                | Request.Settings(_, SettingsRequest.AvailableModels(Some "openai")) -> true
+                | Request.Settings(_, SettingsRequest.AvailableModels(Some provider)) when provider.value = "openai" ->
+                    true
                 | _ -> false)
 
         let reply =
@@ -826,7 +842,7 @@ let private editorSuspendTest =
                         (Some edit)
                         None
                         presentation.Device
-                        presentation.Attach
+                        presentation.Attachments
                         (fun _ -> Ok())
                         root
                         "main"
@@ -984,8 +1000,7 @@ let private editorSocketBurstTest =
                 use stream = new NetworkStream(socket)
                 use reader = new StreamReader(stream, leaveOpen = true)
 
-                use host =
-                    new ClientOutput(stream, ClientTransports.outputBytes, socket.Dispose, token)
+                use host = new ClientOutput(stream, ClientTransports.outputBytes, socket.Dispose)
 
                 let notify = NotificationLine.encode >> host.Post
 
@@ -1071,7 +1086,7 @@ let private editorSocketBurstTest =
                         (Some edit)
                         None
                         device
-                        presentation.Attach
+                        presentation.Attachments
                         (fun _ -> Ok())
                         root
                         "main"
@@ -1596,7 +1611,7 @@ let private editorDispatchTest =
             use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
             let token = lifetime.Token
             let device = TestTerminalDevice(24, 3)
-            let app = UiApp(device, fun () -> Ui.text "READY")
+            let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text "READY")))
 
             let editing =
                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1678,7 +1693,7 @@ let private pendingImagesTest =
                         None
                         (Some read)
                         presentation.Device
-                        presentation.Attach
+                        presentation.Attachments
                         (fun _ -> Ok())
                         root
                         "main"
@@ -2016,15 +2031,22 @@ let private committedFrameTests =
                     let absent = terminal.WaitForAbsent("never shown", token)
                     Expect.isFalse absent.IsCompleted "absence requires a first committed frame"
                     let mutable key = "first"
-                    let app = UiApp(terminal.Device, fun () -> Ui.text "中 same cells" |> Ui.key key)
 
                     let completed =
                         TaskCompletionSource<UiFrameTiming>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    app.FrameCompleted <-
+                    let frameCompleted =
                         fun timing ->
                             if timing.OutputCharacters = 0 then
                                 completed.TrySetResult timing |> ignore
+
+                    let app =
+                        UiApp(
+                            terminal.Device,
+                            (fun () -> UiFrame.Plain(Ui.text "中 same cells" |> Ui.key key)),
+                            frameCommitted = terminal.CommitFrame,
+                            frameCompleted = frameCompleted
+                        )
 
                     terminal.Attach app
                     let running = app.RunAsync token
@@ -2144,12 +2166,7 @@ let tests =
                         task {
                             let terminal = TestTerminalDevice(70, 20)
 
-                            let ui =
-                                UiApp(
-                                    terminal,
-                                    (fun () -> Ui.button "Ready" ignore),
-                                    environment = (fun name -> if name = "TERM_PROGRAM" then Some "ghostty" else None)
-                                )
+                            let mutable activity = 0
 
                             let lost =
                                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -2157,11 +2174,20 @@ let tests =
                             let gained =
                                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            ui.FocusChanged <-
+                            let focusChanged =
                                 fun focused -> (if focused then gained else lost).TrySetResult() |> ignore
 
-                            let mutable activity = 0
-                            ui.UserActivity <- fun () -> Interlocked.Increment(&activity) |> ignore
+                            let userActivity = fun () -> Interlocked.Increment(&activity) |> ignore
+
+                            let ui =
+                                UiApp(
+                                    terminal,
+                                    (fun () -> UiFrame.Plain(((fun () -> Ui.button "Ready" ignore)) ())),
+                                    environment = (fun name -> if name = "TERM_PROGRAM" then Some "ghostty" else None),
+                                    focusChanged = focusChanged,
+                                    userActivity = userActivity
+                                )
+
                             use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                             let running = ui.RunAsync deadline.Token
 
@@ -2225,7 +2251,6 @@ let tests =
                     <| fun () ->
                         task {
                             let terminal = TestTerminalDevice(70, 20)
-                            let ui = UiApp(terminal, fun () -> Ui.button "Ready" ignore)
                             use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
 
                             let lost = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -2233,8 +2258,15 @@ let tests =
                             let gained =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            ui.FocusChanged <-
+                            let focusChanged =
                                 fun focused -> (if focused then gained else lost).TrySetResult() |> ignore
+
+                            let ui =
+                                UiApp(
+                                    terminal,
+                                    (fun () -> UiFrame.Plain(Ui.button "Ready" ignore)),
+                                    focusChanged = focusChanged
+                                )
 
                             let run action =
                                 let running = ui.RunAsync deadline.Token
@@ -2354,7 +2386,7 @@ let tests =
                                 let running =
                                     TerminalClient.runWith
                                         presentation.Device
-                                        presentation.Attach
+                                        presentation.Attachments
                                         (fun _ -> Ok())
                                         (Path.GetTempPath())
                                         "main"
@@ -2792,7 +2824,7 @@ let tests =
                             let running =
                                 TerminalClient.runWith
                                     presentation.Device
-                                    presentation.Attach
+                                    presentation.Attachments
                                     (fun _ -> Ok())
                                     "/tmp"
                                     "main"
@@ -2907,7 +2939,7 @@ let tests =
                                 let running =
                                     TerminalClient.runWith
                                         presentation.Device
-                                        presentation.Attach
+                                        presentation.Attachments
                                         (fun _ -> Error "No graphical clipboard session is available.")
                                         directory
                                         "main"
@@ -3102,7 +3134,7 @@ let tests =
                                 let running =
                                     TerminalClient.runWithPreferences
                                         presentation.Device
-                                        presentation.Attach
+                                        presentation.Attachments
                                         (fun _ -> Ok())
                                         (Some prefPath)
                                         (Path.GetTempPath())
@@ -3599,7 +3631,7 @@ let tests =
                                     let running =
                                         TerminalClient.runWith
                                             presentation.Device
-                                            presentation.Attach
+                                            presentation.Attachments
                                             (fun _ -> Error "No graphical clipboard session is available.")
                                             directory
                                             "main"
@@ -3749,7 +3781,7 @@ let tests =
 
                                     Expect.equal
                                         (Message.workdir message)
-                                        (Some directory)
+                                        (Some(AbsolutePath.create directory))
                                         "the launch directory is sent with the first message"
 
                                     Expect.notEqual

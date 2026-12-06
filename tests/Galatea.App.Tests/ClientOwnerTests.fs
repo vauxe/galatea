@@ -28,18 +28,14 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
             "/private/tmp",
             "source",
             peer.Connection,
-            lifetime,
+            lifetime.Token,
             AvatarView.create,
-            ?readPathPicker = readPathPicker
+            ?readPathPicker = readPathPicker,
+            frameCommitted = terminal.CommitFrame
         )
 
-    do owner.Start()
-    do owner.LoadPreferences()
-
-    let ui = owner.CreateUi TerminalClientView.prepare
-
-    do owner.Attach(ui, terminal.Attach)
-    let running = owner.Run(ui, owner.Receive())
+    let running = owner.Run(terminal.Attach, Seq.empty)
+    let ui = terminal.App.Value
 
     member _.Invoke(action: ClientRun -> 'T, ?cancellation: CancellationToken) : Task<'T> =
         task {
@@ -313,7 +309,7 @@ let private integrationTests =
 
                 let stage =
                     initial
-                    |> act (ClientAction.EnableAvatar options)
+                    |> QueryResponseFixtures.withPmx options
                     |> act (ClientAction.Avatar(AvatarAction.SetUiHidden true))
                     |> act (ClientAction.Avatar(AvatarAction.Orbit(0.2f, 0.1f)))
 
@@ -756,17 +752,9 @@ let private copyTests =
     let failFrameCopy (terminal: TerminalInteractionTests.TestPresentation) token =
         task {
             let source = "Galatea"
-
-            let! x, y =
-                terminal.WaitForFrame(
-                    "Galatea landing title",
-                    (fun frame ->
-                        if frame.ScreenContains "◇ Galatea" then
-                            frame.FindText source
-                        else
-                            None),
-                    token
-                )
+            let label = "◇ " + source
+            let! x, y = terminal.WaitForFrame(label, (fun frame -> frame.FindText label), token)
+            let x = x + label.Length - source.Length
 
             terminal.Push(input 'M' 0 x y + input 'm' 0 (x + source.Length - 1) y)
             let! _ = terminal.WaitForBounds("copy.frame.retry", token)
@@ -781,6 +769,26 @@ let private copyTests =
                 task {
                     let copies = ConcurrentQueue<string>()
 
+                    use pack = new CompanionPackFixture.PackFixture()
+                    let preferencesPath = System.IO.Path.Combine(pack.Root, "tui.json")
+                    let directory = System.IO.Path.Combine(pack.Root, "companions", "deepseek")
+                    System.IO.Directory.CreateDirectory directory |> ignore
+
+                    for path in System.IO.Directory.GetFiles pack.Root do
+                        System.IO.File.Copy(path, System.IO.Path.Combine(directory, System.IO.Path.GetFileName path))
+
+                    let preferences =
+                        { ClientPreferences.defaults with
+                            companion =
+                                { CompanionOptions.defaults with
+                                    Mode = CompanionMode.Off
+                                }
+                        }
+
+                    match ClientPreferences.save preferencesPath preferences with
+                    | Ok() -> ()
+                    | Error reason -> failtest reason
+
                     use client =
                         new ClientOwner(
                             (fun text ->
@@ -790,7 +798,8 @@ let private copyTests =
                                     Error "Test clipboard failed."
                                 else
                                     Ok()),
-                            delivery = ClipboardDelivery.Terminal
+                            delivery = ClipboardDelivery.Terminal,
+                            preferencesPath = preferencesPath
                         )
 
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -804,9 +813,21 @@ let private copyTests =
                         "exact text survives failure"
 
                     do!
+                        waitUntil
+                            (TimeSpan.FromSeconds 5.)
+                            (fun token ->
+                                task {
+                                    let! snapshot = client.Snapshot(token)
+                                    return not snapshot.companionPacks.IsEmpty
+                                })
+                            "the companion pack is installed"
+
+                    do!
                         client.Invoke(fun run ->
-                            run.Act(ClientAction.EnableCompanion CompanionOptions.defaults)
-                            run.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
+                            run.Act(ClientAction.StepSetting(FormField.Companion CompanionSettingField.Character, -1)))
+
+                    let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, deadline.Token)
+                    do! client.Invoke(fun run -> run.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
 
                     do!
                         terminal.ClickControl(

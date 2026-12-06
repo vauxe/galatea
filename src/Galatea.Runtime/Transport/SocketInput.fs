@@ -85,38 +85,48 @@ module internal SocketInput =
                 | false, _ -> reading <- false
 
         member _.Run(action: unit -> 'T) =
-            let mutable reply = ValueNone
+            if reader.IsHeldByCurrentThread then
+                action ()
+            else
+                let mutable reply = ValueNone
 
-            let run () =
-                try
-                    reply <- ValueSome(Ok(action ()))
-                // boundary: Return a publication failure to its submitting request and keep serving other clients.
-                with error ->
-                    reply <- ValueSome(Error error)
+                let run () =
+                    try
+                        reply <- ValueSome(Ok(action ()))
+                    // boundary: Return a publication failure to its submitting request and keep serving other clients.
+                    with error ->
+                        reply <- ValueSome(Error error)
 
-            // Claim a FIFO position even when full. Reading promotes blocked writers in order.
-            let written = queue.Writer.WriteAsync run
-            Galatea.Sync.withLock reader (fun () -> drain (fun () -> reply.IsSome))
+                // Claim a FIFO position even when full. Reading promotes blocked writers in order.
+                let written = queue.Writer.WriteAsync run
+                Galatea.Sync.withLock reader (fun () -> drain (fun () -> reply.IsSome))
 
-            // The reader either ran this command or sealed the queue and refused the write.
-            if not written.IsCompleted then
-                invalidOp "A publication write remained pending after draining its queue."
+                // The reader either ran this command or sealed the queue and refused the write.
+                if not written.IsCompleted then
+                    invalidOp "A publication write remained pending after draining its queue."
 
-            written.GetAwaiter().GetResult()
+                written.GetAwaiter().GetResult()
 
-            match reply.Value with
-            | Ok value -> value
-            | Error failure ->
-                ExceptionDispatchInfo.Throw failure
-                raise failure
+                match reply.Value with
+                | Ok value -> value
+                | Error failure ->
+                    ExceptionDispatchInfo.Throw failure
+                    raise failure
 
         member _.Complete() =
             Galatea.Sync.withLock reader (fun () ->
                 queue.Writer.TryComplete() |> ignore
                 drain (fun () -> false))
 
-    type SocketTransport internal (directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions)
-        =
+    type SocketTransport
+        internal
+        (
+            directory: string,
+            maximumClients: int,
+            ready: unit -> unit,
+            admissions: Admissions,
+            cancellation: CancellationToken
+        ) =
         let instance = Guid.NewGuid().ToString("N")
         let publications = Publications()
         let lifecycle = Lock()
@@ -124,12 +134,14 @@ module internal SocketInput =
         let listener =
             new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-        let shutdown = new CancellationTokenSource()
+        let shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-        let clients = Dictionary<ClientOutput, string option * ChannelSubscription>()
+        let clients = Dictionary<ClientOutput, string option * string option>()
+        let mutable revision = 0L
 
-        let subscribing =
-            Dictionary<GroupRequest, ChannelSubscription>(HashIdentity.Reference)
+        let stamp (detail: SessionDetail) =
+            revision <- revision + 1L
+            { detail with revision = revision }
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -149,24 +161,31 @@ module internal SocketInput =
                     cancel.Value |> ignore
 
         let publish notification =
+            let notification =
+                match notification with
+                | ServerFrame.Event(HostEvent.Session detail) -> ServerFrame.Event(HostEvent.Session(stamp detail))
+                | _ -> notification
+
             let session = NotificationRouting.detailSession notification
             let channel = NotificationRouting.detailChannel notification
             let line = lazy (NotificationLine.encode notification)
 
-            for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
-                if session.IsNone || selectedSession = session then
-                    if channel.IsSome && selectedChannel.Target = channel then
-                        selectedChannel.Publish(notification, line.Value)
-                    elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
-                        writer.Post line.Value
+            for KeyValue(writer, (selectedSession, selectedGroup)) in clients do
+                if
+                    (session.IsNone || selectedSession = session)
+                    && (channel.IsNone
+                        || selectedGroup = channel
+                        || NotificationRouting.isGroupDeletion notification)
+                then
+                    writer.Post line.Value
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
             task {
                 use stream = new NetworkStream(socket, ownsSocket = true)
                 use output = new BufferedStream(stream, 4096)
 
-                let writer =
-                    new ClientOutput(output, ClientTransports.outputBytes, socket.Dispose, CancellationToken.None)
+                // The output pump drains replies after input cancellation and is joined before this connection exits.
+                let writer = new ClientOutput(output, ClientTransports.outputBytes, socket.Dispose)
 
                 use _writer = writer :> IAsyncDisposable
 
@@ -179,8 +198,6 @@ module internal SocketInput =
                 let token = connection.Token
 
                 let send = NotificationLine.encode >> writer.Post
-
-                let subscription = ChannelSubscription(writer.Post, writer.Disconnect)
 
                 let problem code id text =
                     send (
@@ -198,49 +215,56 @@ module internal SocketInput =
                         (Some(Request.id request))
                         "The host stopped before answering the request."
 
+                let snapshot id (token: CancellationToken) capture =
+                    try
+                        Some(capture ())
+                    with
+                    | :? SqliteException -> reraise ()
+                    | :? OperationCanceledException when token.IsCancellationRequested -> reraise ()
+                    // boundary: Snapshot faults answer the subscription request while the socket stays open.
+                    | failure ->
+                        problem
+                            ProblemCode.Internal
+                            (Some id)
+                            ("The host could not complete the request: " + failure.Message)
+
+                        None
+
                 let respond request (token: CancellationToken) =
                     task {
                         try
                             match request with
-                            | Request.Group(_, (GroupRequest.Subscribe target as command)) ->
+                            | Request.SessionSubscription(id, target) ->
                                 publications.Run(fun () ->
-                                    subscribing.Add(command, subscription)
-                                    subscription.Start target)
-                            | _ -> ()
+                                    snapshot id token (fun () -> handlers.sessionSnapshot request target)
+                                    |> Option.iter (fun (target, detail) ->
+                                        let _, group = clients[writer]
+                                        clients[writer] <- target, group
+                                        send (ServerFrame.Reply(HostReply.Subscribed(id, target)))
 
-                            let! response =
-                                task {
-                                    try
-                                        return! handlers.request request token
-                                    finally
-                                        match request with
-                                        | Request.Group(_, (GroupRequest.Subscribe _ as command)) ->
-                                            publications.Run(fun () -> subscribing.Remove command |> ignore)
-                                        | _ -> ()
-                                }
-
-                            match request, response with
-                            | Request.Group(_, GroupRequest.Subscribe _), _ ->
+                                        detail
+                                        |> Option.iter (stamp >> HostEvent.Session >> ServerFrame.Event >> send)))
+                            | Request.Group(id, GroupRequest.Subscribe target) ->
                                 publications.Run(fun () ->
-                                    subscription.Complete(response, NotificationLine.encode response))
-                            | _, ServerFrame.Reply(HostReply.Subscribed(_, target)) ->
-                                let register detail =
+                                    let session, _ = clients[writer]
+
+                                    match snapshot id token (fun () -> handlers.groupSnapshot target) with
+                                    | Some(Ok snapshot) ->
+                                        clients[writer] <- session, (snapshot |> Option.map _.group_id)
+                                        send (ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed snapshot)))
+                                    | Some(Error reason) ->
+                                        clients[writer] <- session, None
+                                        problem ProblemCode.Refused (Some id) reason
+                                    | None -> ())
+                            | _ ->
+                                match! handlers.request request token with
+                                | ServerFrame.Reply(HostReply.Quitting _) as response ->
                                     publications.Run(fun () ->
-                                        let _, channel = clients[writer]
-                                        clients[writer] <- target, channel
                                         send response
-                                        detail |> Option.iter (HostEvent.Session >> ServerFrame.Event >> send))
+                                        publish (ServerFrame.Event HostEvent.Stopping))
 
-                                match target with
-                                | Some id -> handlers.withSessionDetail (id, register)
-                                | None -> register None
-                            | _, ServerFrame.Reply(HostReply.Quitting _) ->
-                                publications.Run(fun () ->
-                                    send response
-                                    publish (ServerFrame.Event HostEvent.Stopping))
-
-                                handlers.stop ()
-                            | _ -> send response
+                                    handlers.stop ()
+                                | response -> send response
                         with
                         | :? OperationCanceledException when token.IsCancellationRequested -> unavailable request
                         | :? SqliteException as failure ->
@@ -326,7 +350,7 @@ module internal SocketInput =
                     try
                         publications.Run(fun () ->
                             handlers.snapshots () |> List.iter send
-                            clients.Add(writer, (None, subscription)))
+                            clients.Add(writer, (None, None)))
 
                         let processing = dispatch ()
                         do! receive ()
@@ -344,12 +368,9 @@ module internal SocketInput =
                     publications.Run(fun () -> clients.Remove writer |> ignore)
             }
 
-        let accept handlers cancellation =
+        let accept handlers =
             task {
-                use linked =
-                    CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
-
-                let token = linked.Token
+                let token = shutdown.Token
                 let active = ResizeArray<Socket * CancellationTokenSource * Task>()
 
                 let prune () =
@@ -446,7 +467,7 @@ module internal SocketInput =
                     }
 
                 try
-                    let stopping = linked.CancelAsync()
+                    let stopping = cancel.Value
                     let clients = Task.WhenAll(active |> Seq.map (fun (_, _, client) -> client))
                     do! Task.WhenAll(stopping, clients)
                 finally
@@ -459,10 +480,9 @@ module internal SocketInput =
                 failure |> Option.iter ExceptionDispatchInfo.Throw
             }
 
-        let run handlers (cancellation: CancellationToken) =
+        let run handlers =
             task {
                 try
-                    cancellation.ThrowIfCancellationRequested()
                     shutdown.Token.ThrowIfCancellationRequested()
 
                     match BackendDiscovery.prepareSocket directory with
@@ -481,7 +501,7 @@ module internal SocketInput =
                                 File.Move(staging, path, overwrite = true)
                                 published <- true
                                 ready ()
-                                do! accept handlers cancellation
+                                do! accept handlers
                                 return Ok()
                             finally
                                 listener.Dispose()
@@ -527,25 +547,21 @@ module internal SocketInput =
                 }
                 :> Task)
 
-        member _.CaptureGroupSnapshot command =
-            publications.Run(fun () ->
-                match subscribing.TryGetValue command with
-                | true, subscription -> subscription.SnapshotCaptured()
-                | _ -> ())
-
         member _.Instance = instance
 
         member _.Clients =
             let count, _, _ = admissions.Snapshot()
             count
 
-        member _.PublishPrepared prepare =
-            publications.Run(fun () -> prepare () |> List.iter publish)
+        member _.Order action = publications.Run action
+
+        member _.ReadDetail read =
+            publications.Run(fun () -> read () |> Option.map stamp)
 
         member _.Publish notification =
             publications.Run(fun () -> publish notification)
 
-        member _.Run(handlers, cancellation) =
+        member _.Run handlers =
             Galatea.Sync.withLock lifecycle (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, listener)
 
@@ -554,7 +570,7 @@ module internal SocketInput =
 
                 started <- true)
 
-            run handlers cancellation
+            run handlers
 
         member _.Complete() = complete.Value
 
@@ -564,5 +580,5 @@ module internal SocketInput =
         interface IAsyncDisposable with
             member _.DisposeAsync() = ValueTask(dispose.Value)
 
-    let create directory maximumClients ready =
-        new SocketTransport(directory, maximumClients, ready, Admissions())
+    let create directory maximumClients ready cancellation =
+        new SocketTransport(directory, maximumClients, ready, Admissions(), cancellation)

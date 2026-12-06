@@ -100,14 +100,10 @@ let private post (group: GroupSnapshot) seq sid handle content : GroupMessage =
         group_id = group.group_id
         id = "post-" + string<int64> seq
         seq = seq
-        sender_kind =
-            if sid = None then
-                GroupActorKind.User
-            else
-                GroupActorKind.Agent
-
-        session_id = sid
-        handle = handle
+        sender =
+            match sid with
+            | None -> GroupSender.User
+            | Some sid -> GroupSender.Agent(sid, GroupHandle.tryCreate handle |> Result.defaultWith failwith)
         content = content
         created_at = seq
     }
@@ -115,7 +111,9 @@ let private post (group: GroupSnapshot) seq sid handle content : GroupMessage =
 let private receipt message = GroupReply.Posted message
 
 let private live (message: GroupMessage) =
-    ServerFrame.Event(HostEvent.GroupMessage(message.group_id, message.session_id, message.handle, message))
+    ServerFrame.Event(
+        HostEvent.GroupMessage(message.group_id, message.sender.sessionId, message.sender.handle, message)
+    )
 
 let private sends =
     List.choose (function
@@ -586,16 +584,17 @@ let private unitTests =
                 Expect.contains copy (ClientEffect.Copy("group", "composer selection")) "editor copy targets the group"
 
                 let advance event = ClientTransition.update 0L event >> fst
-                let copying = advance (ClientEvent.ClipboardStarted("copy", "group", None)) opened
+                let copying = advance (ClientEvent.Act(ClientAction.Copy "copied text")) opened
+                let operation = copying.interaction.clipboardPending.Value.operation
                 Expect.equal copying.notice (Some "Copying...") "Group shows clipboard progress"
 
                 let copied =
-                    advance (ClientEvent.ClipboardFinished("copy", "group", Ok ClipboardDelivery.Native)) copying
+                    advance (ClientEvent.ClipboardFinished(operation, "group", Ok ClipboardDelivery.Native)) copying
 
                 Expect.equal copied.notice (Some "Copied.") "Group shows clipboard success"
 
                 let failed =
-                    advance (ClientEvent.ClipboardFinished("copy", "group", Error "Clipboard failed.")) copying
+                    advance (ClientEvent.ClipboardFinished(operation, "group", Error "Clipboard failed.")) copying
 
                 Expect.equal failed.notice (Some "Clipboard failed.") "Group shows clipboard failure"
 
@@ -1753,7 +1752,11 @@ let private unitTests =
                          | PanelPage.GroupEditor(GroupDetail.Edit model) ->
                              PanelPage.GroupEditor(GroupDetail.Edit { model with fields = Map.empty })
                          | page -> page)
-                        (PanelPage.GroupEditor(GroupDetail.Edit(GroupEditorModel.Empty(GroupEditorMode.Manage current))))
+                        (PanelPage.GroupEditor(
+                            GroupDetail.Edit(
+                                GroupEditorModel.Empty(GroupEditorMode.Manage(GroupManagement.Create current))
+                            )
+                        ))
                         "server snapshot is baseline"
 
                     Expect.isNone panel.request "request completed"
@@ -1795,7 +1798,7 @@ let private unitTests =
                             "group",
                             {
                                 title = Some "B"
-                                clear_coordinator = false
+                                coordinator = GroupCoordinatorChange.Keep
                                 archived = None
                                 additions = []
                                 members = []
@@ -1827,7 +1830,7 @@ let private unitTests =
                         "group",
                         {
                             title = Some "A"
-                            clear_coordinator = false
+                            coordinator = GroupCoordinatorChange.Keep
                             archived = None
                             additions = []
                             members = []
@@ -1916,7 +1919,7 @@ let private unitTests =
                         "group",
                         {
                             title = Some "New title"
-                            clear_coordinator = false
+                            coordinator = GroupCoordinatorChange.Keep
                             archived = None
                             additions = []
                             members = [ GroupMemberEdit.SetMuted(reviewer.session_id, true) ]
@@ -2260,16 +2263,16 @@ let private unitTests =
                 let id = sends effects |> List.exactlyOne |> Request.id
 
                 let listed =
-                    note (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "Reviewer" ]))) waiting
+                    note (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ]))) waiting
 
                 let loading, effects =
-                    groupAction (GroupAction.PrefillProfile(0, "Reviewer")) listed
+                    groupAction (GroupAction.PrefillProfile(0, "reviewer")) listed
 
                 let id = sends effects |> List.exactlyOne |> Request.id
 
                 let profile =
                     {
-                        name = "Reviewer"
+                        name = "reviewer"
                         display_name = None
                         provider = Some "removed-provider"
                         model = Some "echo"
@@ -2498,7 +2501,7 @@ let private exitJourney =
                     let running =
                         TerminalClient.runWith
                             terminal.Device
-                            terminal.Attach
+                            terminal.Attachments
                             (fun _ -> Ok())
                             (Path.GetTempPath())
                             "private"
@@ -2633,7 +2636,7 @@ let private interactions =
                     let running =
                         TerminalClient.runWith
                             view.Device
-                            view.Attach
+                            view.Attachments
                             (fun _ -> Ok())
                             (Path.GetTempPath())
                             "private"
@@ -3086,7 +3089,7 @@ let private managementJourney =
                     let running =
                         TerminalClient.runWith
                             terminal.Device
-                            terminal.Attach
+                            terminal.Attachments
                             (fun _ -> Ok())
                             cwd
                             "private"
@@ -3140,10 +3143,13 @@ let private managementJourney =
 
                                     let! id =
                                         readUntil peer token (function
-                                            | Request.GroupPreset(id, GroupPresetRequest.Get "team") -> Some id
+                                            | Request.GroupPreset(id, GroupPresetRequest.Get name) when
+                                                name.value = "team"
+                                                ->
+                                                Some id
                                             | _ -> None)
 
-                                    let lead =
+                                    let lead: GroupPresetMember =
                                         {
                                             handle = "lead"
                                             role_prompt = Some "Coordinate"
@@ -3174,11 +3180,13 @@ let private managementJourney =
 
                                     let! id, path =
                                         readUntil peer token (function
-                                            | Request.Group(id, GroupRequest.CreateFromPreset("team", path)) ->
+                                            | Request.Group(id, GroupRequest.CreateFromPreset(name, path)) when
+                                                name.value = "team"
+                                                ->
                                                 Some(id, path)
                                             | _ -> None)
 
-                                    Expect.equal path cwd "selected target"
+                                    Expect.equal path.value cwd "selected target"
 
                                     let member_ =
                                         { agent "lead" SessionRunState.Idle with
@@ -3234,7 +3242,7 @@ let private managementJourney =
                     let running =
                         TerminalClient.runWith
                             terminal.Device
-                            terminal.Attach
+                            terminal.Attachments
                             (fun _ -> Ok())
                             cwd
                             "private"
@@ -3348,7 +3356,9 @@ let private managementJourney =
 
                                     let! deleteId =
                                         readUntil peer token (function
-                                            | Request.GroupPreset(id, GroupPresetRequest.Delete "roundtable") ->
+                                            | Request.GroupPreset(id, GroupPresetRequest.Delete name) when
+                                                name.value = "roundtable"
+                                                ->
                                                 Some id
                                             | _ -> None)
 
@@ -3375,11 +3385,11 @@ let private managementJourney =
                                         match member_ with
                                         | GroupMemberSpec.InlineAgent spec ->
                                             Expect.isFalse
-                                                (spec.workspace = GroupWorkspace.None)
+                                                (spec.workspace = InlineWorkspace.None)
                                                 "coding template can use its workdir"
 
                                             Expect.equal
-                                                spec.workdir
+                                                (spec.workspace.directory |> Option.map _.value)
                                                 (Some cwd)
                                                 "directory picker writes the corresponding inline field"
                                         | _ -> failtest "Expected an inline coding member"

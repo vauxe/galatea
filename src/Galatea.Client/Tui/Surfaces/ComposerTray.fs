@@ -100,7 +100,7 @@ module ComposerTray =
         |> Option.filter (fun reference ->
             reference.queryId = queryId
             && reference.target = state.active.target
-            && reference.workdir = (conversation state).workdir
+            && reference.workdir = ((conversation state).Workdir(state.sessions))
             && reference.panelScope = panelScope state
             && not (omniPaletteVisible state))
 
@@ -235,7 +235,7 @@ module ComposerTray =
                 panelScope = panelScope next
                 focusReturn = next.panel |> Option.map (fun _ -> before.focusOrigin)
                 start = position
-                workdir = (conversation next).workdir
+                workdir = ((conversation next).Workdir(next.sessions))
                 queryId = ""
                 query = ""
                 paths = None
@@ -346,7 +346,8 @@ module ComposerTray =
         match state.interaction.composerTray with
         | ComposerTray.HistorySearch _ when ownerChanged || modal || state.panel.IsSome -> cancelPromptSearch state
         | ComposerTray.Reference _ when ownerChanged || modal || panelChanged -> setTray ComposerTray.None state
-        | ComposerTray.Reference reference when reference.workdir <> (conversation state).workdir -> closeTray state
+        | ComposerTray.Reference reference when reference.workdir <> ((conversation state).Workdir(state.sessions)) ->
+            closeTray state
         | ComposerTray.Shortcuts _ when not ownerChanged && not panelChanged && not modal ->
             match state.interaction.focusIntent with
             | FocusIntent.Return(focus, preserve) when

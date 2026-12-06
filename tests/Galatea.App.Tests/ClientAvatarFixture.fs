@@ -31,7 +31,7 @@ let observe now state tracker =
 
 let palette = TerminalTheme.avatarPalette
 
-let interaction = AvatarInteraction.createCompanion CompanionOptions.defaults
+let interaction = AvatarInteraction.initial
 
 let session stepping =
     {
@@ -80,13 +80,7 @@ let state stepping =
         connection = ConnectionState.Connected
         sessions = QueryResponseFixtures.cached [ "main", current ]
         conversations =
-            initial.conversations.Add(
-                "main",
-                ((initial.conversations["main"])
-                 |> ConversationState.bind ("main")
-                 |> ConversationState.modelChoice (BindingChoice.Explicit current.binding.model)
-                 |> ConversationState.providerChoice (BindingChoice.Explicit "test"))
-            )
+            initial.conversations.Add("main", ((initial.conversations["main"]) |> ConversationState.bind "main"))
     }
 
 let item id kind status text tool =
@@ -105,15 +99,28 @@ let item id kind status text tool =
         fullText = Map.empty
         body = ClientItemBody.create kind text
      }
-     |> ClientItem.toolIdentity (tool |> Option.map ToolIdentity.ofName))
+     |> fun item ->
+         match item.body, tool with
+         | ClientItemBody.Tool body, Some name ->
+             { item with
+                 body =
+                     ClientItemBody.Tool
+                         { body with
+                             identity = ToolIdentity.ofName name
+                         }
+             }
+         | _ -> item)
 
 let withItems (items: ClientItem list) (snapshot: ClientSnapshot) =
     ClientConversations.change
         "main"
         (fun view ->
             { view with
-                items = items |> List.map (fun item -> item.id, item) |> Map.ofList
-                displayOrder = System.Collections.Immutable.ImmutableList.CreateRange(items |> List.map _.id)
+                timeline =
+                    List.fold
+                        (fun timeline item -> ConversationTimeline.put item timeline)
+                        ConversationTimeline.Empty
+                        items
             })
         snapshot
 
@@ -172,10 +179,16 @@ type Packs(?installed: bool) =
 let companionState model =
     let snapshot = state false
 
-    ClientConversations.change
-        "main"
-        (fun view -> (view |> ConversationState.modelChoice (BindingChoice.Explicit model)))
-        snapshot
+    let detail = session false
+
+    let detail =
+        { detail with
+            binding = { detail.binding with model = model }
+        }
+
+    { snapshot with
+        sessions = snapshot.sessions.observe DetailSource.Read detail
+    }
 
 let selectCompanion mode (snapshot: ClientSnapshot) =
     { snapshot with
@@ -188,7 +201,7 @@ let selectCompanion mode (snapshot: ClientSnapshot) =
             }
     }
 
-let renderAsync (view: CompanionView) avatar snapshot width height =
+let renderAsync (view: CompanionScenario) avatar snapshot width height =
     view.PublishScenario(width, height, avatar, snapshot)
     view.RenderBackdropReadyAsync(width, height, avatar, ignore, palette)
 
@@ -288,7 +301,7 @@ type Renderer(?settledFrames: SemaphoreSlim, ?firstFrameRelease: Task) =
                     frame.Buffer[offset + 3] <- 0u
                     frame.Buffer[offset + 4] <- 0u
 
-                return frame
+                return RenderedViewport.Frame frame
             }
 
         member this.CloseAsync _ =
@@ -312,8 +325,7 @@ let switchTo target stepping (snapshot: ClientSnapshot) =
             snapshot.conversations.Add(
                 target,
                 { snapshot.conversations["main"] with
-                    items = Map.empty
-                    displayOrder = System.Collections.Immutable.ImmutableList.Empty
+                    timeline = ConversationTimeline.Empty
                 }
             )
     }

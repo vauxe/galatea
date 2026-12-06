@@ -30,7 +30,7 @@ let private hiddenInputTests =
                 <| fun () ->
                     task {
                         use packs = new Packs()
-                        use companion = new CompanionView(Some packs.Directory, ignore)
+                        use companion = new CompanionScenario(Some packs.Directory, ignore)
                         use renderer = new Renderer()
 
                         let options =
@@ -43,14 +43,20 @@ let private hiddenInputTests =
                         use view = new AvatarView(options, renderer, ignore)
 
                         let avatar =
-                            { (if pmx then
-                                   AvatarInteraction.create options
-                               else
-                                   interaction) with
+                            { (if pmx then AvatarInteraction.initial else interaction) with
                                 uiHidden = true
                             }
 
-                        let idle = state false
+                        let idle =
+                            { state false with
+                                companionPacks = companion.Packs
+                            }
+
+                        let idle =
+                            if pmx then
+                                QueryResponseFixtures.withPmx options idle
+                            else
+                                idle
 
                         let hidden =
                             { idle with
@@ -64,7 +70,8 @@ let private hiddenInputTests =
 
                         let! stage =
                             if pmx then
-                                view.RenderBackdrop(80, 24, avatar, actions.Add, palette) |> Task.FromResult
+                                view.RenderBackdrop(80, 24, avatar, actions.Add, ignore, palette)
+                                |> Task.FromResult
                             else
                                 task {
                                     companion.PublishScenario(80, 24, avatar, hidden)
@@ -200,7 +207,12 @@ let private optionVInput =
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
             let token = timeout.Token
             let terminal = TestPresentation(84, 24)
-            let idle = state false
+            use fixture = new CompanionPackFixture.PackFixture()
+
+            let idle =
+                { state false with
+                    companionPacks = [ fixture.Load() ]
+                }
 
             let mutable snapshot =
                 { idle with
@@ -284,24 +296,34 @@ let private hintTests =
                         "2D advertises poking without camera controls"
                 )
                 <| fun () ->
-                    let snapshot = state false
+                    use fixture = new CompanionPackFixture.PackFixture()
 
-                    let stage =
+                    let snapshot =
+                        { state false with
+                            companionPacks = [ fixture.Load() ]
+                        }
+
+                    let snapshot =
                         if pmx then
-                            AvatarInteraction.create
+                            snapshot
+                            |> QueryResponseFixtures.withPmx
                                 {
                                     Model = "/tmp/test.pmx"
                                     Display = (AvatarDisplay.Cell CellDisplay.Chars)
                                     Color = StageColor.Color
                                 }
                         else
-                            interaction
+                            snapshot
 
                     let snapshot =
                         { snapshot with
                             interaction =
                                 { snapshot.interaction with
-                                    avatar = Some { stage with uiHidden = true }
+                                    avatar =
+                                        Some
+                                            { AvatarInteraction.initial with
+                                                uiHidden = true
+                                            }
                                 }
                         }
 
@@ -456,22 +478,36 @@ let private hintTests =
                 let update event snapshot =
                     ClientTransition.update 0L event snapshot |> fst
 
-                let pending = update (ClientEvent.ClipboardStarted("copy", "main", None)) hidden
+                let pending = update (ClientEvent.Act(ClientAction.Copy "selection")) idle
 
-                let finish result =
-                    update (ClientEvent.ClipboardFinished("copy", "main", result)) pending
+                let pending =
+                    { pending with
+                        interaction =
+                            { pending.interaction with
+                                avatar = hidden.interaction.avatar
+                            }
+                    }
 
-                let copied = finish (Ok ClipboardDelivery.Native)
+                let finish (pending: ClientSnapshot) result =
+                    let operation = pending.interaction.clipboardPending.Value.operation
+                    update (ClientEvent.ClipboardFinished(operation, "main", result)) pending
+
+                let copied = finish pending (Ok ClipboardDelivery.Native)
                 expectBar 36 "Copied." palette.Accent copied
                 let id = ClientFeedback.confirmationId copied.feedback |> Option.get
                 expectBar 80 "Standing by." palette.Foreground (update (ClientEvent.ConfirmationExpired id) copied)
-                expectBar 80 "Copy request sent to terminal." palette.Accent (finish (Ok ClipboardDelivery.Terminal))
 
-                let failed = finish (Error "Clipboard busy.")
+                expectBar
+                    80
+                    "Copy request sent to terminal."
+                    palette.Accent
+                    (finish pending (Ok ClipboardDelivery.Terminal))
+
+                let failed = finish pending (Error "Clipboard busy.")
                 expectBar 36 "Clipboard busy." palette.Error failed
 
-                let retry =
-                    update (ClientEvent.FrameCopyRetryChanged(Some("main", "selection"))) failed
+                let frame = update (ClientEvent.FrameCopyRequested "selection") hidden
+                let retry = finish frame (Error "Clipboard busy.")
 
                 for width in 36..43 do
                     let element = stageBar width retry
@@ -641,7 +677,7 @@ let private settingsTests =
 
                 let mutable snapshot =
                     { state false with
-                        companionPacks = [ "deepseek"; "claude" ]
+                        companionPacks = CompanionCatalog.discover CancellationToken.None packs.Directory |> fst
                     }
 
                 let step field =

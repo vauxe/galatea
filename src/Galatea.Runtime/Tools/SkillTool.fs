@@ -102,7 +102,7 @@ module SkillTool =
                 }
             source = ToolSource.Local "Galatea"
             kind = ToolKind.Harness
-            inlineWait = fun _ -> TimeSpan.FromSeconds 30.
+            inlineWait = fun _ -> ToolInlineWait.milliseconds 30000u
             target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
             run =
                 fun context arguments cancellation ->

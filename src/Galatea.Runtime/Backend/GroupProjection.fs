@@ -51,15 +51,16 @@ module internal GroupProjection =
             group_id = groupKey m.groupId
             seq = m.seq
             id = m.id
-            handle = m.handle
             content = m.content
             created_at = m.createdAt.ToUnixTimeMilliseconds()
-            session_id = Option.map sessionKey m.sessionId
-            sender_kind =
-                match m.senderKind with
-                | Galatea.Agent.GroupActorKind.User -> GroupActorKind.User
-                | Galatea.Agent.GroupActorKind.System -> GroupActorKind.System
-                | Galatea.Agent.GroupActorKind.Agent -> GroupActorKind.Agent
+            sender =
+                match m.senderKind, m.sessionId with
+                | Galatea.Agent.GroupActorKind.User, None -> GroupSender.User
+                | Galatea.Agent.GroupActorKind.System, None -> GroupSender.System
+                | Galatea.Agent.GroupActorKind.Agent, Some id ->
+                    let handle = GroupHandle.tryCreate m.handle |> Result.defaultWith invalidOp
+                    GroupSender.Agent(sessionKey id, handle)
+                | _ -> invalidOp "Invalid Group message sender in the store."
         }
 
     let previewQuestion (question: QuestionSnapshot) =
@@ -232,8 +233,7 @@ module internal GroupCommands =
             changes.members
             |> List.map (function
                 | GroupMemberEdit.Remove id -> Galatea.Agent.GroupMemberEdit.Remove(SessionId id)
-                | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute)
-                | GroupMemberEdit.SetCoordinator id -> Galatea.Agent.GroupMemberEdit.SetCoordinator(SessionId id))
+                | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute))
 
         match get host group with
         | Error reason -> Task.FromResult(Error reason)
@@ -246,10 +246,16 @@ module internal GroupCommands =
                 |> Set.ofList
 
             let promotion =
-                edits
-                |> List.tryPick (function
-                    | Galatea.Agent.GroupMemberEdit.SetCoordinator sid -> Some sid
-                    | _ -> None)
+                match changes.coordinator with
+                | GroupCoordinatorChange.Set id -> Some(SessionId id)
+                | _ -> None
+
+            let clear = changes.coordinator = GroupCoordinatorChange.Clear
+
+            let edits =
+                match promotion with
+                | Some id -> edits @ [ Galatea.Agent.GroupMemberEdit.SetCoordinator id ]
+                | None -> edits
 
             let retained =
                 existing.members
@@ -259,7 +265,7 @@ module internal GroupCommands =
                     m.handle,
                     (match promotion with
                      | Some sid -> sid = m.sessionId
-                     | None -> m.isCoordinator && not changes.clear_coordinator))
+                     | None -> m.isCoordinator && not clear))
 
             save acquire discard prepareMember ct retained changes.additions (fun additions ->
                 host.EditPreparedGroup(
@@ -268,7 +274,7 @@ module internal GroupCommands =
                         {
                             title = changes.title
                             archived = changes.archived
-                            clearCoordinator = changes.clear_coordinator
+                            clearCoordinator = clear
                             members = edits @ additions ()
                         })
                 ))

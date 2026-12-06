@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Net.Http
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
@@ -28,9 +27,6 @@ module internal TransportFailure =
         | :? OperationCanceledException ->
             Some(Fault.create ProviderErrorKind.Unavailable ("Provider transport failed: " + error.Message))
         | _ -> None
-
-[<NoComparison>]
-type internal ProviderBody = { json: JsonObject; hasImages: bool }
 
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.
 module internal ProviderHttpStream =
@@ -56,18 +52,11 @@ module internal ProviderHttpStream =
         headerTimeout
         (url: string)
         (headers: (string * string) list)
-        (body: ProviderBody)
+        (body: RequestPayload)
         cancellation
         =
         task {
-            let content: HttpContent =
-                if body.hasImages then
-                    new RequestContent(body.json)
-                else
-                    new ReadOnlyMemoryContent(
-                        JsonCodec.writeMemory JsonCodec.compact (fun writer -> body.json.WriteTo writer)
-                    )
-
+            let content = new RequestContent(body)
             content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
             use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 
@@ -112,7 +101,7 @@ module internal ProviderHttpStream =
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
-        (body: ProviderBody)
+        (body: RequestPayload)
         (onEvent: JsonElement -> Next)
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =

@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open Galatea.Protocol
+open Galatea.App.Common
 
 [<NoComparison>]
 type internal DirectorInput =
@@ -60,8 +61,28 @@ module internal DirectorInput =
 
         match snapshot.activeGroup, activeSession snapshot with
         | Some _, Some session ->
-            Some session.binding.model, session.binding.provider |> Option.orElse conversation.provider
-        | _ -> conversation.model, conversation.provider
+            Some session.binding.model,
+            session.binding.provider
+            |> Option.orElse (conversation.Provider(snapshot.sessions))
+        | _ -> (conversation.Model(snapshot.sessions)), (conversation.Provider(snapshot.sessions))
+
+    let resolveCompanion (snapshot: ClientSnapshot) =
+        let model, provider = activeCharacterHint snapshot
+
+        let hint =
+            provider
+            |> Option.bind (fun name ->
+                snapshot.conversationDefaults
+                |> Option.bind _.config.providers
+                |> Option.bind (Map.tryFind name)
+                |> Option.bind (fun dto -> ProviderPresets.characterForKindAndEndpoint dto.kind name dto.base_url))
+
+        Galatea.Avatar.CompanionCatalog.resolve
+            snapshot.preferences.companion.Mode
+            model
+            provider
+            hint
+            snapshot.companionPacks
 
     let private sessionFor (snapshot: ClientSnapshot) =
         activeSession snapshot
@@ -131,7 +152,7 @@ module internal DirectorInput =
                 sessionId
                 |> Option.map (fun id -> ClientState.activeCalls id snapshot)
                 |> Option.defaultValue []
-            items = DirectorItems.observe conversation.items snapshot.director.items
+            items = DirectorItems.observe conversation.items conversation.timeline.PreviousEdit snapshot.director.items
             groupStreams =
                 snapshot.activeGroup
                 |> Option.map (fun group ->

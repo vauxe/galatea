@@ -206,7 +206,7 @@ type private PtyBackend(directory: string) =
     let claim =
         BackendDiscovery.claimSupervisor directory |> Result.defaultWith failtest
 
-    let transport = SocketInput.create directory 4 ignore
+    let transport = SocketInput.create directory 4 ignore CancellationToken.None
     let requests = ConcurrentQueue<JsonElement>()
     let subscriptions = ConcurrentQueue<string option>()
     let errors = ConcurrentQueue<string>()
@@ -216,11 +216,19 @@ type private PtyBackend(directory: string) =
 
     let handlers =
         {
-            withSessionDetail =
-                fun (key, register) ->
-                    match details.TryGetValue key with
-                    | true, detail -> register (Some detail)
-                    | _ -> register None
+            sessionSnapshot =
+                fun _ target ->
+                    subscriptions.Enqueue target
+
+                    let detail =
+                        target
+                        |> Option.bind (fun key ->
+                            match details.TryGetValue key with
+                            | true, detail -> Some detail
+                            | _ -> None)
+
+                    target, detail
+            groupSnapshot = fun _ -> failtest "unexpected Group subscription"
             request =
                 fun request cancellation ->
                     match request with
@@ -236,9 +244,6 @@ type private PtyBackend(directory: string) =
                                         text = "Session not found."
                                     }
                             )
-                    | Request.SessionSubscription(id, target) ->
-                        subscriptions.Enqueue target
-                        Task.FromResult(ServerFrame.Reply(HostReply.Subscribed(id, target)))
                     | _ ->
                         let reply =
                             TaskCompletionSource<ServerFrame>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -268,7 +273,7 @@ type private PtyBackend(directory: string) =
                     ]
         }
 
-    let running = transport.Run(handlers, CancellationToken.None)
+    let running = transport.Run handlers
 
     member _.HistorySession id = history[id]
     member _.Requests = requests
@@ -544,7 +549,7 @@ let private run setupOnly () =
                     ClientSettings.State(agent, Config.load agent |> Result.defaultWith failtest)
 
                 let initial =
-                    let snapshot = settings.Get None |> Result.defaultWith failtest
+                    let snapshot = settings.Get(None, []) |> Result.defaultWith failtest
 
                     { snapshot with
                         preset_env_present = [ "OPENAI_API_KEY" ]
@@ -639,7 +644,7 @@ let private run setupOnly () =
                             [ "providers"; "model" ]
                             "atomic provider and model write"
 
-                        settings.Update(version, sections)
+                        settings.Update(version, sections, [])
                         |> Result.mapError _.text
                         |> Result.defaultWith failtest
                     | other -> failtestf "Expected versioned setup save: %O" other
@@ -1545,11 +1550,11 @@ let private runKeyboardWorkflow remoteClipboard () =
                 [
                     {
                         title = "Check terminal"
-                        status = "in_progress"
+                        status = Galatea.Protocol.TodoStatus.InProgress
                     }
                     {
                         title = "Verify 中文 truncation"
-                        status = "pending"
+                        status = Galatea.Protocol.TodoStatus.Pending
                     }
                 ]
 
@@ -2780,10 +2785,7 @@ let private spatialGroupPost =
         group_id = spatialGroup.group_id
         id = "spatial-post"
         seq = 1L
-        sender_kind = GroupActorKind.User
-
-        session_id = None
-        handle = "You"
+        sender = GroupSender.User
         content = "Spatial group transcript"
         created_at = 0L
     }
@@ -2885,7 +2887,7 @@ let tryRunSpatialChild (argv: string array) =
             let client =
                 TerminalClient.runWith
                     device
-                    ignore
+                    (ignore, ignore)
                     (fun _ -> Ok())
                     (Directory.GetCurrentDirectory())
                     root.session

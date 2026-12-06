@@ -44,15 +44,16 @@ module internal StoreFixture =
 
                     execute
                         transaction
-                        "UPDATE sessions SET title = @title, settings = @settings, spent = @spent, budget = @budget, closed = @closed WHERE id = @id;"
-                        [
-                            "@title", optional next.title
-                            "@settings", box (StoreJson.encodeSettings next.settings)
-                            "@spent", box (StoreJson.encodeUsage next.spent)
-                            "@budget", optional next.budget
-                            "@closed", box (if next.closed then 1L else 0L)
-                            "@id", box id
-                        ]
+                        "UPDATE sessions SET title = @title, settings = @settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access, spent = @spent, budget = @budget, closed = @closed WHERE id = @id;"
+                        (workspaceParameters next.settings.workspace
+                         @ [
+                             "@title", optional next.title
+                             "@settings", box (StoreJson.encodeSettings next.settings)
+                             "@spent", box (StoreJson.encodeUsage next.spent)
+                             "@budget", optional next.budget
+                             "@closed", box (if next.closed then 1L else 0L)
+                             "@id", box id
+                         ])
                     |> ignore
 
                     Ok(Some next))

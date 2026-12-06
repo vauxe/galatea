@@ -81,8 +81,7 @@ module internal AvatarDirectorBridge =
 
         let previous = if same then before else None
 
-        let memory =
-            previous |> Option.map _.signals |> Option.defaultValue DirectorSignals.empty
+        let memory = if same then snapshot.signals else DirectorSignals.empty
 
         let items = snapshot.items.active
         let previousSession = previous |> Option.bind _.session
@@ -150,8 +149,8 @@ module internal AvatarDirectorBridge =
             then
                 Seq.ofList items
             else
-                match snapshot.items.changes with
-                | Some(previous, changed) when obj.ReferenceEquals(previous, priorById) -> Seq.append changed items
+                match snapshot.items.edited with
+                | Some(before, changes) when obj.ReferenceEquals(before, priorById) -> Seq.append changes items
                 | _ -> Map.values snapshot.items.entries
 
         let changed =
@@ -341,7 +340,7 @@ module internal AvatarDirectorBridge =
         {
             session = sessionId
             connection = connection
-            items = { snapshot.items with changes = None }
+            items = { snapshot.items with edited = None }
             turn = turn
             compaction = compact
             hasError = outcomeError && not completed
@@ -451,7 +450,22 @@ module internal AvatarDirectorBridge =
             InactivitySleepSeconds = sleepSeconds
         }
 
-/// Owns animation time and user activity; semantic signals arrive in the client snapshot.
+/// One publication gives both renderers the same animation time and director output.
+type internal StagePerformance =
+    {
+        Timeline: AnimationTime
+        Now: float
+        Output: DirectorOutput
+        IdentityChanged: bool
+        AgentActive: bool
+        SleepAt: float
+        ParkedSeconds: float
+        WakeAt: float
+        WakeFrom: float32
+        Wakeup: float option
+        LipSilent: bool
+    }
+
 type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
     let getTimestamp = defaultArg getTimestamp System.Diagnostics.Stopwatch.GetTimestamp
     let clock = AnimationClock(getTimestamp = getTimestamp)
@@ -460,57 +474,88 @@ type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
     let mutable lastActive = clock.Snapshot.Anchor
     let mutable activeUi = false
     let mutable clickRevision = 0
+    let mutable sleepAt = Double.PositiveInfinity
+    let mutable wakeAt = 0.
+    let mutable wakeFrom = 0.f
+    let mutable parkedSeconds = 0.
 
-    member _.Clock = clock
-    member _.IsActive = activeUi
-    member _.LastActiveTimestamp = lastActive
-    member _.NotifyUserActivity(timestamp) = lastActive <- timestamp
     member _.NotifyUserActivity() = lastActive <- getTimestamp ()
 
-    member _.Poke() =
+    member this.Poke() =
         clickRevision <- clickRevision + 1
-        lastActive <- getTimestamp ()
+        this.NotifyUserActivity()
 
-    member _.NextWakeup(input) =
-        AvatarDirector.nextWakeup input director
-
-    member _.IsLipSilent(now) = AvatarDirector.isLipSilent now director
-
-    member _.Publish(timestamp, snapshot: Galatea.Tui.DirectorInput, onActivity) =
-        let now = clock.Snapshot.At timestamp
+    member _.Publish(snapshot: Galatea.Tui.DirectorInput) =
+        let timestamp = getTimestamp ()
+        let timeline = clock.Snapshot
+        let now = timeline.At timestamp
         let nextIdentity = snapshot.surface, snapshot.signals.session
         let changed = identity <> Some nextIdentity
-
-        if identity.IsNone then
-            lastActive <- timestamp
 
         if changed then
             director <- AvatarDirector.initial
             clickRevision <- 0
+
+        if identity.IsNone then
+            lastActive <- timestamp
 
         let observation =
             AvatarDirectorBridge.observe
                 Environment.TickCount64
                 now
                 clickRevision
-                (now - clock.Snapshot.At lastActive)
+                (now - timeline.At lastActive)
                 sleepSeconds
                 snapshot
 
         let active = AvatarDirector.isActive observation
 
         if active || activeUi then
-            onActivity timestamp
             lastActive <- timestamp
 
         activeUi <- active
 
         let input =
             { observation with
-                InactivitySeconds = now - clock.Snapshot.At lastActive
+                InactivitySeconds = now - timeline.At lastActive
             }
 
         let output, next = AvatarDirector.step input director
         identity <- Some nextIdentity
         director <- next
-        struct (input, output, changed)
+
+        let deadline =
+            if active then
+                Double.PositiveInfinity
+            else
+                timeline.At lastActive + sleepSeconds
+
+        if now >= sleepAt && (active || deadline > now) then
+            let previous =
+                { Scene.initial with
+                    PresenceStart = wakeAt
+                    PresenceFrom = wakeFrom
+                }
+
+            let frozen =
+                AvatarPresence.atTime (now - parkedSeconds) (sleepAt - parkedSeconds) previous
+
+            wakeFrom <- AvatarPresence.sleepWeight frozen
+            parkedSeconds <- now - frozen.Time
+            wakeAt <- frozen.Time
+
+        sleepAt <- deadline
+
+        {
+            Timeline = timeline
+            Now = now
+            Output = output
+            IdentityChanged = changed
+            AgentActive = input.IsThinking || input.IsRunningTool || input.IsStreaming
+            SleepAt = deadline - parkedSeconds
+            ParkedSeconds = parkedSeconds
+            WakeAt = wakeAt
+            WakeFrom = wakeFrom
+            Wakeup = AvatarDirector.nextWakeup input next
+            LipSilent = AvatarDirector.isLipSilent now next
+        }

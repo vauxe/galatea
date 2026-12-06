@@ -64,14 +64,7 @@ module internal SettingChoices =
 
     let describe themes =
         function
-        | SettingChoice.Effort "none" -> "none", "Request no reasoning where the model supports it."
-        | SettingChoice.Effort "minimal" -> "minimal", "Request the smallest supported reasoning effort."
-        | SettingChoice.Effort "low" -> "low", "Favor faster replies with a small reasoning budget."
-        | SettingChoice.Effort "medium" -> "medium", "Request a moderate reasoning budget."
-        | SettingChoice.Effort "high" -> "high", "Spend more reasoning on difficult tasks."
-        | SettingChoice.Effort "xhigh" -> "xhigh", "Request extra-high reasoning effort."
-        | SettingChoice.Effort "max" -> "max", "Request the maximum reasoning effort."
-        | SettingChoice.Effort value -> value, "Use this reasoning tier offered by the provider."
+        | SettingChoice.Effort value -> value, ReasoningEffort.description value
         | SettingChoice.Permission SessionPermissionMode.Auto ->
             "Auto", "Use rules and classify tool calls outside the permitted scope."
         | SettingChoice.Permission SessionPermissionMode.Ask ->
@@ -162,42 +155,6 @@ module internal ConfigForms =
     let private mount = ConfigFieldId.Mount
     let private hook = ConfigFieldId.Hook
 
-    [<RequireQualifiedAccess>]
-    type private McpTransportKind =
-        | Stdio
-        | Http
-
-        member this.key =
-            match this with
-            | McpTransportKind.Stdio -> "stdio"
-            | McpTransportKind.Http -> "http"
-
-        static member read value =
-            if value = McpTransportKind.Http.key then
-                McpTransportKind.Http
-            else
-                McpTransportKind.Stdio
-
-    [<RequireQualifiedAccess>]
-    type private HttpAuthKind =
-        | None
-        | Environment
-        | File
-
-        member this.key =
-            match this with
-            | HttpAuthKind.None -> "none"
-            | HttpAuthKind.Environment -> "env"
-            | HttpAuthKind.File -> "file"
-
-        static member read value =
-            if value = HttpAuthKind.Environment.key then
-                HttpAuthKind.Environment
-            elif value = HttpAuthKind.File.key then
-                HttpAuthKind.File
-            else
-                HttpAuthKind.None
-
     let providerKind read =
         read (pf ProviderField.Kind)
         |> ProviderKind.tryParse
@@ -261,7 +218,7 @@ module internal ConfigForms =
     let summaryChoices config provider =
         let allowed =
             (providers config).TryFind provider
-            |> Option.bind (fun dto -> ProviderKind.tryParse dto.kind |> Result.toOption)
+            |> Option.map _.kind
             |> Option.map ReasoningSummary.allowed
             |> Option.defaultValue []
 
@@ -274,12 +231,9 @@ module internal ConfigForms =
                 | ReasoningSummary.Omitted -> "Off"
                 | _ -> setting.key))
 
-    let reconcileSummary (panel: ClientPanel) =
-        match panel.state with
-        | PanelPage.SettingsDetail {
-                                       detail = SettingsDetail.Model _
-                                       settings = Some settings
-                                   } ->
+    let reconcileSummary (settings: SettingsSnapshot option) (panel: ClientPanel) =
+        match panel.state, settings with
+        | PanelPage.SettingsDetail { detail = SettingsDetail.Model _ }, Some settings ->
             let read = DetailForms.read panel
             let field = modelField ModelField.ReasoningSummary
             let current = read field
@@ -366,10 +320,7 @@ module internal ConfigForms =
         | SettingsDetail.Mount _ ->
             [
                 text (mount MountField.Prefix) "Prefix"
-                choice
-                    (mount MountField.Transport)
-                    "Transport"
-                    (options [ McpTransportKind.Stdio.key; McpTransportKind.Http.key ])
+                choice (mount MountField.Transport) "Transport" (options [ "stdio"; "http" ])
                 toggle (mount MountField.Required) "Required"
                 text (mount MountField.Command) "Command"
                 multiline (mount MountField.Arguments) "Arguments · one per line"
@@ -378,11 +329,7 @@ module internal ConfigForms =
                 choice
                     (mount MountField.Auth)
                     "Authentication"
-                    [
-                        HttpAuthKind.None.key, "None"
-                        HttpAuthKind.Environment.key, "Environment"
-                        HttpAuthKind.File.key, "Token file"
-                    ]
+                    [ "none", "None"; "env", "Environment"; "file", "Token file" ]
                 text (mount MountField.AuthEnvironment) "Token environment variable"
                 path (mount MountField.TokenFile) "Token file"
             ]
@@ -407,16 +354,14 @@ module internal ConfigForms =
         | _ -> true
 
     let private mountVisible read =
-        let transport = McpTransportKind.read (read (mount MountField.Transport))
-        let auth = HttpAuthKind.read (read (mount MountField.Auth))
+        let transport = read (mount MountField.Transport)
+        let auth = read (mount MountField.Auth)
 
         function
-        | ConfigFieldId.Mount(MountField.Command | MountField.Arguments | MountField.Environment) ->
-            transport = McpTransportKind.Stdio
-        | ConfigFieldId.Mount(MountField.Url | MountField.Auth) -> transport = McpTransportKind.Http
-        | ConfigFieldId.Mount MountField.AuthEnvironment ->
-            transport = McpTransportKind.Http && auth = HttpAuthKind.Environment
-        | ConfigFieldId.Mount MountField.TokenFile -> transport = McpTransportKind.Http && auth = HttpAuthKind.File
+        | ConfigFieldId.Mount(MountField.Command | MountField.Arguments | MountField.Environment) -> transport = "stdio"
+        | ConfigFieldId.Mount(MountField.Url | MountField.Auth) -> transport = "http"
+        | ConfigFieldId.Mount MountField.AuthEnvironment -> transport = "http" && auth = "env"
+        | ConfigFieldId.Mount MountField.TokenFile -> transport = "http" && auth = "file"
         | _ -> true
 
     let visible detail read =
@@ -437,15 +382,15 @@ module internal ConfigForms =
 
     let providerNameField = pf ProviderField.Name
 
-    let private providerValues name kind keyEnv keyFile baseUrl authFile =
+    let private providerValues name (kind: ProviderKind) keyEnv keyFile baseUrl authFile =
         [
             providerNameField, name
-            pf ProviderField.Kind, kind
+            pf ProviderField.Kind, kind.key
             pf ProviderField.KeyEnvironment, raw keyEnv
             pf ProviderField.KeyFile, raw keyFile
             pf ProviderField.BaseUrl, raw baseUrl
             pf ProviderField.AuthFile,
-            (if kind = ProviderKind.ChatGpt.key then
+            (if kind = ProviderKind.ChatGpt then
                  authFile |> Option.defaultWith AgentDirectory.defaultChatGptAuthPath
              else
                  raw authFile)
@@ -456,7 +401,7 @@ module internal ConfigForms =
         | SettingsDetail.Provider(Some name) ->
             (providers settings.config).TryFind name
             |> Option.filter (fun dto ->
-                dto.kind = ProviderKind.ChatGpt.key
+                dto.kind = ProviderKind.ChatGpt
                 && providerValues name dto.kind dto.key_env dto.key_file dto.base_url dto.auth_file
                    |> List.forall (fun (field, value) -> read field = value))
             |> Option.map (fun _ -> name)
@@ -469,7 +414,7 @@ module internal ConfigForms =
 
             providerValues
                 (raw original)
-                (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi.key)
+                (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi)
                 (saved |> Option.bind _.key_env)
                 (saved |> Option.bind _.key_file)
                 (saved |> Option.bind _.base_url)
@@ -489,7 +434,7 @@ module internal ConfigForms =
                 else
                     candidate
 
-            providerValues (unused 1) preset.kind.key preset.keyEnvironment None preset.baseUrl None
+            providerValues (unused 1) preset.kind preset.keyEnvironment None preset.baseUrl None
         | SettingsDetail.Model classifier, Some config ->
             let value = if classifier then config.classifier_model else config.model
 
@@ -497,7 +442,8 @@ module internal ConfigForms =
                 modelField ModelField.Provider, (value |> Option.map _.provider |> raw)
                 modelField ModelField.Model, (value |> Option.map _.model |> raw)
                 modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
-                modelField ModelField.ReasoningSummary, (value |> Option.bind _.reasoning_summary |> raw)
+                modelField ModelField.ReasoningSummary,
+                (value |> Option.bind _.reasoning_summary |> Option.map _.key |> raw)
                 modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
                 modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number)
             ]
@@ -515,28 +461,27 @@ module internal ConfigForms =
             let auth = saved |> Option.bind _.auth
 
             let transport =
-                if (saved |> Option.bind _.url).IsSome then
-                    McpTransportKind.Http
-                else
-                    McpTransportKind.Stdio
+                match saved with
+                | Some(McpMountDto.Http _) -> "http"
+                | _ -> "stdio"
 
             let authKind =
                 match auth with
-                | Some { env = Some _ } -> HttpAuthKind.Environment
-                | Some { file = Some _ } -> HttpAuthKind.File
-                | _ -> HttpAuthKind.None
+                | Some(CredentialSource.Environment _) -> "env"
+                | Some(CredentialSource.File _) -> "file"
+                | None -> "none"
 
             [
                 mount MountField.Prefix, (saved |> Option.map _.prefix |> raw)
-                mount MountField.Transport, transport.key
+                mount MountField.Transport, transport
                 mount MountField.Required, (saved |> Option.bind _.required |> Option.defaultValue false |> boolText)
                 mount MountField.Command, (saved |> Option.bind _.command |> raw)
                 mount MountField.Arguments, (saved |> Option.bind _.args |> Option.map (List.map argText) |> listText)
                 mount MountField.Environment, (saved |> Option.bind _.env |> listText)
                 mount MountField.Url, (saved |> Option.bind _.url |> raw)
-                mount MountField.Auth, authKind.key
-                mount MountField.AuthEnvironment, (auth |> Option.bind _.env |> raw)
-                mount MountField.TokenFile, (auth |> Option.bind _.file |> raw)
+                mount MountField.Auth, authKind
+                mount MountField.AuthEnvironment, (auth |> Option.bind CredentialSource.environment |> raw)
+                mount MountField.TokenFile, (auth |> Option.bind CredentialSource.file |> raw)
             ]
         | SettingsDetail.Hook(group, index), Some config ->
             let value =
@@ -552,69 +497,31 @@ module internal ConfigForms =
         | _ -> []
 
     let private providerDto read =
-        match providerKind read with
-        | ProviderKind.ChatGpt ->
-            Ok
-                {
-                    kind = ProviderKind.ChatGpt.key
-                    key_env = None
-                    key_file = None
-                    base_url = None
-                    auth_file = optional (read (pf ProviderField.AuthFile))
-                }
-        | kind ->
+        match ApiKeyDialect.tryOfKind (providerKind read) with
+        | None -> Ok(ProviderDto.ChatGpt(optional (read (pf ProviderField.AuthFile))))
+        | Some dialect ->
             let keyEnv = optional (read (pf ProviderField.KeyEnvironment))
             let keyFile = optional (read (pf ProviderField.KeyFile))
+            let endpoint = optional (read (pf ProviderField.BaseUrl))
 
-            match keyEnv, keyFile with
-            | Some _, None
-            | None, Some _ ->
-                Ok
-                    {
-                        kind = kind.key
-                        key_env = keyEnv
-                        key_file = keyFile
-                        base_url = optional (read (pf ProviderField.BaseUrl))
-                        auth_file = None
-                    }
-            | _ -> Error "Enter either an API key environment variable or a file path."
+            CredentialSource.tryOfFields keyEnv keyFile
+            |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
+            |> Result.mapError (fun _ -> "Enter either an API key environment variable or a file path.")
 
     let private mountDto read =
-        let draft =
-            {
-                prefix = read (mount MountField.Prefix)
-                required = Some(read (mount MountField.Required) = "true")
-                auth = None
-                command = None
-                args = None
-                env = None
-                url = None
-            }
+        let prefix = read (mount MountField.Prefix)
+        let required = Some(read (mount MountField.Required) = "true")
 
-        match McpTransportKind.read (read (mount MountField.Transport)) with
-        | McpTransportKind.Http ->
+        match read (mount MountField.Transport) with
+        | "http" ->
             let auth =
-                match HttpAuthKind.read (read (mount MountField.Auth)) with
-                | HttpAuthKind.None -> None
-                | HttpAuthKind.Environment ->
-                    Some
-                        {
-                            env = Some(read (mount MountField.AuthEnvironment))
-                            file = None
-                        }
-                | HttpAuthKind.File ->
-                    Some
-                        {
-                            env = None
-                            file = Some(read (mount MountField.TokenFile))
-                        }
+                match read (mount MountField.Auth) with
+                | "env" -> Some(CredentialSource.Environment(read (mount MountField.AuthEnvironment)))
+                | "file" -> Some(CredentialSource.File(read (mount MountField.TokenFile)))
+                | _ -> None
 
-            Ok
-                { draft with
-                    url = Some(read (mount MountField.Url))
-                    auth = auth
-                }
-        | McpTransportKind.Stdio ->
+            Ok(McpMountDto.Http(prefix, required, read (mount MountField.Url), auth))
+        | _ ->
             let argument (value: string) =
                 if value.StartsWith('"') then
                     JsonCodec.decodeText JsonCodec.string value |> Result.mapError string
@@ -626,11 +533,13 @@ module internal ConfigForms =
 
             traverse argument args
             |> Result.map (fun args ->
-                { draft with
-                    command = Some(read (mount MountField.Command))
-                    args = Some args
-                    env = Some(entries (read (mount MountField.Environment)))
-                })
+                McpMountDto.Stdio(
+                    prefix,
+                    required,
+                    read (mount MountField.Command),
+                    Some args,
+                    Some(entries (read (mount MountField.Environment)))
+                ))
 
     let private integer read key label =
         match read key |> optional with
@@ -659,12 +568,17 @@ module internal ConfigForms =
                 do! check (tokens < window) "Max output tokens must be below the context window."
             | _ -> ()
 
+            let! summary =
+                optional (read (modelField ModelField.ReasoningSummary))
+                |> traverseOption (fun value ->
+                    ReasoningSummary.tryOfKey value |> ofOption "Choose a reasoning summary.")
+
             return
                 {
                     provider = provider
                     model = read (modelField ModelField.Model)
                     reasoning_effort = optional (read (modelField ModelField.ReasoningEffort))
-                    reasoning_summary = optional (read (modelField ModelField.ReasoningSummary))
+                    reasoning_summary = summary
                     context_window = window
                     max_tokens = tokens
                 }

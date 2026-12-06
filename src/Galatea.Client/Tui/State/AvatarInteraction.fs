@@ -10,8 +10,6 @@ type AvatarAction =
     | ToggleUiOverlay
     | SetUiHidden of bool
     | ToggleDiagnostics
-    | ConfigureGraphics of preferred: AvatarDisplay option * automatic: AvatarRenderMode option
-    | ApplyOptions of previous: AvatarOptions * next: AvatarOptions * capabilities: TerminalCapabilities option
     | CycleComposition
     | ResetCamera
     | Orbit of yaw: float32 * pitch: float32
@@ -39,15 +37,9 @@ type AvatarInteraction =
     {
         uiHidden: bool
         diagnostics: bool
-        color: StageColor
-        display: StageDisplay
+        graphicsShortcut: AvatarDisplay option
         camera: AvatarCamera
     }
-
-    member this.mode =
-        match this.display with
-        | StageDisplay.Pmx(mode, _) -> mode
-        | StageDisplay.Companion display -> AvatarRenderMode.Cell display
 
 module internal AvatarInteraction =
     let private cameraFromScene (scene: SceneState) =
@@ -66,11 +58,9 @@ module internal AvatarInteraction =
             Zoom = avatar.camera.zoom
             Pan = avatar.camera.pan
             Composition = avatar.camera.composition
-            Mode = avatar.mode
-            Color = avatar.color
         }
 
-    let private automaticGraphics (capabilities: TerminalCapabilities option) =
+    let automaticGraphics (capabilities: TerminalCapabilities option) =
         match capabilities with
         | Some caps when not caps.RemoteSession && not caps.Multiplexed ->
             if caps.KittyGraphics then Some AvatarDisplay.Kitty
@@ -85,43 +75,28 @@ module internal AvatarInteraction =
         | AvatarDisplay.Kitty -> AvatarRenderMode.Graphics
         | AvatarDisplay.Sixel -> AvatarRenderMode.Sixel
 
-    let private graphicsMode display capabilities =
-        match display with
-        | AvatarDisplay.Kitty
-        | AvatarDisplay.Sixel -> Some display
-        | _ -> automaticGraphics capabilities
-
-    let private automaticMode capabilities =
-        automaticGraphics capabilities
-        |> Option.map (fun display -> renderMode display None)
-
-    let private createStage display color =
+    let initial =
         {
             uiHidden = false
             diagnostics = false
-            color = color
-            display = display
+            graphicsShortcut = None
             camera = cameraFromScene Scene.initial
         }
 
-    let private pmxDisplay display caps =
-        StageDisplay.Pmx(renderMode display (automaticMode caps), graphicsMode display caps)
+    let display preferred (pmx: AvatarOptions option) (companion: CompanionOptions) =
+        match pmx with
+        | None -> StageDisplay.Companion companion.Display
+        | Some options ->
+            let preferred =
+                match options.Display with
+                | AvatarDisplay.Kitty
+                | AvatarDisplay.Sixel -> Some options.Display
+                | _ -> preferred
 
-    let create (options: AvatarOptions) =
-        createStage (pmxDisplay options.Display None) options.Color
-
-    let createCompanion (options: CompanionOptions) =
-        createStage (StageDisplay.Companion options.Display) options.Color
-
-    let configureGraphics (options: AvatarOptions) capabilities =
-        let capabilities = Some capabilities
-
-        let automatic =
-            match options.Display with
-            | AvatarDisplay.Auto -> Some(renderMode options.Display (automaticMode capabilities))
-            | _ -> None
-
-        AvatarAction.ConfigureGraphics(graphicsMode options.Display capabilities, automatic)
+            StageDisplay.Pmx(
+                renderMode options.Display (Option.map (fun mode -> renderMode mode None) preferred),
+                preferred
+            )
 
     let nextPmxDisplay current preferred =
         match current with
@@ -129,30 +104,6 @@ module internal AvatarInteraction =
         | AvatarRenderMode.Cell display -> AvatarDisplay.Cell display.Next
         | AvatarRenderMode.Graphics
         | AvatarRenderMode.Sixel -> AvatarDisplay.Cell CellDisplay.Chars
-
-    let commitPmxOptions (options: AvatarOptions) avatar =
-        match avatar.display with
-        | StageDisplay.Pmx(current, preferred) ->
-            { avatar with
-                display = StageDisplay.Pmx(renderMode options.Display (Some current), preferred)
-                color = options.Color
-            }
-        | StageDisplay.Companion _ -> avatar
-
-    let commitCompanionOptions (options: CompanionOptions) avatar =
-        match avatar.display with
-        | StageDisplay.Companion _ ->
-            { avatar with
-                display = StageDisplay.Companion options.Display
-                color = options.Color
-            }
-        | StageDisplay.Pmx _ -> avatar
-
-    let graphicsCapabilitiesChanged (previous: TerminalCapabilities) (next: TerminalCapabilities) =
-        previous.KittyGraphics <> next.KittyGraphics
-        || previous.Sixel <> next.Sixel
-        || previous.RemoteSession <> next.RemoteSession
-        || previous.Multiplexed <> next.Multiplexed
 
     let update action avatar =
         let camera = avatar.camera
@@ -171,22 +122,6 @@ module internal AvatarInteraction =
         | AvatarAction.ToggleDiagnostics ->
             { avatar with
                 diagnostics = not avatar.diagnostics
-            }
-        | AvatarAction.ConfigureGraphics(preferred, automatic) ->
-            match avatar.display with
-            | StageDisplay.Pmx(current, _) ->
-                { avatar with
-                    display = StageDisplay.Pmx(defaultArg automatic current, preferred)
-                }
-            | StageDisplay.Companion _ -> avatar
-        | AvatarAction.ApplyOptions(previous, next, capabilities) ->
-            { avatar with
-                color = next.Color
-                display =
-                    if next.Display = previous.Display then
-                        avatar.display
-                    else
-                        pmxDisplay next.Display capabilities
             }
         | AvatarAction.CycleComposition ->
             let composition =

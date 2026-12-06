@@ -73,7 +73,7 @@ type internal TaskOutput(path: string) =
                     file.Value.Dispose())
 
 type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, owner: ScheduleOwner) =
-    // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in HostRuntime.
+    // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in SessionCoordinator.
     let slots = new SemaphoreSlim(config.maxTasks)
     let tokens = Dictionary<TaskId, OperationCancellation * Task>()
     let mutable leafRunning = 0
@@ -184,7 +184,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                 finished None release |> ignore
                             finally
                                 completion.SetException failure
-                                // A background call may have no inline waiter. HostRuntime also observes the worker.
+                                // A background call may have no inline waiter. SessionCoordinator also observes the worker.
                                 completion.Task.Exception |> ignore
 
                         let changed =
@@ -212,7 +212,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                             | Report.Notify outcome -> report outcome
                             | _ -> ()
 
-                    owner.DuringSettlement settleAndPublish
+                    settleAndPublish ()
                 })
 
         completion.Task :> Task, Task.Run(fun () -> execute () :> Task)

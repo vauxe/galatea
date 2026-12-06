@@ -10,7 +10,7 @@ open Galatea.Protocol
 [<RequireQualifiedAccess>]
 type internal SessionSelection =
     | New
-    | ContinueWorkdir of string
+    | ContinueWorkdir of AbsolutePath
     | Resume of selector: string
 
 [<RequireQualifiedAccess>]
@@ -25,7 +25,7 @@ type internal PrintOptions =
         format: PrintFormat
         prompt: string option
         binding: BindingRequest
-        workdir: string
+        workdir: AbsolutePath
         budget: int64 option
     }
 
@@ -54,6 +54,7 @@ module internal CliArgs =
             format: PrintFormat option
             prompt: string option
             binding: BindingRequest
+            workdir: string option
             budget: int64 option
         }
 
@@ -110,7 +111,7 @@ module internal CliArgs =
                     printFormat text
                     |> Result.map (fun format -> { parsed with format = Some format }))
                 rest
-        | "--workdir" -> setting (fun binding text -> { binding with workdir = Some text })
+        | "--workdir" -> value option (fun text -> Ok { parsed with workdir = Some text }) rest
         | "--provider" -> setting (fun binding text -> { binding with provider = Some text })
         | "--model" -> setting (fun binding text -> { binding with model = Some text })
         | "--effort" ->
@@ -156,7 +157,8 @@ module internal CliArgs =
         | prompt :: rest when parsed.prompt.IsNone -> collect seen { parsed with prompt = Some prompt } rest
         | _ -> Error "Supply at most one positional prompt."
 
-    let validateWorktreeId = RequestChecks.worktreeId
+    let validateWorktreeId label id =
+        WorktreeId.tryCreate id |> Result.mapError (fun reason -> label + " " + reason)
 
     let worktrees arguments =
         let usage =
@@ -176,9 +178,12 @@ module internal CliArgs =
         let rec apply id workdir reclaim json =
             function
             | [] ->
-                WorktreeRequest.Apply(id, defaultArg workdir (Directory.GetCurrentDirectory()), reclaim)
-                |> WorktreeRequest.validate
-                |> Result.map (fun request -> request, json)
+                AbsolutePath.tryCreate (defaultArg workdir (Directory.GetCurrentDirectory()))
+                |> Result.bind (fun path ->
+                    if Utf8.byteCount path.value > 4096 then
+                        Error "--workdir must be at most 4096 UTF-8 bytes."
+                    else
+                        Ok(WorktreeRequest.Apply(id, path, reclaim), json))
             | "--workdir" :: rest when workdir.IsNone ->
                 value "--workdir" (RequestChecks.nonBlank "--workdir" >> Result.bind HostFilePath.fullPath) rest
                 |> Result.bind (fun (dir, rest) -> apply id (Some dir) reclaim json rest)
@@ -219,6 +224,7 @@ module internal CliArgs =
                         format = None
                         prompt = None
                         binding = BindingRequest.empty
+                        workdir = None
                         budget = None
                     }
                     (Array.toList arguments)
@@ -231,23 +237,24 @@ module internal CliArgs =
                     (parsed.print
                      || (parsed.prompt.IsNone
                          && parsed.budget.IsNone
-                         && { parsed.binding with workdir = None } = BindingRequest.empty))
+                         && parsed.binding = BindingRequest.empty))
                     "A prompt and execution overrides require --print."
 
             do!
                 check
-                    (parsed.binding.workdir.IsNone || parsed.print || parsed.continuing)
+                    (parsed.workdir.IsNone || parsed.print || parsed.continuing)
                     "--workdir requires --print or --continue."
 
             let! workdir =
                 if parsed.print || parsed.continuing then
                     result {
-                        let! path = HostFilePath.fullPathFrom cwd (defaultArg parsed.binding.workdir cwd)
+                        let! path = HostFilePath.fullPathFrom cwd (defaultArg parsed.workdir cwd)
                         do! check (Directory.Exists path) ("Working directory does not exist: " + path)
-                        return! HostFilePath.resolveRealPath path
+                        let! resolved = HostFilePath.resolveRealPath path
+                        return! AbsolutePath.tryCreate resolved
                     }
                 else
-                    Ok cwd
+                    AbsolutePath.tryCreate cwd
 
             let selection =
                 match parsed.resume with
@@ -270,7 +277,7 @@ module internal CliArgs =
                             prompt = parsed.prompt
                             binding =
                                 { parsed.binding with
-                                    workdir = parsed.binding.workdir |> Option.map (fun _ -> workdir)
+                                    workdir = parsed.workdir |> Option.map (fun _ -> workdir)
                                 }
                             workdir = workdir
                             budget = parsed.budget

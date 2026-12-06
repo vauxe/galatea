@@ -9,11 +9,11 @@ module internal Recovery =
         let outcome (task: TaskRecord) =
             match task.state with
             | _ when task.name = BuiltInTool.Todo -> Outcome.Cancelled
-            | TaskState.Running -> Outcome.Unknown(interruption)
-            | TaskState.Pending
-            | TaskState.Approved
-            | TaskState.WaitingForPermission _
-            | TaskState.WaitingForAnswer -> Outcome.Cancelled
+            | (TaskState.Active ActiveTaskState.Running) -> Outcome.Unknown(interruption)
+            | (TaskState.Active ActiveTaskState.Pending)
+            | (TaskState.Active ActiveTaskState.Approved)
+            | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
+            | (TaskState.Active ActiveTaskState.WaitingForAnswer) -> Outcome.Cancelled
             | TaskState.Done result -> result
 
         let latest =
@@ -98,11 +98,12 @@ module internal Recovery =
                         let parts =
                             match task.state with
                             | TaskState.Done result -> Loop.describeOutcome task result
-                            | TaskState.Running -> [ Part.Text(interruption) ]
-                            | TaskState.Pending
-                            | TaskState.Approved
-                            | TaskState.WaitingForPermission _
-                            | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]
+                            | (TaskState.Active ActiveTaskState.Running) -> [ Part.Text(interruption) ]
+                            | (TaskState.Active ActiveTaskState.Pending)
+                            | (TaskState.Active ActiveTaskState.Approved)
+                            | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
+                            | (TaskState.Active ActiveTaskState.WaitingForAnswer) ->
+                                [ Part.Text "The task was cancelled before it started." ]
 
                         Some(task.id, parts)
                     else
@@ -191,3 +192,11 @@ module PrivateChildRecovery =
                         appendAfter tx parent.id parent.head [ childReport child.id parts, None, now ]
                         |> ignore
                     | None -> ())
+
+module internal StartupRecovery =
+    let run (store: Store) now reconcile =
+        store.RecoverSessionDirectories()
+        Recovery.recover store (store.RecoveryCandidates()) now
+        store.RecoverGroupWakes now
+        store.RecoverPrivateChildren now
+        reconcile ()

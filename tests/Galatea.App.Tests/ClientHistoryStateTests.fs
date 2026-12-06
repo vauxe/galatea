@@ -577,14 +577,14 @@ let tests =
                         let loaded, effects = sliced left "left in full" 12L loaded
                         let saved = readUser (recordReads effects)
                         let _, _, field, _ = saved
-                        Expect.equal field (RecordField.Part 2) "the image keeps its original index"
+                        Expect.equal field (RecordField.part 2) "the image keeps its original index"
                         let loaded, effects = sliced saved "saved in full" 13L loaded
                         let right = readUser (recordReads effects)
                         let loaded, effects = sliced right "right in full" 13L loaded
                         let item = loaded.conversations["main"].items["input:user"]
 
                         Expect.equal
-                            (item.fullText.TryFind(RecordField.Part 2))
+                            (item.fullText.TryFind(RecordField.part 2))
                             (Some "saved in full")
                             "the Saved text is retained by index"
 

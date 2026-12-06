@@ -24,7 +24,7 @@ module internal UiDefaults =
     let bind
         (view: unit -> Element)
         (interaction: unit -> UiInteractionState)
-        (inputView: unit -> UiViewState)
+        (inputView: UiViewState)
         updateInteraction
         (node: Arranged)
         (target: Bindings)
@@ -121,7 +121,7 @@ module internal UiDefaults =
 
             target.Click <-
                 Some(fun args ->
-                    let index = (inputView ()).ListIndexAt(key, spec, args.LocalRow)
+                    let index = inputView.ListIndexAt(key, spec, args.LocalRow)
 
                     if spec.IsSelectable index then
                         go index
@@ -133,14 +133,14 @@ module internal UiDefaults =
 
             target.Wheel <- Some(fun delta _ -> move delta)
         | Edit(spec, masked) ->
-            let editorColumns () =
-                (inputView ()).EditorColumns.TryFind key |> Option.defaultValue 80
+            let editorColumns (view: UiViewState) =
+                view.EditorColumns.TryFind key |> Option.defaultValue 80
 
-            let rowsOf (spec: EditSpec) =
-                EditorLayout.geometryFor spec.Editor.Text (editorColumns ()) spec.Wrap masked
+            let rowsOf view (spec: EditSpec) =
+                EditorLayout.geometryFor spec.Editor.Text (editorColumns view) spec.Wrap masked
 
             let editorOffset (offsets: UiViewState) (spec: EditSpec) (args: MouseArgs) =
-                let geometry = rowsOf spec
+                let geometry = rowsOf offsets spec
                 let rows = geometry.Rows
 
                 let top =
@@ -158,7 +158,9 @@ module internal UiDefaults =
                 EditorLayout.hitAt geometry index column spec.Editor.Text
 
             let verticalMove delta extend =
-                spec.OnChange(EditorLayout.moveVertical (editorColumns ()) spec.Wrap masked delta extend spec.Editor)
+                spec.OnChange(
+                    EditorLayout.moveVertical (editorColumns inputView) spec.Wrap masked delta extend spec.Editor
+                )
 
             let scrollEditor rowCount height delta =
                 updateInteraction (fun state ->
@@ -240,7 +242,7 @@ module internal UiDefaults =
                     // must not publish the old editor after intervening input.
                     match currentEditor key masked (view ()) with
                     | Some current when obj.ReferenceEquals(current.Editor, editor) ->
-                        let placed = current.Editor.SetCursor(editorOffset (inputView ()) current args)
+                        let placed = current.Editor.SetCursor(editorOffset inputView current args)
 
                         if not (obj.ReferenceEquals(placed, current.Editor)) then
                             current.OnChange placed
@@ -255,13 +257,13 @@ module internal UiDefaults =
                 Some(fun args ->
                     pointerEditor ()
                     |> Option.iter (fun current ->
-                        let selected = current.Editor.SelectWordAt(editorOffset (inputView ()) spec args)
+                        let selected = current.Editor.SelectWordAt(editorOffset inputView spec args)
                         current.OnChange selected
                         copySelection selected))
 
             target.Wheel <-
                 Some(fun delta _ ->
-                    let rows = (rowsOf spec).Rows
+                    let rows = (rowsOf inputView spec).Rows
                     let height = max 1 node.Bounds.Height
                     scrollEditor rows.Length height delta)
 
@@ -269,8 +271,7 @@ module internal UiDefaults =
                 Some(fun args ->
                     pointerEditor ()
                     |> Option.map (fun current ->
-                        let mutable selected =
-                            current.Editor.SetCursor(editorOffset (inputView ()) spec args)
+                        let mutable selected = current.Editor.SetCursor(editorOffset inputView spec args)
 
                         current.OnChange selected
 
@@ -284,7 +285,7 @@ module internal UiDefaults =
                                 let height = max 1 moved.Bounds.Height
 
                                 if moved.LocalRow < 0 || moved.LocalRow >= height then
-                                    let rows = (rowsOf current).Rows
+                                    let rows = (rowsOf (interaction ()).View current).Rows
                                     let delta = if moved.LocalRow < 0 then -1 else 1
                                     scrollEditor rows.Length height delta
 

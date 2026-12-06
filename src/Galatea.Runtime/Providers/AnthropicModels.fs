@@ -17,7 +17,8 @@ module internal AnthropicModels =
                     {
                         slug = slug
                         display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
-                        reasoning_levels = ProviderJson.effortLevels [ "low"; "medium"; "high"; "xhigh"; "max" ] item
+                        reasoning_levels =
+                            ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.Anthropic) item
                         context_window = ProviderJson.totalWindow item
                         default_reasoning_level = None
                     }

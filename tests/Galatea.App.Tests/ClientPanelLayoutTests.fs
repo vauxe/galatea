@@ -184,7 +184,7 @@ let private existingTests =
 
                     let stage =
                         quiet
-                        |> apply (ClientAction.EnableCompanion Galatea.Avatar.CompanionOptions.defaults)
+                        |> QueryResponseFixtures.withCompanion Galatea.Avatar.CompanionOptions.defaults
 
                     Expect.equal
                         (clickActions 120 "footer.hide" stage)
@@ -567,7 +567,7 @@ module private SheetGeometry =
                         let state =
                             initial ()
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
+                            |> QueryResponseFixtures.configured SettingsFixtures.unconfigured
 
                         let geometry state =
                             let _, tree = frame width height ignore state in (find "inspector.sheet" tree).Bounds
@@ -606,7 +606,7 @@ module private SheetGeometry =
                                 (PanelPage.SettingsDetail(
                                     ConfigDetailModel.Create(
                                         SettingsDetail.Model false,
-                                        Some SettingsFixtures.unconfigured
+                                        Some SettingsFixtures.unconfigured.version
                                     )
                                 ))
                                 state

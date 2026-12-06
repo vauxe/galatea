@@ -254,8 +254,3 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         |> List.filter (fun spec -> BuiltInTool.automatic.Contains spec.name || settings.tools.Contains spec.name)
         |> List.filter (fun spec -> not (isChild && BuiltInTool.delegation.Contains spec.name))
         |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.name, b.name))
-
-    /// The display state of a Session: closed, waiting while a permission prompt is open,
-    /// running while its loop or any task is active, otherwise idle.
-    let sessionState (session: Session) (tasks: TaskRecord list) stepping =
-        SessionState.fromTasks session.closed stepping (tasks |> List.map (fun task -> task.id, task.state))

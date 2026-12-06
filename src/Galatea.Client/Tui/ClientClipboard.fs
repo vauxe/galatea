@@ -31,19 +31,18 @@ type internal ClipboardHelperAttempt =
 
 /// Read images and route text copies for the current terminal client.
 module ClientClipboard =
-    /// The UI loop submits writes in order, while clipboard I/O runs off the loop.
-    let internal orderedWrites (write: string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>) =
-        let gate = new SemaphoreSlim(1, 1)
+    type internal ClipboardWriter
+        (write: string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>, cancellation: CancellationToken)
+        =
+        let gate = AsyncResourceGate(cancellation)
 
-        fun text token ->
-            task {
-                do! gate.WaitAsync(token: CancellationToken)
+        member _.Write(text, token) =
+            gate.Run(
+                token,
+                fun linked -> Task.Run<Result<ClipboardDelivery, string>>((fun () -> write text linked), linked)
+            )
 
-                try
-                    return! Task.Run<Result<ClipboardDelivery, string>>((fun () -> write text token), token)
-                finally
-                    gate.Release() |> ignore
-            }
+        member _.Close() = gate.Close()
 
     let private powerShellArguments =
         [

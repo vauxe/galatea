@@ -209,11 +209,6 @@ let hookTests =
 
                 Expect.equal f.model.Requests.Length 2 "no extra request after interruption"
 
-                let state =
-                    HostState.empty
-                    |> HostState.incrementStopBlocks s.id
-                    |> HostState.interrupt s.id
-
-                Expect.equal (HostState.stopBlockCount s.id state) 0 "interrupt resets the counter"
+                Expect.equal (f.host.Runtime.StopBlocks s.id) 0 "interrupt resets the counter"
             }
     ]

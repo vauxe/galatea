@@ -2,7 +2,6 @@ namespace Galatea.Protocol
 
 open System
 open System.Text
-open System.Buffers
 open System.Text.Json
 open System.Text.Json.Serialization
 open Galatea.App.Common
@@ -42,39 +41,10 @@ module internal RequestChecks =
         | Some length when length <= 256 && not (isBlank value) -> Ok value
         | _ -> Error(path + " must be nonempty and at most 256 UTF-8 bytes.")
 
-    let worktreeId path (id: string) =
-        let invalid c =
-            Char.IsWhiteSpace c || Char.IsControl c || c = '/' || c = '\\'
-
-        if
-            String.IsNullOrEmpty id
-            || id = "."
-            || id = ".."
-            || Seq.exists invalid id
-            || not (utf8Length id |> Option.exists (fun length -> length <= 128))
-        then
-            Error(
-                path
-                + " must be a worktree identifier of at most 128 UTF-8 bytes without whitespace, controls or path separators."
-            )
-        else
-            Ok id
-
-    let profileNamePattern = @"^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])"
-
-    let private profileCharacters =
-        SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-".AsSpan())
-
-    let profileName path (value: string) =
-        check
-            (not (String.IsNullOrEmpty value)
-             && value.Length <= 64
-             && value[0] <> '_'
-             && value[0] <> '-'
-             && not (value.AsSpan().ContainsAnyExcept profileCharacters)
-             && value <> "all")
-            (path + " must be a 1–64 character lowercase ASCII identifier and cannot be all.")
-        |> Result.map (fun () -> value)
+    let profileName path value =
+        ProfileName.tryCreate value
+        |> Result.map _.value
+        |> Result.mapError (fun reason -> path + " " + reason)
 
     let toolNames path values =
         values
@@ -93,18 +63,6 @@ module internal RequestChecks =
     let nonBlank (path: string) (value: string) =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
-
-    let answer session question text =
-        result {
-            let! _ = identity "$.session_id" session
-            let! _ = identity "$.question_id" question
-
-            let fits =
-                utf8Length text
-                |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
-
-            do! check (not (isBlank text) && fits) "$.text must be nonempty and fit the message limit."
-        }
 
     let boundedText path maximum text =
         if
@@ -131,23 +89,6 @@ module internal RequestChecks =
             let! _ = effort |> traverseOption (identity "$.reasoning_effort")
             return ()
         }
-
-    /// An optional integer inside `minimum..maximum`; an absent value takes `fallback`.
-    let bounded (path: string) (fallback: int64) (minimum: int64) (maximum: int64) (value: int64 option) =
-        let value = defaultArg value fallback
-
-        if value < minimum || value > maximum then
-            Error(path + " is outside its supported range.")
-        else
-            Ok value
-
-    let size path fallback maximum value =
-        bounded path (int64 fallback) 1L (int64 maximum) value |> Result.map int
-
-    let nonnegative (path: string) (value: int64 option) =
-        match value with
-        | Some number when number < 0L -> Error(path + " must be nonnegative.")
-        | _ -> Ok value
 
 [<RequireQualifiedAccess>]
 type HostTaskState =
@@ -208,13 +149,9 @@ type HostStatusSnapshot =
 
 module HostStatusSnapshot =
     /// Preserve wire order and coalesce task chunks under their canonical Session.
-    let merge (pages: HostStatusSnapshot seq) =
-        let pages = Seq.toList pages
-
-        let latest =
-            pages
-            |> List.tryLast
-            |> Option.defaultWith (fun () -> invalidArg (nameof pages) "At least one host status page is required.")
+    let merge (first: HostStatusSnapshot, rest: HostStatusSnapshot seq) =
+        let pages = first :: Seq.toList rest
+        let latest = List.last pages
 
         let sessions =
             pages
@@ -263,17 +200,6 @@ module SessionsQuery =
         { query with
             query = Option.filter ((<>) "") query.query
         }
-
-    let validate (query: SessionsQuery) =
-        result {
-            do!
-                check
-                    (query.page_size |> Option.forall (fun count -> count >= 1 && count <= 100))
-                    "$.page_size must be between 1 and 100."
-
-            return normalize query
-        }
-
 
 type ToolSummary =
     {
@@ -325,34 +251,6 @@ type HistoryRead =
         view: HistoryReadView
     }
 
-module HistoryRead =
-    let validate (request: HistoryRead) =
-        result {
-            let! _ = RequestChecks.nonBlank "$.session_id" request.session
-
-            match request.view with
-            | HistoryReadView.RequestPreview offset -> do! check (offset >= 0) "$.offset must be nonnegative."
-            | HistoryReadView.InputDraft record ->
-                let! _ = RequestChecks.nonBlank "$.record" record.value
-                ()
-            | HistoryReadView.RecordText(record, _, range) ->
-                let! _ = RequestChecks.nonBlank "$.record" record.value
-                do! check (HistoryRange.valid range.offset range.maximumBytes) "Record text bounds are invalid."
-            | HistoryReadView.Conversation query ->
-                let! _ =
-                    traverseOption
-                        (fun (record: RecordId) -> RequestChecks.nonBlank "$.around" record.value)
-                        query.around
-
-                let! _ = RequestChecks.nonnegative "$.after" query.after
-                let! _ = RequestChecks.size "$.page_size" 20 32 (Some(int64 query.pageSize))
-                ()
-            | HistoryReadView.Context -> ()
-
-            return request
-        }
-
-
 [<RequireQualifiedAccess>]
 type Change<'T> =
     | Keep
@@ -387,7 +285,7 @@ type BindingRequest =
         provider: string option
         model: string option
         reasoning_effort: Change<string>
-        workdir: string option
+        workdir: AbsolutePath option
         tools: string list option
         permission_mode: SessionPermissionMode option
     }
@@ -402,9 +300,6 @@ module BindingRequest =
             tools = None
             permission_mode = None
         }
-
-    let internal validate change =
-        RequestChecks.modelOptions change.provider change.model (Change.apply None change.reasoning_effort)
 
 type IdleOverrides =
     {
@@ -421,21 +316,3 @@ type ControlRequest =
     | Fork of session: string * selector: string * beforeInput: string option
     | Budget of session: string * tokens: int64
     | Bind of session: string * change: BindingRequest
-
-module ControlRequest =
-    let validate request =
-        result {
-            match request with
-            | ControlRequest.Cancel(_, input) ->
-                let! _ = traverseOption (RequestChecks.identity "$.input") input
-                ()
-            | ControlRequest.Compact(_, focus) ->
-                let! _ =
-                    traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
-
-                ()
-            | ControlRequest.Bind(_, change) -> do! BindingRequest.validate change
-            | _ -> ()
-
-            return request
-        }

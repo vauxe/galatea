@@ -303,7 +303,7 @@ let tests =
                                             }
                                         source = ToolSource.Local "fixture"
                                         kind = ToolKind.Edit
-                                        inlineWait = fun _ -> TimeSpan.Zero
+                                        inlineWait = fun _ -> ToolInlineWait.Background
                                         target = fun _ _ -> Ok Target.Nothing
                                         run =
                                             fun _ _ _ ->

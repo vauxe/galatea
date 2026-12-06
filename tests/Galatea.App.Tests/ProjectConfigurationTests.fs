@@ -39,7 +39,7 @@ let private message id selector workdir (model: string option) =
                     MessageTarget.Selector(
                         selector,
                         { SessionSetup.empty with
-                            workdir = Some workdir
+                            workdir = Some(AbsolutePath.create workdir)
                             model = model
                         }
                     )
@@ -371,7 +371,7 @@ let tests =
                                     MessageTarget.Selector(
                                         "windows",
                                         { SessionSetup.empty with
-                                            workdir = Some root
+                                            workdir = Some(AbsolutePath.create root)
                                         }
                                     )
                                 text = "hello"
@@ -425,7 +425,7 @@ let tests =
                         let frozen =
                             store.Session(Galatea.Agent.SessionId session) |> Option.get |> _.settings
 
-                        let model = Config.sessionModel frozen |> ok |> Option.get
+                        let model = Config.ModelBindings().Read frozen |> ok |> Option.get
 
                         Expect.equal
                             (model.provider, model.model, model.window, model.maxOutputTokens)

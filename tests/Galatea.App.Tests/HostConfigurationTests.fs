@@ -32,7 +32,7 @@ let private keyFileTests =
 
                         let settings: Galatea.Agent.Settings =
                             {
-                                providerProfile = Config.snapshotModel configured.model
+                                providerProfile = Config.ModelBindings().Snapshot configured.model
                                 instructions = None
                                 model = "test"
                                 effort = None
@@ -45,7 +45,7 @@ let private keyFileTests =
                             }
 
                         Expect.equal
-                            ((Config.sessionModel settings |> ok |> Option.get).keyFile)
+                            ((Config.ModelBindings().Read settings |> ok |> Option.get).keyFile)
                             (Some path)
                             "saved profile"
 
@@ -153,7 +153,7 @@ let private keyFileTests =
                     let raw = keyFileConfig "openai" path ""
                     File.WriteAllText(Config.configurationPath directory, raw)
                     let settings = ClientSettings.State(directory, Config.parse raw |> ok)
-                    let snapshot () = settings.Get None |> ok
+                    let snapshot () = settings.Get(None, []) |> ok
 
                     let readiness () =
                         (snapshot ()).provider_readiness["main"]
@@ -198,14 +198,14 @@ let tests =
                                 mode = Galatea.Agent.PermissionMode.Auto
                             }
 
-                        Expect.isError (Config.sessionModel settings) "malformed storage is a refusal"
+                        Expect.isError (Config.ModelBindings().Read settings) "malformed storage is a refusal"
 
                         let config =
                             Config.parse
                                 """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"default"}}"""
                             |> ok
 
-                        let profile = Config.snapshotModel config.model
+                        let profile = Config.ModelBindings().Snapshot config.model
 
                         let first =
                             { settings with
@@ -219,7 +219,7 @@ let tests =
                             }
 
                         let resolve settings =
-                            Config.sessionModel settings |> ok |> Option.get
+                            Config.ModelBindings().Read settings |> ok |> Option.get
 
                         Expect.equal
                             ((resolve first).model, (resolve first).reasoningEffort)
@@ -237,7 +237,7 @@ let tests =
                             """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"gpt-5.4","context_window":128000}}"""
 
                         let config = Config.parse raw |> ok
-                        let profile = Config.snapshotModel config.model |> Option.get
+                        let profile = Config.ModelBindings().Snapshot config.model |> Option.get
                         Expect.isFalse (profile.Contains "context_window_auto") "explicit profile keeps the v1 shape"
 
                         for stored in
@@ -261,7 +261,7 @@ let tests =
                                     mode = Galatea.Agent.PermissionMode.Auto
                                 }
 
-                            let frozen = Config.sessionModel settings |> ok
+                            let frozen = Config.ModelBindings().Read settings |> ok
 
                             let changed =
                                 Config.selectModel
@@ -308,9 +308,12 @@ let tests =
                                 ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L
                                 ProviderPresets.qwen, "qwen-plus", 131_072L
                                 ProviderPresets.qwen, "qwen3.8-pro", 1_048_576L
+                                ProviderPresets.qwen, "qwen3.5-plus", 1_048_576L
                                 ProviderPresets.kimi, "kimi-k2.5", 262_144L
                                 ProviderPresets.glm, "glm-5.4", 1_000_000L
+                                ProviderPresets.glm, "glm-4.5", 128_000L
                                 ProviderPresets.grok, "grok-4.7", 500_000L
+                                ProviderPresets.grok, "grok-4.20-multi-agent", 1_000_000L
                                 ProviderPresets.grok, "grok-4-0709", 256_000L
                             ] do
                             for endpoint in

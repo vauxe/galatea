@@ -1,13 +1,7 @@
 namespace Galatea.Agent
 
 open System
-open System.Collections.Generic
 open System.Diagnostics
-
-[<RequireQualifiedAccess>]
-type internal InstructionSnapshot =
-    | PreparedLength of int
-    | Rendered of string
 
 type SessionObservation =
     {
@@ -16,69 +10,37 @@ type SessionObservation =
         estimatedTokens: int64
     }
 
-[<RequireQualifiedAccess>]
-type private TokenCostDetail =
-    | Content
-    | ReportedInput of int64
-    | ClearableResult of adjustment: int64
-
-type private MessageTokenCost =
-    {
-        tokens: int64
-        detail: TokenCostDetail
-    }
-
-type private PathTokenCosts =
-    {
-        tokens: int64
-        // Reported input covers the prefix before the assistant turn.
-        anchors: Map<MessageId, int64 * int64>
-        resultAdjustments: Map<MessageId, int64>
-    }
-
-type private CachedObservation =
-    {
-        metadata: AttachedObservation
-        firstUserParts: (MessageId * Part list option) option
-        attached: PathTokenCosts
-        microcompacted: (Microcompaction * int64) option
-        queued: Map<MessageId, MessageTokenCost>
-        lastUsed: int64
-    }
-
-type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime, catalog: ToolCatalog) =
-    let instructionSnapshots =
-        Dictionary<SessionId, Workspace * bool * InstructionSnapshot>()
-
-    let observations = Dictionary<SessionId, CachedObservation>()
-    let pendingObservations = Dictionary<SessionId, obj>()
-    let observationLimit = 256
-
+type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoordinator, catalog: ToolCatalog) =
     let offeredTools (adapters: Map<string, ToolAdapter>) (current: Session) =
         let member_ = store.GroupMember current.id
 
         HostTools.offered config current.parent.IsSome member_ adapters current.settings current.activatedTools
 
-    let cachedInstructions (current: Session) searchOffered =
-        match instructionSnapshots.TryGetValue current.id with
-        | true, (directory, search, snapshot) when directory = current.settings.workspace && search = searchOffered ->
-            Some snapshot
-        | _ -> None
+    let instructionKey (current: Session) (tools: ToolSpec list) =
+        let offered = tools |> List.map _.name |> Set.ofList
+
+        // Deferred schemas extend the request's tool list. They do not add instruction sections.
+        let instructionTools =
+            if offered.Contains BuiltInTool.ToolSearch then
+                Set.difference offered current.activatedTools
+            else
+                offered
+
+        InstructionKey.create current.settings instructionTools
+
+    let currentInstructionKey current =
+        instructionKey current (offeredTools (catalog.Adapters current) current)
+
+    let cachedInstructions (current: Session) key = runtime.Instructions(current.id, key)
 
     let renderedInstructions =
         function
         | Some(InstructionSnapshot.Rendered rendered) -> Some rendered
         | _ -> None
 
-    let searchOffered (tools: ToolSpec list) =
-        tools |> List.exists (fun spec -> spec.name = BuiltInTool.ToolSearch)
-
-    let shouldOfferSearch (current: Session) =
-        ToolSearch.deferred config.deferredMcpThreshold (catalog.Adapters current) current.settings
-        |> Option.isSome
-
     let frozenInstructions current =
-        cachedInstructions current (shouldOfferSearch current) |> renderedInstructions
+        cachedInstructions current (currentInstructionKey current)
+        |> renderedInstructions
 
     let cachedLength (current: Session) =
         function
@@ -89,56 +51,30 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
             |> Option.map String.length
             |> Option.defaultValue 0
 
-    let forgetInstructions id =
-        instructionSnapshots.Remove id |> ignore
-
-    let cacheInstructions (current: Session) search snapshot =
-        if
-            instructionSnapshots.Count >= 256
-            && not (instructionSnapshots.ContainsKey current.id)
-        then
-            let idle =
-                instructionSnapshots.Keys
-                |> Seq.filter (fun id -> not (runtime.State.stepping.Contains id))
-                |> Seq.toArray
-
-            for id in idle do
-                forgetInstructions id
-
-        instructionSnapshots[current.id] <- current.settings.workspace, search, snapshot
-
     let freezeInstructions current (request: ModelRequest) =
         runtime.Run(fun () ->
-            let search = shouldOfferSearch current
+            let key = instructionKey current request.tools
 
-            if (cachedInstructions current search |> renderedInstructions).IsNone then
+            if (cachedInstructions current key |> renderedInstructions).IsNone then
                 match store.Session current.id with
-                | Some latest when not latest.closed && latest.settings = current.settings ->
-                    // Rendering runs outside the gate. A roster edit may have invalidated this prefix meanwhile.
-                    let member_ = store.GroupMember current.id
-                    let offered = request.tools |> List.map _.name |> Set.ofList
-
-                    if
-                        offered.Contains BuiltInTool.ToolSearch = search
-                        && ([ BuiltInTool.GroupRead; BuiltInTool.GroupPost ]
-                            |> List.forall (fun name -> offered.Contains name = HostTools.available member_ name))
-                    then
-                        cacheInstructions current search (InstructionSnapshot.Rendered request.instructions)
+                | Some latest when not latest.closed && currentInstructionKey latest = key ->
+                    runtime.CacheInstructions(current.id, key, InstructionSnapshot.Rendered request.instructions)
                 | _ -> ())
 
     let contextView id =
-        runtime.Run(fun () -> HostState.contextView id runtime.State)
+        runtime.Run(fun () -> runtime.ContextView id)
 
     let renderPrefix current (tools: ToolSpec list) frozen =
         frozen
-        |> Option.defaultWith (fun () -> config.instructions current (tools |> List.map _.name |> Set.ofList))
+        |> Option.defaultWith (fun () -> config.instructions (instructionKey current tools))
 
     let captureRequest (current: Session) adapters =
-        let view = HostState.contextView current.id runtime.State
+        let view = runtime.ContextView current.id
         let tools = offeredTools adapters current
 
         let frozen =
-            cachedInstructions current (searchOffered tools) |> renderedInstructions
+            cachedInstructions current (instructionKey current tools)
+            |> renderedInstructions
 
         let assemble path =
             let rendered = renderPrefix current tools frozen
@@ -184,7 +120,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
     let captureEstimate (current: Session) =
         let tools = offeredTools (catalog.Adapters current) current
-        HostState.contextView current.id runtime.State, tools, cachedInstructions current (searchOffered tools)
+        runtime.ContextView current.id, tools, cachedInstructions current (instructionKey current tools)
 
     let estimateContext chooseLength (current: Session) path =
         let view, tools, instructions = runtime.Run(fun () -> captureEstimate current)
@@ -299,43 +235,25 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
             lastUsed = Stopwatch.GetTimestamp()
         }
 
-    let remember id entry =
-        if observations.Count = observationLimit && not (observations.ContainsKey id) then
-            let oldest = observations |> Seq.minBy (fun item -> item.Value.lastUsed)
-            observations.Remove oldest.Key |> ignore
-
-        observations[id] <- entry
-
-    let invalidateObservation id =
-        observations.Remove id |> ignore
-        pendingObservations.Remove id |> ignore
-
     let captureObservation id =
         runtime.Run(fun () ->
-            let previous =
-                match observations.TryGetValue id with
-                | true, entry -> Some entry
-                | _ -> None
-
+            let previous = runtime.Observation id
             let cached = previous |> Option.map _.metadata
 
             match store.ReadSessionObservation(id, cached) with
             | None ->
-                invalidateObservation id
+                runtime.InvalidateObservation id
                 None
             | Some snapshot ->
-                let stepping = runtime.State.stepping.Contains id
+                let stepping = runtime.IsStepping id
                 let estimate = captureEstimate snapshot.session
 
                 let pending =
                     if snapshot.session.closed then
-                        invalidateObservation id
+                        runtime.InvalidateObservation id
                         None
                     else
-                        // Only the latest capture can publish. Clearing a Session removes its ticket.
-                        let ticket = obj ()
-                        pendingObservations[id] <- ticket
-                        Some ticket
+                        Some(runtime.BeginObservation id)
 
                 Some(snapshot, previous, stepping, estimate, pending))
 
@@ -424,40 +342,24 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
                 pending
                 |> Option.iter (fun ticket ->
                     runtime.Run(fun () ->
-                        match pendingObservations.TryGetValue id with
-                        | true, latest when obj.ReferenceEquals(latest, ticket) ->
-                            pendingObservations.Remove id |> ignore
+                        let entry =
+                            replacement
+                            |> Option.bind (fun (warm, entry) ->
+                                if
+                                    warm || (store.Session id |> Option.exists (fun session -> not session.closed))
+                                then
+                                    Some entry
+                                else
+                                    None)
 
-                            match replacement with
-                            | Some(warm, entry) when
-                                warm || (store.Session id |> Option.exists (fun session -> not session.closed))
-                                ->
-                                remember id entry
-                            | _ -> ()
-                        | _ -> ())))
-
-    let forgetSession id =
-        forgetInstructions id
-        invalidateObservation id
-
-    let clearContext id =
-        match instructionSnapshots.TryGetValue id with
-        | true, (directory, search, InstructionSnapshot.Rendered rendered) ->
-            instructionSnapshots[id] <- directory, search, InstructionSnapshot.PreparedLength rendered.Length
-        | _ -> ()
-
-        invalidateObservation id
-        runtime.Update(HostState.clearContext id)
-
+                        runtime.CompleteObservation(id, ticket, entry))))
 
     member _.OfferedTools = offeredTools
     member _.FrozenInstructions = frozenInstructions
 
-    member _.CacheInstructions current snapshot =
-        cacheInstructions current (shouldOfferSearch current) snapshot
+    member _.CacheInstructions (current: Session) snapshot =
+        runtime.CacheInstructions(current.id, currentInstructionKey current, snapshot)
 
-    member _.ForgetInstructions = forgetInstructions
-    member _.ForgetSession = forgetSession
     member _.FreezeInstructions = freezeInstructions
     member _.ContextView = contextView
     member _.RenderPrefix = renderPrefix
@@ -476,5 +378,4 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
         estimateContext (fun current _ -> cachedLength current) current path
 
     member _.ObserveSession = observeSession
-    member _.CachedObservationCount = runtime.Run(fun () -> observations.Count)
-    member _.ClearContext = clearContext
+    member _.CachedObservationCount = runtime.CachedObservationCount

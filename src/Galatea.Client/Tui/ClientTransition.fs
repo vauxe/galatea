@@ -20,12 +20,7 @@ module ClientTransition =
         if state.setup.IsSome then
             state, []
         else
-            let baseline =
-                state.panel
-                |> Option.bind _.settings
-                |> Option.orElse state.conversationDefaults
-
-            let wizard, work = SetupWizard.start true state.preferences baseline
+            let wizard, work = SetupWizard.start true state.setupData
 
             let next =
                 match state.active, state.panel, state.coveredPanels with
@@ -58,6 +53,7 @@ module ClientTransition =
 
         { state with
             setup = None
+            setupModels = None
             setupCompletedAt =
                 if completed then
                     Some state.nowMs
@@ -109,39 +105,29 @@ module ClientTransition =
         =
         let state = closeSetup false state
 
-        let settings =
-            state.panel
-            |> Option.bind _.settings
-            |> Option.orElse state.conversationDefaults
+        let settings = state.conversationDefaults
         // Registration paths can alias the same file. A host read reports readiness, not file identity.
         let chatGpt =
             settings
             |> Option.bind _.config.providers
             |> Option.defaultValue Map.empty
-            |> Map.filter (fun _ dto -> dto.kind = Galatea.App.Common.ProviderKind.ChatGpt.key)
+            |> Map.filter (fun _ dto -> dto.kind = Galatea.App.Common.ProviderKind.ChatGpt)
 
         let cleared =
             { state with
-                modelCapabilities =
-                    state.modelCapabilities
-                    |> Map.filter (fun name _ -> not (chatGpt.ContainsKey name))
-            }
-            |> PanelRouter.map (fun panel ->
-                match panel.state with
-                | PanelPage.ModelPicker picker ->
-                    picker.availableModels
+                availableModels =
+                    state.availableModels
                     |> Map.filter (fun provider _ ->
                         provider |> Option.exists (fun name -> not (chatGpt.ContainsKey name)))
-                    |> fun entries -> ClientPanel.setAvailableModels entries panel
-                | _ -> panel)
+            }
 
         let next =
             match destination with
             | SetupWizard.Providers -> cleared
             | SetupWizard.ChooseModel ->
                 let picker =
-                    { ModelPickerModel.Create settings with
-                        selected = Some(ModelPickerModel.customKey (Some provider.name))
+                    { ModelPickerModel.Empty with
+                        selected = Some(ModelSelection.Custom(Some provider.name))
                     }
 
                 PanelRouter.openPanel (PanelPage.ModelPicker picker) cleared
@@ -176,14 +162,29 @@ module ClientTransition =
                 validationFailed ClientOperation.Preferences ("Couldn't save companion preferences. " + reason) state
         | _, None -> state, reload
         | _, Some prior ->
-            let wizard, work, outcome = SetupWizard.update message prior
-            let next = { state with setup = Some wizard }
+            let wizard, data, work, outcome = SetupWizard.update state.setupData message prior
 
             let next =
-                match wizard.baseline with
-                | Some settings when not (obj.ReferenceEquals(prior.baseline, wizard.baseline)) ->
-                    invalidateModelCapabilities settings next
-                | _ -> next
+                match data.settings with
+                | Some settings when not (obj.ReferenceEquals(state.conversationDefaults, data.settings)) ->
+                    let settings =
+                        { settings with
+                            project =
+                                settings.project
+                                |> Option.orElseWith (fun () -> state.conversationDefaults |> Option.bind _.project)
+                        }
+
+                    { invalidateModelCapabilities settings state with
+                        conversationDefaults = Some settings
+                    }
+                | _ -> state
+
+            let next =
+                { next with
+                    setup = Some wizard
+                    setupModels = data.models
+                    companionPacks = data.packs
+                }
 
             let effects = reload @ List.map ClientEffect.Setup work
 
@@ -209,41 +210,20 @@ module ClientTransition =
                     else
                         ClientFeedback.confirm notice next.feedback
 
-                let settings =
-                    { settings with
-                        project = next.conversationDefaults |> Option.bind _.project
-                    }
-
                 let next =
-                    match wizard.step with
-                    | SetupWizard.Model { available = Some models } -> cacheModels (Some settings) provider models next
-                    | _ -> next
+                    data.models
+                    |> Option.fold (fun next models -> cacheModels (Some settings) provider models next) next
 
-                let next =
-                    { next with
-                        conversationDefaults = Some settings
-                        feedback = feedback
-                    }
+                let next = { next with feedback = feedback }
 
                 let next, bind = applyModel provider model effort next
-
-                let next =
-                    match wizard.preferences.avatar, SetupWizard.preview wizard, next.interaction.avatar with
-                    | None, Some(options, _), None ->
-                        { next with
-                            interaction =
-                                { next.interaction with
-                                    avatar = Some(AvatarInteraction.createCompanion options)
-                                }
-                        }
-                    | _ -> next
 
                 closeSetup true next, effects @ bind
 
     let private finalize event (state: ClientSnapshot) changed effects =
         let gitTarget snapshot =
             let view = ClientState.conversation snapshot
-            snapshot.selected, view.session, view.workdir
+            snapshot.selected, view.session, (view.Workdir(snapshot.sessions))
 
         let changed, effects = ClientActions.finish state changed effects
 
@@ -259,7 +239,7 @@ module ClientTransition =
                 changed, []
 
         let effects = effects @ setupEffects
-        let changed = ComposerTray.reconcile state changed
+        let changed = ComposerTray.reconcile state changed |> Stage.reconcile
 
         let changed =
             let sessionId = selectedSession >> Option.map _.session
@@ -308,7 +288,10 @@ module ClientTransition =
         let navigated =
             let terminal = navigated.interaction.terminal
 
-            match navigated.setup |> Option.bind (SetupWizard.focusAfter setupMessage state.setup) with
+            match
+                navigated.setup
+                |> Option.bind (SetupWizard.focusAfter navigated.setupData setupMessage state.setup)
+            with
             | Some key when key <> terminal.FocusedKey || terminal.FocusedRegion <> "setup" ->
                 { navigated with
                     interaction =
@@ -448,7 +431,9 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.OpenExternalEditor ->
             match
                 state.panel
-                |> Option.bind (fun panel -> ClientState.panelMultilineFields panel |> List.tryHead)
+                |> Option.bind (fun panel ->
+                    ClientState.panelMultilineFields state.conversationDefaults panel
+                    |> List.tryHead)
             with
             | Some field -> finish (actOpenPanelExternalEditor field)
             | None -> finish actOpenExternalEditor
@@ -466,41 +451,6 @@ module ClientTransition =
                 },
                 [])
         | ClientEvent.Act ClientAction.Reconnect -> finish actReconnect
-        | ClientEvent.Act ClientAction.ClearStage ->
-            finish (fun state ->
-                { state with
-                    interaction = { state.interaction with avatar = None }
-                },
-                [])
-        | ClientEvent.Act(ClientAction.EnableCompanion options) ->
-            finish (fun state ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            avatar =
-                                Some
-                                    { AvatarInteraction.createCompanion options with
-                                        uiHidden = Stage.hidden state
-                                    }
-                        }
-                }
-                |> resolveOperation ClientOperation.Avatar,
-                [])
-        | ClientEvent.Act(ClientAction.EnableAvatar options) ->
-            finish (fun state ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            avatar =
-                                Some
-                                    { AvatarInteraction.create options with
-                                        uiHidden = Stage.hidden state
-                                    }
-                        }
-                }
-                |> resolveOperation ClientOperation.Avatar,
-                [])
-        | ClientEvent.Act(ClientAction.DisableAvatar problem) -> finish (actDisableAvatar problem)
         | ClientEvent.Act(ClientAction.AvatarNotice text) ->
             finish (fun state ->
                 { state with
@@ -588,7 +538,7 @@ module ClientTransition =
                 |> (match action with
                     | (PanelAction.SetField(FormField.Detail(ConfigFieldId.Model ModelField.Provider), _) | PanelAction.SetFieldText(FormField.Detail(ConfigFieldId.Model ModelField.Provider),
                                                                                                                                      _)) ->
-                        PanelRouter.update ConfigForms.reconcileSummary
+                        PanelRouter.update (ConfigForms.reconcileSummary state.conversationDefaults)
                     | _ -> id),
                 [])
         | ClientEvent.Act ClientAction.ClosePanel when
@@ -734,29 +684,13 @@ module ClientTransition =
                     feedback = ClientFeedback.expire id state.feedback
                 },
                 [])
+        | ClientEvent.ReadersPrepared _
+        | ClientEvent.StageFeedbackChanged _
+        | ClientEvent.SubscriptionRegistered _ -> invalidOp "Owner feedback is handled before navigation."
         | ClientEvent.Tick -> finish (fun current -> current, [])
         | ClientEvent.InvalidReply(id, reason) -> finish (ClientNotifications.invalidReply id reason)
         | ClientEvent.Received notification -> finish (updateNotification notification)
-        | ClientEvent.FrameCopyRetryChanged retry ->
-            { state with
-                interaction =
-                    { state.interaction with
-                        frameCopyRetry = retry
-                    }
-            },
-            []
-        | ClientEvent.ClipboardBusy target ->
-            finish (fun state ->
-                let feedback =
-                    localFeedbackFor
-                        target
-                        ClientOperation.Copy
-                        "Clipboard busy; try again after the current copy finishes."
-                        state
-
-                { state with feedback = feedback }, [])
-        | ClientEvent.ClipboardStarted(operation, target, selection) ->
-            finish (onClipboardStarted operation target selection)
+        | ClientEvent.FrameCopyRequested text -> state, [ ClientEffect.CopyFrameText text ]
         | ClientEvent.ClipboardFinished(operation, target, result) ->
             finish (onClipboardFinished operation target result)
         | ClientEvent.GitBranchRead(target, id, directory, branch) ->
@@ -791,39 +725,32 @@ module ClientTransition =
                 else
                     state, [])
         | ClientEvent.PathPickerRead(id, result) -> finish (PanelPickers.received id result)
-        | ClientEvent.CompanionResolved character ->
-            finish (fun state ->
-                { state with
-                    companionCharacter = character
-                },
-                [])
         | ClientEvent.ThemesDiscovered(themes, diagnostics) ->
             finish (SettingsActions.themesDiscovered themes diagnostics)
-        | ClientEvent.CompanionPacksDiscovered packs -> finish (fun state -> { state with companionPacks = packs }, [])
+        | ClientEvent.CompanionPacksDiscovered packs ->
+            finish (fun state ->
+                if state.setup.IsNone then
+                    { state with companionPacks = packs }, []
+                else
+                    state, [])
+        | ClientEvent.TerminalGraphicsChanged graphics ->
+            finish (fun state ->
+                if state.terminalGraphics = graphics then
+                    state, []
+                else
+                    { state with
+                        terminalGraphics = graphics
+                        interaction =
+                            { state.interaction with
+                                avatar =
+                                    state.interaction.avatar
+                                    |> Option.map (fun avatar -> { avatar with graphicsShortcut = None })
+                            }
+                    },
+                    [])
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)
 
-    let update nowMs event state =
-        let state =
-            { state with
-                nowMs = max state.nowMs nowMs
-            }
-
-        let apply event =
-            let mutable navigationEvent = event
-
-            let changed, effects =
-                match Stage.route event state with
-                | Some event -> dispatch (fun action -> navigationEvent <- action) event state
-                | None -> state, []
-
-            finalize navigationEvent state changed effects
-
-        match ClientRequests.correlate event state with
-        | None -> state, []
-        | Some event -> apply event
-
-    /// Frame feedback stores view state only. It runs no transition and has no effects.
     let commitTerminal value (state: ClientSnapshot) =
         { state with
             interaction =
@@ -849,3 +776,110 @@ module ClientTransition =
                 | _ -> readers.Add(key, reader))
 
         commitReaders readers state
+
+
+    let private admitClipboard (state: ClientSnapshot) (effects: ClientEffect list) =
+        let admit target selection frameText effect (state: ClientSnapshot, kept) =
+            let interaction = state.interaction
+
+            match interaction.clipboardPending with
+            | Some _ ->
+                { state with
+                    feedback =
+                        localFeedbackFor
+                            target
+                            ClientOperation.Copy
+                            "Clipboard busy; try again after the current copy finishes."
+                            state
+                    interaction =
+                        { interaction with
+                            frameCopyRetry =
+                                frameText
+                                |> Option.map (fun text -> target, text)
+                                |> Option.orElse interaction.frameCopyRetry
+                        }
+                },
+                kept
+            | None ->
+                let pending =
+                    {
+                        operation = Guid.NewGuid().ToString("N")
+                        target = target
+                        selection = selection
+                        frameText = frameText
+                    }
+
+                let feedback =
+                    ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
+
+                { state with
+                    interaction =
+                        { interaction with
+                            clipboardPending = Some pending
+                            frameCopyRetry =
+                                if frameText.IsSome then
+                                    None
+                                else
+                                    interaction.frameCopyRetry
+                        }
+                    feedback =
+                        if target = state.active.target then
+                            ClientFeedback.progress "Copying..." feedback
+                        else
+                            feedback
+                },
+                effect :: kept
+
+        let next, kept =
+            ((state, []), effects)
+            ||> List.fold (fun ((current, kept) as result) effect ->
+                match effect with
+                | ClientEffect.Copy(target, _) -> admit target None None effect result
+                | ClientEffect.CopyFrameText text -> admit current.active.target None (Some text) effect result
+                | ClientEffect.CopySelection(key, reader) ->
+                    let target =
+                        match key with
+                        | ReaderKey.Group target
+                        | ReaderKey.Conversation target
+                        | ReaderKey.Panel(_, target, _, _) -> target
+
+                    admit target (Some(key, reader)) None effect result
+                | _ -> current, effect :: kept)
+
+        next, List.rev kept
+
+    let update nowMs event (state: ClientSnapshot) =
+        // Layout and stage feedback have no navigation effects or independent animation clock.
+        match event with
+        | ClientEvent.ReadersPrepared(readers, bounds) ->
+            let targets = readers |> Map.keys |> Set.ofSeq |> Set.add state.readerKey
+
+            let layoutConversation (viewport: Rect) reader =
+                (TranscriptPane.conversationLayout state viewport.Width viewport.Height reader).reader
+
+            state
+            |> commitPreparedReaders readers
+            |> ClientPresentation.prepareReaderLayouts layoutConversation targets bounds,
+            []
+        | ClientEvent.StageFeedbackChanged feedback -> { state with feedback = feedback }, []
+        | ClientEvent.SubscriptionRegistered request -> ClientRequests.registerSubscription request state, []
+        | _ ->
+            let state =
+                { state with
+                    nowMs = max state.nowMs nowMs
+                }
+
+            let apply event =
+                let mutable navigationEvent = event
+
+                let changed, effects =
+                    match Stage.route event state with
+                    | Some event -> dispatch (fun action -> navigationEvent <- action) event state
+                    | None -> state, []
+
+                let next, effects = finalize navigationEvent state changed effects
+                admitClipboard next effects
+
+            match ClientRequests.correlate event state with
+            | None -> state, []
+            | Some event -> apply event

@@ -88,12 +88,21 @@ let tests =
                     let origin =
                         f.store.Append(session.id, MessageBody.Assistant(turn "" [ call ]), time)
 
-                    let row = f.store.CreateTask(session.id, call, TaskState.Running, origin.message.id)
+                    let row =
+                        f.store.CreateTask(
+                            session.id,
+                            call,
+                            (TaskState.Active ActiveTaskState.Running),
+                            origin.message.id
+                        )
 
                     let diagnosed =
-                        TaskCompletionSource<SessionId * exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        TaskCompletionSource<SessionId * string>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let runtime = HostRuntime(fun id error -> diagnosed.SetResult(id, error))
+                    let runtime =
+                        SessionCoordinator (function
+                            | Event.SessionFault(id, error) -> diagnosed.SetResult(id, error)
+                            | _ -> ())
 
                     use _runtime =
                         { new IDisposable with
@@ -124,11 +133,15 @@ let tests =
                     let! owner, error = diagnosed.Task.WaitAsync within
 
                     let! drained =
-                        HostRuntime.WaitForIdle(Some within, fun () -> runtime.PendingWorkSnapshot())
+                        SessionCoordinator.WaitForIdle(Some within, fun () -> runtime.PendingWorkSnapshot())
 
                     Expect.isTrue drained "fault reporting and tracking completed"
                     Expect.equal owner session.id "correct Session"
-                    Expect.isTrue (obj.ReferenceEquals(error, failure)) "original exception"
+                    Expect.equal error failure.Message "original failure is visible"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals((nonNull completion.Exception).GetBaseException(), failure))
+                        "original exception"
 
                     Expect.throwsT<IOException> (fun () -> completion.GetAwaiter().GetResult()) "faulted completion"
 
@@ -138,7 +151,7 @@ let tests =
 
                     Expect.equal
                         (f.store.Task row.id).Value.state
-                        TaskState.Running
+                        (TaskState.Active ActiveTaskState.Running)
                         "durable state available for recovery"
                 }
 
@@ -217,7 +230,12 @@ let tests =
                         releaseSubscriber.Set()
 
                     do! settle f
-                    Expect.equal (f.store.Task record.id).Value.state TaskState.Running "no fabricated outcome"
+
+                    Expect.equal
+                        (f.store.Task record.id).Value.state
+                        (TaskState.Active ActiveTaskState.Running)
+                        "no fabricated outcome"
+
                     Expect.hasLength f.model.Requests 1 "failed settlement stops the turn"
 
                     Expect.contains
@@ -227,7 +245,7 @@ let tests =
 
                     (f.host :> IDisposable).Dispose()
                     execute "DROP TRIGGER refuse_settle"
-                    use _restarted = new Host(f.store, f.config)
+                    use _restarted = HostTestSupport.recoverHost (f.store, f.config)
                     let unknown = Outcome.Unknown Recovery.interrupted
 
                     Expect.equal
@@ -274,7 +292,11 @@ let tests =
 
                     do! eventually (fun () -> not (f.host.IsStepping session.id)) "step released"
                     let record = f.store.Tasks session.id |> List.exactlyOne
-                    Expect.equal record.state TaskState.Running "startup recovery owns the unfinished task"
+
+                    Expect.equal
+                        record.state
+                        (TaskState.Active ActiveTaskState.Running)
+                        "startup recovery owns the unfinished task"
 
                     Expect.contains
                         (f.Bodies session.id)
@@ -447,7 +469,7 @@ let tests =
                                         if index % 2 = 0 then
                                             Some(owner.ReadOrChange change)
                                         else
-                                            Some(owner.DuringSettlement(fun () -> owner.ReadOrChange change))
+                                            Some(owner.Settle change)
                                     with :? ChannelClosedException ->
                                         None))
 
@@ -474,7 +496,7 @@ let tests =
                         "ordinary late calls see the sealed lane"
 
                     Expect.throwsT<ChannelClosedException>
-                        (fun () -> owner.DuringSettlement(fun () -> owner.ReadOrChange ignore))
+                        (fun () -> owner.Settle ignore)
                         "settlement context survives disposal and sees the sealed lane"
                 }
 
@@ -589,7 +611,9 @@ let tests =
                         use store = Store.Open directory.FullName
                         let model = FakeModel()
                         let config = HostConfig.defaults store (fun _ -> model.Adapter) []
-                        use host = new Host(store, config, TimeSpan.FromMilliseconds 20.)
+
+                        use host =
+                            Host.Start(store, config, shutdownDrainWait = TimeSpan.FromMilliseconds 20.)
 
                         let session =
                             host.CreateSession(settings PermissionMode.Ask) |> Result.defaultWith failtest
@@ -831,9 +855,9 @@ let tests =
                             inlineWait =
                                 fun arguments ->
                                     if arguments = """{"background":true}""" then
-                                        TimeSpan.Zero
+                                        ToolInlineWait.Background
                                     else
-                                        within
+                                        toolWait within
                         }
 
                     let follow =
@@ -870,7 +894,7 @@ let tests =
                     let record =
                         f.store.Tasks session.id |> List.find (fun task -> task.callId = "first")
 
-                    Expect.equal record.state TaskState.Running "the shell keeps running"
+                    Expect.equal record.state (TaskState.Active ActiveTaskState.Running) "the shell keeps running"
                     let bodies = f.Bodies session.id
 
                     Expect.isTrue

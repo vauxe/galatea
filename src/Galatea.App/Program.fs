@@ -44,38 +44,55 @@ let private withHost start cancellation work =
         | Ok connection -> return! withConnection connection work
     }
 
+let private connectTerminal (connect: unit -> Task<Result<IClientConnection, string>>) resolve =
+    task {
+        match! connect () with
+        | Error detail -> return Error detail
+        | Ok connection ->
+            let startup = ResizeArray<ServerFrame>()
+
+            let observe =
+                function
+                | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as frame ->
+                    startup.Add frame
+                | _ -> ()
+
+            let! selected =
+                task {
+                    try
+                        return! resolve observe connection
+                    // boundary: A failed startup query leaves the connection with the caller for cleanup.
+                    with error ->
+                        return Error error.Message
+                }
+
+            match selected with
+            | Ok session -> return Ok(connection, startup, session)
+            | Error detail ->
+                do! connection.Close()
+                return Error detail
+    }
+
 let private launchAttached autoSetup selector =
-    let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
-    let workdir = Directory.GetCurrentDirectory()
+    let directory = AgentDirectory.defaultPath ()
 
-    withHost true CancellationToken.None (fun connection ->
-        let startup = ResizeArray<ServerFrame>()
-
-        let launch session =
-            TerminalClient.runWithStartup
-                startup
-                (SetupCommand.services (AgentDirectory.defaultPath ()) true)
-                autoSetup
-                preferences
-                workdir
-                session
-                connection
-                CancellationToken.None
-
-        task {
+    let connect () =
+        connectTerminal (fun () -> connectHost true CancellationToken.None) (fun observe connection ->
             match selector with
-            | None -> return! launch None
+            | None -> Task.FromResult(Ok None)
             | Some name ->
-                let observe =
-                    function
-                    | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as frame ->
-                        startup.Add frame
-                    | _ -> ()
+                task {
+                    let! session = CliRequest.namedSession observe connection CancellationToken.None name
+                    return Result.map Some session
+                })
 
-                match! CliRequest.namedSession observe connection CancellationToken.None name with
-                | Error reason -> return Error reason
-                | Ok session -> return! launch (Some session)
-        })
+    TerminalClient.runWithStartup
+        (SetupCommand.services directory true)
+        autoSetup
+        (Path.Combine(directory, "tui.json"))
+        (Directory.GetCurrentDirectory())
+        connect
+        CancellationToken.None
 
 let private unexpectedReply expected reply =
     let kind =
@@ -247,42 +264,26 @@ let private attachSelected selection =
 
     let workdir =
         match selection with
-        | SessionSelection.ContinueWorkdir path -> path
+        | SessionSelection.ContinueWorkdir path -> path.value
         | _ -> Directory.GetCurrentDirectory()
 
-    task {
-        match! withShutdownAsync (connectHost true) with
-        | Error reason -> return Error reason
-        | Ok connection ->
-            return!
-                withConnection connection (fun connection ->
-                    task {
-                        let startup = ResizeArray<ServerFrame>()
+    let connect () =
+        connectTerminal (fun () -> withShutdownAsync (connectHost true)) (fun observe connection ->
+            task {
+                let! selected =
+                    withShutdownAsync (fun cancellation ->
+                        PrintClient.resolveWith observe connection cancellation selection)
 
-                        let observe =
-                            function
-                            | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as packet ->
-                                startup.Add packet
-                            | _ -> ()
+                return selected |> Result.map (Option.map _.session)
+            })
 
-                        match!
-                            withShutdownAsync (fun cancellation ->
-                                PrintClient.resolveWith observe connection cancellation selection)
-                        with
-                        | Error reason -> return Error reason
-                        | Ok session ->
-                            return!
-                                TerminalClient.runWithStartup
-                                    startup
-                                    (SetupCommand.services (AgentDirectory.defaultPath ()) true)
-                                    false
-                                    preferences
-                                    workdir
-                                    (session |> Option.map _.session)
-                                    connection
-                                    CancellationToken.None
-                    })
-    }
+    TerminalClient.runWithStartup
+        (SetupCommand.services (AgentDirectory.defaultPath ()) true)
+        false
+        preferences
+        workdir
+        connect
+        CancellationToken.None
     |> finish
 
 let private print options =
@@ -410,7 +411,9 @@ let private status watch json =
                                     more <- false
 
                             if Result.isOk outcome && json then
-                                Console.WriteLine(Protocol.encodeStatus (HostStatusSnapshot.merge pages))
+                                Console.WriteLine(
+                                    Protocol.encodeStatus (HostStatusSnapshot.merge (pages[0], Seq.skip 1 pages))
+                                )
 
                             running <- watch && Result.isOk outcome
 

@@ -136,7 +136,7 @@ let private fake mode marker (received: AvatarOptions) =
                 frame.Buffer[offset + 3] <- 1u
                 frame.Buffer[offset + 4] <- BitConverter.SingleToUInt32Bits 1.f
 
-            frame
+            RenderedViewport.Frame frame
 
         member _.Dispose() =
             phase "shutdown"
@@ -281,7 +281,11 @@ let tests =
                                             task {
                                                 entered.TrySetResult() |> ignore
                                                 do! Task.Delay(Timeout.Infinite, token).WaitAsync(watchdog)
-                                                return new CellFrame(request.Columns, request.Rows)
+
+                                                return
+                                                    RenderedViewport.Frame(
+                                                        new CellFrame(request.Columns, request.Rows)
+                                                    )
                                             }
 
                                         member _.CloseAsync token =
@@ -295,11 +299,22 @@ let tests =
                                     Galatea.TestSupport.withAsyncCleanup
                                         (fun () ->
                                             task {
+                                                let snapshot = ClientState.create root "main"
+
+                                                let director =
+                                                    AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
+
+                                                let performance = director.Publish(DirectorInput.project snapshot)
+
                                                 view.Publish(
                                                     60,
                                                     13,
-                                                    AvatarInteraction.create options,
-                                                    ClientState.create root "main"
+                                                    AvatarInteraction.initial,
+                                                    request.State.Mode,
+                                                    options.Color,
+                                                    performance,
+                                                    TerminalTheme.avatarPalette,
+                                                    false
                                                 )
 
                                                 view.Start()
@@ -370,10 +385,12 @@ let tests =
                                 "a control message cannot be interpreted as a frame")
                     testCase "an unavailable viewport crosses the worker wire without cells"
                     <| fun () ->
-                        use frame = new CellFrame(480, 135, unavailable = true)
-                        use decoded = AvatarTests.roundTripFrame frame
-                        Expect.isTrue decoded.IsUnavailable "the result reports a temporary viewport refusal"
-                        Expect.equal (decoded.Columns, decoded.Rows) (480, 135) "dimensions come from the request"
+                        use decoded = AvatarTests.roundTripViewport 480 135 RenderedViewport.Unavailable
+
+                        Expect.equal
+                            decoded
+                            RenderedViewport.Unavailable
+                            "the result reports a temporary viewport refusal"
 
                     testCase "active and calm pacing respect renderer and user caps"
                     <| fun () ->
@@ -766,7 +783,12 @@ let tests =
                                         Expect.isFalse (File.Exists marker) "construction starts no child"
                                         use! frame = renderer.Render(request, CancellationToken.None)
                                         let! pid = workerPid marker
-                                        Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
+
+                                        Expect.equal
+                                            (AvatarTests.frameCells frame).Buffer[0]
+                                            0x2580u
+                                            "packed cell copied"
+
                                         Expect.equal renderer.Description "Process fixture" "child metadata"
 
                                         Expect.isTrue
@@ -782,7 +804,10 @@ let tests =
                                         do! waitFor "graceful worker exit" (fun () -> exited pid)
 
                                         return
-                                            Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker"
+                                            Expect.equal
+                                                (AvatarTests.frameCells frame).Buffer[0]
+                                                0x2580u
+                                                "selected frame outlives the worker"
                                     })
 
                         }
@@ -1069,7 +1094,7 @@ let tests =
                                             TerminalClient.runWithAvatar
                                                 factory
                                                 device
-                                                ignore
+                                                (ignore, ignore)
                                                 (fun _ -> Ok())
                                                 (Some path)
                                                 root

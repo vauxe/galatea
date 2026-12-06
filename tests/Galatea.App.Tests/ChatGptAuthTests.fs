@@ -1425,7 +1425,7 @@ let private discoveryTests =
                             }
 
                         let window () =
-                            (state.Get None |> valid).saved.Value.context_window
+                            (state.Get(None, []) |> valid).saved.Value.context_window
 
                         Expect.equal (window ()) 500000L "offline product limit"
                         learn identity [ model ] |> ignore
@@ -1469,7 +1469,7 @@ let private discoveryTests =
                         File.WriteAllText(Config.configurationPath directory, "{}")
                         let configuration = Config.load directory |> valid
                         let state = ClientSettings.State(directory, configuration)
-                        let view = state.Get None |> valid
+                        let view = state.Get(None, []) |> valid
 
                         Expect.isTrue
                             view.default_chatgpt.Value.can_query

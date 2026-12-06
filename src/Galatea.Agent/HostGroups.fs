@@ -3,7 +3,6 @@ namespace Galatea.Agent
 open System.Text
 
 module internal HostGroups =
-    let postLimit = 16384
     let bytes (s: string) = Encoding.UTF8.GetByteCount s
 
     let bounded maxBytes (text: string) =
@@ -23,11 +22,13 @@ module internal HostGroups =
             text.Substring(0, length)
 
     let finalText (SessionId sid) (MessageId mid) text =
-        if bytes text <= postLimit then
+        if bytes text <= Galatea.ContentLimits.maximumGroupContentBytes then
             text
         else
             let suffix = $"\n[Full reply in Session %s{sid}, message %s{mid}.]"
-            bounded (postLimit - bytes suffix) text + suffix
+
+            bounded (Galatea.ContentLimits.maximumGroupContentBytes - bytes suffix) text
+            + suffix
 
     [<NoEquality; NoComparison>]
     type Timeline =

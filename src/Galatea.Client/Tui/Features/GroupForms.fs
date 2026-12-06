@@ -47,12 +47,7 @@ module internal GroupForms =
     let groupMember index panel : GroupPresetMember * string option =
         let value key = read panel (mf (index, key))
 
-        let workspace =
-            match value GroupMemberField.Workspace with
-            | "none" -> GroupWorkspace.None
-            | "dir_ro" -> GroupWorkspace.DirRo
-            | "worktree" -> GroupWorkspace.Worktree
-            | _ -> GroupWorkspace.DirRw
+        let workspace = value GroupMemberField.Workspace |> GroupEditorModel.workspace
 
         {
             handle = (value GroupMemberField.Handle).Trim()

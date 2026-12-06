@@ -107,7 +107,7 @@ module Composer =
                 feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state
             },
             []
-        elif String.IsNullOrEmpty view.workdir then
+        elif String.IsNullOrEmpty(view.Workdir(state.sessions)) then
             { state with
                 feedback = localFeedback ClientOperation.Shell "This Session has no workspace." state
             },
@@ -147,7 +147,7 @@ module Composer =
                     })
                 next,
             [
-                ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell)
+                ClientEffect.RunShell(state.selected, id, (view.Workdir(state.sessions)), command, view.shareShell)
             ]
 
     let private submitSessionComposer (state: ClientSnapshot) =
@@ -297,7 +297,7 @@ module Composer =
         && state.panel.IsNone
         && not (ClientState.omniPaletteVisible state)
         && (ClientState.composerEditor state).Length = 0
-        && (ClientState.conversation state).model.IsSome
+        && ((ClientState.conversation state).Model(state.sessions)).IsSome
 
     let setupEnterEligible state =
         let conversation = ClientState.conversation state

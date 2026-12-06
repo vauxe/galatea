@@ -435,18 +435,10 @@ module ProviderScope =
                         let render =
                             ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageDetail files request
                             |> Result.bind (fun images ->
-                                let body =
-                                    match dialect with
-                                    | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
-                                    | ProviderDialect.Messages -> MessagesDialect.render model images request
-                                    | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok
-
-                                body
-                                |> Result.map (fun json ->
-                                    {
-                                        json = json
-                                        hasImages = images |> Map.exists (fun _ -> Result.isOk)
-                                    }))
+                                match dialect with
+                                | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
+                                | ProviderDialect.Messages -> MessagesDialect.render model images request
+                                | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok)
 
                         match render with
                         | Error failure -> return Error(Fault.toProviderError false failure)

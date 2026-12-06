@@ -9,15 +9,18 @@
     <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
     <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
+    <Compile Include="../Shared/ContentLimits.fs" Link="ContentLimits.fs" />
     <Compile Include="Common/StrictJson.fs" />
     <Compile Include="Common/ResultWorkflow.fs" />
     <Compile Include="Common/ProviderKind.fs" />
     <Compile Include="Common/ProviderPresets.fs" />
+    <Compile Include="Common/ReasoningEffort.fs" />
+    <Compile Include="Common/ModelRegistry.fs" />
     <Compile Include="Common/ModelWindows.fs" />
-    <Compile Include="Common/ModelCatalog.fs" />
     <Compile Include="Common/Text.fs" />
     <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/JsonCodec.fs" />
+    <Compile Include="Common/BoundaryValues.fs" />
     <Compile Include="Common/ModelReasoning.fs" />
     <Compile Include="Common/HelperProcess.fs" />
     <Compile Include="Common/ResourceCleanup.fs" />
@@ -47,7 +50,6 @@
 
   <ItemGroup>
     <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
-    <EmbeddedResource Include="models.json" LogicalName="Galatea.models.json" />
   </ItemGroup>
 
   <ItemGroup>

@@ -220,7 +220,9 @@ module internal AgentInstructions =
         else
             omission :: rendered
 
-    let build directory (settings: Galatea.Agent.Settings) (tools: Set<string>) =
+    let buildKey directory (settings: Galatea.Agent.InstructionKey) =
+        let tools = settings.offeredTools
+
         if settings.rawPrompt then
             defaultArg settings.instructions ""
         else
@@ -259,6 +261,9 @@ module internal AgentInstructions =
                     yield! projectMemory directory working memory |> Option.toList
             ]
             |> String.concat separator
+
+    let build directory settings tools =
+        buildKey directory (Galatea.Agent.InstructionKey.create settings tools)
 
     let forMode mode instructions =
         if mode = Galatea.Agent.PermissionMode.Plan then

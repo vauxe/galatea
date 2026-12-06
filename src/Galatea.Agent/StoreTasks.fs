@@ -6,7 +6,7 @@ open Microsoft.Data.Sqlite
 open StoreSql
 
 module internal StoreTasks =
-    let readTask (reader: SqliteDataReader) : TaskRecord =
+    let private readTaskWith readState (reader: SqliteDataReader) =
         {
             id = TaskId(reader.GetString 0)
             session = SessionId(reader.GetString 1)
@@ -14,12 +14,15 @@ module internal StoreTasks =
             callId = reader.GetString 2
             name = reader.GetString 3
             arguments = reader.GetString 4
-            state = StoreJson.decodeTaskState (reader.GetString 5)
+            state = readState (reader.GetString 5)
             facts = text reader 10 |> Option.map TaskFactsJson.read
             output = FileRef(reader.GetString 6)
             startedAt = integer reader 7 |> Option.map ofUnix
             finishedAt = integer reader 8 |> Option.map ofUnix
         }
+
+    let readTask = readTaskWith StoreJson.decodeTaskState
+    let readActiveTask = readTaskWith StoreJson.decodeActiveTaskState
 
     let taskColumns =
         "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id, facts"
@@ -46,7 +49,13 @@ module internal StoreTasks =
             [
                 "@facts", optional (Option.map TaskFactsJson.write facts)
                 "@state", box (StoreJson.encodeTaskState state)
-                "@running", box (if state = TaskState.Running then 1L else 0L)
+                "@running",
+                box (
+                    if state = (TaskState.Active ActiveTaskState.Running) then
+                        1L
+                    else
+                        0L
+                )
                 "@done", box doneValue
                 "@now", box (toUnix now)
                 "@id", box id
@@ -103,7 +112,7 @@ module internal StoreTasks =
             transaction
             $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session AND done = 0 ORDER BY rowid;"
             [ "@session", box id ]
-            readTask
+            readActiveTask
 
     let hasUnfinishedIn transaction (SessionId id) =
         query
@@ -124,7 +133,7 @@ module internal StoreTasks =
                 transaction
                 $"SELECT %s{taskColumns} FROM tasks WHERE done = 0 AND session_id IN (SELECT value FROM json_each(@ids)) ORDER BY rowid;"
                 [ "@ids", box (StoreJson.strings ids) ]
-                readTask
+                readActiveTask
             |> List.groupBy _.session
             |> Map.ofList
 

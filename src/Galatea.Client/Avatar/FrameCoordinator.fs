@@ -253,7 +253,7 @@ type RenderInputs
 type CompletedFrame =
     {
         Request: FrameRequest
-        Cells: CellFrame
+        Viewport: RenderedViewport
         RenderMilliseconds: float
         Sequence: int64
         CapturedAt: int64
@@ -262,7 +262,8 @@ type CompletedFrame =
     }
 
     interface IDisposable with
-        member this.Dispose() = (this.Cells :> IDisposable).Dispose()
+        member this.Dispose() =
+            (this.Viewport :> IDisposable).Dispose()
 
 /// A single owning slot. Replacing or closing it disposes unconsumed values.
 /// Publish returns true only when a consumer notification is required.
@@ -337,7 +338,7 @@ module internal FramePacing =
 type FrameCoordinator
     (
         capture: unit -> FrameRequest,
-        render: FrameRequest -> CancellationToken -> Task<CellFrame>,
+        render: FrameRequest -> CancellationToken -> Task<RenderedViewport>,
         notify: unit -> unit,
         failed: unit -> unit,
         targetFps: float,
@@ -426,15 +427,20 @@ type FrameCoordinator
                         let startedAt = Stopwatch.GetTimestamp()
                         lastStartedAt <- startedAt
                         lastActive <- active
-                        let! cells = render request frameCancellation.Token
-                        unavailable <- cells.IsUnavailable
+                        let! viewport = render request frameCancellation.Token
+
+                        unavailable <-
+                            match viewport with
+                            | RenderedViewport.Frame _ -> false
+                            | RenderedViewport.Unavailable -> true
+
                         let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
                         sequence <- sequence + 1L
 
                         let frame =
                             {
                                 Request = request
-                                Cells = cells
+                                Viewport = viewport
                                 RenderMilliseconds = elapsed
                                 Sequence = sequence
                                 CapturedAt = capturedAt

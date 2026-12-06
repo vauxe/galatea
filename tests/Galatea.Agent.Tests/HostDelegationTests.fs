@@ -268,7 +268,7 @@ let todoTests =
 
                     Expect.equal
                         pending.state
-                        (TaskState.WaitingForPermission(Some "/work"))
+                        ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work"))))
                         "explicit ask parks the task"
 
                     Expect.isNone (active f s.id) "list stays empty until approval"
@@ -307,7 +307,12 @@ let todoTests =
                 do! waitSteps f
 
                 let pending = f.store.Tasks s.id |> List.exactlyOne
-                Expect.equal pending.state (TaskState.WaitingForPermission(Some "/work")) "explicit ask parks the task"
+
+                Expect.equal
+                    pending.state
+                    ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some "/work"))))
+                    "explicit ask parks the task"
+
                 f.model.Reply(fun _ -> turn "finished" [])
                 Expect.isOk (f.host.Answer(pending.id, true)) "approve"
                 do! settle f
@@ -382,7 +387,7 @@ let todoTests =
 
                 Expect.equal
                     (f.store.Tasks s.id |> List.find (fun task -> task.callId = "leaf")).state
-                    TaskState.Running
+                    (TaskState.Active ActiveTaskState.Running)
                     "slot still occupied"
 
                 Expect.equal f.model.Requests.Length 5 "the model continued without releasing a slot"
@@ -396,7 +401,7 @@ let todoTests =
                 use f =
                     fixture (fun config ->
                         { config with
-                            instructions = fun _ _ -> instructions
+                            instructions = fun _ -> instructions
                         })
 
                 let s = createdIn f (selected PermissionMode.Ask)
@@ -641,7 +646,8 @@ let delegationPolicyTests =
                             use f =
                                 fixtureWithStore (fun store config ->
                                     { config with
-                                        acquireWorktree = acquireWorktree store
+                                        worktrees.acquire =
+                                            fun id dir lease ct -> acquireWorktree store id dir (Some lease) ct
                                         toolSnapshot =
                                             fun () ->
                                                 { config.toolSnapshot () with
@@ -738,7 +744,7 @@ let delegationPolicyTests =
                             if requiresApproval then
                                 Expect.equal
                                     fetch.state
-                                    (TaskState.WaitingForPermission child.settings.directory)
+                                    ((TaskState.Active(ActiveTaskState.WaitingForPermission child.settings.directory)))
                                     "the child fetch is parked"
 
                                 Expect.equal prompts [ fetch.id ] "the child approval reaches the host client"

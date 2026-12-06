@@ -55,6 +55,41 @@ let groupTests =
         GroupDispatch.Handles([ name ], GroupOrder.Parallel)
 
     [
+        testCaseTask "archiving or deleting a Group revokes its attached turn through the same transition"
+        <| fun () ->
+            task {
+                for delete in [ false; true ] do
+                    let waiting =
+                        TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use f = fixture (fun config -> config)
+
+                    create f [ "lead", true ] |> ignore
+
+                    f.model.ReplyAsync(fun _ cancellation ->
+                        task {
+                            waiting.SetResult cancellation
+                            do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
+                            return failtest "revoked Group turn must be cancelled"
+                        })
+
+                    post f "start" (one "lead") |> ignore
+                    let! cancellation = waiting.Task.WaitAsync within
+                    Expect.isTrue (f.host.IsGroupTurnActive(sid "lead")) "the wake is attached"
+
+                    if delete then
+                        f.host.DeleteGroup id |> Result.defaultWith failtest
+                    else
+                        f.host.EditGroup(id, { edit [] with archived = Some true })
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                    Expect.isNone (f.host.Runtime.GroupTurn(sid "lead")) "roster write removed the in-memory turn"
+                    Expect.isTrue cancellation.IsCancellationRequested "the revoked worker cannot publish a reply"
+                    Expect.isEmpty (f.store.GroupPendingWakes id) "the durable wake was revoked"
+                    do! settle f
+            }
+
         testCaseTask "failed wake probing parks its pending wake until another explicit post"
         <| fun () ->
             task {
@@ -72,7 +107,7 @@ let groupTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            readableWakeTrees = Some probe
+                            worktrees.readableWakeTrees = Some probe
                         })
 
                 create f [ "lead", true ] |> ignore
@@ -233,7 +268,7 @@ let groupTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            instructions = fun _ names -> String.concat "," names
+                            instructions = fun key -> String.concat "," key.offeredTools
                         })
 
                 let root =
@@ -358,7 +393,7 @@ let groupTests =
                     f.store.CreateTask(
                         root.id,
                         call "pending" "probe" "{}",
-                        TaskState.Running,
+                        (TaskState.Active ActiveTaskState.Running),
                         (f.store.Session root.id).Value.head.Value
                     )
 
@@ -638,7 +673,7 @@ let groupTests =
                     model.Reply(fun _ -> turn "recovered reply" [])
 
                     use restarted =
-                        new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
+                        Host.Start(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
 
                     let! idle = restarted.WhenIdle within
                     Expect.isTrue idle "successor finished"
@@ -824,10 +859,10 @@ let groupTests =
 
                 enqueue (one "c")
                 f.model.Reply(fun _ -> turn "recovered" [])
-                use recovered = new Host(f.store, f.config)
+                use recovered = HostTestSupport.recoverHost (f.store, f.config)
                 let! idle = recovered.WhenIdle within
                 Expect.isTrue idle "pending work ran on startup"
-                use again = new Host(f.store, f.config)
+                use again = HostTestSupport.recoverHost (f.store, f.config)
                 Expect.isFalse (again.Busy()) "second restart is idle"
 
                 Expect.equal
@@ -953,11 +988,11 @@ let groupTests =
                                             }
                                     )
                             toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
-                            sealWorktree =
+                            worktrees.seal =
                                 fun wt _ ->
                                     sealedIds.Enqueue wt.id
                                     Task.FromResult(Ok { diffSummary = None; clean = true })
-                            reclaimWorktree =
+                            worktrees.reclaim =
                                 fun wt _ ->
                                     reclaimed.Enqueue wt.id
                                     Task.FromResult(Ok())

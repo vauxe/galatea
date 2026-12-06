@@ -75,7 +75,7 @@ let unifiedHostTests =
 
                 f.CloseStore()
                 use reopened = Store.Open f.directory
-                use recovered = new Host(reopened, f.config)
+                use recovered = HostTestSupport.recoverHost (reopened, f.config)
                 Expect.isTrue (reopened.HasAttachedInput(s.id, receipt.message.id)) "Peer receipt survives restart"
                 Expect.isFalse (recovered.Busy()) "startup does not reschedule the attached Peer input"
             }
@@ -147,8 +147,8 @@ let unifiedHostTests =
                                             rawPrompt = true
                                             mode = PermissionMode.Bypass
                                         }
-                            acquireWorktree =
-                                fun (SessionId id) repo _ ->
+                            worktrees.acquire =
+                                fun (SessionId id) repo lease _ ->
                                     let wt: WorktreeRef =
                                         {
                                             id = id
@@ -159,14 +159,14 @@ let unifiedHostTests =
 
                                     let now = config.clock ()
 
-                                    store.RegisterWorktree(wt, None, now)
+                                    lease.Register(wt, now)
                                     |> Result.bind (fun () ->
                                         Directory.CreateDirectory wt.path |> ignore
                                         File.WriteAllText(Path.Combine(wt.path, "change"), "persist")
                                         store.ActivateWorktree(wt.id, now))
                                     |> Result.map (fun () -> wt)
                                     |> Task.FromResult
-                            sealWorktree =
+                            worktrees.seal =
                                 fun wt _ ->
                                     calls.Enqueue("seal " + wt.id)
 
@@ -177,7 +177,7 @@ let unifiedHostTests =
                                                 clean = false
                                             }
                                     )
-                            reclaimWorktree =
+                            worktrees.reclaim =
                                 fun wt _ ->
                                     calls.Enqueue("reclaim " + wt.id)
                                     Directory.Delete(wt.path, true)
@@ -318,10 +318,9 @@ let unifiedHostTests =
                     { parent.settings with
                         workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                     },
-                    Some parent.id,
+                    SessionLineage.Child(parent.id, origin.message.id),
                     None,
-                    now,
-                    origin = origin.message.id
+                    now
                 )
                 |> Result.defaultWith failtest
                 |> ignore
@@ -369,7 +368,7 @@ let unifiedHostTests =
                             { c with
                                 onSessionCleared = fun id -> onCleared id
                                 toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
-                                sealWorktree =
+                                worktrees.seal =
                                     fun wt _ ->
                                         seals.Enqueue wt.id
 
@@ -380,7 +379,7 @@ let unifiedHostTests =
                                                     clean = false
                                                 }
                                         )
-                                reclaimWorktree =
+                                worktrees.reclaim =
                                     fun _ _ ->
                                         attempts <- attempts + 1
                                         Task.FromResult(if attempts = 1 then Error "busy mount" else Ok())
@@ -468,7 +467,7 @@ let unifiedHostTests =
                             source.BackupDatabase target
 
                         use reopened = Store.Open copy
-                        use restarted = new Host(reopened, f.config)
+                        use restarted = HostTestSupport.recoverHost (reopened, f.config)
                         let row = (reopened.GetWorktree wt.id).Value
 
                         Expect.equal
@@ -481,7 +480,7 @@ let unifiedHostTests =
                             "durable before capture"
 
                         Expect.equal
-                            (HostWorktrees(reopened, f.config).CanWrite wt)
+                            (HostWorktrees(reopened, f.config, SessionCoordinator(ignore)).CanWrite wt)
                             rewind
                             "only the open writer survives restart"
 
@@ -538,7 +537,7 @@ let unifiedHostTests =
                 use f =
                     fixture (fun cfg ->
                         { cfg with
-                            sealWorktree = fun _ _ -> Task.FromResult(Error "capture failed")
+                            worktrees.seal = fun _ _ -> Task.FromResult(Error "capture failed")
                             publish =
                                 fun event ->
                                     cfg.publish event
@@ -553,7 +552,7 @@ let unifiedHostTests =
                         })
 
                 let wt =
-                    acquireWorktree f.store (SessionId "failed-tree") "/repo" CancellationToken.None
+                    acquireWorktree f.store (SessionId "failed-tree") "/repo" None CancellationToken.None
                     |> _.Result
                     |> Result.defaultWith failtest
 
@@ -583,7 +582,10 @@ let unifiedHostTests =
                             .WaitAsync(TimeSpan.FromSeconds 3.)
 
                     Expect.isOk sent "input accepted before the notice callback returns"
-                    Expect.isFalse (HostWorktrees(f.store, f.config).CanWrite wt) "failed capture remains sealed"
+
+                    Expect.isFalse
+                        (HostWorktrees(f.store, f.config, SessionCoordinator(ignore)).CanWrite wt)
+                        "failed capture remains sealed"
                 finally
                     release.Set()
 
@@ -604,8 +606,8 @@ let unifiedHostTests =
                     use f =
                         fixture (fun config ->
                             { config with
-                                acquireWorktree =
-                                    fun id _ _ ->
+                                worktrees.acquire =
+                                    fun id _ _ _ ->
                                         calls.Enqueue id
                                         Task.FromResult(Error "unexpected acquisition")
                             })
@@ -668,6 +670,6 @@ let unifiedHostTests =
                 (set [ "ReadWithoutWorkspace"; "Harness" ])
                 "no file or shell adapter"
 
-            Expect.equal f.config.maxActiveWorktrees (Some 16) "default worktree capacity"
+            Expect.equal f.config.worktrees.maxActive (Some 16) "default worktree capacity"
             Expect.equal f.config.maxGroupAutoHops (Some 24) "default relay limit"
     ]

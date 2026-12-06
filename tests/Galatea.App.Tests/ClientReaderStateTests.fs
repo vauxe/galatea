@@ -29,7 +29,12 @@ let private toolItem id kind sequence state text =
      }
      |> fun item ->
          if kind = ItemKind.Tool then
-             ClientItem.toolIdentity (Some(ToolIdentity.ofName "shell")) item
+             ClientViewTestFixture.editTool
+                 (fun tool ->
+                     { tool with
+                         identity = ToolIdentity.ofName "shell"
+                     })
+                 item
          else
              item)
 
@@ -38,7 +43,7 @@ let private withItem (source: ClientItem) =
 
     let view =
         ((initial.conversations["main"]) |> ConversationState.bind ("session"))
-        |> ConversationItems.put source
+        |> ConversationState.updateTimeline (ConversationTimeline.put source)
 
     { initial with
         conversations = initial.conversations.Add("main", view)
@@ -460,7 +465,7 @@ let private existingTests =
                                         gitBranchCache =
                                             Some
                                                 {
-                                                    directory = other.workdir
+                                                    directory = other.Workdir(before.sessions)
                                                     session = other.session
                                                     branch = Some "topic"
                                                 }
@@ -598,9 +603,15 @@ let private existingTests =
                             call = None
                             availability = Some ContentAvailability.Exact
                          }
-                         |> ClientItem.toolIdentity (Some(ToolIdentity.ofName "open"))
-                         |> ClientItem.arguments (Some """{"path":"src/A.fs"}""")
-                         |> ClientItem.summary (
+                         |> ClientViewTestFixture.editTool (fun tool ->
+                             { tool with
+                                 identity = ToolIdentity.ofName "open"
+                             })
+                         |> ClientViewTestFixture.editTool (fun tool ->
+                             { tool with
+                                 arguments = Some """{"path":"src/A.fs"}"""
+                             })
+                         |> ClientViewTestFixture.withToolSummary (
                              Some
                                  {
                                      action = "Read"
@@ -630,8 +641,11 @@ let private existingTests =
                     let legacy =
                         project (
                             { source with label = "open" }
-                            |> ClientItem.summary None
-                            |> ClientItem.toolIdentity None
+                            |> ClientViewTestFixture.editTool (fun tool -> { tool with summary = None })
+                            |> ClientViewTestFixture.editTool (fun tool ->
+                                { tool with
+                                    identity = ToolIdentity.Unspecified
+                                })
                         )
 
                     Expect.equal legacy.label "open" "a legacy label stays plain text"
@@ -687,8 +701,7 @@ let private existingTests =
 
                     let owner =
                         ({ initial.conversations["welcome"] with
-                            items = Map.ofList [ message.id, message ]
-                            displayOrder = System.Collections.Immutable.ImmutableList.Create message.id
+                            timeline = ConversationTimeline.put message ConversationTimeline.Empty
                          }
                          |> ConversationState.bind ("welcome"))
 
@@ -750,7 +763,7 @@ let private existingTests =
                                     initial.conversations.Add(
                                         "main",
                                         { initial.conversations["main"] with
-                                            items = Map.ofList [ item.id, item ]
+                                            timeline = ConversationTimeline.put item ConversationTimeline.Empty
                                         }
                                     )
                             }
@@ -834,7 +847,7 @@ let private existingTests =
                                 initial.conversations.Add(
                                     "main",
                                     ({ initial.conversations["main"] with
-                                        items = Map.ofList [ item.id, item ]
+                                        timeline = ConversationTimeline.put item ConversationTimeline.Empty
                                      }
                                      |> ConversationState.bind ("session"))
                                 )
@@ -903,7 +916,7 @@ let private existingTests =
                 <| fun () ->
                     let item =
                         toolItem "entry" ItemKind.Tool 1L ItemState.Complete "preview"
-                        |> ClientItem.arguments (Some "preview")
+                        |> ClientViewTestFixture.editTool (fun tool -> { tool with arguments = Some "preview" })
 
                     let inspection =
                         { ItemInspectionState.empty with
@@ -971,7 +984,7 @@ let private existingTests =
                                 initial.conversations.Add(
                                     "main",
                                     ({ initial.conversations["main"] with
-                                        items = Map.ofList [ item.id, item ]
+                                        timeline = ConversationTimeline.put item ConversationTimeline.Empty
                                      }
                                      |> ConversationState.bind ("session"))
                                 )
@@ -1125,7 +1138,14 @@ let private existingTests =
 
                     let completed, effects = reply continuation 4L 8L "text" afterStale
                     Expect.equal effects [ ClientEffect.Copy("main", "fulltext") ] "copy emits the exact full reply"
-                    Expect.isNone completed.feedback.progress "the loading hint clears"
+
+                    Expect.equal
+                        (completed.feedback.progress |> Option.map _.text)
+                        (Some "Copying...")
+                        "clipboard admission replaces the loading hint"
+
+                    Expect.isNone completed.pendingCopy "the read continuation is retired"
+                    Expect.isSome completed.interaction.clipboardPending "the clipboard owns the completed copy"
 
                 testCase "malformed retained slices fail without copying or requesting another chunk"
                 <| fun () ->
@@ -1357,17 +1377,12 @@ let private existingTests =
 
                     let copied, followup =
                         (ClientTransition.update 0L)
-                            (ClientEvent.ClipboardFinished("copy", "main", Ok ClipboardDelivery.Terminal))
-                            (fst (
-                                ClientTransition.update
-                                    0L
-                                    (ClientEvent.ClipboardStarted(
-                                        "copy",
-                                        "main",
-                                        Some(ReaderKey.Conversation "main", snapshot)
-                                    ))
-                                    copying
+                            (ClientEvent.ClipboardFinished(
+                                copying.interaction.clipboardPending.Value.operation,
+                                "main",
+                                Ok ClipboardDelivery.Terminal
                             ))
+                            copying
 
                     Expect.isEmpty followup "clipboard confirmation has no further effect"
                     let reader = copied.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1445,17 +1460,12 @@ let private existingTests =
 
                     let afterLateCopy, followup =
                         (ClientTransition.update 0L)
-                            (ClientEvent.ClipboardFinished("copy", "main", Ok ClipboardDelivery.Terminal))
-                            (fst (
-                                ClientTransition.update
-                                    0L
-                                    (ClientEvent.ClipboardStarted(
-                                        "copy",
-                                        "main",
-                                        Some(ReaderKey.Conversation "main", snapshot)
-                                    ))
-                                    current
+                            (ClientEvent.ClipboardFinished(
+                                copying.interaction.clipboardPending.Value.operation,
+                                "main",
+                                Ok ClipboardDelivery.Terminal
                             ))
+                            current
 
                     Expect.isEmpty followup "late confirmation has no further effect"
 
@@ -1494,7 +1504,7 @@ let private existingTests =
                                 initial.conversations.Add(
                                     "main",
                                     { initial.conversations["main"] with
-                                        items = entries |> List.map (fun item -> item.id, item) |> Map.ofList
+                                        timeline = ConversationTimeline.mergeHistory entries ConversationTimeline.Empty
                                     }
                                 )
                         }
@@ -1756,7 +1766,7 @@ let private existingTests =
                                 previous.conversations.Add(
                                     "main",
                                     { view with
-                                        items = view.items.Add(id, changed)
+                                        timeline = ConversationTimeline.put changed view.timeline
                                     }
                                 )
                         }
@@ -1801,7 +1811,16 @@ let private existingTests =
 
                     let populated =
                         { initial with
-                            conversations = initial.conversations.Add("main", { conversation with items = items })
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    { conversation with
+                                        timeline =
+                                            ConversationTimeline.mergeHistory
+                                                (items |> Map.values |> Seq.toList)
+                                                ConversationTimeline.Empty
+                                    }
+                                )
                         }
 
                     let visible = ClientPresentationFixture.initialize 80 24 populated
@@ -1914,7 +1933,7 @@ let private existingTests =
                                 initial.conversations.Add(
                                     "main",
                                     ({ initial.conversations["main"] with
-                                        items = Map.ofList [ item.id, item ]
+                                        timeline = ConversationTimeline.put item ConversationTimeline.Empty
                                      }
                                      |> ConversationState.bind ("session"))
                                 )
@@ -1996,7 +2015,7 @@ let private existingTests =
                                 initial.conversations.Add(
                                     "main",
                                     ({ view with
-                                        items = Map.ofList [ oldItem.id, oldItem ]
+                                        timeline = ConversationTimeline.put oldItem ConversationTimeline.Empty
                                      }
                                      |> ConversationState.bind ("session"))
                                 )
@@ -2064,7 +2083,7 @@ let private existingTests =
                                 partial.conversations.Add(
                                     "main",
                                     { newView with
-                                        items = newView.items.Add(newItem.id, newItem)
+                                        timeline = ConversationTimeline.put newItem newView.timeline
                                     }
                                 )
                         }
