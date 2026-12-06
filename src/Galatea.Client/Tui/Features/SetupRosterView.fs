@@ -327,13 +327,12 @@ module internal SetupRosterView =
 
             let dossier width =
                 let contents =
-                    match downloading, tiles[form.focus] with
+                    match downloading, (tiles |> List.tryItem form.focus |> Option.flatten) with
                     | Some job, _ ->
-                        let releases =
-                            if job.single then
-                                job.active |> Map.values |> Seq.toList
-                            else
-                                CompanionReleaseCatalog.all
+                        let chosen, releases =
+                            match job.scope with
+                            | Single(_, spec) -> Some spec, [ spec ]
+                            | Batch _ -> None, CompanionReleaseCatalog.all
 
                         let completed =
                             releases |> List.filter (installed state >> Option.isSome) |> List.length
@@ -341,12 +340,12 @@ module internal SetupRosterView =
                         [
                             Ui.styled
                                 (bold palette.Accent)
-                                (if job.single then
+                                (if chosen.IsSome then
                                      "Waking companion"
                                  else
                                      $"Waking %d{completed} / %d{releases.Length}")
-                            if job.single then
-                                Ui.text (tileName releases.Head)
+                            for spec in Option.toList chosen do
+                                Ui.text (tileName spec)
                             progressBar
                                 width
                                 palette
@@ -502,7 +501,7 @@ module internal SetupRosterView =
                     let messages =
                         [
                             if columns < 76 then
-                                for spec in Option.toList tiles[form.focus] do
+                                for spec in Option.toList (tiles |> List.tryItem form.focus |> Option.flatten) do
                                     for reason in Option.toList (form.failures.TryFind spec.Id) do
                                         yield note palette.Attention reason
                             yield! notice
@@ -538,7 +537,7 @@ module internal SetupRosterView =
 
                     if columns >= 76 then
                         let preview =
-                            match tiles[form.focus] with
+                            match (tiles |> List.tryItem form.focus |> Option.flatten) with
                             | Some spec when (installed state spec).IsSome ->
                                 let caption = pairingCaption spec
                                 let width = columns - w - 2

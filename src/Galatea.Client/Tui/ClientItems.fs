@@ -150,24 +150,8 @@ type ShellMetadata =
     | Completed of ShellCompletion
     | Retained of outputRange: (int * int) option
 
-/// The facts a client needs about a displayed item.
-type ItemMetadata =
-    {
-        starts_turn: bool option
-        /// The call waits for the user's permission answer.
-        awaiting_approval: bool
-        shell: ShellMetadata option
-    }
-
-module ItemMetadata =
-    let empty =
-        {
-            starts_turn = None
-            awaiting_approval = false
-            shell = None
-        }
-
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ClientText =
     | Complete of string
     | Segmented of newestFirst: string list * length: int * materialized: Lazy<string>
@@ -317,6 +301,7 @@ module ClientItemBody =
         | ItemKind.Summary -> ClientItemBody.Summary
         | ItemKind.Notice -> ClientItemBody.Notice(NoticeDisposition.ofText text)
 
+[<NoComparison>]
 type ClientItem =
     {
         id: string
@@ -369,31 +354,21 @@ type ClientItem =
         | ClientItemBody.Tool tool -> tool.diff
         | _ -> None
 
-    member this.metadata =
+    member this.startsTurn =
         match this.body with
-        | ClientItemBody.User(Some starts) ->
-            Some
-                { ItemMetadata.empty with
-                    starts_turn = Some starts
-                }
-        | ClientItemBody.Tool tool ->
-            match tool.awaitingApproval, tool.output with
-            | false, ToolOutput.Text -> None
-            | awaiting, output ->
-                Some
-                    { ItemMetadata.empty with
-                        awaiting_approval = awaiting
-                        shell =
-                            match output with
-                            | ToolOutput.Shell shell -> Some shell
-                            | ToolOutput.Text -> None
-                    }
+        | ClientItemBody.User starts -> starts
+        | _ -> None
+
+    member this.awaitingApproval =
+        match this.body with
+        | ClientItemBody.Tool tool -> tool.awaitingApproval
+        | _ -> false
+
+    member this.shell =
+        match this.body with
         | ClientItemBody.Shell shell
-        | ClientItemBody.CapturedShell shell ->
-            Some
-                { ItemMetadata.empty with
-                    shell = Some shell
-                }
+        | ClientItemBody.CapturedShell shell
+        | ClientItemBody.Tool { output = ToolOutput.Shell shell } -> Some shell
         | _ -> None
 
     member this.tool = this.toolIdentity |> Option.map _.name
@@ -448,29 +423,6 @@ module ClientItem =
             | _ -> ClientItemBody.create value item.text
 
         { item with body = body }
-
-    let metadata value (item: ClientItem) =
-        match value with
-        | None -> item
-        | Some metadata ->
-            let body =
-                match item.body, metadata.shell with
-                | ClientItemBody.User _, _ -> ClientItemBody.User metadata.starts_turn
-                | ClientItemBody.Tool tool, _ ->
-                    ClientItemBody.Tool
-                        { tool with
-                            awaitingApproval = metadata.awaiting_approval
-                            output =
-                                metadata.shell
-                                |> Option.map ToolOutput.Shell
-                                |> Option.defaultValue ToolOutput.Text
-                        }
-                | ClientItemBody.Shell _, Some shell -> ClientItemBody.Shell shell
-                | ClientItemBody.Context, Some shell
-                | ClientItemBody.CapturedShell _, Some shell -> ClientItemBody.CapturedShell shell
-                | _ -> invalidOp "Metadata does not match the item body."
-
-            { item with body = body }
 
     let textField (item: ClientItem) =
         if item.kind = ItemKind.Reasoning then
@@ -554,9 +506,10 @@ module ClientItem =
         |> Seq.tryFind (fun field -> not (item.fullText.ContainsKey field))
 
     let isShell (item: ClientItem) =
-        item.kind = ItemKind.Shell
-        || (item.kind = ItemKind.Context
-            && item.metadata |> Option.bind _.shell |> Option.isSome)
+        match item.body with
+        | ClientItemBody.Shell _
+        | ClientItemBody.CapturedShell _ -> true
+        | _ -> false
 
     /// Output coordinates count UTF-16 characters in the complete sourced message.
     let outputText (item: ClientItem) (text: string) =
@@ -564,8 +517,7 @@ module ClientItem =
             Ok text
         else
             let range =
-                item.metadata
-                |> Option.bind _.shell
+                item.shell
                 |> Option.bind (function
                     | ShellMetadata.Completed capture -> Some capture.outputRange
                     | ShellMetadata.Retained range -> range
@@ -589,11 +541,26 @@ module ClientItem =
         else
             text
 
+[<RequireQualifiedAccess>]
+type CallRef =
+    | Call of string
+    | Task of string
+
+    member this.label =
+        match this with
+        | CallRef.Call call -> call
+        | CallRef.Task id -> "task/" + id
+
+    member this.callId =
+        match this with
+        | CallRef.Call call -> Some call
+        | CallRef.Task _ -> None
+
 /// A model step or tool call as the client tracks it, derived from tasks and streamed steps.
 type CallSnapshot =
     {
         session: string
-        call: string
+        reference: CallRef
         target: CallTargetView
         state: CallRunState
         sequence: int64
@@ -606,3 +573,5 @@ type CallSnapshot =
         /// The task waits for the user's permission answer; this says nothing about whether it ran.
         awaitingApproval: bool
     }
+
+    member this.call = this.reference.label

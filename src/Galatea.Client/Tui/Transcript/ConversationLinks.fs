@@ -1,14 +1,24 @@
 namespace Galatea.Tui
 
 open System
+open System.Globalization
 open System.Text.RegularExpressions
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ConversationLink =
     | Web of Uri
     | File of path: string * line: int
 
 module ConversationLinks =
+    let private options = RegexOptions.CultureInvariant ||| RegexOptions.NonBacktracking
+    let private timeout = TimeSpan.FromMilliseconds 50.
+
+    let private fileLocation =
+        Regex(@"^(.*?)(?::|#L)([1-9][0-9]*)(?:[-:].*)?$", options, timeout)
+
+    let private uriScheme = Regex(@"^[A-Za-z][A-Za-z0-9+.-]*:", options, timeout)
+
     /// Web addresses open in the browser; file locations are shown so the user can open or reference them.
     let parse (target: string) =
         if
@@ -27,13 +37,7 @@ module ConversationLinks =
             | Some uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps ->
                 Some(ConversationLink.Web uri)
             | _ ->
-                let location =
-                    Regex.Match(
-                        target,
-                        @"^(.*?)(?::|#L)([1-9][0-9]*)(?:[-:].*)?$",
-                        RegexOptions.None,
-                        TimeSpan.FromMilliseconds 50.
-                    )
+                let location = fileLocation.Match target
 
                 let file =
                     if location.Success then
@@ -43,8 +47,7 @@ module ConversationLinks =
 
                 let path = Uri.UnescapeDataString file
 
-                let scheme =
-                    Regex.IsMatch(path, @"^[A-Za-z][A-Za-z0-9+.-]*:", RegexOptions.None, TimeSpan.FromMilliseconds 50.)
+                let scheme = uriScheme.IsMatch path
 
                 let drive =
                     path.Length > 2
@@ -54,7 +57,13 @@ module ConversationLinks =
 
                 let line =
                     if location.Success then
-                        match Int32.TryParse location.Groups[2].Value with
+                        match
+                            Int32.TryParse(
+                                location.Groups[2].ValueSpan,
+                                NumberStyles.Integer,
+                                CultureInfo.InvariantCulture
+                            )
+                        with
                         | true, value -> Some value
                         | _ -> None
                     else

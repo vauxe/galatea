@@ -7,6 +7,7 @@ open System.Net.Http
 open System.Net.Sockets
 open System.Text
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
@@ -129,35 +130,65 @@ module internal WebFetchTool =
         handler.ConnectCallback <- fun context cancellation -> ValueTask<Stream>(connect context cancellation)
         handler :> HttpMessageHandler
 
-    let private proxyLookups = new SemaphoreSlim(4, 4)
+    type Pool(makeDirect) =
+        let http = new HttpPool(makeDirect)
+        let slots = Channel.CreateBounded<byte>(4)
 
-    let private resolveProxyRoute (proxy: IWebProxy) url (cancellation: CancellationToken) =
-        // Resolve outside SocketsHttpHandler: it can recover from selector errors by connecting directly.
-        let lookup () =
-            try
-                cancellation.ThrowIfCancellationRequested()
+        do
+            for _ in 1..4 do
+                slots.Writer.TryWrite(0uy) |> ignore
 
+        member _.Use(route, action) = http.Use(route, action)
+
+        member _.ResolveProxyRoute(proxy: IWebProxy, url, cancellation: CancellationToken) =
+            // Resolve outside SocketsHttpHandler: it can recover from selector errors by connecting directly.
+            let lookup () =
                 try
-                    if proxy.IsBypassed url then
-                        None
-                    else
-                        proxy.GetProxy url
-                        |> Option.ofObj
-                        |> Option.filter ((<>) url)
-                        |> Option.map (fun uri -> uri, proxy.Credentials)
-                // boundary: The system proxy selector is external and any lookup failure must fail this hop.
-                with failure ->
-                    raise (HttpRequestException("Proxy selection failed: " + failure.Message, failure))
-            finally
-                proxyLookups.Release() |> ignore
+                    cancellation.ThrowIfCancellationRequested()
 
-        task {
-            do! proxyLookups.WaitAsync cancellation
-            // The synchronous selector owns the slot until it returns, even after its caller cancels.
-            let! endpoint = Task.Run(lookup).WaitAsync(cancellation)
-            cancellation.ThrowIfCancellationRequested()
-            return endpoint
-        }
+                    try
+                        if proxy.IsBypassed url then
+                            None
+                        else
+                            proxy.GetProxy url
+                            |> Option.ofObj
+                            |> Option.filter ((<>) url)
+                            |> Option.map (fun uri -> uri, proxy.Credentials)
+                    // boundary: The system proxy selector is external and any lookup failure must fail this hop.
+                    with failure ->
+                        raise (HttpRequestException("Proxy selection failed: " + failure.Message, failure))
+                finally
+                    slots.Writer.TryWrite(0uy) |> ignore
+
+
+            task {
+                let! _ = slots.Reader.ReadAsync cancellation
+                // A synchronous selector holds its slot until it returns, even if its caller cancels.
+                let pending = Task.Run(lookup)
+
+                pending.ContinueWith(
+                    (fun (failed: Task<_>) -> failed.Exception |> ignore),
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted
+                    ||| TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                )
+                |> ignore
+
+                let! endpoint = pending.WaitAsync cancellation
+                cancellation.ThrowIfCancellationRequested()
+                return endpoint
+            }
+
+        interface IDisposable with
+            member _.Dispose() =
+                slots.Writer.TryComplete() |> ignore
+                let mutable slot = 0uy
+
+                while slots.Reader.TryRead(&slot) do
+                    ()
+
+                (http :> IDisposable).Dispose()
 
     let private validate raw =
         match Permissions.tryHttpUri raw with
@@ -278,17 +309,20 @@ module internal WebFetchTool =
                         |> Option.defaultValue ""
                         |> fun value -> value.Trim().Trim('"').Trim()
 
-                    let encoding =
+                    let body =
                         if charset = "" then
-                            UTF8Encoding(false, true) :> Encoding
+                            Utf8.decode bytes
                         else
-                            Encoding.GetEncoding(
-                                charset,
-                                EncoderFallback.ExceptionFallback,
-                                DecoderFallback.ExceptionFallback
-                            )
+                            let encoding =
+                                Encoding.GetEncoding(
+                                    charset,
+                                    EncoderFallback.ExceptionFallback,
+                                    DecoderFallback.ExceptionFallback
+                                )
 
-                    let body = encoding.GetString(bytes).TrimStart '\uFEFF'
+                            encoding.GetString bytes
+
+                    let body = body.TrimStart '\uFEFF'
 
                     let shown =
                         if normalized = "text/html" || normalized = "application/xhtml+xml" then
@@ -305,7 +339,7 @@ module internal WebFetchTool =
         }
 
     let rec private fetch
-        (pool: HttpPool)
+        (pool: Pool)
         proxy
         checkRedirect
         settings
@@ -317,7 +351,7 @@ module internal WebFetchTool =
         task {
             let! step =
                 task {
-                    let! route = resolveProxyRoute proxy url cancellation
+                    let! route = pool.ResolveProxyRoute(proxy, url, cancellation)
 
                     return!
                         pool.Use(
@@ -407,4 +441,4 @@ module internal WebFetchTool =
         }
 
     let createPool () =
-        new HttpPool(fun () -> directHandler (fun host ct -> Dns.GetHostAddressesAsync(host, ct)))
+        new Pool(fun () -> directHandler (fun host ct -> Dns.GetHostAddressesAsync(host, ct)))

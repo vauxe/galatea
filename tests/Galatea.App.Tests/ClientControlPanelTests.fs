@@ -53,7 +53,7 @@ let private initial panelName =
     let selected = session "root" None
 
     { created with
-        connected = true
+        connection = ConnectionState.Connected
         sessions = QueryResponseFixtures.cached [ selected.session, selected ]
         conversations =
             created.conversations.Add(
@@ -63,8 +63,11 @@ let private initial panelName =
                  }
                  |> ConversationState.bind (selected.session))
             )
-        panel =
-            Some(ClientPanel.create (PanelId 0L) created.selected ((PanelRouter.tryCreate panelName "" |> Option.get)))
+        panelStack =
+            PanelStack.show (
+                ClientPanel.create (PanelId 0L) created.selected (PanelRouter.tryCreate panelName "" |> Option.get),
+                []
+            )
     }
 
 let private inspectSized columns lines state verify =
@@ -213,7 +216,7 @@ let private existingTests =
 
                     Expect.equal
                         config.focusOrigin.key
-                        (Some(config.panel.Value.keyScope.key (key.terminalKey)))
+                        (Some(config.panel.Value.ControlKey(key.terminalKey)))
                         "Config opens on its settings list"
 
                     Expect.equal
@@ -290,7 +293,7 @@ let private existingTests =
 
                         let initial =
                             { initial with
-                                connected = true
+                                connection = ConnectionState.Connected
                                 sessions = QueryResponseFixtures.cached [ root.session, root; child.session, child ]
                                 conversations =
                                     initial.conversations.Add(
@@ -353,7 +356,7 @@ let private existingTests =
 
                         Expect.equal
                             restored.focusOrigin.key
-                            (Some(restored.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                            (Some(restored.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                             "the restored Config list receives focus"
 
                         let clearedChild = restored |> act ClientAction.Escape
@@ -506,7 +509,7 @@ let private existingTests =
                                 task {
                                     return!
                                         task {
-                                            let key = pending.panel.Value.keyScope.key "heading"
+                                            let key = pending.panel.Value.ControlKey "heading"
 
                                             let! loadingBounds =
                                                 presentation.WaitForFrame(
@@ -809,7 +812,7 @@ let private existingTests =
 
                             let offline =
                                 { state with
-                                    connected = false
+                                    connection = ConnectionState.Disconnected
                                     sessions =
                                         state.sessions.observe
                                             DetailSource.Read
@@ -825,7 +828,7 @@ let private existingTests =
 
                             do! replace state
 
-                            do! presentation.TabToMetric(state.panel.Value.keyScope.key "sessions", token)
+                            do! presentation.TabToMetric(state.panel.Value.ControlKey "sessions", token)
 
                             presentation.Push "\u001b[B\r"
                             do! shown presentation token "retained-arguments.txt"
@@ -835,7 +838,7 @@ let private existingTests =
 
                             Expect.equal
                                 opened.panel.Value.state
-                                (PanelPage.Call { callId = "task/one" })
+                                (PanelPage.Call { reference = CallRef.Task "one" })
                                 "the task row opens its alias"
 
                             let outcome =
@@ -1079,7 +1082,7 @@ let private existingTests =
 
                             Expect.equal
                                 returned.focusOrigin.key
-                                (Some(returned.panel.Value.keyScope.key (settingsKey)))
+                                (Some(returned.panel.Value.ControlKey(settingsKey)))
                                 "focus returns to the settings list"
 
                             Expect.equal
@@ -1099,7 +1102,7 @@ let private existingTests =
 
                     Expect.equal
                         opened.focusOrigin.key
-                        (Some(opened.panel.Value.keyScope.key (tools)))
+                        (Some(opened.panel.Value.ControlKey(tools)))
                         "list gets focus while loading"
 
                     let id =
@@ -1137,7 +1140,7 @@ let private existingTests =
 
                     Expect.equal
                         loaded.focusOrigin.key
-                        (Some(loaded.panel.Value.keyScope.key (tools)))
+                        (Some(loaded.panel.Value.ControlKey(tools)))
                         "the checklist gets focus when results arrive"
 
                     let filtered, _ =
@@ -1459,7 +1462,13 @@ let private existingTests =
                         }
                         |> ClientConversations.change "draft" (fun view ->
                             { view with
-                                gitBranchCache = Some(view.workdir, view.session, Some "topic")
+                                gitBranchCache =
+                                    Some
+                                        {
+                                            directory = view.workdir
+                                            session = view.session
+                                            branch = Some "topic"
+                                        }
                             })
 
                     inspect state (fun presentation token _ _ _ ->
@@ -1529,8 +1538,8 @@ let private existingTests =
                         let state =
                             { state with
                                 sessions = QueryResponseFixtures.listed [ QueryResponseFixtures.entry row ]
-                                panel =
-                                    Some
+                                panelStack =
+                                    PanelStack.show (
                                         { state.panel.Value with
                                             state =
                                                 PanelPage.Hub
@@ -1538,7 +1547,9 @@ let private existingTests =
                                                         focusedRow = Some(HubRowId.Session "root")
                                                         page = Some("", HubPage.create [ "root" ] None)
                                                     }
-                                        }
+                                        },
+                                        state.coveredPanels
+                                    )
                             }
 
                         do!
@@ -1653,19 +1664,17 @@ let private existingTests =
                                           ItemState.Included with
                                         record = Some(RecordId.create input)
                                     }
-                                    |> ClientItem.metadata (
-                                        Some
-                                            { ItemMetadata.empty with
-                                                starts_turn = Some true
-                                            }
-                                    )
+                                    |> fun item ->
+                                        { item with
+                                            body = ClientItemBody.User(Some true)
+                                        }
                                 ))
 
                         do!
                             inspect state (fun terminal token _ _ snapshot ->
                                 task {
                                     do! shown terminal token "Restore a prior prompt to the composer"
-                                    do! terminal.TabToMetric(state.panel.Value.keyScope.key "prompts", token)
+                                    do! terminal.TabToMetric(state.panel.Value.ControlKey "prompts", token)
                                     terminal.Push "\r"
 
                                     let! sent =
@@ -1706,19 +1715,17 @@ let private existingTests =
                                                ItemState.Included with
                                             record = Some(RecordId.create id)
                                          }
-                                         |> ClientItem.metadata (
-                                             Some
-                                                 { ItemMetadata.empty with
-                                                     starts_turn = Some true
-                                                 }
-                                         ))
+                                         |> fun item ->
+                                             { item with
+                                                 body = ClientItemBody.User(Some true)
+                                             })
                                         view))
 
                         do!
                             inspect state (fun presentation token _ _ _ ->
                                 task {
                                     do! shown presentation token "0 subsequent turn(s)"
-                                    do! presentation.TabToMetric(state.panel.Value.keyScope.key "prompts", token)
+                                    do! presentation.TabToMetric(state.panel.Value.ControlKey "prompts", token)
 
                                     Expect.stringContains
                                         (presentation.FocusedListItem |> Option.defaultValue "")
@@ -1772,7 +1779,7 @@ let private existingTests =
                                                 SessionRecords.empty
                                         ]
                             }
-                            |> ClientActions.actOpenCall "task/approval-call"
+                            |> ClientActions.actOpenCall (CallRef.Task "approval-call")
                             |> fst
 
                         do!
@@ -1899,7 +1906,7 @@ module private PanelInteraction =
 
                         Expect.equal
                             state.focusOrigin.key
-                            (Some(state.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                            (Some(state.panel.Value.ControlKey(main PanelKind.Profiles)))
                             "profile list first"
 
                         expectAction key (main PanelKind.Profiles) (ClientAction.Detail expected) state
@@ -2023,7 +2030,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         focused.focusOrigin.key
-                        (Some(focused.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                        (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
                         "empty list is focusable"
 
                     let created, _ = routeFocused "n" state
@@ -2036,7 +2043,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         scroll.focusOrigin.key
-                        (Some(empty.panel.Value.keyScope.key "scroll"))
+                        (Some(empty.panel.Value.ControlKey "scroll"))
                         "keyboard reaches scroll body"
 
                     let unchanged, effects = routeFocused "n" scroll
@@ -2140,9 +2147,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         replied.focusOrigin.key
-                        (Some(
-                            replied.panel.Value.keyScope.key (PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)
-                        ))
+                        (Some(replied.panel.Value.ControlKey(PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)))
                         "reply leaves filter focused"
 
                     let typed, effects = typeFocused "rm" replied
@@ -2165,7 +2170,7 @@ module private PanelInteraction =
 
                         Expect.equal
                             focused.focusOrigin.key
-                            (Some(focused.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                            (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
                             "list owns initial focus"
 
                         let _, tree = frame 110 40 ignore focused
@@ -2232,7 +2237,7 @@ module private PanelInteraction =
 
                                 Expect.equal
                                     filtering.focusOrigin.key
-                                    (Some(filtering.panel.Value.keyScope.key (PanelKeys.entry kind field)))
+                                    (Some(filtering.panel.Value.ControlKey(PanelKeys.entry kind field)))
                                     "filter receives focus"
 
                                 let filtered, effects = typeFocused letters filtering
@@ -2256,7 +2261,7 @@ module private PanelInteraction =
 
                                 Expect.equal
                                     accepted.focusOrigin.key
-                                    (Some(accepted.panel.Value.keyScope.key (main kind)))
+                                    (Some(accepted.panel.Value.ControlKey(main kind)))
                                     "returns to list"
 
                                 let cleared, _ = routeFocused "Esc" accepted
@@ -2268,7 +2273,7 @@ module private PanelInteraction =
 
                                 Expect.equal
                                     cleared.focusOrigin.key
-                                    (Some(cleared.panel.Value.keyScope.key (main kind)))
+                                    (Some(cleared.panel.Value.ControlKey(main kind)))
                                     "clear restores list focus"
 
                                 Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"

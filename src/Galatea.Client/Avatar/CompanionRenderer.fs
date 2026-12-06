@@ -85,7 +85,9 @@ type CompanionRenderRequest =
             Foreground = this.ForegroundColor
         }
 
-    override this.GetHashCode() = this.Key.GetHashCode()
+    override this.GetHashCode() =
+        let key = this.Key
+        key.GetHashCode()
 
     override this.Equals(other: obj) =
         match other with

@@ -7,25 +7,22 @@ open System.Runtime.InteropServices
 /// Path and file identity checks shared by host boundaries.
 module internal HostFilePath =
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private access(string path, int mode)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private access([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int mode)
 
     [<DllImport("libc")>]
     extern uint32 geteuid()
 
     let isOwnedRegularFile (input: FileStream) =
-        let status =
-            Galatea.UnixFileStatus.statusAt (Galatea.UnixFileStatus.descriptor input.SafeFileHandle) ""
-            |> Option.get
-
-        status.mode &&& 0xf000us = 0x8000us && status.owner = geteuid ()
+        Galatea.UnixFileStatus.statusHandle input.SafeFileHandle
+        |> Option.exists (fun status -> status.mode &&& 0xf000us = 0x8000us && status.owner = geteuid ())
 
     let linuxExecutable path =
         Galatea.UnixFileStatus.tryExecutableMode path
         |> Option.exists (fun mode -> mode &&& 0xF000us = 0x8000us && mode &&& 0o111us <> 0us && access (path, 1) = 0)
 
-    [<DllImport("libc")>]
-    extern nativeint private realpath(string path, nativeint buffer)
+    [<DllImport("libc", ExactSpelling = true)>]
+    extern nativeint private realpath([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, nativeint buffer)
 
     [<DllImport("libc")>]
     extern void private free(nativeint buffer)
@@ -66,7 +63,8 @@ module internal HostFilePath =
 
     let internal isLink (path: string) =
         try
-            File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint
+            File.GetAttributes(path) &&& FileAttributes.ReparsePoint
+            <> enum<FileAttributes> 0
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> false

@@ -205,7 +205,10 @@ module private Presentation =
                         "model quick actions stay out"
 
                     let offline =
-                        { ready () with connected = false } |> act ClientAction.ToggleOmniPalette
+                        { ready () with
+                            connection = ConnectionState.Disconnected
+                        }
+                        |> act ClientAction.ToggleOmniPalette
 
                     let omni =
                         OmniPalette.completion offline.interaction.omniPalette.Value offline
@@ -279,7 +282,11 @@ module private Presentation =
                         |> act ClientAction.ComposerEnter
                         |> apply (ClientEvent.Disconnected "lost")
 
-                    let state = { state with connected = true } |> act ClientAction.OpenOmniPalette
+                    let state =
+                        { state with
+                            connection = ConnectionState.Connected
+                        }
+                        |> act ClientAction.OpenOmniPalette
 
                     let matches =
                         OmniPalette.completion state.interaction.omniPalette.Value state

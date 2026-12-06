@@ -24,7 +24,7 @@ module internal ConfigDetailActions =
             | Ok() -> setSetup (fun _ -> value) state |> closePanel
             | Error reason -> notice reason state
 
-    let private openSettings detail settings state =
+    let private openSettings detail settings (state: ClientSnapshot) =
         let next =
             let openPanel =
                 if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.ModelPicker) then
@@ -82,7 +82,7 @@ module internal ConfigDetailActions =
                 | _ -> openSettings detail (Some settings) state, []
             | None -> notice "Load configuration before editing defaults." state
 
-    let private saveTo destination snapshot sections state =
+    let private saveTo destination (snapshot: SettingsSnapshot) sections (state: ClientSnapshot) =
         if not state.connected then
             notice "Reconnect to save configuration." state
         else

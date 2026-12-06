@@ -46,7 +46,7 @@ module FileText =
     let classify (detectMedia: byte array -> string) (sample: byte array) =
         match detectMedia sample with
         | media when media.StartsWith("image/", StringComparison.Ordinal) -> FileKind.Image media
-        | _ when Array.contains 0uy sample -> FileKind.Binary
+        | _ when sample.AsSpan().Contains 0uy -> FileKind.Binary
         | _ -> FileKind.Text
 
     [<Literal>]
@@ -228,7 +228,9 @@ module FileTools =
 
     let private diff (context: ToolContext) failureNote path before after =
         let displayPath =
-            Path.GetRelativePath(context.directory.Value, path).Replace(Path.DirectorySeparatorChar, '/')
+            match context.directory with
+            | Some directory -> Path.GetRelativePath(directory, path).Replace(Path.DirectorySeparatorChar, '/')
+            | None -> path
 
         let patch = UnifiedDiff.create displayPath before after
         let bytes = Encoding.UTF8.GetBytes patch
@@ -319,6 +321,11 @@ module FileTools =
         arguments
         cancellation
         =
+        let writable = Workspace.isWritable context.settings.workspace
+
+        if not writable then
+            context.commitObservation (fun () -> tracker.ClearSession context.session)
+
         let command =
             result {
                 let! request = parseRead arguments
@@ -355,8 +362,9 @@ module FileTools =
                                         let! shown =
                                             FileText.renderPage path request.offset request.limit bytes cancellation
 
-                                        tracker.PrepareRecord(context.session, path, bytes)
-                                        |> context.commitObservation
+                                        if writable then
+                                            tracker.PrepareRecord(context.session, path, bytes)
+                                            |> context.commitObservation
 
                                         return [ Part.Text shown ]
                                     })
@@ -367,7 +375,7 @@ module FileTools =
 
         match command with
         | Error reason -> Task.FromResult(Error reason)
-        | Ok(path, execute) -> tracker.WithPathLock(path, execute, cancellation)
+        | Ok(path, execute) -> tracker.WithPathLock(context.session, path, execute, cancellation)
 
     let internal read tracker maximumImageBytes detectMedia readImage : ToolAdapter =
         adapter
@@ -559,7 +567,7 @@ module FileTools =
 
         match command with
         | Error reason -> Task.FromResult(Error reason)
-        | Ok(path, execute) -> tracker.WithPathLock(path, execute, cancellation)
+        | Ok(path, execute) -> tracker.WithPathLock(context.session, path, execute, cancellation)
 
     let internal edit tracker : ToolAdapter =
         adapter
@@ -659,7 +667,7 @@ module FileTools =
 
         match command with
         | Error reason -> Task.FromResult(Error reason)
-        | Ok(path, execute) -> tracker.WithPathLock(path, execute, cancellation)
+        | Ok(path, execute) -> tracker.WithPathLock(context.session, path, execute, cancellation)
 
     let internal write tracker : ToolAdapter =
         adapter

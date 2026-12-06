@@ -30,7 +30,7 @@ module internal ResultWorkflow =
             this.TryFinally(
                 (fun () -> body resource),
                 fun () ->
-                    if not (obj.ReferenceEquals(resource, null)) then
+                    if not (obj.ReferenceEquals(resource, (null: objnull))) then
                         resource.Dispose()
             )
 

@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open Galatea.Protocol
 
+[<NoComparison>]
 type internal DirectorInput =
     {
         surface: ActiveSurface

@@ -1,7 +1,9 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
+open System.Buffers
+open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
 open System.Text
 
 [<RequireQualifiedAccess>]
@@ -15,6 +17,10 @@ type private CaptureState =
     | ControlStringEscape
     | EscapeParameter
 
+[<Struct; InlineArray(2)>]
+type private CaptureUtf16 =
+    val mutable first: char
+
 /// Bounded readable text from process output. Control sequences and screen
 /// rewrites never become executable terminal output or a fabricated transcript.
 type TerminalOutputCapture(?maximumBytes: int) =
@@ -25,8 +31,9 @@ type TerminalOutputCapture(?maximumBytes: int) =
             invalidArg (nameof maximumBytes) "Capture limit must be positive."
 
     let output = StringBuilder()
-    let line = ResizeArray<string>()
-    let utf8 = ResizeArray<byte>(4)
+    let line = ResizeArray<Rune>()
+    let utf8 = Array.zeroCreate<byte> 4
+    let mutable utf8Count = 0
     let escape = StringBuilder()
     let mutable outputBytes = 0
     let mutable lineBytes = 0
@@ -41,7 +48,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let mutable partial = false
     let mutable completed: string option = None
 
-    let size (value: string) = Encoding.UTF8.GetByteCount value
+    let space = Rune(' ')
 
     let clearLine () =
         line.Clear()
@@ -49,10 +56,17 @@ type TerminalOutputCapture(?maximumBytes: int) =
         cursor <- 0
         plainLine <- true
 
+    let appendLine (target: StringBuilder) =
+        let mutable storage = CaptureUtf16()
+        let buffer = MemoryMarshal.CreateSpan(&storage.first, 2)
+
+        for rune in line do
+            let length = rune.EncodeToUtf16 buffer
+            target.Append(buffer.Slice(0, length)) |> ignore
+
     let flushLine newline =
         if not omitMain then
-            for part in line do
-                output.Append part |> ignore
+            appendLine output
 
             outputBytes <- outputBytes + lineBytes
 
@@ -72,17 +86,17 @@ type TerminalOutputCapture(?maximumBytes: int) =
         outputBytes <- 0
         clearLine ()
 
-    let writeText (value: string) =
+    let writeText (value: Rune) =
         if not alternateScreen && not omitMain then
-            let valueBytes = size value
-            let plain = value.Length = 1 && value[0] >= ' ' && value[0] <= '~'
+            let valueBytes = value.Utf8SequenceLength
+            let plain = value.Value >= 0x20 && value.Value <= 0x7e
 
             if cursor < line.Count && (not plainLine || not plain) then
                 // Rune indexes match terminal columns only for plain progress text.
                 // Preserve the partial-capture contract instead of guessing Unicode rewrites.
                 omitAmbiguousScreen ()
             elif cursor < line.Count then
-                let oldBytes = size line[cursor]
+                let oldBytes = line[cursor].Utf8SequenceLength
 
                 if outputBytes + lineBytes - oldBytes + valueBytes <= maximumBytes then
                     line[cursor] <- value
@@ -111,27 +125,27 @@ type TerminalOutputCapture(?maximumBytes: int) =
         elif code >= 0x202a && code <= 0x202e || code >= 0x2066 && code <= 0x2069 then
             partial <- true
         else
-            writeText (value.ToString())
+            writeText value
 
     let replacement () =
         partial <- true
         writeRune Rune.ReplacementChar
 
     let finishUtf8 () =
-        if utf8.Count > 0 then
-            try
-                let value = UTF8Encoding(false, true).GetString(utf8.ToArray())
-                let mutable rune = Unchecked.defaultof<Rune>
+        let mutable rune = Rune.ReplacementChar
+        let mutable consumed = 0
 
-                if Rune.TryGetRuneAt(value, 0, &rune) then
-                    writeRune rune
-                else
-                    replacement ()
-            with :? DecoderFallbackException ->
-                replacement ()
+        if Rune.DecodeFromUtf8(utf8.AsSpan(0, utf8Count), &rune, &consumed) = OperationStatus.Done then
+            writeRune rune
+        else
+            replacement ()
 
-            utf8.Clear()
-            expectedUtf8 <- 0
+        utf8Count <- 0
+        expectedUtf8 <- 0
+
+    let appendUtf8 value =
+        utf8[utf8Count] <- value
+        utf8Count <- utf8Count + 1
 
     let eraseLine parameters =
         if not alternateScreen && not omitMain then
@@ -141,19 +155,19 @@ type TerminalOutputCapture(?maximumBytes: int) =
             | "0" ->
                 while line.Count > cursor do
                     let last = line.Count - 1
-                    lineBytes <- lineBytes - size line[last]
+                    lineBytes <- lineBytes - line[last].Utf8SequenceLength
                     line.RemoveAt last
             | "1" ->
                 for index = 0 to min cursor (line.Count - 1) do
-                    lineBytes <- lineBytes - size line[index] + 1
-                    line[index] <- " "
+                    lineBytes <- lineBytes - line[index].Utf8SequenceLength + 1
+                    line[index] <- space
             | "2" ->
                 // EL erases cells without moving the terminal cursor.
                 let column = cursor
                 clearLine ()
 
                 for _ = 1 to column do
-                    writeText " "
+                    writeText space
             | _ -> omitAmbiguousScreen ()
 
     let csi (parameters: string) (finalByte: char) =
@@ -198,13 +212,13 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let rec feedNormal (value: byte) =
         if expectedUtf8 > 0 then
             if value >= 0x80uy && value <= 0xbfuy then
-                utf8.Add value
+                appendUtf8 value
 
-                if utf8.Count = expectedUtf8 then
+                if utf8Count = expectedUtf8 then
                     finishUtf8 ()
             else
                 replacement ()
-                utf8.Clear()
+                utf8Count <- 0
                 expectedUtf8 <- 0
                 feedNormal value
         elif value >= 0x80uy then
@@ -219,7 +233,10 @@ type TerminalOutputCapture(?maximumBytes: int) =
                     elif value >= 0xf0uy && value <= 0xf4uy then 4
                     else 0
 
-                if expectedUtf8 = 0 then replacement () else utf8.Add value
+                if expectedUtf8 = 0 then
+                    replacement ()
+                else
+                    appendUtf8 value
         else
             match value with
             | 0x1buy -> state <- CaptureState.Escape
@@ -240,13 +257,13 @@ type TerminalOutputCapture(?maximumBytes: int) =
                         cursor <- line.Count
 
                         for _ = 1 to padding do
-                            writeText " "
+                            writeText space
 
                         cursor <- min maximumBytes target
                     else
                         omitAmbiguousScreen ()
             | control when control < 0x20uy || control = 0x7fuy -> partial <- true
-            | printable -> writeText (string<char>(char printable))
+            | printable -> writeText (Rune(char printable))
 
     let feedByte (value: byte) =
         match state with
@@ -334,7 +351,12 @@ type TerminalOutputCapture(?maximumBytes: int) =
     member _.Text =
         match completed with
         | Some value -> value
-        | None -> output.ToString() + String.concat "" line
+        | None when line.Count = 0 -> output.ToString()
+        | None ->
+            let preview = StringBuilder(output.Length + lineBytes)
+            preview.Append(output) |> ignore
+            appendLine preview
+            preview.ToString()
 
     member _.Complete() =
         match completed with
@@ -342,7 +364,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
         | None ->
             if expectedUtf8 > 0 then
                 replacement ()
-                utf8.Clear()
+                utf8Count <- 0
                 expectedUtf8 <- 0
 
             if state <> CaptureState.Normal then

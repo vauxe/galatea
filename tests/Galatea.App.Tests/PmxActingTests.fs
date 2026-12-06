@@ -83,7 +83,7 @@ let private pmxTests =
                         Bones = [| Bone.simple "root" Vector3.Zero -1 |]
                         Morphs =
                             [|
-                                Morph.vertex "困る" [| 0, Vector3.UnitX |]
+                                Morph.vertex "困る" [| struct (0, Vector3.UnitX) |]
                                 {
                                     Name = "material"
                                     Data =
@@ -104,7 +104,7 @@ let private pmxTests =
                                 }
                                 {
                                     Name = "uv"
-                                    Data = MorphData.Uv [| 0, Vector2.UnitY |]
+                                    Data = MorphData.Uv [| struct (0, Vector2.UnitY) |]
                                 }
                                 {
                                     Name = "move"
@@ -120,7 +120,14 @@ let private pmxTests =
                                 }
                                 {
                                     Name = "group"
-                                    Data = MorphData.Group [| 0, 0.5f; 1, 0.25f; 2, 0.75f; 3, 0.5f |]
+                                    Data =
+                                        MorphData.Group
+                                            [|
+                                                struct (0, 0.5f)
+                                                struct (1, 0.25f)
+                                                struct (2, 0.75f)
+                                                struct (3, 0.5f)
+                                            |]
                                 }
                             |]
                     }

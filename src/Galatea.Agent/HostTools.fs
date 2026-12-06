@@ -299,7 +299,7 @@ module internal HostTools =
                 if not moved then
                     File.Delete temporary
 
-    let private permissionScope (config: HostConfig) (current: Session) sessionDirectory =
+    let private permissionScope (config: HostConfig) (current: Session) sessionDirectory cancellation =
         config.permissionScope
             current
             {
@@ -310,18 +310,19 @@ module internal HostTools =
                 protectedPaths = []
                 home = config.home
             }
+            cancellation
 
     let context
         config
         (current: Session)
-        (task: TaskRecord)
+        (record: TaskRecord)
         sessionDirectory
         write
         commitObservation
         reviewedPath
         yieldTurn
         =
-        let (TaskId taskId) = task.id
+        let (TaskId taskId) = record.id
 
         let savedDirectory =
             lazy (Directory.CreateDirectory(Path.Combine(sessionDirectory, "files")))
@@ -331,20 +332,25 @@ module internal HostTools =
         {
             isChild = current.parent.IsSome
             session = current.id
-            turn = task.turn
+            turn = record.turn
             settings = current.settings
             directory = current.settings.directory
             sessionDirectory = sessionDirectory
             reviewedPath = reviewedPath
             worktreeReads =
-                fun () ->
-                    permissionScope config current sessionDirectory
-                    |> Result.map (fun scope ->
-                        scope.worktreeRoot,
-                        scope.readablePaths
-                        |> List.filter (fun path ->
-                            scope.worktreeRoot
-                            |> Option.exists (fun root -> Galatea.HostPaths.protects root path)))
+                fun cancellation ->
+                    task {
+                        let! scope = permissionScope config current sessionDirectory cancellation
+
+                        return
+                            scope
+                            |> Result.map (fun scope ->
+                                scope.worktreeRoot,
+                                scope.readablePaths
+                                |> List.filter (fun path ->
+                                    scope.worktreeRoot
+                                    |> Option.exists (fun root -> Galatea.HostPaths.protects root path)))
+                    }
             commitObservation = commitObservation
             yieldTurn = yieldTurn
             write = write
@@ -464,8 +470,11 @@ module internal HostTools =
 
                 let! decision, usage =
                     task {
+                        let! scope =
+                            permissionScope config current (store.SessionDirectory current.id) cancellation
+
                         match
-                            permissionScope config current (store.SessionDirectory current.id)
+                            scope
                             |> Result.bind (fun scope ->
                                 match
                                     current.parent.IsSome && Workspace.isWritable current.settings.workspace,
@@ -552,7 +561,10 @@ module internal HostTools =
 
                                             judged.ContinueWith(
                                                 (fun (failed: Task<_>) -> failed.Exception |> ignore),
+                                                CancellationToken.None,
                                                 TaskContinuationOptions.OnlyOnFaulted
+                                                ||| TaskContinuationOptions.ExecuteSynchronously,
+                                                TaskScheduler.Default
                                             )
                                             |> ignore
 

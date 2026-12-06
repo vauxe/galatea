@@ -62,7 +62,7 @@ let private settings =
     SettingsFixtures.json
         """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
 
-let private sessionNotice id selector title state _runningCalls =
+let private sessionNotice id selector title state =
     ServerFrame.Event(
         HostEvent.Session
             {
@@ -445,7 +445,7 @@ let tests =
                         withClient (fun presentation _ writer _ _ cancellation ->
                             task {
                                 let session =
-                                    match sessionNotice "modes" "main" (Some "Mode test") SessionRunState.Idle 0 with
+                                    match sessionNotice "modes" "main" (Some "Mode test") SessionRunState.Idle with
                                     | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
@@ -504,7 +504,7 @@ let tests =
                         withClient (fun presentation _ writer _ _ cancellation ->
                             task {
                                 let root =
-                                    match sessionNotice "root" "main" (Some "Root") SessionRunState.Idle 0 with
+                                    match sessionNotice "root" "main" (Some "Root") SessionRunState.Idle with
                                     | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
@@ -566,7 +566,7 @@ let tests =
                         withClient (fun presentation reader writer _ _ cancellation ->
                             task {
                                 let session =
-                                    match sessionNotice "keys" "main" (Some "Key bindings") SessionRunState.Idle 0 with
+                                    match sessionNotice "keys" "main" (Some "Key bindings") SessionRunState.Idle with
                                     | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
@@ -648,11 +648,7 @@ let tests =
                     <| fun () ->
                         withClient (fun presentation reader writer _ _ cancellation ->
                             task {
-                                do!
-                                    send
-                                        writer
-                                        (sessionNotice "history" "main" None SessionRunState.Idle 0)
-                                        cancellation
+                                do! send writer (sessionNotice "history" "main" None SessionRunState.Idle) cancellation
 
                                 for sequence, id, parent, prompt in
                                     [
@@ -1022,8 +1018,7 @@ let tests =
                                                     "ended"
                                                     "main"
                                                     (Some "Finished work")
-                                                    SessionRunState.Closed
-                                                    0)
+                                                    SessionRunState.Closed)
                                                 cancellation
 
                                         presentation.Push("retained draft")
@@ -1066,8 +1061,7 @@ let tests =
                                                     "active"
                                                     "main"
                                                     (Some "Current work")
-                                                    SessionRunState.Running
-                                                    1)
+                                                    SessionRunState.Running)
                                                 cancellation
 
 
@@ -1078,8 +1072,7 @@ let tests =
                                                     "waiting"
                                                     "waiting"
                                                     (Some "Needs attention")
-                                                    SessionRunState.Waiting
-                                                    0)
+                                                    SessionRunState.Waiting)
                                                 cancellation
 
                                         presentation.Push("keep this draft")
@@ -1463,8 +1456,7 @@ let tests =
                                                     "running"
                                                     "main"
                                                     (Some "Running chat")
-                                                    SessionRunState.Running
-                                                    1)
+                                                    SessionRunState.Running)
                                                 cancellation
 
                                         do! presentation.WaitFor("Running chat", cancellation) |> waitUnit
@@ -1627,7 +1619,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (sessionNotice session "main" (Some "Reader focus") SessionRunState.Running [])
+                                        (sessionNotice session "main" (Some "Reader focus") SessionRunState.Running)
                                         cancellation
 
                                 do! presentation.WaitFor("Waiting for model…", cancellation) |> waitUnit
@@ -1708,7 +1700,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (sessionNotice session "main" (Some "Copy toast") SessionRunState.Idle [])
+                                        (sessionNotice session "main" (Some "Copy toast") SessionRunState.Idle)
                                         cancellation
 
                                 let reply =
@@ -1962,8 +1954,7 @@ let tests =
                                                     "previous-session"
                                                     "main"
                                                     (Some "Previous task")
-                                                    SessionRunState.Running
-                                                    1)
+                                                    SessionRunState.Running)
                                                 cancellation
 
 
@@ -2086,8 +2077,7 @@ let tests =
                                                     "created-session"
                                                     "main"
                                                     (Some "Created task")
-                                                    SessionRunState.Idle
-                                                    0)
+                                                    SessionRunState.Idle)
                                                 cancellation
 
                                         do! presentation.WaitFor("Created task", cancellation) |> waitUnit
@@ -2849,9 +2839,7 @@ let tests =
                         withClient (fun presentation reader writer _ _ cancellation ->
                             task {
                                 let session =
-                                    match
-                                        sessionNotice "scrub" "main" (Some "Scrub check") SessionRunState.Idle []
-                                    with
+                                    match sessionNotice "scrub" "main" (Some "Scrub check") SessionRunState.Idle with
                                     | ServerFrame.Event(HostEvent.Session snapshot) ->
                                         ServerFrame.Event(HostEvent.Session { snapshot with head = Some "a8" })
                                     | other -> failtestf "Expected Session fixture, got %O" other

@@ -3,6 +3,8 @@ module Galatea.Terminal.CellTests
 open Expecto
 open Galatea.Terminal
 
+let private softWrapped (cell: Cell) = cell.SoftWrapped
+
 let private row (buffer: CellBuffer) y =
     [ for x in 0 .. buffer.Width - 1 -> buffer[x, y].Text, buffer[x, y].Width ]
 
@@ -183,7 +185,7 @@ let tests =
                             Expect.equal (snapshot.Extract(endpoint, anchor)) (Some url) "wrapped link without margins"
 
                             Expect.isTrue
-                                buffer[left + cardWidth - 3, top + 1].SoftWrapped
+                                (softWrapped buffer[left + cardWidth - 3, top + 1])
                                 "first row ends in a soft wrap"
 
                             snapshot.Highlight(buffer, endpoint, anchor, Style.withAttributes TextAttributes.Reverse)
@@ -193,7 +195,7 @@ let tests =
                                     let cell = buffer[x, y]
 
                                     Expect.equal
-                                        (cell.Style.Attributes.HasFlag TextAttributes.Reverse)
+                                        ((cell.Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
                                         (cell.Style.Link = url)
                                         $"highlight at (%d{x}, %d{y})"
 
@@ -209,7 +211,10 @@ let tests =
                             let selected =
                                 [
                                     for x in 0..11 do
-                                        if buffer[x, 0].Style.Attributes.HasFlag TextAttributes.Reverse then
+                                        if
+                                            (buffer[x, 0].Style.Attributes &&& TextAttributes.Reverse =
+                                                TextAttributes.Reverse)
+                                        then
                                             x
                                 ]
 
@@ -242,8 +247,8 @@ let tests =
                         |> ignore
 
                         let selection = CellSelection.Snapshot buffer
-                        Expect.isTrue buffer[9, 0].SoftWrapped "the last source cell carries the soft break"
-                        Expect.isFalse buffer[5, 1].SoftWrapped "explicit newline remains a hard break"
+                        Expect.isTrue (softWrapped buffer[9, 0]) "the last source cell carries the soft break"
+                        Expect.isFalse (softWrapped buffer[5, 1]) "explicit newline remains a hard break"
 
                         Expect.equal
                             (selection.Extract(struct (2, 0), struct (7, 5)))

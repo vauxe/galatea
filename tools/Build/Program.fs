@@ -43,6 +43,7 @@ let private restore freshAudit =
                 "-p:NuGetAuditLevel=low"
         ]
 
+[<NoEquality; NoComparison>]
 type private TargetSpec =
     {
         Name: string
@@ -143,7 +144,7 @@ let private targets =
             Name = "aot-smoke"
             Description = "Exercise the existing Linux NativeAOT executable in a clean directory"
             Dependencies = []
-            Action = fun () -> Aot.smoke repo
+            Action = fun () -> (Aot.smoke repo).GetAwaiter().GetResult()
         }
         {
             Name = "unit"

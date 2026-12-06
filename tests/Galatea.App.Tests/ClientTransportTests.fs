@@ -114,6 +114,105 @@ let tests =
             testList
                 "unit"
                 [
+                    testCaseTask "closing transport joins both abandoned reconnects"
+                    <| fun () ->
+                        task {
+                            use stop = new CancellationTokenSource()
+                            let timeout = TimeSpan.FromSeconds 5.
+
+                            let signal () =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let firstClosed, secondClosed = signal (), signal ()
+                            let firstFailed, secondFailed = signal (), signal ()
+
+                            let abandoned (closing: Task) =
+                                { new IClientConnection with
+                                    member _.Read _ =
+                                        failtest "An abandoned connection cannot read."
+
+                                    member _.Send(_, _) =
+                                        failtest "An abandoned connection cannot send."
+
+                                    member _.Reconnect _ =
+                                        failtest "An abandoned connection cannot reconnect."
+
+                                    member _.Close() = closing
+                                }
+
+                            let mutable attempts = 0
+
+                            let initial =
+                                { new IClientConnection with
+                                    member _.Read _ = Task.FromResult None
+                                    member _.Send(_, _) = failtest "No requests are sent."
+
+                                    member _.Reconnect _ =
+                                        let closing =
+                                            if Interlocked.Increment(&attempts) = 1 then
+                                                firstClosed
+                                            else
+                                                secondClosed
+
+                                        Task.FromResult(Ok(abandoned closing.Task))
+
+                                    member _.Close() = Task.CompletedTask
+                                }
+
+                            let mutable failed = 0
+
+                            let client =
+                                TransportClient(
+                                    initial,
+                                    (fun action ->
+                                        action ()
+                                        Task.FromResult()),
+                                    (fun _ -> Task.FromException<unit>(IOException "Installation failed.")),
+                                    (function
+                                    | ClientEvent.ReconnectFailed _ ->
+                                        let failure =
+                                            if Interlocked.Increment(&failed) = 1 then
+                                                firstFailed
+                                            else
+                                                secondFailed
+
+                                        failure.SetResult()
+                                    | _ -> ()),
+                                    stop.Token
+                                )
+
+                            client.Start()
+                            let receiving = client.Receive()
+
+                            try
+                                client.Reconnect()
+                                do! firstFailed.Task.WaitAsync timeout
+                                client.Reconnect()
+                                do! secondFailed.Task.WaitAsync timeout
+                                stop.Cancel()
+
+                                do!
+                                    (receiving :> Task)
+                                        .WaitAsync(timeout)
+                                        .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+
+                                Expect.isTrue receiving.IsCompleted "the receive loop ended before closing"
+
+                                let closing = client.Close()
+                                secondClosed.SetResult()
+                                Expect.isFalse closing.IsCompleted "the first abandoned close is still pending"
+                                firstClosed.SetException(IOException "The first abandoned close failed.")
+
+                                do!
+                                    Galatea.TestSupport.throwsTask<IOException>
+                                        (fun () -> task { do! closing.WaitAsync timeout })
+                                        "the first abandoned close is observed"
+                            finally
+                                stop.Cancel()
+                                firstClosed.TrySetResult() |> ignore
+                                secondClosed.TrySetResult() |> ignore
+                        }
+
                     testCaseTask "respond preserves the original request cancellation and stack trace"
                     <| fun () ->
                         task {
@@ -989,6 +1088,65 @@ let tests =
                             Expect.equal consumed 2 "release each pooled stream write exactly once"
                         }
 
+                    testCaseTask "a throwing close still joins the output pump for both disposal methods"
+                    <| fun () ->
+                        task {
+                            let entered =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let closing =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            use release = new ManualResetEventSlim(false)
+                            let fault = IOException "close failed"
+
+                            use output =
+                                { new MemoryStream() with
+                                    override _.WriteAsync(_: ReadOnlyMemory<byte>, _: CancellationToken) =
+                                        entered.SetResult()
+                                        release.Wait(TimeSpan.FromSeconds 5.) |> ignore
+                                        ValueTask.CompletedTask
+                                }
+
+                            let writer =
+                                new ClientOutput(
+                                    output,
+                                    4096L,
+                                    (fun () ->
+                                        closing.SetResult()
+                                        raise fault),
+                                    CancellationToken.None
+                                )
+
+                            writer.Post(NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text"))))
+                            do! entered.Task.WaitAsync(TimeSpan.FromSeconds 2.)
+
+                            let asynchronous = (writer :> IAsyncDisposable).DisposeAsync().AsTask()
+                            let synchronous = Task.Run(fun () -> (writer :> IDisposable).Dispose())
+
+                            try
+                                do! closing.Task.WaitAsync(TimeSpan.FromSeconds 2.)
+
+                                do!
+                                    Galatea.TestSupport.throwsTask<TimeoutException>
+                                        (fun () ->
+                                            task {
+                                                do!
+                                                    Task
+                                                        .WhenAll(asynchronous, synchronous)
+                                                        .WaitAsync(TimeSpan.FromMilliseconds 100.)
+                                            })
+                                        "disposal waits while a write is still using the pump"
+                            finally
+                                release.Set()
+
+                            for pending in [ asynchronous; synchronous ] do
+                                do!
+                                    Galatea.TestSupport.throwsTask<IOException>
+                                        (fun () -> task { do! pending.WaitAsync(TimeSpan.FromSeconds 2.) })
+                                        "both disposers report the socket close failure after joining"
+                        }
+
                     testCaseTask "a blocked writer cannot hold execution producers or grow its output queue"
                     <| fun () ->
                         task {
@@ -1499,7 +1657,8 @@ let tests =
                                                                                     [
                                                                                         "text", box ("shell output")
                                                                                         "context_only", box (true)
-                                                                                        "attachments", box ([])
+                                                                                        "attachments",
+                                                                                        box ([]: string list)
                                                                                         "target",
                                                                                         box (
                                                                                             (TestJson.objectValue
@@ -1583,7 +1742,8 @@ let tests =
                                                                                 (TestJson.objectValue
                                                                                     [
                                                                                         "text", box ("hello")
-                                                                                        "attachments", box ([])
+                                                                                        "attachments",
+                                                                                        box ([]: string list)
                                                                                         "context_only", box (false)
                                                                                         "target",
                                                                                         box (

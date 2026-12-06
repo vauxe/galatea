@@ -349,6 +349,7 @@ module internal ResponsesDialect =
         }
 
     /// Stream state. `summary` holds reasoning deltas newest first.
+    [<NoComparison>]
     type State =
         {
             completed: Map<int, JsonElement>

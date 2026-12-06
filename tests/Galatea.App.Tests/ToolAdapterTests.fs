@@ -137,6 +137,7 @@ let tryRunSandboxProbe (argv: string array) =
             Some 1
     | _ -> None
 
+[<NoEquality; NoComparison>]
 type private Harness =
     {
         context: ToolContext
@@ -185,7 +186,7 @@ let private harness (root: string) =
                 }
             directory = Some directory
             sessionDirectory = sessionDirectory
-            worktreeReads = fun () -> Ok(None, [])
+            worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
             reviewedPath = None
             commitObservation = fun commit -> commit ()
             yieldTurn = ignore
@@ -1137,6 +1138,57 @@ let private fileTrackingTests =
             "the result explains why the Session must read again"
 
     [
+        for maximumSessions, maximumPaths, label in [ 2, 1, "path"; 1, 2, "Session" ] do
+            fileCase $"a queued write keeps its fingerprint through {label} eviction"
+            <| fun original ->
+                task {
+                    let tracker = FileTracker(maximumSessions, maximumPaths)
+                    let h = { original with tracker = tracker }
+                    let path = pathOf h
+
+                    let entered =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use release = new ManualResetEventSlim()
+                    let timeout = TimeSpan.FromSeconds 8.
+                    File.WriteAllText(path, "original")
+                    do! observed h
+
+                    let holder =
+                        Task.Run<unit>(fun () ->
+                            tracker.WithPathLock(
+                                (otherSession h).context.session,
+                                path,
+                                fun () ->
+                                    entered.SetResult()
+                                    Expect.isTrue (release.Wait timeout) "the write holder was released"
+                            ))
+
+                    let! queued =
+                        task {
+                            try
+                                do! entered.Task.WaitAsync timeout
+                                let queued = write h "unexpected replacement"
+                                Expect.isFalse queued.IsCompleted "the write is queued behind the existing holder"
+                                let otherPath = Path.Combine(h.directory, "other.txt")
+                                let otherTracker = if maximumPaths = 1 then h else otherSession h
+                                tracker.PrepareRecord (otherTracker.context.session, otherPath, [| 0uy |]) ()
+                                File.WriteAllText(path, "external replacement")
+                                return queued
+                            finally
+                                release.Set()
+                        }
+
+                    do! holder.WaitAsync timeout
+                    let! outcome = queued.WaitAsync timeout
+                    expectChanged outcome
+
+                    Expect.equal
+                        (File.ReadAllText path)
+                        "external replacement"
+                        "the queued writer refused stale content"
+                }
+
         fileCase "edit and write detect an external replacement with the same size and timestamp"
         <| fun h ->
             task {
@@ -1231,6 +1283,27 @@ let private fileTrackingTests =
                 let! result = edit h "external" "edited"
                 returnedText result |> ignore
                 Expect.equal (File.ReadAllText path) "edited" "the newer observation allows the edit"
+            }
+
+        fileCase "the observation limit evicts the oldest path without clearing another Session"
+        <| fun h ->
+            task {
+                let path = pathOf h
+                File.WriteAllText(path, "before")
+                do! observed h
+                let other = otherSession h
+                do! observed other
+
+                for number in 1..256 do
+                    h.tracker.PrepareRecord (h.context.session, Path.Combine(h.directory, string number), [| 1uy |]) ()
+
+                File.WriteAllText(path, "after")
+
+                let check session =
+                    h.tracker.WithWriteFile(session, path, false, fun _ _ _ verified -> Ok verified)
+
+                Expect.equal (check h.context.session) (Ok None) "the oldest path was evicted"
+                Expect.isError (check other.context.session) "the other Session still detects the external edit"
             }
 
         fileCase "clearing one Session discards only its fingerprints"
@@ -1936,7 +2009,7 @@ let private skillTests =
                 let mutable profiles = []
 
                 let adapter, notices =
-                    SkillTool.withGuide (fun _ -> None) (fun () -> Ok profiles) [] [ h.directory ]
+                    SkillTool.withGuide (fun _ -> None) (fun () -> (Ok profiles: Result<_, string>)) [] [ h.directory ]
                     |> requireOk "guide catalog"
 
                 Expect.hasLength notices builtins.Length "one notice per reserved name"
@@ -3790,7 +3863,7 @@ let private proxyTests =
                         response.Headers.Location <- Uri "http://proxy.test/end"
                         response)
 
-                use pool = new HttpPool(directHandler)
+                use pool = new WebFetchTool.Pool(directHandler)
                 let adapter = WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow)
 
                 for url in [ "http://localhost/"; "http://192.168.1.1/" ] do
@@ -4009,7 +4082,7 @@ let private webTests =
                         Interlocked.Increment(&sends) |> ignore
                         new HttpResponseMessage(HttpStatusCode.OK))
 
-                use pool = new HttpPool(handler)
+                use pool = new WebFetchTool.Pool(handler)
                 let adapter = WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow)
                 use cancel = new CancellationTokenSource()
 
@@ -4053,7 +4126,7 @@ let private webTests =
                             get uri)
 
                     task {
-                        use pool = new HttpPool(fun () -> WebFetchTool.directHandler resolver)
+                        use pool = new WebFetchTool.Pool(fun () -> WebFetchTool.directHandler resolver)
 
                         return!
                             run
@@ -4091,7 +4164,8 @@ let private webTests =
         fileCase "web_fetch admits only well-formed public URL literals before HTTP"
         <| fun h ->
             task {
-                use pool = new HttpPool(fun () -> failtest "invalid URL must never reach HTTP")
+                use pool =
+                    new WebFetchTool.Pool(fun () -> failtest "invalid URL must never reach HTTP")
 
                 let adapter = WebFetchTool.createWith pool (WebProxy()) (fun _ _ -> Decision.Allow)
 
@@ -4134,7 +4208,7 @@ let private webTests =
                             | None -> answer ())
 
                     task {
-                        use pool = new HttpPool(handler)
+                        use pool = new WebFetchTool.Pool(handler)
                         let adapter = WebFetchTool.createWith pool (WebProxy()) decide
 
                         let! outcome =
@@ -4223,7 +4297,7 @@ let private webTests =
                                     target = Target.Url uri.AbsoluteUri
                                 }
 
-                        use pool = new HttpPool(handler)
+                        use pool = new WebFetchTool.Pool(handler)
                         let adapter = WebFetchTool.createWith pool (WebProxy()) decide
 
                         let context =
@@ -4286,7 +4360,7 @@ let private webTests =
                         fakeHttp (fun _ -> new HttpResponseMessage(HttpStatusCode.OK, Content = content))
 
                     task {
-                        use pool = new HttpPool(handler)
+                        use pool = new WebFetchTool.Pool(handler)
 
                         return!
                             run

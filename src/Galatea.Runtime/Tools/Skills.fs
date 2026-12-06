@@ -18,10 +18,12 @@ type SkillsFailure =
         | SkillsFailure.InvalidSkill reason -> "Invalid Skill: " + reason
 
 [<RequireQualifiedAccess>]
+[<NoEquality; NoComparison>]
 type internal SkillContent =
     | File of path: string
     | BuiltIn of (Galatea.Agent.ToolContext -> string)
 
+[<NoEquality; NoComparison>]
 type internal ActivatedSkill =
     {
         name: string

@@ -8,6 +8,7 @@ open System.Threading
 open System.Threading.Tasks
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type internal UiRunPhase =
     | Starting
     | Running of occupancy: obj
@@ -47,6 +48,7 @@ type internal TerminalModeState() =
     member val PushedKeyboard = false with get, set
     member val ManagesColorUpdates = false with get, set
 
+[<NoEquality; NoComparison>]
 type internal TerminalRunCallbacks<'Layout> =
     {
         Starting: unit -> unit
@@ -168,6 +170,38 @@ type internal TerminalRunLoop<'Layout>
 
             let mutable failure: ExceptionDispatchInfo option = None
 
+            let cleanup =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                dispatching |> Option.iter (fun delivery -> (delivery :> IDisposable).Dispose())
+                                do! presentation.JoinPendingAsync()
+
+                                use cleanup = new CancellationTokenSource(TimeSpan.FromMilliseconds 250.)
+
+                                if entered then
+                                    let restore =
+                                        TerminalCapabilities.leaveModes
+                                            originalModes
+                                            modes.ManagesColorUpdates
+                                            modes.PushedKeyboard
+                                            presentation.ManagedCursorColor
+
+                                    try
+                                        let! _ = writer.WriteTextAsync(restore, cleanup.Token)
+                                        ()
+                                    // boundary: Best-effort terminal mode restore; the device may already be gone.
+                                    with _ ->
+                                        ()
+
+                                presentation.CursorRestored()
+                                modes.ManagesColorUpdates <- false
+                                modes.PushedKeyboard <- false
+                            }
+                        )
+                }
+
             try
                 try
                     run.Cancellation.Token.ThrowIfCancellationRequested()
@@ -193,7 +227,12 @@ type internal TerminalRunLoop<'Layout>
                                     // An ambiguous Escape prefix becomes a key after a short quiet period.
                                     let! ready =
                                         if decoder.HasAmbiguousEscape then
-                                            Task.WhenAny(read, Task.Delay(30, stop.Token))
+                                            task {
+                                                use delay = CancellationTokenSource.CreateLinkedTokenSource stop.Token
+                                                let! ready = Task.WhenAny(read, Task.Delay(30, delay.Token))
+                                                delay.Cancel()
+                                                return ready
+                                            }
                                         else
                                             Task.FromResult(read :> Task)
 
@@ -479,46 +518,29 @@ type internal TerminalRunLoop<'Layout>
                 // boundary: UI event loop captures primary failure so reader stop and terminal restore run first.
                 | error -> failure <- Some(ExceptionDispatchInfo.Capture error)
 
-                do! stopTerminal ()
-
-                // Input must stop before a handoff or a later run can reuse the device.
                 try
-                    do! reader
-                // boundary: The reader failure surfaces through captured failure; shutdown only joins the reader.
-                with _ ->
-                    ()
+                    do! stopTerminal ()
 
+                    // Input must stop before a handoff or a later run can reuse the device.
+                    try
+                        do! reader
+                    // boundary: The reader failure surfaces through captured failure; shutdown only joins the reader.
+                    with _ ->
+                        ()
+                // boundary: Restore terminal output even if stopping input fails.
+                with error ->
+                    match failure with
+                    | Some primary -> primary.SourceException.Data["Terminal stop"] <- error
+                    | None -> failure <- Some(ExceptionDispatchInfo.Capture error)
+
+                do! cleanup.DisposeAsync()
                 failure |> Option.iter (fun error -> error.Throw())
             finally
-                dispatching |> Option.iter (fun delivery -> (delivery :> IDisposable).Dispose())
-                presentation.JoinPending()
-
                 try
-                    use cleanup = new CancellationTokenSource(TimeSpan.FromMilliseconds 250.)
-
-                    if entered then
-                        let restore =
-                            TerminalCapabilities.leaveModes
-                                originalModes
-                                modes.ManagesColorUpdates
-                                modes.PushedKeyboard
-                                presentation.ManagedCursorColor
-
-                        try
-                            writer.WriteTextAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
-                        // boundary: Best-effort terminal mode restore; the device may already be gone.
-                        with _ ->
-                            ()
-
-                    presentation.CursorRestored()
-                    modes.ManagesColorUpdates <- false
-                    modes.PushedKeyboard <- false
+                    if startAttempted then
+                        device.Stop()
                 finally
-                    try
-                        if startAttempted then
-                            device.Stop()
-                    finally
-                        callbacks.Stopped()
+                    callbacks.Stopped()
         }
 
     member this.RunAsync(cancellation: CancellationToken) : Task =

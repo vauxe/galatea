@@ -15,6 +15,8 @@ module internal SixelCodec =
         else byte v
 
     // Gentle 4-row vertical micro-dither preserves long horizontal Sixel RLE runs across anime cel flats.
+    let private header = "\u001bP0;1;0q\"1;1;"B
+
     let private rowDither = [| 0; 1; 0; -1 |]
 
     let private putInt (buf: byte array) (pos: int byref) (value: int) =
@@ -349,7 +351,7 @@ module internal SixelCodec =
             use output = new Output(limit, max 8192 (totalPixels / 3 + 8192))
 
             // DCS 0;1;0 q " 1;1;Ph;Pv (P2=1 keeps unused bottom bits of a partial final band transparent)
-            for value in "\u001bP0;1;0q\"1;1;"B do
+            for value in header do
                 output.Byte value
 
             output.Number dstW

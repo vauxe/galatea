@@ -3,6 +3,7 @@ module internal Galatea.App.AvatarDirectorFixture
 open Galatea.Tui
 open Galatea.Avatar
 
+[<NoComparison>]
 type Observation =
     {
         snapshot: ClientSnapshot option

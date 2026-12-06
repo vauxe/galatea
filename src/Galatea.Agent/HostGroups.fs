@@ -29,6 +29,7 @@ module internal HostGroups =
             let suffix = $"\n[Full reply in Session %s{sid}, message %s{mid}.]"
             bounded (postLimit - bytes suffix) text + suffix
 
+    [<NoEquality; NoComparison>]
     type Timeline =
         | Ready of (string * int64 * int64)
         | NeedsTriggerTail of (GroupMessageRecord list -> string * int64 * int64)

@@ -239,14 +239,12 @@ module BottomChrome =
 
         let trackSpans =
             if trackWidth >= 4 then
-                let emptyChar = "─"
+                let emptyChar = '─'
 
                 match ratioOpt with
                 | None ->
                     [
-                        Ui.decoration
-                            (String.replicate trackWidth emptyChar)
-                            (TerminalTheme.foreground palette.ComposerBorder)
+                        Ui.decoration (String(emptyChar, trackWidth)) (TerminalTheme.foreground palette.ComposerBorder)
                     ]
                 | Some r ->
                     let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
@@ -265,14 +263,14 @@ module BottomChrome =
                         if idx < filled then
                             appendCell gaugeStyle.Foreground fillChar
                         else
-                            appendCell palette.ComposerBorder emptyChar
+                            appendCell palette.ComposerBorder (string<char> emptyChar)
 
                     acc
                     |> Seq.map (fun (color, sb) -> Ui.decoration (sb.ToString()) (TerminalTheme.foreground color))
                     |> Seq.toList
             elif trackWidth > 0 then
                 [
-                    Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.ComposerBorder)
+                    Ui.decoration (String('─', trackWidth)) (TerminalTheme.foreground palette.ComposerBorder)
                 ]
             else
                 []
@@ -625,7 +623,7 @@ module BottomChrome =
             yield! context
             if not context.IsEmpty then
                 yield muted " "
-            yield hairline (String.replicate (max 0 (columns - used)) "─")
+            yield hairline (String('─', max 0 (columns - used)))
             if not hints.IsEmpty then
                 yield muted " "
 
@@ -895,7 +893,7 @@ module BottomChrome =
                         [
                             Ui.span (label + " ") style
                             Ui.decoration
-                                (String.replicate (max 0 (remaining - TextWidth.measure label - 1)) "─")
+                                (String('─', max 0 (remaining - TextWidth.measure label - 1)))
                                 (TerminalTheme.foreground palette.ComposerBorder)
                         ],
                         None

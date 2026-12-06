@@ -21,7 +21,7 @@ let rec private pageActions =
     | ClientAction.PanelGesture(_, actions) -> actions |> List.collect pageActions
     | action -> [ action ]
 
-let private item id parent selector activity priority lastActivity =
+let private item id (parent: string option) selector activity priority lastActivity =
     TestJson.element (
         TestJson.objectValue
             [
@@ -111,7 +111,7 @@ let private withSessionPanel entries check =
                         })
 
             { initial with
-                panel = Some panel
+                panelStack = PanelStack.show (panel, [])
                 sessions = QueryResponseFixtures.listed entries
             }
 
@@ -258,7 +258,7 @@ let private existingTests =
                                     Width = 98
                                     Height = 18
                                 }
-                        | key when key = panel.keyScope.key "reader-body" ->
+                        | key when key = panel.ControlKey "reader-body" ->
                             Some
                                 {
                                     X = 51
@@ -369,12 +369,13 @@ let private existingTests =
                         ] do
                         let snapshot =
                             { initial with
-                                panel =
-                                    Some(
+                                panelStack =
+                                    PanelStack.show (
                                         ClientPanel.create
                                             (PanelId 0L)
                                             initial.selected
-                                            ((PanelRouter.tryCreate name "" |> Option.get))
+                                            (PanelRouter.tryCreate name "" |> Option.get),
+                                        initial.coveredPanels
                                     )
                             }
 
@@ -445,7 +446,7 @@ let private existingTests =
                                         "selector", box ("random-one")
                                         "title", box ("会议计划")
                                         "preview", box ("Other")
-                                        "parent", box (None)
+                                        "parent", box (None: string option)
                                         "activity", box ("Idle")
                                         "priority", box (2)
                                         "last_activity", box (3L)
@@ -460,7 +461,7 @@ let private existingTests =
                                         "selector", box ("random-two")
                                         "title", box ("")
                                         "preview", box ("Inspect the logs")
-                                        "parent", box (None)
+                                        "parent", box (None: string option)
                                         "activity", box ("Idle")
                                         "priority", box (2)
                                         "last_activity", box (2L)
@@ -475,7 +476,7 @@ let private existingTests =
                                         "selector", box ("random-three")
                                         "title", box ("")
                                         "preview", box ("")
-                                        "parent", box (None)
+                                        "parent", box (None: string option)
                                         "activity", box ("Idle")
                                         "priority", box (2)
                                         "last_activity", box (1L)
@@ -1102,7 +1103,7 @@ let private existingTests =
                                         let isEditor () =
                                             presentation.FocusedNode
                                             |> Option.exists (fun node ->
-                                                node.MetricName = opened.panel.Value.keyScope.key "title")
+                                                node.MetricName = opened.panel.Value.ControlKey "title")
 
                                         let focused () =
                                             presentation.FocusedNode |> Option.map _.MetricName

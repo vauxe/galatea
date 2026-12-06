@@ -220,15 +220,17 @@ let tests =
 
                         let mutable state =
                             { opened with
-                                panel =
-                                    Some
+                                panelStack =
+                                    PanelStack.show (
                                         { opened.panel.Value with
                                             state =
                                                 PanelPage.Search
                                                     { SearchState.init () with
                                                         page = Some page
                                                     }
-                                        }
+                                        },
+                                        opened.coveredPanels
+                                    )
                             }
 
                         let actions =
@@ -239,7 +241,7 @@ let tests =
 
                         let list =
                             ClientPresentationFixture.renderPanels actions state 68 18
-                            |> findList (state.panel.Value.keyScope.key "results")
+                            |> findList (state.panel.Value.ControlKey "results")
                             |> Option.defaultWith (fun () -> failtest "missing results")
 
                         Expect.equal list.Items.Length 1 "legacy result remains visible"
@@ -514,7 +516,7 @@ let tests =
                                         bindings.Bind("x", dispatch (ClientAction.OpenPanel PanelKind.Close)))
                                 else
                                     Ui.button "Cover" (dispatch ClientAction.ClosePanel)
-                                    |> Ui.key (state.panel.Value.keyScope.key "cover")
+                                    |> Ui.key (state.panel.Value.ControlKey "cover")
                                     |> Ui.region FocusRegion.Panel.key
 
                             let app =
@@ -861,11 +863,13 @@ let tests =
 
                         let original =
                             { original with
-                                panel =
-                                    Some
+                                panelStack =
+                                    PanelStack.show (
                                         { original.panel.Value with
                                             state = PanelPage.Hub previousModel
-                                        }
+                                        },
+                                        original.coveredPanels
+                                    )
                                 interaction =
                                     { original.interaction with
                                         terminal =
@@ -926,7 +930,7 @@ let tests =
                         let initial = ClientState.create (absolutePath "/project") "draft"
                         let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
                         let tools = status |> act (ClientAction.OpenPanel PanelKind.Tools) |> fst
-                        let call = tools |> ClientActions.actOpenCall "call-id" |> fst
+                        let call = tools |> ClientActions.actOpenCall (CallRef.Call "call-id") |> fst
                         let settings = call |> act (ClientAction.OpenPanel PanelKind.Settings) |> fst
                         let backCall = settings |> act ClientAction.ClosePanel |> fst
 

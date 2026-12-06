@@ -168,6 +168,7 @@ module internal Json =
     let element (value: JsonNode) =
         JsonCodec.writeElement (fun w -> value.WriteTo w)
 
+[<NoComparison>]
 type internal ChatReplay =
     {
         reasoning: string
@@ -189,6 +190,7 @@ module internal ChatReplay =
 
 /// Replay data stored in `AssistantTurn.native`: the producing provider kind and model, and the dialect's data.
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type internal NativeData =
     /// Responses output items, in output order.
     | ResponsesItems of JsonElement list
@@ -197,6 +199,7 @@ type internal NativeData =
     /// Plaintext reasoning and signed extensions returned by Chat Completions.
     | ChatContent of ChatReplay
 
+[<NoComparison>]
 type internal NativeEnvelope =
     {
         kind: string
@@ -566,6 +569,7 @@ module internal Calls =
         | _ -> JsonObject()
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type internal TurnContribution =
     | Text of string list * native: JsonElement option
     | Call of id: string * name: string * arguments: string * native: JsonElement option
@@ -573,6 +577,7 @@ type internal TurnContribution =
     | Rejected of reason: string
     | Ignored
 
+[<NoComparison>]
 type internal TurnAccumulator =
     {
         parts: string list

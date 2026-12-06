@@ -138,7 +138,7 @@ module internal Question =
                     if not state.connected then
                         yield (text "Reconnect to send. Your answer was kept.")
 
-                    let entry = frame.panel.keyScope.key (QuestionModel.answerKey question.id)
+                    let entry = frame.panel.ControlKey(QuestionModel.answerKey question.id)
 
                     let appendToAnswer typed =
                         dispatch (ClientAction.AppendQuestionAnswer(session, question.id, typed))

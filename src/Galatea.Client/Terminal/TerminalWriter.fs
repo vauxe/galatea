@@ -8,7 +8,7 @@ open System.Threading.Tasks
 
 /// One owner for terminal bytes; admission includes both queued and active work.
 type internal TerminalWriter(write: TerminalOutput * CancellationToken -> unit) =
-    let gate = obj ()
+    let gate = Lock()
     let mutable busy = false
     let mutable closed = false
 
@@ -31,11 +31,13 @@ type internal TerminalWriter(write: TerminalOutput * CancellationToken -> unit) 
                         with error ->
                             Error error
 
-                    lock gate (fun () ->
+                    Galatea.Sync.withLock gate (fun () ->
                         busy <- false
 
                         match result with
                         | Ok writtenAt -> completion.SetResult writtenAt
+                        | Error(:? OperationCanceledException as error) ->
+                            completion.SetCanceled(error.CancellationToken)
                         | Error error -> completion.SetException error))
         )
 
@@ -48,7 +50,7 @@ type internal TerminalWriter(write: TerminalOutput * CancellationToken -> unit) 
         let completion =
             TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             ObjectDisposedException.ThrowIf(closed, "TerminalWriter")
 
             if busy then
@@ -65,7 +67,7 @@ type internal TerminalWriter(write: TerminalOutput * CancellationToken -> unit) 
     interface IDisposable with
         member _.Dispose() =
             let close =
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     if closed then
                         false
                     else

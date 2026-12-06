@@ -134,12 +134,10 @@ module Composer =
                 |> add
                     state.selected
                     ((item ("shell:" + id) ItemKind.Shell "User shell" "" ClientItemSource.Local ItemState.Running)
-                     |> ClientItem.metadata (
-                         Some
-                             { ItemMetadata.empty with
-                                 shell = Some(ShellMetadata.Running command)
-                             }
-                     ))
+                     |> fun item ->
+                         { item with
+                             body = ClientItemBody.Shell(ShellMetadata.Running command)
+                         })
 
             change
                 state.selected
@@ -390,7 +388,7 @@ module Composer =
                     if text = "/" then
                         setComposer (TextEditor())
                     else
-                        finish (ComposerTray.dismissSlash text)
+                        finish (fun state -> ComposerTray.dismissSlash text state, [])
             )
         | ClientEvent.Act ClientAction.CopyComposerSelection ->
             Some(
@@ -427,7 +425,7 @@ module Composer =
 
                     let start =
                         if editor.Text.StartsWith("/", StringComparison.Ordinal) && not commandArgument then
-                            ComposerTray.dismissSlash editor.Text next |> fst, effects
+                            ComposerTray.dismissSlash editor.Text next, effects
                         else
                             next, effects
 

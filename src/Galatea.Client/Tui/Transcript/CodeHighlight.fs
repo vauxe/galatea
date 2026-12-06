@@ -1,6 +1,8 @@
 namespace Galatea.Tui
 
 open System
+open System.Buffers
+open System.Collections.Frozen
 open System.Collections.Generic
 
 /// Inline Markdown emphasis on one displayed character.
@@ -18,37 +20,39 @@ type InlineStyle =
 
 /// The lexical role of a character in a code block or diff.
 type TokenKind =
-    | Plain
-    | Keyword
-    | Literal
-    | Comment
-    | Number
-    | TypeName
-    | Function
-    | Operator
-    | Punctuation
-    | Constant
-    | Property
-    | Added
-    | Removed
-    | Macro
-    | Variable
-    | Section
-    | Regex
-    | MdHeading
-    | MdHeadingPunctuation
-    | MdQuote
-    | MdCode
-    | MdList
-    | MdLink
-    | Hunk
-    | Meta
+    | Plain = 0uy
+    | Keyword = 1uy
+    | Literal = 2uy
+    | Comment = 3uy
+    | Number = 4uy
+    | TypeName = 5uy
+    | Function = 6uy
+    | Operator = 7uy
+    | Punctuation = 8uy
+    | Constant = 9uy
+    | Property = 10uy
+    | Added = 11uy
+    | Removed = 12uy
+    | Macro = 13uy
+    | Variable = 14uy
+    | Section = 15uy
+    | Regex = 16uy
+    | MdHeading = 17uy
+    | MdHeadingPunctuation = 18uy
+    | MdQuote = 19uy
+    | MdCode = 20uy
+    | MdList = 21uy
+    | MdLink = 22uy
+    | Hunk = 23uy
+    | Meta = 24uy
 
 /// Lexical highlighting for code blocks. It recognizes
 /// comments, strings, numbers, keywords, type-like and called names, and
 /// unified diff lines. It is a tokenizer, not a parser: unusual syntax may be
 /// colored plainly, but text is never changed.
 module CodeHighlight =
+    open type TokenKind
+
     type Family =
         | CLike
         | ML
@@ -60,15 +64,15 @@ module CodeHighlight =
         | Markdown
         | Diff
 
+    [<NoEquality; NoComparison>]
     type Language =
         {
-            Name: string
-            Family: Family
-            Keywords: Set<string>
-            Constants: Set<string>
-            CaseInsensitiveKeywords: bool
+            name: string
+            family: Family
+            keywords: FrozenSet<string>
+            constants: FrozenSet<string>
             /// Whether a capitalized name is shown as a type.
-            Types: bool
+            types: bool
         }
 
     /// Carried from one line to the next.
@@ -78,9 +82,11 @@ module CodeHighlight =
         | BlockComment
         | TripleString of string
 
-    let private words (text: string) =
+    let private wordsWith (comparer: StringComparer) (text: string) =
         text.Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-        |> Set.ofArray
+        |> fun items -> items.ToFrozenSet(comparer)
+
+    let private words = wordsWith StringComparer.Ordinal
 
     let private fsharp =
         words
@@ -127,7 +133,8 @@ module CodeHighlight =
             "begin break catch continue do else elseif end exit filter finally for foreach function if in param process return switch throw trap try until while"
 
     let private sql =
-        words
+        wordsWith
+            StringComparer.OrdinalIgnoreCase
             "add all alter and as asc avg begin between by case commit count create delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit max min not null offset on or order outer primary references right rollback select set sum table then transaction union update values view when where with"
 
     let private data = words "true false null yes no on off"
@@ -135,29 +142,31 @@ module CodeHighlight =
 
     let private define name family keywords types =
         {
-            Name = name
-            Family = family
-            Constants =
-                words (
-                    match name with
-                    | "python" -> "True False None"
-                    | "javascript" -> "true false null undefined NaN Infinity"
-                    | "c" -> "true false nullptr NULL"
-                    | "sql" -> "null true false"
-                    | "yaml" -> "true false null True False Null TRUE FALSE NULL yes no on off"
-                    | "toml" -> "true false inf nan"
-                    | "go"
-                    | "ruby" -> "true false nil"
-                    | "rust" -> "true false"
-                    | "jvm" -> "true false null nil"
-                    | "fsharp"
-                    | "csharp"
-                    | "json" -> "true false null"
-                    | _ -> ""
-                )
-            Keywords = keywords
-            CaseInsensitiveKeywords = family = Sql
-            Types = types
+            name = name
+            family = family
+            constants =
+                wordsWith
+                    (if family = Sql then
+                         StringComparer.OrdinalIgnoreCase
+                     else
+                         StringComparer.Ordinal)
+                    (match name with
+                     | "python" -> "True False None"
+                     | "javascript" -> "true false null undefined NaN Infinity"
+                     | "c" -> "true false nullptr NULL"
+                     | "sql" -> "null true false"
+                     | "yaml" -> "true false null True False Null TRUE FALSE NULL yes no on off"
+                     | "toml" -> "true false inf nan"
+                     | "go"
+                     | "ruby" -> "true false nil"
+                     | "rust" -> "true false"
+                     | "jvm" -> "true false null nil"
+                     | "fsharp"
+                     | "csharp"
+                     | "json" -> "true false null"
+                     | _ -> "")
+            keywords = keywords
+            types = types
         }
 
     let private languages =
@@ -189,19 +198,23 @@ module CodeHighlight =
             [ "diff"; "patch" ], define "diff" Diff none false
         ]
 
-    /// The language named by a code fence's info string, such as "fsharp" in ```fsharp.
+        |> Seq.collect (fun (names, language) -> names |> Seq.map (fun name -> name, language))
+        |> fun entries -> entries.ToFrozenDictionary(fst, snd, StringComparer.OrdinalIgnoreCase)
+
+    let private languageNames = languages.GetAlternateLookup<ReadOnlySpan<char>>()
+    let private infoSeparators = SearchValues.Create(" {,")
+    let private punctuation = SearchValues.Create("(){}[],;.:")
+    let private operators = SearchValues.Create("+-*/%=!<>|&^~?")
+
+    /// The language named by a code fence's info string, such as "fsharp" in \`\`\`fsharp.
     let language (info: string) =
-        let name =
-            info.Trim().Split([| ' '; '{'; ',' |], StringSplitOptions.RemoveEmptyEntries)
+        let name = info.AsSpan().Trim().TrimStart(" {,".AsSpan())
+        let separator = name.IndexOfAny(infoSeparators)
+        let name = if separator < 0 then name else name.Slice(0, separator)
 
-        if name.Length = 0 then
-            None
-        else
-            let name = name[0].ToLowerInvariant()
-
-            languages
-            |> List.tryFind (fun (names, _) -> List.contains name names)
-            |> Option.map snd
+        match languageNames.TryGetValue name with
+        | true, language -> Some language
+        | _ -> None
 
     let private isIdentifierStart (value: char) =
         Char.IsLetter value || value = '_' || value = '$'
@@ -301,10 +314,10 @@ module CodeHighlight =
     let line (language: Language) (state: LineState) (text: string) : TokenKind array * LineState =
         let kinds = Array.create text.Length Plain
 
-        if language.Family = Diff then
+        if language.family = Diff then
             Array.Fill(kinds, diffLine text)
             kinds, Normal
-        elif language.Family = Markdown then
+        elif language.family = Markdown then
             markdown text kinds
             kinds, Normal
         else
@@ -317,11 +330,13 @@ module CodeHighlight =
                 && String.CompareOrdinal(text, position, marker, 0, marker.Length) = 0
 
             let blockEnd =
-                match language.Family with
+                match language.family with
                 | ML -> "*)"
                 | Markup -> "-->"
                 | _ -> "*/"
 
+            let constants = language.constants.GetAlternateLookup<ReadOnlySpan<char>>()
+            let keywords = language.keywords.GetAlternateLookup<ReadOnlySpan<char>>()
             let mutable state = state
             let mutable inTag = state = MarkupTag
             let mutable index = 0
@@ -352,19 +367,19 @@ module CodeHighlight =
             | MarkupTag -> state <- Normal
 
             let lineComment () =
-                match language.Family with
+                match language.family with
                 | CLike
                 | ML
                 | Json -> starts index "//"
-                | Css -> language.Name = "scss" && starts index "//"
+                | Css -> language.name = "scss" && starts index "//"
                 | Hash ->
                     text[index] = '#'
-                    && not (language.Name = "shell" && index > 0 && text[index - 1] = '$')
+                    && not (language.name = "shell" && index > 0 && text[index - 1] = '$')
                 | Sql -> starts index "--"
                 | _ -> false
 
             let blockStart () =
-                match language.Family with
+                match language.family with
                 | Css
                 | CLike
                 | Json
@@ -393,13 +408,13 @@ module CodeHighlight =
                 previous
 
             let keyAt start finish =
-                if language.Family <> Json && language.Name <> "yaml" && language.Name <> "toml" then
+                if language.family <> Json && language.name <> "yaml" && language.name <> "toml" then
                     false
                 else
                     let next = skipSpace finish
 
                     next < text.Length
-                    && (match language.Name with
+                    && (match language.name with
                         | "json" -> text[next] = ':'
                         | "yaml" ->
                             text[next] = ':'
@@ -428,7 +443,7 @@ module CodeHighlight =
 
                 finish
 
-            let shellVariables = language.Name = "shell" || language.Name = "powershell"
+            let shellVariables = language.name = "shell" || language.name = "powershell"
 
             let variableEnd position =
                 let braces = starts position "${"
@@ -437,8 +452,8 @@ module CodeHighlight =
                 while i < text.Length
                       && (Char.IsLetterOrDigit text[i]
                           || text[i] = '_'
-                          || (language.Family = Css && text[i] = '-')
-                          || (language.Name = "powershell" && text[i] = ':')) do
+                          || (language.family = Css && text[i] = '-')
+                          || (language.name = "powershell" && text[i] = ':')) do
                     i <- i + 1
 
                 if braces && i < text.Length && text[i] = '}' then
@@ -490,10 +505,10 @@ module CodeHighlight =
                 elif
                     (value = '"'
                      && (starts index "\"\"\"")
-                     && (language.Family = ML || language.Family = Hash))
-                    || (value = '\'' && starts index "'''" && language.Family = Hash)
+                     && (language.family = ML || language.family = Hash))
+                    || (value = '\'' && starts index "'''" && language.family = Hash)
                 then
-                    let delimiter = text.Substring(index, 3)
+                    let delimiter = if value = '"' then "\"\"\"" else "'''"
                     let finish = text.IndexOf(delimiter, index + 3, StringComparison.Ordinal)
 
                     if finish < 0 then
@@ -505,12 +520,12 @@ module CodeHighlight =
                         index <- finish + 3
                 elif
                     value = '"'
-                    || (value = '`' && language.Family = CLike)
+                    || (value = '`' && language.family = CLike)
                     || (value = '\''
-                        && language.Family <> ML
+                        && language.family <> ML
                         && not (index > 0 && isIdentifierPart text[index - 1]))
                     || (value = '\''
-                        && language.Family = ML
+                        && language.family = ML
                         && index + 2 < text.Length
                         && (text[index + 2] = '\'' || (text[index + 1] = '\\' && index + 3 < text.Length)))
                 then
@@ -533,7 +548,7 @@ module CodeHighlight =
                                 let after = variableEnd i
                                 mark i after Variable
                                 i <- after
-                            elif text[i] = (if language.Name = "powershell" then '`' else '\\') then
+                            elif text[i] = (if language.name = "powershell" then '`' else '\\') then
                                 i <- i + 2
                             else
                                 i <- i + 1
@@ -542,7 +557,7 @@ module CodeHighlight =
                 elif
                     index = firstNonSpace
                     && value = '['
-                    && (language.Name = "ini" || language.Name = "toml")
+                    && (language.name = "ini" || language.name = "toml")
                 then
                     let doubleBracket = starts index "[["
                     let close = if doubleBracket then "]]" else "]"
@@ -556,33 +571,33 @@ module CodeHighlight =
                         index <- index + 1
                 elif
                     (value = '@'
-                     && (language.Name = "python"
-                         || language.Name = "javascript"
-                         || language.Name = "jvm"))
-                    || (language.Name = "yaml" && (value = '&' || value = '*'))
+                     && (language.name = "python"
+                         || language.name = "javascript"
+                         || language.name = "jvm"))
+                    || (language.name = "yaml" && (value = '&' || value = '*'))
                 then
                     let finish = nameEnd (index + 1)
                     mark index finish (if finish > index + 1 then Macro else Operator)
                     index <- finish
-                elif value = '$' && (shellVariables || language.Family = Css) then
+                elif value = '$' && (shellVariables || language.family = Css) then
                     let finish = variableEnd index
 
-                    if language.Family = Css then
+                    if language.family = Css then
                         cssValue <- cssValue || cssDeclaration index (skipSpace finish)
 
                     mark index finish Variable
                     index <- finish
-                elif language.Family = Css && starts index "--" then
+                elif language.family = Css && starts index "--" then
                     let finish = nameEnd (index + 2)
                     cssValue <- cssValue || cssDeclaration index (skipSpace finish)
                     mark index finish Variable
                     index <- finish
-                elif language.Family = Css && (value = '#' || value = '.') then
+                elif language.family = Css && (value = '#' || value = '.') then
                     let finish = nameEnd (index + 1)
                     mark index finish (if cssValue && value = '#' then Regex else TypeName)
                     index <- finish
                 elif
-                    language.Name = "javascript"
+                    language.name = "javascript"
                     && value = '/'
                     && (let prev = previousNonSpace index in prev < 0 || "=(:,[!;".Contains text[prev])
                 then
@@ -617,7 +632,7 @@ module CodeHighlight =
 
                     mark index finish (if keyAt index finish then Property else Number)
                     index <- finish
-                elif language.Family = Markup && value = '<' then
+                elif language.family = Markup && value = '<' then
                     // A tag name, then attribute names up to the closing bracket.
                     let mutable finish = index + 1
 
@@ -642,37 +657,37 @@ module CodeHighlight =
 
                     while finish < text.Length
                           && (isIdentifierPart text[finish]
-                              || ((language.Family = Markup
-                                   || language.Family = Css
-                                   || language.Name = "yaml"
-                                   || language.Name = "toml")
+                              || ((language.family = Markup
+                                   || language.family = Css
+                                   || language.name = "yaml"
+                                   || language.name = "toml")
                                   && text[finish] = '-')
-                              || (language.Family = Markup && text[finish] = ':')) do
+                              || (language.family = Markup && text[finish] = ':')) do
                         finish <- finish + 1
 
-                    let word = text.Substring(index, finish - index)
+                    let word = text.AsSpan(index, finish - index)
                     let mutable next = finish
 
                     while next < text.Length && Char.IsWhiteSpace text[next] do
                         next <- next + 1
 
                     let kind =
-                        if language.Family = Markup then
+                        if language.family = Markup then
                             if inTag && next < text.Length && text[next] = '=' then
                                 Property
                             else
                                 Plain
-                        elif language.Name = "rust" && word = "unsafe" then
+                        elif language.name = "rust" && word.SequenceEqual("unsafe".AsSpan()) then
                             Removed
                         elif
-                            language.Name = "rust"
+                            language.name = "rust"
                             && finish < text.Length
                             && text[finish] = '!'
                             && not (starts finish "!=")
                         then
                             finish <- finish + 1
                             Macro
-                        elif language.Family = Css then
+                        elif language.family = Css then
                             if cssDeclaration index next then
                                 cssValue <- true
                                 Property
@@ -682,30 +697,16 @@ module CodeHighlight =
                                 TypeName
                         elif keyAt index finish then
                             Property
-                        elif
-                            language.Constants.Contains(
-                                if language.CaseInsensitiveKeywords then
-                                    word.ToLowerInvariant()
-                                else
-                                    word
-                            )
-                        then
+                        elif constants.Contains word then
                             Constant
-                        elif
-                            language.Keywords.Contains(
-                                if language.CaseInsensitiveKeywords then
-                                    word.ToLowerInvariant()
-                                else
-                                    word
-                            )
-                        then
+                        elif keywords.Contains word then
                             Keyword
-                        elif next < text.Length && text[next] = '(' && language.Family <> Json then
+                        elif next < text.Length && text[next] = '(' && language.family <> Json then
                             Function
-                        elif language.Types && Char.IsUpper word[0] then
+                        elif language.types && Char.IsUpper word[0] then
                             TypeName
                         elif
-                            (language.Name = "data" || language.Name = "ini")
+                            (language.name = "data" || language.name = "ini")
                             && next < text.Length
                             && (text[next] = ':' || text[next] = '=')
                             && index = firstNonSpace
@@ -717,19 +718,19 @@ module CodeHighlight =
                     mark index finish kind
                     index <- finish
                 else
-                    if language.Family <> Markup || inTag then
+                    if language.family <> Markup || inTag then
                         if
-                            "(){}[],;.:".IndexOf(value) >= 0
-                            || (language.Family = Markup && (value = '>' || value = '/'))
+                            punctuation.Contains value
+                            || (language.family = Markup && (value = '>' || value = '/'))
                         then
                             kinds[index] <- Punctuation
-                        elif "+-*/%=!<>|&^~?".IndexOf(value) >= 0 then
+                        elif operators.Contains value then
                             kinds[index] <- Operator
 
-                    if language.Family = Css && (value = ';' || value = '{' || value = '}') then
+                    if language.family = Css && (value = ';' || value = '{' || value = '}') then
                         cssValue <- false
 
-                    if language.Family = Markup && value = '>' then
+                    if language.family = Markup && value = '>' then
                         inTag <- false
 
                     index <- index + 1

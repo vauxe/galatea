@@ -437,7 +437,7 @@ let lifecycleRegressions =
                         [ Part.Text "persistent prompt" ],
                         { id = "print"; digest = "digest" },
                         None,
-                        None
+                        (None: int64 option)
                     )
                     |> Result.defaultWith failtest
 
@@ -796,11 +796,11 @@ let lifecycleRegressions =
                                                 ]
                                         }
                                 permissionScope =
-                                    fun _ scope ->
+                                    fun _ scope _ ->
                                         if boundary = "scope" && Interlocked.Increment(&scopes) = 2 then
                                             fail boundary
 
-                                        Ok scope
+                                        Task.FromResult(Ok scope)
                                 rules =
                                     fun () ->
                                         if boundary = "rules" && Interlocked.Increment(&rules) = 2 then

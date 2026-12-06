@@ -51,7 +51,7 @@ let private state () =
     let initial = ClientState.create "/project" "main"
 
     { initial with
-        connected = true
+        connection = ConnectionState.Connected
         nowMs = 4000L
         turnTimings = Map.ofList [ "abcd-one", { startedMs = 0L; stepStartedMs = 0L } ]
         sessions =
@@ -100,7 +100,12 @@ let private existingTests =
                     let reader = (running.interaction.reader running.readerKey).Scroll(-1)
 
                     Expect.stringStarts
-                        (ClientChrome.latestLabel 0 reader { running with connected = false })
+                        (ClientChrome.latestLabel
+                            0
+                            reader
+                            { running with
+                                connection = ConnectionState.Disconnected
+                            })
                         "⠋ ↓"
                         "an offline local shell still runs behind the reader"
 
@@ -231,7 +236,11 @@ let private existingTests =
 
                     Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
 
-                    let offline = { current with connected = false }
+                    let offline =
+                        { current with
+                            connection = ConnectionState.Disconnected
+                        }
+
                     let offlineHorizon = BottomChrome.horizonSpans palette 100 0 offline
                     let label = field offlineHorizon "Offline"
                     Expect.equal label.Style.Foreground palette.Attention "connection problem has attention color"
@@ -263,7 +272,13 @@ let private existingTests =
                                 original.conversations.Add(
                                     "main",
                                     { original.conversations["main"] with
-                                        gitBranchCache = Some("/project", Some "abcd-one", Some "topic")
+                                        gitBranchCache =
+                                            Some
+                                                {
+                                                    directory = "/project"
+                                                    session = Some "abcd-one"
+                                                    branch = Some "topic"
+                                                }
                                     }
                                 )
                         }
@@ -351,11 +366,11 @@ let private existingTests =
 
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    for stateName, _blockedCalls, connected, label, color in
+                    for stateName, connected, label, color in
                         [
-                            "waiting", [], true, "Waiting for you", palette.Attention
-                            "closed", [], true, "Closed", palette.Muted
-                            "idle", [], false, "Offline", palette.Attention
+                            "waiting", true, "Waiting for you", palette.Attention
+                            "closed", true, "Closed", palette.Muted
+                            "idle", false, "Offline", palette.Attention
                         ] do
                         let snapshot =
                             { (original.sessions.detail "abcd-one").Value with
@@ -369,7 +384,11 @@ let private existingTests =
 
                         let current =
                             { original with
-                                connected = connected
+                                connection =
+                                    (if connected then
+                                         ConnectionState.Connected
+                                     else
+                                         ConnectionState.Disconnected)
                                 sessions = original.sessions.observe DetailSource.Read (snapshot)
                             }
 
@@ -388,7 +407,11 @@ let private existingTests =
                     for connected in [ true; false ] do
                         let current =
                             { original with
-                                connected = connected
+                                connection =
+                                    (if connected then
+                                         ConnectionState.Connected
+                                     else
+                                         ConnectionState.Disconnected)
                                 attention = Set.ofList [ "abcd-one"; "abcd-two" ]
                             }
 
@@ -411,7 +434,7 @@ let private existingTests =
 
                     let selected =
                         { initial with
-                            connected = true
+                            connection = ConnectionState.Connected
                             conversations =
                                 initial.conversations.Add(
                                     "draft",
@@ -489,7 +512,10 @@ let private existingTests =
                     Expect.stringContains (statusText first) firstId "full backend identity remains inspectable"
                 testCase "compact horizon retains disconnection and Status exposes last known details"
                 <| fun _ ->
-                    let disconnected = { state () with connected = false }
+                    let disconnected =
+                        { state () with
+                            connection = ConnectionState.Disconnected
+                        }
 
                     let palette = TerminalTheme.createForBackground None
 
@@ -1031,7 +1057,12 @@ let private existingTests =
                                     { original.conversations["main"] with
                                         workdir = "/very/long/nested/project"
                                         gitBranchCache =
-                                            Some("/very/long/nested/project", Some "abcd-one", Some "topic")
+                                            Some
+                                                {
+                                                    directory = "/very/long/nested/project"
+                                                    session = Some "abcd-one"
+                                                    branch = Some "topic"
+                                                }
                                     }
                                 )
                         }
@@ -1055,7 +1086,13 @@ let private existingTests =
                                 original.conversations.Add(
                                     "main",
                                     { original.conversations["main"] with
-                                        gitBranchCache = Some("/project", Some "abcd-one", Some "topic")
+                                        gitBranchCache =
+                                            Some
+                                                {
+                                                    directory = "/project"
+                                                    session = Some "abcd-one"
+                                                    branch = Some "topic"
+                                                }
                                     }
                                 )
                         }
@@ -1253,7 +1290,7 @@ module private Presentation =
                             "section headings use the header role"
 
                         Expect.isTrue
-                            (buffer[2, 0].Style.Attributes.HasFlag TextAttributes.Bold)
+                            ((buffer[2, 0].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
                             "headings retain typographic weight"
 
                         Expect.equal buffer[0, 1].Text "❯" "crisp cursor"
@@ -1269,7 +1306,7 @@ module private Presentation =
                             "selected text uses the foreground"
 
                         Expect.isTrue
-                            (buffer[2, 1].Style.Attributes.HasFlag TextAttributes.Bold)
+                            ((buffer[2, 1].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
                             "selection uses weight"
 
                         if palette.SelectionTint = Color.Default then
@@ -1279,11 +1316,11 @@ module private Presentation =
                                 "ANSI selection stays on native canvas"
 
                             Expect.isTrue
-                                (buffer[2, 1].Style.Attributes.HasFlag TextAttributes.Reverse)
+                                ((buffer[2, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
                                 "ANSI selection has an inverse-text fallback"
 
                             Expect.isFalse
-                                (buffer[29, 1].Style.Attributes.HasFlag TextAttributes.Reverse)
+                                ((buffer[29, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
                                 "fallback never inverts the whole row"
                         else
                             Expect.notEqual
@@ -1454,7 +1491,7 @@ module private ContextBar =
                     Expect.isLessThan breakdown spend "spend follows breakdown vertically"
                     Expect.stringContains screen "cache" "cache summary in title"
 
-                    let bindings = configured (find (state.panel.Value.keyScope.key "scroll") tree)
+                    let bindings = configured (find (state.panel.Value.ControlKey "scroll") tree)
 
                     for key in [ "c"; "t" ] do
                         bindings.TryFind(KeyChord.tryParse key |> Option.get)

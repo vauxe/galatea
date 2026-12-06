@@ -78,11 +78,9 @@ module internal ClientShell =
                 result.output
                 ClientItemSource.Local
                 (if share then ItemState.NotShared else ItemState.LocalOnly))
-             |> ClientItem.metadata (
-                 Some
-                     { ItemMetadata.empty with
-                         shell = Some shell
-                     }
-             ))
+             |> fun item ->
+                 { item with
+                     body = ClientItemBody.Shell shell
+                 })
 
         entry, prefix + text

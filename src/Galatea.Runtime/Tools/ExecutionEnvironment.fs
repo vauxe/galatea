@@ -11,6 +11,7 @@ type internal ShellLaunch =
     | Sandboxed of ShellAccess
     | Unsandboxed
 
+[<NoEquality; NoComparison>]
 type internal CommandPlan =
     {
         program: string

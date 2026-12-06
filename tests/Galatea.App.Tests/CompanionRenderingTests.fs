@@ -949,7 +949,8 @@ let private rendererTests =
                 fillRect bitmap (RectF(20.f, 1.f, 21.f, 2.f)) Colors.white
                 File.WriteAllBytes(Path.Combine(fixture.Root, "pose.png"), png bitmap)
                 let pack = fixture.Load()
-                Expect.isFalse pack.NaturalBounds.IsEmpty "the pose contributes opaque art"
+                let natural = pack.NaturalBounds
+                Expect.isFalse natural.IsEmpty "the pose contributes opaque art"
                 Expect.equal pack.HeadBounds.Left 12.f "protected left boundary"
 
                 Expect.isGreaterThan
@@ -1007,9 +1008,8 @@ let private rendererTests =
                             placement.Top + pack.HeadBounds.Bottom * scale
                         )
 
-                    Expect.isTrue
-                        (RectF(-0.001f, -0.001f, w + 0.001f, h + 0.001f).Contains projected)
-                        "entire rotated face and all pose hair fit"
+                    let viewport = RectF(-0.001f, -0.001f, w + 0.001f, h + 0.001f)
+                    Expect.isTrue (viewport.Contains projected) "entire rotated face and all pose hair fit"
 
                     let natural = renderer.Render req
                     let proud = renderer.Render { req with Pose = PoseSlot.Proud }
@@ -1102,7 +1102,8 @@ let private rendererTests =
 
                 let placement = CompanionRenderer.placement pack 320.f 640.f
                 let scale = placement.Width / float32 pack.Canvas.Width
-                Expect.equal (pack.NaturalBounds.Height * scale) 640.f "portrait fills 100% of the viewport height"
+                let natural = pack.NaturalBounds
+                Expect.equal (natural.Height * scale) 640.f "portrait fills 100% of the viewport height"
 
                 for pose in [ PoseSlot.Natural; PoseSlot.Proud ] do
                     let frame = renderer.Render { req with Pose = pose }
@@ -1139,16 +1140,13 @@ let private rendererTests =
                         placement.Top + head.Bottom * scale
                     )
 
-                Expect.isLessThan scale (h / pack.NaturalBounds.Height) "face width limits height fit"
+                let natural = pack.NaturalBounds
+                Expect.isLessThan scale (h / natural.Height) "face width limits height fit"
 
-                Expect.isTrue
-                    (RectF(-0.001f, 0.f, w + 0.001f, h).Contains projected)
-                    "protected head is inside the slit"
+                let viewport = RectF(-0.001f, 0.f, w + 0.001f, h)
+                Expect.isTrue (viewport.Contains projected) "protected head is inside the slit"
 
-                Expect.isLessThanOrEqual
-                    (abs (placement.Top + pack.NaturalBounds.Bottom * scale - h))
-                    0.001f
-                    "bottom alignment"
+                Expect.isLessThanOrEqual (abs (placement.Top + natural.Bottom * scale - h)) 0.001f "bottom alignment"
 
                 let natural = renderer.Render req
                 let proud = renderer.Render { req with Pose = PoseSlot.Proud }

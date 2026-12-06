@@ -153,7 +153,7 @@ type private Client(data, work) =
                             (TestJson.objectValue
                                 [
                                     "text", box (message)
-                                    "attachments", box ([])
+                                    "attachments", box ([]: string list)
                                     "context_only", box (false)
                                     "target",
                                     box (
@@ -1665,7 +1665,7 @@ let private printProcessTests =
                                                         (TestJson.objectValue
                                                             [
                                                                 "text", box ("other client's prompt")
-                                                                "attachments", box ([])
+                                                                "attachments", box ([]: string list)
                                                                 "context_only", box (false)
                                                                 "target",
                                                                 box (
@@ -2140,7 +2140,7 @@ let private forcedRetirementTest =
                             }
                         directory = Some root
                         sessionDirectory = root
-                        worktreeReads = fun () -> Ok(None, [])
+                        worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
                         reviewedPath = None
                         commitObservation = fun commit -> commit ()
                         yieldTurn = ignore
@@ -2258,7 +2258,7 @@ let private reloadProcessTests =
                                             Expect.equal (TestJson.operation event) "settings" (event.GetRawText())
                                             (TestJson.payload event).GetProperty("items")
 
-                                        let update id version mounts =
+                                        let update id version (mounts: JsonElement list) =
                                             task {
                                                 let section =
                                                     TestJson.objectValue
@@ -2293,7 +2293,7 @@ let private reloadProcessTests =
                                                                         [
                                                                             "text", box ("setup")
                                                                             "context_only", box (true)
-                                                                            "attachments", box ([])
+                                                                            "attachments", box ([]: string list)
                                                                             "target",
                                                                             box (
                                                                                 (TestJson.objectValue
@@ -3455,6 +3455,8 @@ let tests =
                                             }
 
                                         ChatGptCredentials.write defaultPath registration
+                                        |> Result.defaultWith (fst >> _.message >> failtest)
+
                                         let original = File.ReadAllBytes defaultPath
 
                                         for credentials, state, nextAction in
@@ -3474,6 +3476,7 @@ let tests =
                                                 { registration with
                                                     tokens = credentials
                                                 }
+                                            |> Result.defaultWith (fst >> _.message >> failtest)
 
                                             let! code, output, errors =
                                                 command root root [ "auth"; "status"; selected ]
@@ -3539,12 +3542,17 @@ let tests =
                                     }
 
                                 ChatGptCredentials.write path registration
+                                |> Result.defaultWith (fst >> _.message >> failtest)
+
                                 let before = File.ReadAllBytes path
 
                                 do!
                                     task {
-                                        use! _held = ChatGptCredentials.acquire path CancellationToken.None
+                                        let! acquired = ChatGptCredentials.tryAcquire path CancellationToken.None
+                                        use _held = acquired |> Result.defaultWith (fst >> _.message >> failtest)
+
                                         ChatGptCredentials.writeText marker "Refresh in progress."
+                                        |> Result.defaultWith (fst >> _.message >> failtest)
 
                                         let! code, text, errors =
                                             (command root root [ "auth"; "status"; path ])
@@ -3565,7 +3573,10 @@ let tests =
                                         Expect.isTrue (File.Exists marker) "refresh marker unchanged"
                                     }
 
-                                let source = (ChatGptAuth.createSource path |> ChatGptOAuth.orRaise).Value
+                                let source =
+                                    (ChatGptAuth.createSource path
+                                     |> Result.defaultWith (fst >> _.message >> failtest))
+                                        .Value
 
                                 match! source.authorize CancellationToken.None with
                                 | Error(error, _) ->
@@ -3585,6 +3596,7 @@ let tests =
                                                     expiresAt = DateTimeOffset.UtcNow.AddHours 1.
                                                 }
                                     }
+                                |> Result.defaultWith (fst >> _.message >> failtest)
 
                                 File.Delete marker
                                 let! code, text, errors = command root root [ "auth"; "status"; path ]

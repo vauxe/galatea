@@ -51,24 +51,45 @@ type KeyPress =
 /// The text form of key presses, as written in key-binding preferences:
 /// modifiers in the order Ctrl, Alt, Shift, Super, then the key name.
 module KeyChord =
+    let private keyName key =
+        match key with
+        | Key.Character text -> text
+        | Key.Function number -> "F" + number.ToString(CultureInfo.InvariantCulture)
+        | Key.Enter -> "Enter"
+        | Key.Tab -> "Tab"
+        | Key.Backspace -> "Backspace"
+        | Key.Escape -> "Esc"
+        | Key.Space -> "Space"
+        | Key.Up -> "Up"
+        | Key.Down -> "Down"
+        | Key.Left -> "Left"
+        | Key.Right -> "Right"
+        | Key.Home -> "Home"
+        | Key.End -> "End"
+        | Key.PageUp -> "PageUp"
+        | Key.PageDown -> "PageDown"
+        | Key.Insert -> "Insert"
+        | Key.Delete -> "Delete"
+
     let private names =
         [
-            Key.Enter, "Enter"
-            Key.Tab, "Tab"
-            Key.Backspace, "Backspace"
-            Key.Escape, "Esc"
-            Key.Space, "Space"
-            Key.Up, "Up"
-            Key.Down, "Down"
-            Key.Left, "Left"
-            Key.Right, "Right"
-            Key.Home, "Home"
-            Key.End, "End"
-            Key.PageUp, "PageUp"
-            Key.PageDown, "PageDown"
-            Key.Insert, "Insert"
-            Key.Delete, "Delete"
+            Key.Enter
+            Key.Tab
+            Key.Backspace
+            Key.Escape
+            Key.Space
+            Key.Up
+            Key.Down
+            Key.Left
+            Key.Right
+            Key.Home
+            Key.End
+            Key.PageUp
+            Key.PageDown
+            Key.Insert
+            Key.Delete
         ]
+        |> List.map (fun key -> key, keyName key)
 
     let private modifierNames =
         [
@@ -84,12 +105,6 @@ module KeyChord =
             text.ToUpperInvariant()
         else
             text
-
-    let private keyName key =
-        match key with
-        | Key.Character text -> text
-        | Key.Function number -> "F" + number.ToString(CultureInfo.InvariantCulture)
-        | named -> names |> List.find (fun (candidate, _) -> candidate = named) |> snd
 
     let format (press: KeyPress) =
         let prefix =

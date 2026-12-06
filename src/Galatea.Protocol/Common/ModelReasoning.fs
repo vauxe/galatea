@@ -29,16 +29,19 @@ module ModelReasoning =
         |> Seq.toList
 
     let chooseDefault levels preferred =
-        [ yield! Option.toList preferred; "medium"; "high" ]
-        |> List.tryFind (fun value -> List.contains value levels)
-        |> Option.defaultWith (fun () -> List.head levels)
+        preferred
+        |> Option.filter (fun value -> List.contains value levels)
+        |> Option.orElseWith (fun () -> [ "medium"; "high" ] |> List.tryFind (fun value -> List.contains value levels))
+        |> Option.orElseWith (fun () -> List.tryHead levels)
 
     let private catalog =
         lazy
             ModelCatalog.models.Value
-            |> Seq.map (fun model ->
+            |> Seq.choose (fun model ->
                 let levels = sanitizeLevels model.reasoningLevels
-                model.slug.ToLowerInvariant(), (levels, chooseDefault levels (Some model.defaultReasoningLevel)))
+
+                chooseDefault levels (Some model.defaultReasoningLevel)
+                |> Option.map (fun level -> model.slug.ToLowerInvariant(), (levels, level)))
             |> Map.ofSeq
 
     let private knownSupport kind endpoint (slug: string) =
@@ -157,7 +160,9 @@ module ModelReasoning =
                         | ReasoningSupport.Supported(_, preferred) -> Some preferred
                         | _ -> None)
 
-                ReasoningSupport.Supported(levels, chooseDefault levels preferred)
+                match chooseDefault levels preferred with
+                | Some level -> ReasoningSupport.Supported(levels, level)
+                | None -> ReasoningSupport.Unsupported
 
 type AvailableModel =
     {

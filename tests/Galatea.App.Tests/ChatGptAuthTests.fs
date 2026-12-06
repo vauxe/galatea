@@ -52,9 +52,6 @@ let private withFileAsync action =
 
 let private run (work: Task<'a>) = task { return! work }
 
-let private rejection action =
-    Expect.throws action "invalid authorization must be rejected"
-
 let private canListDirectory path =
     try
         Directory.GetFiles path |> ignore
@@ -62,24 +59,29 @@ let private canListDirectory path =
     with :? UnauthorizedAccessException ->
         false
 
-let private rejectionAsync action =
-    Expect.throwsAsync (fun () -> action () |> Async.AwaitTask) "invalid authorization must be rejected"
-    |> Async.StartAsTask
-
 let private valid outcome =
     outcome
     |> Result.defaultWith (fun reason -> failtestf "unexpected error: %O" reason)
 
 let private objectOf raw = ChatGptOAuth.objectOf raw |> valid
 
-let private createSourceWith refresh path =
-    ChatGptAuth.createSourceWith refresh path |> orRaise
+let private write path registration =
+    ChatGptCredentials.write path registration |> valid
 
-let private authorize (source: ChatGptAuth.Source) cancellation =
+let private writeText path text =
+    ChatGptCredentials.writeText path text |> valid
+
+let private read path =
+    ChatGptCredentials.tryRead path |> valid
+
+let private acquire path cancellation =
     task {
-        let! outcome = source.authorize cancellation
-        return orRaise outcome
+        let! outcome = ChatGptCredentials.tryAcquire path cancellation
+        return valid outcome
     }
+
+let private createSourceWith refresh path =
+    ChatGptAuth.createSourceWith refresh path |> valid
 
 let private keys (rsa: RSA) =
     let key = rsa.ExportParameters false
@@ -216,7 +218,7 @@ let private unitTests =
                         withFileAsync (fun path ->
                             task {
                                 let expired = registration (DateTimeOffset.UtcNow.AddHours -1.)
-                                ChatGptCredentials.write path expired
+                                write path expired
 
                                 let source =
                                     createSourceWith
@@ -227,7 +229,7 @@ let private unitTests =
                                 Directory.CreateDirectory(path + ".refreshing") |> ignore
                                 let! result = source.authorize CancellationToken.None
                                 Expect.isError result "failed journal publication"
-                                Expect.equal (ChatGptCredentials.read path) (Some expired) "stored grant intact"
+                                Expect.equal (read path) (Some expired) "stored grant intact"
 
                                 Expect.isEmpty
                                     (Directory.GetFiles(Path.GetDirectoryName path |> nonNull, "*.galatea.tmp"))
@@ -255,7 +257,7 @@ let private unitTests =
                         withFileAsync (fun path ->
                             task {
                                 let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                ChatGptCredentials.write path saved
+                                write path saved
                                 use cancellation = new CancellationTokenSource()
 
                                 let discovery _ _ =
@@ -288,8 +290,8 @@ let private unitTests =
 
                                 let! confirmed = ChatGptLogin.logoutWith revoke path cancellation.Token
                                 Expect.isTrue interrupted "the backoff observes cancellation"
-                                Expect.isFalse confirmed "remote revocation unconfirmed"
-                                Expect.isNone (ChatGptCredentials.read path).Value.tokens "local credentials cleared"
+                                Expect.isFalse (valid confirmed) "remote revocation unconfirmed"
+                                Expect.isNone (read path).Value.tokens "local credentials cleared"
                             })
 
                     testCaseTask "credential and lock creation stay private and require a readable sync directory"
@@ -298,8 +300,8 @@ let private unitTests =
                             task {
                                 let parent = Path.Combine(Path.GetDirectoryName(path) |> nonNull, "one", "two")
                                 let file = Path.Combine(parent, "registration.json")
-                                use! held = ChatGptCredentials.acquire file CancellationToken.None
-                                ChatGptCredentials.writeText file "first"
+                                use! held = acquire file CancellationToken.None
+                                writeText file "first"
                                 Expect.equal (int (File.GetUnixFileMode file)) 0o600 "registration mode"
                                 Expect.equal (int (File.GetUnixFileMode held.SafeFileHandle)) 0o600 "lock mode"
                                 File.SetUnixFileMode(parent, enum 0o300)
@@ -307,7 +309,7 @@ let private unitTests =
                                 try
                                     if not (canListDirectory parent) then
                                         Expect.throwsT<UnauthorizedAccessException>
-                                            (fun () -> ChatGptCredentials.writeText file "second")
+                                            (fun () -> writeText file "second")
                                             "strict replacement requires directory sync"
 
                                         Expect.equal (File.ReadAllText file) "first" "previous credentials remain"
@@ -327,21 +329,25 @@ let private unitTests =
                                 if not (canListDirectory drop) then
                                     for attempt in 1..2 do
                                         Expect.throwsT<UnauthorizedAccessException>
-                                            (fun () -> ChatGptCredentials.writeText path "value")
+                                            (fun () -> writeText path "value")
                                             $"credential write {attempt} must fail"
 
                                     Expect.isFalse (Directory.Exists parent) "the unsynced directory was removed"
                             finally
                                 File.SetUnixFileMode(drop, enum 0o700)
 
-                            ChatGptCredentials.writeText path "value"
-                            Expect.equal (ChatGptCredentials.readText path) "value" "retry after restoring read access")
+                            writeText path "value"
+
+                            Expect.equal
+                                (ChatGptCredentials.readText path |> valid)
+                                "value"
+                                "retry after restoring read access")
 
                     testCaseTask "unsafe ChatGPT lock files return an authorization refusal"
                     <| fun () ->
                         withFileAsync (fun path ->
                             task {
-                                ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddHours 1.))
+                                write path (registration (DateTimeOffset.UtcNow.AddHours 1.))
 
                                 let source =
                                     createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
@@ -544,7 +550,7 @@ let private unitTests =
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
 
-                                        ChatGptCredentials.write
+                                        write
                                             path
                                             { saved with
                                                 tokens =
@@ -556,17 +562,13 @@ let private unitTests =
                                             createSourceWith (fun _ _ _ -> failtest "must not refresh") path
                                             |> Option.get
 
-                                        do!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        Expect.isError refused "invalid authorization must be rejected"
 
 
                                         return
                                             Expect.equal
-                                                (ChatGptCredentials.read path |> Option.get).subject
+                                                (read path |> Option.get).subject
                                                 saved.subject
                                                 "identity retained"
                                     })
@@ -579,9 +581,7 @@ let private unitTests =
                             do!
                                 withFileAsync (fun path ->
                                     task {
-                                        ChatGptCredentials.write
-                                            path
-                                            (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
+                                        write path (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
 
                                         use cancellation = new CancellationTokenSource()
 
@@ -612,7 +612,7 @@ let private unitTests =
 
                                         let create () =
                                             ChatGptAuth.createTrackedSourceWith lifetime refresh path
-                                            |> orRaise
+                                            |> valid
                                             |> Option.get
 
                                         let one = create ()
@@ -630,7 +630,7 @@ let private unitTests =
                                         awaited1 |> fun result -> Expect.isTrue result "refresh entered"
                                         cancellation.Cancel()
                                         let draining = lifetime.Drain()
-                                        let second = authorize two CancellationToken.None
+                                        let second = two.authorize CancellationToken.None
 
                                         try
                                             do!
@@ -661,11 +661,11 @@ let private unitTests =
                                         Expect.equal count 1 "one rotating exchange"
 
                                         Expect.equal
-                                            authorization
+                                            (valid authorization)
                                             [ "Authorization", "Bearer replacement" ]
                                             "replacement shared without private headers"
 
-                                        let persisted = ChatGptCredentials.read path |> Option.get
+                                        let persisted = read path |> Option.get
 
                                         Expect.equal
                                             persisted.tokens.Value.refreshToken
@@ -686,7 +686,7 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
 
                                         let source =
                                             createSourceWith
@@ -705,14 +705,10 @@ let private unitTests =
                                                 path
                                             |> Option.get
 
-                                        do!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        Expect.isError refused "invalid authorization must be rejected"
 
-                                        let retained = ChatGptCredentials.read path |> Option.get
+                                        let retained = read path |> Option.get
                                         Expect.isNone retained.tokens "unusable tokens removed"
                                         return Expect.equal retained.clientId saved.clientId "registration survives"
                                     })
@@ -734,9 +730,7 @@ let private unitTests =
                                 do!
                                     withFileAsync (fun path ->
                                         task {
-                                            ChatGptCredentials.write
-                                                path
-                                                (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
+                                            write path (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
 
                                             use handler =
                                                 { new HttpMessageHandler() with
@@ -807,7 +801,7 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
 
                                         let source =
                                             createSourceWith
@@ -826,11 +820,11 @@ let private unitTests =
                                                 path
                                             |> Option.get
 
-                                        try
-                                            let! awaited6 = authorize source CancellationToken.None |> run
-                                            awaited6 |> ignore
-                                            failtest "Expected temporary refresh failure"
-                                        with ProviderErrors.Failure(error, _) ->
+                                        let! outcome = source.authorize CancellationToken.None
+
+                                        match outcome with
+                                        | Ok _ -> failtest "Expected temporary refresh failure"
+                                        | Error(error, _) ->
                                             Expect.equal
                                                 error.kind
                                                 Galatea.Agent.ProviderErrorKind.Unavailable
@@ -838,7 +832,7 @@ let private unitTests =
 
                                             Expect.isFalse error.started "inference was not submitted"
 
-                                        Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
+                                        Expect.equal (read path) (Some saved) "credentials retained"
 
                                         return
                                             Expect.isFalse
@@ -853,9 +847,7 @@ let private unitTests =
                             do!
                                 withFileAsync (fun path ->
                                     task {
-                                        ChatGptCredentials.write
-                                            path
-                                            (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
+                                        write path (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
 
                                         let mutable count = 0
 
@@ -870,26 +862,18 @@ let private unitTests =
                                                 path
                                             |> Option.get
 
-                                        do!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        Expect.isError refused "invalid authorization must be rejected"
 
 
-                                        do!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        Expect.isError refused "invalid authorization must be rejected"
 
                                         Expect.equal count 1 "uncertain rotation is fenced"
 
                                         return
                                             Expect.isSome
-                                                (ChatGptCredentials.read path |> Option.bind _.tokens)
+                                                (read path |> Option.bind _.tokens)
                                                 "credentials preserved for recovery"
                                     })
 
@@ -901,7 +885,7 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
                                         let mutable count = 0
 
                                         let source =
@@ -920,11 +904,11 @@ let private unitTests =
                                             |> Option.get
 
                                         for _ in 1..2 do
-                                            try
-                                                let! awaited = authorize source CancellationToken.None |> run
-                                                awaited |> ignore
-                                                failtest "Expected refresh transport failure"
-                                            with ProviderErrors.Failure(error, _) ->
+                                            let! outcome = source.authorize CancellationToken.None
+
+                                            match outcome with
+                                            | Ok _ -> failtest "Expected refresh transport failure"
+                                            | Error(error, _) ->
                                                 Expect.equal
                                                     error.kind
                                                     Galatea.Agent.ProviderErrorKind.Unavailable
@@ -936,11 +920,7 @@ let private unitTests =
 
                                         Expect.equal count 2 "the unsent grant can be retried"
 
-                                        return
-                                            Expect.equal
-                                                (ChatGptCredentials.read path)
-                                                (Some saved)
-                                                "credentials retained"
+                                        return Expect.equal (read path) (Some saved) "credentials retained"
                                     })
                         }
                     testCaseTask "a token grant cancelled before sending reports that it was not sent"
@@ -962,19 +942,15 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
 
                                         let source =
                                             createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
 
-                                        ChatGptCredentials.write path { saved with subject = "other" }
+                                        write path { saved with subject = "other" }
 
-                                        return!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        return Expect.isError refused "invalid authorization must be rejected"
 
                                     })
 
@@ -986,20 +962,21 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
 
-                                        Expect.equal
-                                            (ChatGptCredentials.read path).Value.clientId
-                                            saved.clientId
-                                            "round trip"
+                                        Expect.equal (read path).Value.clientId saved.clientId "round trip"
 
                                         Expect.equal
                                             (File.GetUnixFileMode path)
                                             (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                                             "owner-only file"
 
-                                        ChatGptCredentials.writeText path """{"auth_mode":"chatgpt","tokens":{}}"""
-                                        return rejection (fun () -> ChatGptCredentials.read path |> ignore)
+                                        writeText path """{"auth_mode":"chatgpt","tokens":{}}"""
+
+                                        return
+                                            Expect.isError
+                                                (ChatGptCredentials.tryRead path)
+                                                "invalid authorization must be rejected"
                                     })
 
                         }
@@ -1098,7 +1075,7 @@ let private unitTests =
                                 withFileAsync (fun path ->
                                     task {
                                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                        ChatGptCredentials.write path saved
+                                        write path saved
 
                                         let source =
                                             createSourceWith
@@ -1122,9 +1099,9 @@ let private unitTests =
                                         let! confirmed =
                                             ChatGptLogin.logoutWith revoke path CancellationToken.None |> run
 
-                                        Expect.isFalse confirmed "remote revocation was not confirmed"
+                                        Expect.isFalse (valid confirmed) "remote revocation was not confirmed"
                                         Expect.equal revocations 1 "attempt before clearing local tokens"
-                                        let retained = ChatGptCredentials.read path |> Option.get
+                                        let retained = read path |> Option.get
                                         Expect.isNone retained.tokens "local tokens removed"
 
                                         Expect.equal
@@ -1132,12 +1109,8 @@ let private unitTests =
                                             saved.clientId
                                             "registration retained for reauthorization"
 
-                                        return!
-                                            rejectionAsync (fun () ->
-                                                task {
-                                                    let! _ = authorize source CancellationToken.None
-                                                    return ()
-                                                })
+                                        let! refused = source.authorize CancellationToken.None
+                                        return Expect.isError refused "invalid authorization must be rejected"
 
                                     })
 
@@ -1201,10 +1174,10 @@ let private browserLogin validIdentity idleConnection =
 
                     let services: ChatGptLogin.Services =
                         {
-                            hostId = fun _ -> Task.FromResult "urn:uuid:fixture"
+                            hostId = fun _ -> Task.FromResult(Ok "urn:uuid:fixture")
                             signingKeys = fun _ -> Task.FromResult(Ok(keys rsa))
                             openBrowser =
-                                fun localUrl ->
+                                fun localUrl _ ->
                                     Expect.isTrue
                                         (localUrl.StartsWith("http://127.0.0.1:", StringComparison.Ordinal))
                                         "browser handoff is local"
@@ -1266,6 +1239,8 @@ let private browserLogin validIdentity idleConnection =
 
                                             Expect.equal (int completed.StatusCode) 200 "verified callback accepted"
                                         }
+
+                                    Task.CompletedTask
                             grant =
                                 fun fields _ ->
                                     exchanges <- exchanges + 1
@@ -1320,23 +1295,19 @@ let private browserLogin validIdentity idleConnection =
 
                     if validIdentity then
                         let! saved = run login
-                        Expect.equal saved.subject "subject" "verified account"
+                        Expect.equal (valid saved).subject "subject" "verified account"
 
                         Expect.equal
-                            (ChatGptCredentials.read path |> Option.get).tokens.Value.accessToken
+                            (read path |> Option.get).tokens.Value.accessToken
                             "new-access"
                             "saved only after verification"
 
                         Expect.isFalse (File.Exists(path + ".pending-client")) "pending registration committed"
                     else
-                        do!
-                            rejectionAsync (fun () ->
-                                task {
-                                    let! _ = run login
-                                    return ()
-                                })
+                        let! refused = login
+                        Expect.isError refused "invalid authorization must be rejected"
 
-                        Expect.isNone (ChatGptCredentials.read path) "invalid identity cannot create credentials"
+                        Expect.isNone (read path) "invalid identity cannot create credentials"
 
                         Expect.equal
                             (File.ReadAllText(path + ".pending-client"))
@@ -1352,7 +1323,7 @@ let private browserLogin validIdentity idleConnection =
                         do! browserWork
                         Expect.equal parameters["client_id"] "oaiapp_test" "retry reuses issued client"
                         Expect.isFalse (parameters.ContainsKey "agent_name_hint") "retry is not a new registration"
-                        Expect.equal recovered.subject "subject" "retry validates identity before commit"
+                        Expect.equal (valid recovered).subject "subject" "retry validates identity before commit"
                         return Expect.equal exchanges 2 "one exchange per attempt"
                 })
 
@@ -1380,11 +1351,11 @@ let private discoveryTests =
 
                         check ChatGptCredentials.LocalState.Unregistered
 
-                        ChatGptCredentials.write path { saved with tokens = None }
+                        write path { saved with tokens = None }
                         check ChatGptCredentials.LocalState.SignedOut
                         let tokens = saved.tokens.Value
 
-                        ChatGptCredentials.write
+                        write
                             path
                             { saved with
                                 tokens = Some { tokens with scopes = [] }
@@ -1397,22 +1368,22 @@ let private discoveryTests =
                                 expiresAt = now.AddHours(-1.)
                             }
 
-                        ChatGptCredentials.write path { saved with tokens = Some expired }
+                        write path { saved with tokens = Some expired }
                         check ChatGptCredentials.LocalState.Refreshable
 
-                        ChatGptCredentials.write
+                        write
                             path
                             { saved with
                                 tokens = Some { expired with refreshToken = None }
                             }
 
                         check ChatGptCredentials.LocalState.Expired
-                        ChatGptCredentials.write path saved
+                        write path saved
                         check ChatGptCredentials.LocalState.Ready
                         Expect.equal (current ()).email (Some "person@example.test") "control characters stripped"
 
-                        use! _held = ChatGptCredentials.acquire path CancellationToken.None
-                        ChatGptCredentials.writeText (path + ".refreshing") "pending"
+                        use! _held = acquire path CancellationToken.None
+                        writeText (path + ".refreshing") "pending"
                         check ChatGptCredentials.LocalState.RefreshPending
                         File.Delete(path + ".refreshing")
                         File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
@@ -1428,7 +1399,7 @@ let private discoveryTests =
                     task {
                         let directory = Path.GetDirectoryName path |> nonNull
                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                        ChatGptCredentials.write path saved
+                        write path saved
 
                         let config =
                             """{"providers":{"sub":{"kind":"chatgpt","auth_file":PATH}},"model":{"provider":"sub","model":"gpt-6.1-terra"}}"""
@@ -1461,14 +1432,14 @@ let private discoveryTests =
                         Expect.equal (window ()) 780000L "advertised total wins"
                         Expect.isNone (state.LookupWindow provider "GPT-6.1-TERRA") "exact slug required"
 
-                        ChatGptCredentials.write
+                        write
                             path
                             { saved with
                                 subject = "second-account"
                             }
 
                         Expect.equal (window ()) 500000L "replacement account has no cached window"
-                        ChatGptCredentials.write path saved
+                        write path saved
                         File.WriteAllText(file, config.Replace("sub", "renamed"))
                         state.Reload() |> valid |> ignore
                         learn identity [ model ] |> ignore
@@ -1493,9 +1464,7 @@ let private discoveryTests =
                                 idToken = "id-sentinel"
                             }
 
-                        ChatGptCredentials.write
-                            (AgentDirectory.chatGptAuthPath directory)
-                            { saved with tokens = Some tokens }
+                        write (AgentDirectory.chatGptAuthPath directory) { saved with tokens = Some tokens }
 
                         File.WriteAllText(Config.configurationPath directory, "{}")
                         let configuration = Config.load directory |> valid
@@ -1529,7 +1498,7 @@ let private discoveryTests =
                         Expect.isError (sources.Get "/") "a registration path must name a file"
                         Expect.isError (sources.Get path) "no registration before first login"
 
-                        ChatGptCredentials.write
+                        write
                             path
                             { saved with
                                 tokens = Some { saved.tokens.Value with scopes = [] }
@@ -1553,7 +1522,7 @@ let private discoveryTests =
 
                         let! refused = query ()
                         Expect.isError refused "plan scope required"
-                        ChatGptCredentials.write path saved
+                        write path saved
                         let! granted = query ()
 
                         Expect.equal
@@ -1561,7 +1530,7 @@ let private discoveryTests =
                             (Ok [ "z", "Zed"; "a", "A" ])
                             "consent usable in same host"
 
-                        ChatGptCredentials.write path { saved with subject = "other" }
+                        write path { saved with subject = "other" }
 
                         match! query () with
                         | Error(error, _) ->
@@ -1579,9 +1548,9 @@ let private discoveryTests =
                         let alias = Path.Combine(directory, "selected")
                         let registrationPath home = Path.Combine(home, "auth.json")
                         let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                        ChatGptCredentials.write (registrationPath first) saved
+                        write (registrationPath first) saved
 
-                        ChatGptCredentials.write
+                        write
                             (registrationPath second)
                             { saved with
                                 subject = "second-account"

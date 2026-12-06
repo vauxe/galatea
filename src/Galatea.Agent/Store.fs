@@ -134,6 +134,16 @@ type internal SessionStaging(sessions: string) =
         member _.Dispose() =
             owned |> Option.iter (fun folder -> Directory.Delete(folder, true))
 
+type private CheckoutSlot() =
+    let mutable reserved = true
+
+    member _.IsReserved = reserved
+
+    member _.TryRelease() =
+        let wasReserved = reserved
+        reserved <- false
+        wasReserved
+
 /// Shared persistent storage for Sessions, messages, and tasks.
 type Store
     private
@@ -145,11 +155,12 @@ type Store
         held: Microsoft.Win32.SafeHandles.SafeFileHandle
     ) =
     let historyCursorKey = Security.Cryptography.RandomNumberGenerator.GetBytes 32
-    let writeGate = obj ()
-    let readGate = obj ()
-    let observationGate = obj ()
-    let historyGate = obj ()
+    let writeGate = Lock()
+    let readGate = Lock()
+    let observationGate = Lock()
+    let historyGate = Lock()
     let historyShutdown = new CancellationTokenSource()
+    let mutable historyClosed = false
     let historyAdmissions = new CountdownEvent(1)
     let historySlots = new SemaphoreSlim(2, 2)
     let mutable activeHistoryQueries = 0
@@ -382,7 +393,7 @@ type Store
                 temporary.Delete true
 
     let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             use transaction = connection.BeginTransaction(deferred = deferred)
             let result = body transaction
             transaction.Commit()
@@ -395,7 +406,7 @@ type Store
         transact writeGate writeConnection false body
 
     let writeResult (body: SqliteTransaction -> Result<'T, string>) =
-        lock writeGate (fun () ->
+        Galatea.Sync.withLock writeGate (fun () ->
             use transaction = writeConnection.BeginTransaction(deferred = false)
             let result = body transaction
 
@@ -406,16 +417,15 @@ type Store
 
     // A checkout hook can await Git before registering its Creating row. Its logical call owns
     // one slot until that registration commits or the hook exits without registering.
-    let checkoutSlot = AsyncLocal<bool ref option>()
+    let checkoutSlot = AsyncLocal<CheckoutSlot option>()
     let mutable unregisteredCheckouts = 0
 
-    let releaseSlot (slot: bool ref) =
-        if slot.Value then
-            slot.Value <- false
+    let releaseSlot (slot: CheckoutSlot) =
+        if slot.TryRelease() then
             unregisteredCheckouts <- unregisteredCheckouts - 1
 
     let registerWorktree action =
-        lock writeGate (fun () ->
+        Galatea.Sync.withLock writeGate (fun () ->
             writeResult action
             |> Result.map (fun () -> checkoutSlot.Value |> Option.iter releaseSlot))
 
@@ -557,6 +567,8 @@ type Store
 
     member internal _.ReadTransaction action = read action
 
+    member internal _.Write action = write action
+
     member internal _.WriteTransaction action = writeResult action
 
     member _.GetWorktree(id: string) =
@@ -620,7 +632,7 @@ type Store
                 StoreWorktrees.read)
 
     member internal _.ReserveCheckoutSlot(limit) =
-        lock writeGate (fun () ->
+        Galatea.Sync.withLock writeGate (fun () ->
             match limit with
             | Some maximum when
                 transact writeGate writeConnection true StoreWorktrees.activeCount
@@ -630,15 +642,18 @@ type Store
                 Error(StoreWorktrees.activeLimitError maximum)
             | _ ->
                 let previous = checkoutSlot.Value
-                let slot = ref true
+                let slot = CheckoutSlot()
                 checkoutSlot.Value <- Some slot
                 unregisteredCheckouts <- unregisteredCheckouts + 1
 
                 Ok
                     { new IDisposable with
                         member _.Dispose() =
-                            checkoutSlot.Value <- previous
-                            lock writeGate (fun () -> releaseSlot slot)
+                            match checkoutSlot.Value with
+                            | Some current when Object.ReferenceEquals(current, slot) -> checkoutSlot.Value <- previous
+                            | _ -> ()
+
+                            Galatea.Sync.withLock writeGate (fun () -> releaseSlot slot)
                     })
 
     member _.RegisterWorktree(wt, owner, now) =
@@ -656,7 +671,10 @@ type Store
 
             let otherSlots =
                 unregisteredCheckouts
-                - (if checkoutSlot.Value |> Option.exists _.Value then 1 else 0)
+                - (if checkoutSlot.Value |> Option.exists _.IsReserved then
+                       1
+                   else
+                       0)
 
             match maxActive with
             | Some limit when StoreWorktrees.activeCount tx + otherSlots >= limit ->
@@ -763,8 +781,8 @@ type Store
         let clock = Diagnostics.Stopwatch.StartNew()
 
         let admission =
-            lock historyGate (fun () ->
-                if historyShutdown.IsCancellationRequested then
+            Galatea.Sync.withLock historyGate (fun () ->
+                if historyClosed then
                     None
                 else
                     let source =
@@ -1473,7 +1491,7 @@ type Store
         | None -> read page
         | Some _ ->
             let admitted =
-                lock historyGate (fun () -> not historyShutdown.IsCancellationRequested && historySlots.Wait(0))
+                Galatea.Sync.withLock historyGate (fun () -> not historyClosed && historySlots.Wait(0))
 
             if not admitted then
                 Error "Conversation search is busy. Retry when an active history read completes."
@@ -2030,7 +2048,7 @@ type Store
             markClean transaction session
             List.map fst recovery.settle, messages)
 
-    member internal _.TryMarkClean(SessionId id as session, plan) =
+    member internal _.TryMarkClean(SessionId id as session, plan: TaskRecord list -> Message list -> RecoveryPlan) =
         write (fun transaction ->
             let dirty =
                 query
@@ -2056,7 +2074,7 @@ type Store
     member _.Tasks(session) =
         read (fun transaction -> tasksIn transaction session)
 
-    member internal _.DeleteRows(SessionId id, ?reclaimed: string list) =
+    member internal _.DeleteRows(SessionId id, now: DateTimeOffset, ?reclaimed: string list) =
         write (fun transaction ->
             let removed =
                 query
@@ -2066,8 +2084,7 @@ type Store
                     (fun reader -> reader.GetString 0)
 
             for sid in removed do
-                GroupRows.cancelSession transaction (SessionId sid) DateTimeOffset.UtcNow
-                |> ignore
+                GroupRows.cancelSession transaction (SessionId sid) now |> ignore
 
             let json = StoreJson.strings removed
 
@@ -2121,25 +2138,32 @@ type Store
 
     interface IDisposable with
         member _.Dispose() =
-            lock historyGate (fun () ->
-                if not historyShutdown.IsCancellationRequested then
-                    historyShutdown.Cancel()
-                    // Wait for queued callers to leave Wait before draining permits held by private readers.
-                    historyAdmissions.Signal() |> ignore
-                    historyAdmissions.Wait()
-                    historySlots.Wait()
-                    historySlots.Wait()
-                    historyAdmissions.Dispose()
-                    historySlots.Dispose()
-                    historyShutdown.Dispose()
+            let close =
+                Galatea.Sync.withLock historyGate (fun () ->
+                    if historyClosed then
+                        false
+                    else
+                        historyClosed <- true
+                        true)
 
+            if close then
+                historyShutdown.Cancel()
+                // Wait for queued callers to leave Wait before draining permits held by private readers.
+                historyAdmissions.Signal() |> ignore
+                historyAdmissions.Wait()
+                historySlots.Wait()
+                historySlots.Wait()
+                historyAdmissions.Dispose()
+                historySlots.Dispose()
+                historyShutdown.Dispose()
+
+                try
+                    Galatea.Sync.withLock readGate readConnection.Dispose
+                finally
                     try
-                        lock readGate readConnection.Dispose
-                    finally
                         try
-                            try
-                                lock observationGate observationConnection.Dispose
-                            finally
-                                lock writeGate writeConnection.Dispose
+                            Galatea.Sync.withLock observationGate observationConnection.Dispose
                         finally
-                            held.Dispose())
+                            Galatea.Sync.withLock writeGate writeConnection.Dispose
+                    finally
+                        held.Dispose()

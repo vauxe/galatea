@@ -15,6 +15,7 @@ type UiFrameTiming =
         OutputCharacters: int
     }
 
+[<NoComparison>]
 type internal PreparedTerminalFrame<'Layout> =
     {
         Frame: Frame
@@ -27,11 +28,13 @@ type internal PreparedTerminalFrame<'Layout> =
         ComposedAt: int64
     }
 
+[<NoEquality; NoComparison>]
 type private PresentationOutput<'Layout> =
     | Frame of PreparedTerminalFrame<'Layout>
     | Control
     | Clipboard of settle: (Result<unit, string> -> unit) * recover: (unit -> unit)
 
+[<NoEquality; NoComparison>]
 type private PresentationWrite<'Layout> =
     {
         Completion: Task<int64>
@@ -200,21 +203,26 @@ type internal TerminalPresentation<'Layout>() =
         | _ -> None
 
     /// The owner cancels transport first. A failed or abandoned frame never commits.
-    member _.JoinPending() =
-        let pending = writing
-        writing <- None
+    member _.JoinPendingAsync() =
+        task {
+            let pending = writing
+            writing <- None
 
-        pending
-        |> Option.iter (fun operation ->
-            match operation.Output with
-            | Clipboard(settle, _) -> settleClipboard operation.Completion settle |> ignore
-            | _ ->
-                try
-                    operation.Completion.GetAwaiter().GetResult() |> ignore
+            match pending with
+            | Some operation ->
+                let! result =
+                    task {
+                        try
+                            let! _ = operation.Completion
+                            return Ok()
+                        // boundary: Shutdown settles abandoned output before terminal mode restoration.
+                        with error ->
+                            return Error error.Message
+                    }
 
-                    match operation.Output with
-                    | Frame frame -> cursorWritten frame.EffectiveCursorColor
-                    | _ -> ()
-                // boundary: Shutdown joins abandoned output before attempting terminal mode restoration.
-                with _ ->
-                    ())
+                match operation.Output, result with
+                | Clipboard(settle, _), _ -> settle result
+                | Frame frame, Ok() -> cursorWritten frame.EffectiveCursorColor
+                | _ -> ()
+            | None -> ()
+        }

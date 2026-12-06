@@ -16,6 +16,7 @@ type ConversationBranch =
     }
 
 /// The messages and tasks read for one Session, with its streaming model step.
+[<NoComparison>]
 type SessionRecords =
     {
         messages: Map<string, MessageSnapshot>

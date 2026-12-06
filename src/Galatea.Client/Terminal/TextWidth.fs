@@ -1,6 +1,7 @@
 namespace Galatea.Terminal
 
 open System
+open System.Buffers
 open System.Globalization
 open System.Text
 open Wcwidth
@@ -48,31 +49,43 @@ module TextWidth =
                 index <- index + length
         }
 
-    /// Columns occupied by the cluster `text[start .. start + length - 1]`.
-    let cluster (text: string) start length =
-        if isPrintableAscii text start length then
+    let private runeAtStart (text: ReadOnlySpan<char>) =
+        let mutable rune = Rune()
+        let mutable consumed = 0
+
+        if Rune.DecodeFromUtf16(text, &rune, &consumed) <> OperationStatus.Done then
+            invalidArg "text" "The text starts with an invalid Unicode scalar."
+
+        rune
+
+    let private clusterSpan (text: ReadOnlySpan<char>) =
+        if text.Length = 1 && text[0] >= ' ' && text[0] <= '~' then
             1
         else
-            let first = Rune.GetRuneAt(text, start)
+            let first = runeAtStart text
 
             if isControl first then
                 1
             elif isRegionalIndicator first then
                 // A flag is a pair of regional indicators; a lone one is narrow.
                 if
-                    length >= 4
-                    && isRegionalIndicator (Rune.GetRuneAt(text, start + first.Utf16SequenceLength))
+                    text.Length >= 4
+                    && isRegionalIndicator (runeAtStart (text.Slice(first.Utf16SequenceLength)))
                 then
                     2
                 else
                     1
             elif
-                length > first.Utf16SequenceLength
-                && text.IndexOf(char variationSelector16, start, length) >= 0
+                text.Length > first.Utf16SequenceLength
+                && text.Contains(char variationSelector16)
             then
                 2
             else
                 max 0 (UnicodeCalculator.GetWidth first)
+
+    /// Columns occupied by the cluster `text[start .. start + length - 1]`.
+    let cluster (text: string) start length =
+        clusterSpan (text.AsSpan(start, length))
 
     /// The text a cell draws for the cluster, with controls made visible.
     let display (text: string) start length =
@@ -86,23 +99,23 @@ module TextWidth =
             else
                 text.Substring(start, length)
 
-    /// Total columns of a string under this rule.
-    let measure (text: string) =
-        let mutable offset = 0
+    /// Total columns of a UTF-16 span under this rule.
+    let measureSpan (text: ReadOnlySpan<char>) =
+        let nonAscii = text.IndexOfAnyExceptInRange(' ', '~')
 
-        while offset < text.Length && text[offset] >= ' ' && text[offset] < '\u007f' do
-            offset <- offset + 1
-
-        if offset = text.Length then
-            offset
+        if nonAscii < 0 then
+            text.Length
         else
             // The first non-ASCII scalar can join the last ASCII character.
-            offset <- max 0 (offset - 1)
+            let mutable offset = max 0 (nonAscii - 1)
             let mutable width = offset
 
             while offset < text.Length do
-                let length = StringInfo.GetNextTextElementLength(text, offset)
-                width <- width + cluster text offset length
+                let remaining = text.Slice offset
+                let length = StringInfo.GetNextTextElementLength remaining
+                width <- width + clusterSpan (remaining.Slice(0, length))
                 offset <- offset + length
 
             width
+
+    let measure (text: string) = measureSpan (text.AsSpan())

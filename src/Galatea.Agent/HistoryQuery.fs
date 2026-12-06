@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 open System
-open System.Collections.Generic
+open System.Collections.Frozen
 open System.Globalization
 open System.Text
 open System.Text.Encodings.Web
@@ -16,7 +16,7 @@ module internal HistoryQuery =
     let deadline = TimeSpan.FromSeconds 2.
 
     let private names (values: string list) =
-        HashSet<string>(values, StringComparer.OrdinalIgnoreCase)
+        values.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
 
     let private tables =
         names
@@ -183,6 +183,8 @@ module internal HistoryQuery =
 
         connection.CreateFunction("regexp", Func<_, _, _>(predicate matches), true)
 
+    let private blockCommentEnd = "*/"B
+
     let private trailingTrivia (tail: ReadOnlySpan<byte>) =
         let mutable i = 0
 
@@ -198,7 +200,7 @@ module internal HistoryQuery =
                 let newline = tail.Slice(i + 2).IndexOf(byte '\n')
                 i <- if newline < 0 then tail.Length else i + 3 + newline
             | '/' when i + 1 < tail.Length && tail[i + 1] = byte '*' ->
-                let close = tail.Slice(i + 2).IndexOf(ReadOnlySpan("*/"B))
+                let close = tail.Slice(i + 2).IndexOf(ReadOnlySpan blockCommentEnd)
                 i <- if close < 0 then tail.Length else i + 4 + close
             | _ -> i <- tail.Length + 1
 
@@ -214,7 +216,7 @@ module internal HistoryQuery =
 
     // The relaxed encoder still escapes supplementary scalars. Skip escaped backslashes in literal SQL text.
     let private surrogateEscapes =
-        Regex(@"\\\\|\\uD[89AB][0-9A-F]{2}\\uD[C-F][0-9A-F]{2}")
+        Regex(@"\\\\|\\uD[89AB][0-9A-F]{2}\\uD[C-F][0-9A-F]{2}", RegexOptions.CultureInvariant)
 
     let private encode write =
         let json = JsonOutput.renderWith jsonOptions write
@@ -370,13 +372,13 @@ module internal HistoryQuery =
                 handle,
                 1000,
                 delegate_progress (fun _ -> if interrupted () then 1 else 0),
-                null
+                (null: objnull)
             )
             // Connect FTS5 before authorization: its schema initialization requires SQLite metadata access.
             raw.sqlite3_exec (handle, "BEGIN DEFERRED; SELECT rowid FROM main.messages_fts LIMIT 0;")
             |> check handle
 
-            raw.sqlite3_set_authorizer (handle, authorize, null) |> check handle
+            raw.sqlite3_set_authorizer (handle, authorize, (null: objnull)) |> check handle
             // Closing this private, non-pooled connection rolls back the read transaction on every exit.
             Interlocked.Increment(&activeQueries) |> ignore
 

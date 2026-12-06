@@ -68,7 +68,7 @@ module ClientNavigation =
                 region = FocusRegion.Panel
             }
 
-    let private focusOpenedPanel state =
+    let private focusOpenedPanel (state: ClientSnapshot) =
         match state.panel |> Option.bind (PanelFocus.initial state) with
         | Some key -> panelFocus key state
         | None -> region FocusRegion.Panel state

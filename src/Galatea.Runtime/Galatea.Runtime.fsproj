@@ -1,6 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
   <ItemGroup>
+    <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
     <Compile Include="Media/GifValidation.fs" />
     <Compile Include="Media/ImagePreparation.fs" />

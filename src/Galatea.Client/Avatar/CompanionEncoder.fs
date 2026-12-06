@@ -270,6 +270,7 @@ module internal CompanionEncoder =
         | Catchlight
 
     [<Struct>]
+    [<NoComparison>]
     type private Shade =
         {
             Lab: Vector3

@@ -412,7 +412,14 @@ let groupTests =
                 Expect.equal (f.host.SendContext(root.id, Source.System "private", [])) error "context"
 
                 Expect.equal
-                    (f.host.SendWhenIdle(root.id, Source.User, [], { id = "p"; digest = "p" }, None, None))
+                    (f.host.SendWhenIdle(
+                        root.id,
+                        Source.User,
+                        [],
+                        { id = "p"; digest = "p" },
+                        None,
+                        (None: int64 option)
+                    ))
                     error
                     "print"
 
@@ -904,7 +911,9 @@ let groupTests =
                         f.host.EditGroup(id, { edit [] with archived = Some true })
                         |> Result.defaultWith failtest
                         |> ignore
-                    | "rewind" -> f.host.Rewind(sid "first", None) |> Result.defaultWith failtest
+                    | "rewind" ->
+                        let! rewound = f.host.Rewind(sid "first", None)
+                        rewound |> Result.defaultWith failtest
                     | _ -> f.host.DeleteGroup id |> Result.defaultWith failtest
 
                     do! settle f
@@ -934,13 +943,15 @@ let groupTests =
                     fixture (fun c ->
                         { c with
                             permissionScope =
-                                fun _ scope ->
-                                    Ok
-                                        { scope with
-                                            worktreeRoot = Some "/managed"
-                                            readablePaths = [ "/managed/owned"; "/data/memory/project" ]
-                                            protectedPaths = [ "/data" ]
-                                        }
+                                fun _ scope _ ->
+                                    Task.FromResult(
+                                        Ok
+                                            { scope with
+                                                worktreeRoot = Some "/managed"
+                                                readablePaths = [ "/managed/owned"; "/data/memory/project" ]
+                                                protectedPaths = [ "/data" ]
+                                            }
+                                    )
                             toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
                             sealWorktree =
                                 fun wt _ ->

@@ -117,7 +117,7 @@ module internal ClientRequests =
 
     let saveInProgress = "A settings save is already in progress."
 
-    let private send initiatedByUser target panelScope context request state =
+    let private send initiatedByUser target panelScope context request (state: ClientSnapshot) =
         let pending =
             {
                 target = target

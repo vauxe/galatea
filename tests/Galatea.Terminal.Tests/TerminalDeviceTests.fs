@@ -70,6 +70,17 @@ let private cancelled (pending: Task<byte array>) =
             })
         "a cancelled read wakes without input"
 
+let private termios fd =
+    let settings = Array.zeroCreate<byte> 256
+    Expect.equal (Libc.tcgetattr (fd, settings)) 0 "read PTY settings"
+    settings
+
+let private canonical (settings: byte array) =
+    if OperatingSystem.IsMacOS() then
+        BitConverter.ToUInt64(settings, 24) &&& 0x100UL <> 0UL
+    else
+        BitConverter.ToUInt32(settings, 12) &&& 0x2u <> 0u
+
 let runPtyProbe () =
     task {
         use terminal = new UnixTerminalDevice()
@@ -110,18 +121,28 @@ let runPtyProbe () =
 
         device.Start()
         device.Stop()
+
+        let stopped =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        device.Start()
+        let pending = device.Read CancellationToken.None
+
+        use _stopFromResize =
+            device.Resized.Subscribe(fun () ->
+                device.Stop()
+                stopped.TrySetResult() |> ignore)
+
+        Expect.equal (UnixPty.kill (Environment.ProcessId, 28)) 0 "send SIGWINCH to stop from the resize callback"
+        do! stopped.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+        do! cancelled pending
+        Expect.isTrue (canonical (termios 0)) "the resize callback restored canonical mode"
+
+        // Leave this device started so only ProcessExit can restore its modes.
+        let exitDevice = new UnixTerminalDevice() :> ITerminalDevice
+        exitDevice.Start()
+        Expect.isFalse (canonical (termios 0)) "the subprocess leaves raw mode active before exit"
     }
-
-let private termios fd =
-    let settings = Array.zeroCreate<byte> 256
-    Expect.equal (Libc.tcgetattr (fd, settings)) 0 "read PTY settings"
-    settings
-
-let private canonical (settings: byte array) =
-    if OperatingSystem.IsMacOS() then
-        BitConverter.ToUInt64(settings, 24) &&& 0x100UL <> 0UL
-    else
-        BitConverter.ToUInt32(settings, 12) &&& 0x2u <> 0u
 
 let private maskPendin (settings: byte array) =
     // Darwin can set PENDIN when returning to canonical mode.
@@ -225,7 +246,7 @@ let private verifyPty () =
                 let restored = termios slave
                 maskPendin original
                 maskPendin restored
-                Expect.equal restored original "Stop restored all terminal settings"
+                Expect.equal restored original "ProcessExit restored all terminal settings"
             finally
                 if status.IsNone then
                     UnixPty.kill (pid, 9) |> ignore
@@ -251,7 +272,7 @@ let tests =
                     Expect.isGreaterThanOrEqual statusFlags 0 "read file status flags"
                     Expect.equal (descriptorFlags &&& 1) 1 "FD_CLOEXEC is set"
                     Expect.equal (statusFlags &&& nonblocking) nonblocking "O_NONBLOCK is set"
-            testCaseTask "a real PTY reports size, reads raw input and restores original termios after a failed stop"
+            testCaseTask "a real PTY preserves input, reentrant stops and exit restoration"
             <| verifyPty
             testCaseTask "wake pulses preserve a pending read and input arrives immediately"
             <| fun () ->

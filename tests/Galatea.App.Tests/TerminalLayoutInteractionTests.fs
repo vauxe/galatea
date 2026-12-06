@@ -305,7 +305,9 @@ let tests =
                                 ClientTransition.update
                                     0L
                                     (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
-                                    { initial with connected = true }
+                                    { initial with
+                                        connection = ConnectionState.Connected
+                                    }
                                 |> fst
 
                             let view () =

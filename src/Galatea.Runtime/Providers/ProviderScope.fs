@@ -2,6 +2,7 @@ namespace Galatea.App.Providers
 
 open Galatea.App.Common
 open System
+open System.Runtime.ExceptionServices
 open System.Buffers.Binary
 open System.Collections.Generic
 open System.ComponentModel
@@ -16,12 +17,14 @@ open Galatea.Agent
 
 /// One request's stream decoder, by dialect.
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type internal Decoder =
     | Responses of ResponsesDialect.State
     | Messages of MessagesDialect.State
     | Chat of ChatDialect.State
 
 /// A request's decoding progress: the decoder and whether generation produced output.
+[<NoComparison>]
 type internal StreamState = { decoder: Decoder; generated: bool }
 
 module internal Exchange =
@@ -114,7 +117,7 @@ module internal Credentials =
 
 module internal ImageFiles =
     /// One snapshot per file; repeated occurrences still consume their full wire share.
-    let load maximum imageDetail (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
+    let load maximum (imageDetail: string option) (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
         let rec read remaining images references =
             match references with
             | [] -> Ok images
@@ -153,7 +156,7 @@ module internal ImageFiles =
 /// Shares each account binding across Sessions that use the same registration file.
 type internal RegistrationSources
     (createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>) =
-    let gate = obj ()
+    let gate = Lock()
 
     let sources =
         Dictionary<string, Lazy<Result<ChatGptAuth.Source, ProviderError>>>(StringComparer.Ordinal)
@@ -165,7 +168,7 @@ type internal RegistrationSources
         |> Result.mapError ProviderErrors.localError
         |> Result.bind (fun canonical ->
             let source =
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     match paths.TryGetValue path with
                     | true, original when original <> canonical ->
                         Error(
@@ -193,7 +196,7 @@ type internal RegistrationSources
                 match value.Value with
                 | Ok source -> Ok(canonical, source)
                 | Error error ->
-                    lock gate (fun () ->
+                    Galatea.Sync.withLock gate (fun () ->
                         match sources.TryGetValue canonical with
                         | true, current when Object.ReferenceEquals(current, value) ->
                             sources.Remove canonical |> ignore
@@ -455,14 +458,9 @@ module ProviderScope =
                                 |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
                                 |> Result.mapError (Fault.toProviderError state.Value.generated)
                 with
-                | :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                    return raise (OperationCanceledException cancellation)
-                | ProviderErrors.Failure(error, _) ->
-                    return
-                        Error
-                            { error with
-                                started = state.Value.generated && error.kind <> ProviderErrorKind.ContextLimit
-                            }
+                | :? OperationCanceledException as failure when cancellation.IsCancellationRequested ->
+                    ExceptionDispatchInfo.Throw failure
+                    return raise failure
                 | TransportFailure.Recognized failure ->
                     return Error(Fault.toProviderError state.Value.generated failure)
             }

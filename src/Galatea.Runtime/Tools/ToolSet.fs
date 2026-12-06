@@ -2,12 +2,14 @@ namespace Galatea.App.Tools
 
 open System
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
 
 /// Explicit inputs for the host's tool adapters.
+[<NoEquality; NoComparison>]
 type internal ToolSetOptions =
     {
         shell: Sandbox
@@ -27,6 +29,7 @@ type internal ToolSetOptions =
     }
 
 /// The host's tool adapters and the owner of their live resources (MCP connections).
+[<NoEquality; NoComparison>]
 type internal ToolSet =
     {
         snapshot: unit -> ToolSnapshot
@@ -47,6 +50,7 @@ type internal ToolSet =
         member this.DisposeAsync() = ValueTask(this.close ())
 
 module internal ToolSet =
+    [<NoEquality; NoComparison>]
     type private Active =
         {
             build: bool -> ToolSnapshot
@@ -81,7 +85,11 @@ module internal ToolSet =
         let pool = WebFetchTool.createPool ()
 
         let web =
-            WebFetchTool.createWith pool System.Net.Http.HttpClient.DefaultProxy options.webRedirectDecision
+            try
+                WebFetchTool.createWith pool System.Net.Http.HttpClient.DefaultProxy options.webRedirectDecision
+            with _ ->
+                (pool :> IDisposable).Dispose()
+                reraise ()
 
         let decorate (adapter: ToolAdapter) =
             { adapter with
@@ -246,9 +254,13 @@ module internal ToolSet =
                                 // boundary: A failed attempt owns the new mounts until it publishes the snapshot.
                                 with failure ->
                                     if not committed then
-                                        do! close (List.ofSeq opened)
+                                        try
+                                            do! close (List.ofSeq opened)
+                                        // boundary: Keep the reload failure when newly opened mounts also fail to close.
+                                        with cleanup ->
+                                            failure.Data["Tool reload cleanup"] <- cleanup
 
-                                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+                                    ExceptionDispatchInfo.Throw failure
                                     return raise failure
                             }
 
@@ -309,26 +321,38 @@ module internal ToolSet =
                 :> Task)
 
         task {
-            match!
-                reload
-                    options.mcp
-                    (fun _ _ publish ->
-                        publish ()
-                        Task.CompletedTask)
-                    cancellation
-            with
-            | Error reason ->
-                do! closing.Value
-                return Error reason
-            | Ok _ ->
-                return
-                    Ok
-                        {
-                            snapshot = fun () -> (read ()).snapshot
-                            getNotices = fun () -> (read ()).notices
-                            fileTracker = tracker
-                            reload = reload
-                            refreshShell = refreshShell
-                            close = fun () -> closing.Value
-                        }
+            try
+                match!
+                    reload
+                        options.mcp
+                        (fun _ _ publish ->
+                            publish ()
+                            Task.CompletedTask)
+                        cancellation
+                with
+                | Error reason ->
+                    do! closing.Value
+                    return Error reason
+                | Ok _ ->
+                    return
+                        Ok
+                            {
+                                snapshot = fun () -> (read ()).snapshot
+                                getNotices = fun () -> (read ()).notices
+                                fileTracker = tracker
+                                reload = reload
+                                refreshShell = refreshShell
+                                close = fun () -> closing.Value
+                            }
+            // boundary: Initialization may fail before the caller receives the resource owner.
+            with failure ->
+                try
+                    do! closing.Value
+                // boundary: Preserve the startup failure and retain the cleanup failure for diagnostics.
+                with cleanup ->
+                    if not (Object.ReferenceEquals(failure, cleanup)) then
+                        failure.Data["Tool startup cleanup"] <- cleanup
+
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
         }

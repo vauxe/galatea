@@ -1020,7 +1020,14 @@ let private renderingTests =
 
                     let body = ResponsesDialect.render model noImages (continuation model.model turn)
                     use content = new RequestContent(body)
+                    let declared = content.Headers.ContentLength
                     let! bytes = content.ReadAsByteArrayAsync()
+
+                    Expect.equal
+                        declared
+                        (Nullable(int64 bytes.Length))
+                        "long segmented text has the exact Content-Length"
+
                     let actual = JsonNode.Parse(ReadOnlySpan bytes) |> nonNull
                     Expect.isTrue (JsonNode.DeepEquals(actual, parseRendered body)) "complete native history"
 
@@ -2604,6 +2611,7 @@ let private httpTests =
                             }
 
                         ChatGptCredentials.write path registration
+                        |> Result.defaultWith (fst >> _.message >> failtest)
 
                         let! notSent =
                             refreshFailure config (fun _ _ _ ->
@@ -2633,12 +2641,16 @@ let private httpTests =
                         Expect.isFalse (File.Exists marker) "a rejected refresh leaves no marker"
 
                         Expect.isNone
-                            (ChatGptCredentials.read path
+                            ((ChatGptCredentials.tryRead path
+                              |> Result.defaultWith (fst >> _.message >> failtest))
                              |> Option.bind (fun (saved: ChatGptOAuth.Registration) -> saved.tokens))
                             "revoked tokens are cleared"
 
                         ChatGptCredentials.write path registration
+                        |> Result.defaultWith (fst >> _.message >> failtest)
+
                         ChatGptCredentials.writeText marker "uncertain"
+                        |> Result.defaultWith (fst >> _.message >> failtest)
 
                         let! blocked =
                             refreshFailure config (fun _ _ _ ->
@@ -2667,7 +2679,7 @@ let private credentialRegressionTests =
                         }
 
                     let scope =
-                        scopeWithSource config (fun _ -> raise (ProviderErrors.local "unsafe credentials"))
+                        scopeWithSource config (fun _ -> Error(ChatGptOAuth.localError "unsafe credentials"))
 
                     let! result =
                         (scope (settings "fixture")).stream
@@ -2707,15 +2719,20 @@ let private credentialRegressionTests =
                         let url = "http://127.0.0.1:1234/continue/path?x=$HOME&y='a b'"
 
                         let prompt resolve =
-                            ChatGptLogin.openBrowserInteractiveWith false resolve Diagnostics.Process.Start url
+                            ChatGptLogin.openBrowserInteractiveWith
+                                false
+                                resolve
+                                Diagnostics.Process.Start
+                                url
+                                CancellationToken.None
 
-                        let launched = prompt (fun () -> Some opener)
+                        let! launched = prompt (fun () -> Some opener)
                         Expect.isTrue launched.browserOpened "opener launched"
                         do! Fixtures.eventually 5. "opener published the URL" (fun () -> File.Exists received)
                         Expect.equal (File.ReadAllText received) url "URL arrives as a single literal argument"
 
                         for resolver in [ (fun () -> None); (fun () -> Some(Path.Combine(directory, "missing"))) ] do
-                            let manual = prompt resolver
+                            let! manual = prompt resolver
 
                             Expect.equal
                                 (manual.browserOpened, manual.sshCommand, manual.url)
@@ -2748,7 +2765,10 @@ let private credentialRegressionTests =
                                     user.Cancel()
 
                                 let deadline = if cancel then token else CancellationToken(true)
-                                Task.FromCanceled<ChatGptOAuth.Registration>(deadline)
+
+                                Task.FromCanceled<Result<ChatGptOAuth.Registration, ProviderError * string option>>(
+                                    deadline
+                                )
 
                             let! result =
                                 SetupCommand.loginWith

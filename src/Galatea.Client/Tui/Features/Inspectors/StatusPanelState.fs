@@ -11,8 +11,8 @@ type StatusList =
 type StatusMsg =
     | Select of StatusList * string
     | VisitSession of string
-    | VisitTask of session: string * call: string
-    | OpenCall of string
+    | VisitTask of session: string * task: string
+    | OpenCall of CallRef
     | Copy of string
     | Reconnect
     | RefreshSessionMetadata

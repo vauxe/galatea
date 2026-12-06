@@ -487,7 +487,8 @@ let privateChildTests =
                     do! sealing.Task.WaitAsync within
                     do! eventually (fun () -> not (f.host.IsStepping parent.id)) "first report settled"
                     Expect.isTrue (f.store.Session child.id).Value.closed "auto-close preceded rewind"
-                    f.host.Rewind(parent.id, kept) |> Result.defaultWith failtest
+                    let! rewound = f.host.Rewind(parent.id, kept)
+                    rewound |> Result.defaultWith failtest
                     f.store.RecoverPrivateChildren(f.config.clock ())
                     Expect.isEmpty (discardedReports ()) "startup recovery skips the abandoned answer"
                 finally

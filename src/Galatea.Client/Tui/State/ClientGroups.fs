@@ -589,10 +589,11 @@ module internal ClientGroups =
 
     let private mention =
         System.Text.RegularExpressions.Regex(
-            @"(?<![\p{L}\p{N}_@/.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_/-]|\.[a-zA-Z0-9])"
+            @"(?<![\p{L}\p{N}_@/.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_/-]|\.[a-zA-Z0-9])",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant
         )
 
-    let target (view: GroupView) note text =
+    let private targetFor coordinator (view: GroupView) note text =
         let members = view.snapshot.members
 
         let names =
@@ -618,16 +619,24 @@ module internal ClientGroups =
                 | _ -> Error("Unavailable member @" + name))
             |> Result.map (fun handles -> GroupDispatch.Handles(handles, view.order))
         else
-            match members |> List.tryFind _.is_coordinator with
+            match coordinator with
             | Some m when eligible m -> Ok GroupDispatch.Coordinator
             | Some m -> Error("Coordinator @" + m.handle + " is unavailable.")
             | None -> all ()
 
-    let targetLabel view text =
-        match target view false text with
+    let target (view: GroupView) note text =
+        targetFor (view.snapshot.members |> List.tryFind _.is_coordinator) view note text
+
+    let targetLabel (view: GroupView) text =
+        let coordinator = view.snapshot.members |> List.tryFind _.is_coordinator
+
+        match targetFor coordinator view false text with
         | Error reason -> reason
         | Ok GroupDispatch.NoteOnly -> "→ note"
-        | Ok GroupDispatch.Coordinator -> "→ @" + (view.snapshot.members |> List.find _.is_coordinator).handle
+        | Ok GroupDispatch.Coordinator ->
+            coordinator
+            |> Option.map (fun member_ -> "→ @" + member_.handle)
+            |> Option.defaultValue ""
         | Ok(GroupDispatch.All order) ->
             $"→ @all ({(view.snapshot.members |> List.filter eligible |> List.length)}) · {order.key}"
         | Ok(GroupDispatch.Handles(names, order)) -> "→ @" + String.concat ", @" names + " · " + order.key
@@ -793,9 +802,11 @@ module internal ClientGroups =
                        state = PanelPage.Hub _ | PanelPage.GroupEditor _
                    } ->
                 { next with
-                    coveredPanels =
-                        next.coveredPanels
-                        |> List.filter (fun (panel, _) -> panel.name <> PanelKind.Question)
+                    panelStack =
+                        PanelStack.create
+                            next.panel
+                            (next.coveredPanels
+                             |> List.filter (fun (panel, _) -> panel.name <> PanelKind.Question))
                 }
                 |> PanelRouter.evictClosed
             | _ -> PanelRouter.showConversation next
@@ -813,7 +824,7 @@ module internal ClientGroups =
 
         let next =
             { state with
-                coveredPanels = state.coveredPanels |> List.filter (fst >> deleted >> not)
+                panelStack = PanelStack.create state.panel (state.coveredPanels |> List.filter (fst >> deleted >> not))
             }
 
         if next.panel |> Option.exists deleted then

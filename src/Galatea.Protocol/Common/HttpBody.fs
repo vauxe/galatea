@@ -6,6 +6,7 @@ open System.Net.Http
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Galatea
 
 // Reads byte-untrusted HTTP bodies under one hard byte budget. Exceeding the budget fails the operation; no caller
 // receives a truncated value that could be mistaken for a complete protocol message.
@@ -52,7 +53,7 @@ module HttpBody =
         }
 
     type private ReadDeadline(timeout: TimeSpan, clock: TimeProvider, caller: CancellationToken) as this =
-        let gate = obj ()
+        let gate = Lock()
         let lifetime = CancellationTokenSource.CreateLinkedTokenSource caller
         let token = lifetime.Token
         let inactive = Timeout.InfiniteTimeSpan
@@ -62,7 +63,7 @@ module HttpBody =
         let mutable cancellation = Task.CompletedTask
 
         let timer =
-            clock.CreateTimer(TimerCallback(fun _ -> this.Expire()), null, inactive, inactive)
+            clock.CreateTimer(TimerCallback(fun _ -> this.Expire()), (null: objnull), inactive, inactive)
 
         let disarm () =
             if active.IsSome then
@@ -72,7 +73,7 @@ module HttpBody =
         member private _.Expire() =
             let observed = Volatile.Read(&generation)
 
-            lock gate (fun () ->
+            Sync.withLock gate (fun () ->
                 match active with
                 | ValueSome(struct (current, started, pending: Task)) when current = observed ->
                     // A callback queued before Change can start after the next read arms the timer.
@@ -104,7 +105,7 @@ module HttpBody =
                 let pending = read.AsTask()
 
                 if not pending.IsCompleted then
-                    lock gate (fun () ->
+                    Sync.withLock gate (fun () ->
                         Interlocked.Increment(&generation) |> ignore
                         active <- ValueSome(struct (generation, clock.GetTimestamp(), pending :> Task))
                         timer.Change(timeout, inactive) |> ignore)
@@ -117,7 +118,7 @@ module HttpBody =
                                 caller.ThrowIfCancellationRequested()
 
                                 let timedOut =
-                                    lock gate (fun () ->
+                                    Sync.withLock gate (fun () ->
                                         disarm ()
                                         expired)
 
@@ -131,7 +132,7 @@ module HttpBody =
                             | :? OperationCanceledException as failure when token.IsCancellationRequested ->
                                 return raise (TimeoutException("The HTTP operation exceeded its deadline.", failure))
                         finally
-                            lock gate disarm
+                            Sync.withLock gate disarm
                     }
                 )
 
@@ -139,8 +140,8 @@ module HttpBody =
             member _.DisposeAsync() =
                 ValueTask(
                     task {
-                        timer.Dispose()
-                        let cancelled = lock gate (fun () -> cancellation)
+                        do! timer.DisposeAsync()
+                        let cancelled = Sync.withLock gate (fun () -> cancellation)
 
                         try
                             do! cancelled

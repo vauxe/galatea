@@ -101,14 +101,26 @@ module internal ClientRuntimeEvents =
     let onGitBranchRead target id directory branch (state: ClientSnapshot) =
         match state.conversations.TryFind target with
         | Some view when
-            view.gitBranchRequest = Some(id, directory, view.session)
+            view.gitBranchRequest =
+                Some
+                    {
+                        id = id
+                        directory = directory
+                        session = view.session
+                    }
             && view.workdir = directory
             ->
             change
                 target
                 (fun view ->
                     { view with
-                        gitBranchCache = Some(directory, view.session, branch)
+                        gitBranchCache =
+                            Some
+                                {
+                                    directory = directory
+                                    session = view.session
+                                    branch = branch
+                                }
                         gitBranchRequest = None
                     })
                 state,
@@ -153,7 +165,7 @@ module internal ClientRuntimeEvents =
 
             let next =
                 { state with
-                    connected = false
+                    connection = ConnectionState.Disconnected
                     pendingCopy = None
                     compactingSessions = Set.empty
                     recordProgress = Map.empty
@@ -301,8 +313,7 @@ module internal ClientRuntimeEvents =
     let onReconnected (state: ClientSnapshot) =
         let next =
             { state with
-                reconnecting = false
-                connected = true
+                connection = ConnectionState.Connected
                 sessions = state.sessions.disconnect ()
                 host = None
                 metadataRefresh =

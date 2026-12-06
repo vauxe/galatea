@@ -1,6 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="../AvatarNative.props" />
 
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
   <ItemGroup>
     <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/Fairfax-HD-OFL.txt" LogicalName="avatar/licenses/Fairfax-HD-OFL.txt" />
     <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/NOTICE.txt" LogicalName="avatar/licenses/NOTICE.txt" />
@@ -18,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
     <Compile Include="Terminal/TextWidth.fs" />
     <Compile Include="Terminal/Style.fs" />

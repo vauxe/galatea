@@ -93,12 +93,20 @@ module McpToolAdapters =
             count (ReadOnlySpan(buffer, offset, stream.Read(buffer, offset, length)))
 
         override _.ReadAsync(buffer: Memory<byte>, cancellation) =
-            ValueTask<int>(
-                task {
-                    let! read = stream.ReadAsync(buffer, cancellation)
-                    return count (Span<byte>.op_Implicit(buffer.Span.Slice(0, read)))
-                }
-            )
+            let pending = stream.ReadAsync(buffer, cancellation)
+
+            if pending.IsCompletedSuccessfully then
+                try
+                    ValueTask<int>(count (Span<byte>.op_Implicit(buffer.Span.Slice(0, pending.Result))))
+                with :? InvalidDataException as failure ->
+                    ValueTask.FromException<int> failure
+            else
+                ValueTask<int>(
+                    task {
+                        let! read = pending
+                        return count (Span<byte>.op_Implicit(buffer.Span.Slice(0, read)))
+                    }
+                )
 
         override this.ReadAsync(buffer, offset, length, cancellation) =
             this.ReadAsync(buffer.AsMemory(offset, length), cancellation).AsTask()
@@ -160,6 +168,7 @@ module McpToolAdapters =
             member _.DisposeAsync() = ValueTask(release ())
         }
 
+    [<NoComparison>]
     type private TransportOwner =
         | Stdio of ICommandProcess
         | Http of HttpClient
@@ -212,10 +221,21 @@ module McpToolAdapters =
                         task {
                             use _child = child
                             use _output = output
-                            child.Stop()
-                            input.Dispose()
-                            let! _ = exited.WaitAsync ResourceCleanup.timeout
-                            do! stderr.WaitAsync ResourceCleanup.timeout
+
+                            try
+                                child.Stop()
+                                input.Dispose()
+                                let! _ = exited.WaitAsync ResourceCleanup.timeout
+                                do! stderr.WaitAsync ResourceCleanup.timeout
+                            finally
+                                stderr.ContinueWith(
+                                    (fun (failed: Task) -> failed.Exception |> ignore),
+                                    CancellationToken.None,
+                                    TaskContinuationOptions.OnlyOnFaulted
+                                    ||| TaskContinuationOptions.ExecuteSynchronously,
+                                    TaskScheduler.Default
+                                )
+                                |> ignore
                         }
                         :> Task
 
@@ -275,9 +295,19 @@ module McpToolAdapters =
             lazy
                 (task {
                     use _stopped = stopped
-                    stopped.Cancel()
-                    do! calls.Close()
-                    do! connections.Close()
+                    let cancelled = stopped.CancelAsync()
+
+                    try
+                        do! Task.WhenAll(cancelled, calls.Close(), connections.Close())
+                    with failure ->
+                        try
+                            do! disconnect CancellationToken.None
+                        // boundary: Keep the drain failure when the mount also fails to disconnect.
+                        with cleanup ->
+                            failure.Data["MCP disconnect"] <- cleanup
+
+                        ExceptionDispatchInfo.Throw failure
+
                     do! disconnect CancellationToken.None
                 }
                 :> Task)
@@ -565,6 +595,7 @@ module McpToolAdapters =
                             schema = JsonCodec.encodeToString JsonCodec.rawJson parsed
                         }))
 
+    [<NoEquality; NoComparison>]
     type Mount =
         {
             tools: ToolAdapter list
@@ -594,14 +625,14 @@ module McpToolAdapters =
                             return specs options.prefix tools
                         // boundary: failed discovery closes the initialized client before propagating.
                         with failure ->
-                            do! first.Close(deadline.Token)
+                            do! first.Close(CancellationToken.None)
                             ExceptionDispatchInfo.Throw failure
                             return raise failure
                     }
 
                 match discovered with
                 | Error reason ->
-                    do! first.Close(deadline.Token)
+                    do! first.Close(CancellationToken.None)
                     return Error reason
                 | Ok declarations ->
                     let connection = MountConnection(environment, options, first)

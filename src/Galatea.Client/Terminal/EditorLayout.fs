@@ -3,7 +3,9 @@ namespace Galatea.Terminal
 open System
 open System.Collections.Generic
 open System.Collections.Immutable
+open System.Linq
 open System.Runtime.CompilerServices
+open System.Threading
 
 /// One visual row of an editor: the UTF-16 range it shows.
 [<Struct>]
@@ -27,22 +29,45 @@ type internal EditorGeometry =
 
 /// Soft-wrap and hit-testing for editor text, shared by drawing and input.
 module EditorLayout =
+    type private CachedGeometry =
+        {
+            Columns: int
+            Wrap: bool
+            Geometry: EditorGeometry
+        }
+
     type private CacheEntry() =
-        let gate = obj ()
-        let mutable latest: (int * bool * EditorGeometry) option = None
+        let mutable latest: CachedGeometry option = None
 
         member _.Get columns wrap masked create =
-            lock gate (fun () ->
-                match latest with
-                | Some(width, wrapped, value) when width = columns && wrapped = wrap && value.Masked = masked -> value
-                | _ ->
-                    let value = create ()
-                    latest <- Some(columns, wrap, value)
-                    value)
+            match Volatile.Read(&latest) with
+            | Some cached when
+                cached.Columns = columns
+                && cached.Wrap = wrap
+                && cached.Geometry.Masked = masked
+                ->
+                cached.Geometry
+            | _ ->
+                let geometry = create ()
+
+                Volatile.Write(
+                    &latest,
+                    Some
+                        {
+                            Columns = columns
+                            Wrap = wrap
+                            Geometry = geometry
+                        }
+                )
+
+                geometry
 
     // Each live immutable text has at most one width/wrap result. The weak key
     // drops old revisions when no editor or snapshot retains their text.
     let private cache = ConditionalWeakTable<string, CacheEntry>()
+
+    let private createCacheEntry =
+        ConditionalWeakTable<string, CacheEntry>.CreateValueCallback(fun _ -> CacheEntry())
 
     /// Visual rows for text at a width. Wrapping splits between grapheme
     /// clusters; a full last row gets an empty row for the insertion cursor.
@@ -129,13 +154,13 @@ module EditorLayout =
 
     let internal geometryFor (text: string) (columns: int) wrap masked =
         let columns = max 1 columns
-        cache.GetValue(text, fun _ -> CacheEntry()).Get columns wrap masked (fun () -> build text columns wrap masked)
+        cache.GetValue(text, createCacheEntry).Get columns wrap masked (fun () -> build text columns wrap masked)
 
     let internal geometry text columns wrap = geometryFor text columns wrap false
 
     /// Return a caller-owned array; changing it cannot change cached layout.
     let rows (text: string) (columns: int) (wrap: bool) =
-        (geometry text columns wrap).Rows |> Seq.toArray
+        (geometry text columns wrap).Rows.ToArray()
 
     /// The row showing an offset; an offset at a wrap point belongs to the later row.
     let rowOf (rows: IReadOnlyList<EditorRow>) offset =
@@ -154,7 +179,7 @@ module EditorLayout =
 
     /// The display column of an offset within its row.
     let columnOf (text: string) (row: EditorRow) offset =
-        TextWidth.measure (text.Substring(row.Start, max 0 (min offset row.Finish - row.Start)))
+        TextWidth.measureSpan (text.AsSpan(row.Start, max 0 (min offset row.Finish - row.Start)))
 
     /// The offset at a display column of a row, rounding to the nearer side of a cluster.
     let private hitWithMask masked (text: string) (row: EditorRow) column =
@@ -216,7 +241,7 @@ module EditorLayout =
                else if geometry.Masked then
                    1
                else
-                   TextWidth.measure (text.Substring(boundary.Offset, finish - boundary.Offset)))
+                   TextWidth.measureSpan (text.AsSpan(boundary.Offset, finish - boundary.Offset)))
         | None when geometry.Masked ->
             let row = geometry.Rows[rowIndex]
             let finish = min offset row.Finish

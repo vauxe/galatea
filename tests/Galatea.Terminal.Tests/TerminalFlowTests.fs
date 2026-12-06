@@ -350,6 +350,7 @@ let tests =
                                         (fun () -> task { return! finish pending })
                                         "cancelled write ends")
 
+                                Expect.isTrue pending.IsCanceled "the abandoned write has a canceled task"
                                 do! (writer.WriteTextAsync("recovery", CancellationToken.None) |> finish)
                             finally
                                 cancellation.Cancel()
@@ -376,61 +377,64 @@ let tests =
                                     Stopwatch.GetTimestamp()
                                 )
 
-                            try
-                                let first = prepare "first layout"
+                            use _cleanup =
+                                { new IAsyncDisposable with
+                                    member _.DisposeAsync() =
+                                        release.Set()
+                                        ValueTask(presentation.JoinPendingAsync())
+                                }
 
-                                Expect.isNone
-                                    (presentation.SubmitFrame(writer, first, CancellationToken.None, ignore))
-                                    "frame is pending"
+                            let first = prepare "first layout"
 
-                                let! awaited4 =
-                                    Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 2.)
+                            Expect.isNone
+                                (presentation.SubmitFrame(writer, first, CancellationToken.None, ignore))
+                                "frame is pending"
 
-                                Expect.isTrue (awaited4) "write starts"
-                                Expect.isNone presentation.Displayed "unwritten layout is not visible"
+                            let! awaited4 =
+                                Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 2.)
 
-                                Expect.throwsT<InvalidOperationException>
-                                    (fun () -> prepare "extra" |> ignore)
-                                    "busy presentation refuses another frame"
+                            Expect.isTrue (awaited4) "write starts"
+                            Expect.isNone presentation.Displayed "unwritten layout is not visible"
 
-                                presentation.Reset()
-                                release.Set()
-                                let! awaited5 = completed presentation
-                                awaited5 |> ignore
-                                Expect.equal presentation.Displayed (Some "first layout") "matching layout commits"
+                            Expect.throwsT<InvalidOperationException>
+                                (fun () -> prepare "extra" |> ignore)
+                                "busy presentation refuses another frame"
 
-                                Expect.throwsT<InvalidOperationException>
-                                    (fun () ->
-                                        presentation.SubmitFrame(writer, first, CancellationToken.None, ignore)
-                                        |> ignore)
-                                    "an old prepared delta cannot be resubmitted against a newer baseline"
+                            presentation.Reset()
+                            release.Set()
+                            let! awaited5 = completed presentation
+                            awaited5 |> ignore
+                            Expect.equal presentation.Displayed (Some "first layout") "matching layout commits"
 
-                                let repaint = prepare "repaint layout"
+                            Expect.throwsT<InvalidOperationException>
+                                (fun () ->
+                                    presentation.SubmitFrame(writer, first, CancellationToken.None, ignore)
+                                    |> ignore)
+                                "an old prepared delta cannot be resubmitted against a newer baseline"
 
-                                Expect.isGreaterThan
-                                    repaint.Output.Length
-                                    0
-                                    "old completion cannot cancel a repaint request"
+                            let repaint = prepare "repaint layout"
 
-                                presentation.SubmitFrame(writer, repaint, CancellationToken.None, ignore)
-                                |> ignore
+                            Expect.isGreaterThan
+                                repaint.Output.Length
+                                0
+                                "old completion cannot cancel a repaint request"
 
-                                let! awaited6 = completed presentation
-                                awaited6 |> ignore
-                                let unchanged = prepare "new hit metadata"
-                                Expect.equal unchanged.Output.Length 0 "diff uses the last successful frame"
+                            presentation.SubmitFrame(writer, repaint, CancellationToken.None, ignore)
+                            |> ignore
 
-                                Expect.isSome
-                                    (presentation.SubmitFrame(writer, unchanged, CancellationToken.None, ignore))
-                                    "empty output commits without transport"
+                            let! awaited6 = completed presentation
+                            awaited6 |> ignore
+                            let unchanged = prepare "new hit metadata"
+                            Expect.equal unchanged.Output.Length 0 "diff uses the last successful frame"
 
-                                Expect.equal
-                                    presentation.Displayed
-                                    (Some "new hit metadata")
-                                    "identical cells can update hit metadata"
-                            finally
-                                release.Set()
-                                presentation.JoinPending()
+                            Expect.isSome
+                                (presentation.SubmitFrame(writer, unchanged, CancellationToken.None, ignore))
+                                "empty output commits without transport"
+
+                            Expect.equal
+                                presentation.Displayed
+                                (Some "new hit metadata")
+                                "identical cells can update hit metadata"
                         }
 
                     testCaseTask "clipboard transport faults settle during join and failed recovery propagates"
@@ -459,7 +463,7 @@ let tests =
                                 do! finish (ready.WaitAsync())
 
                                 if join then
-                                    presentation.JoinPending()
+                                    do! presentation.JoinPendingAsync()
                                 else
                                     presentation.Poll() |> ignore
                                     do! finish (ready.WaitAsync())

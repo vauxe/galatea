@@ -1,89 +1,161 @@
 namespace Galatea.Agent
 
+open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
+
+/// An admitted operation can be cancelled by the host while its worker is releasing it.
+type internal OperationCancellation(source: CancellationTokenSource) =
+    let gate = Lock()
+    let token = source.Token
+    let mutable releasing = false
+    let mutable cancelled = Task.CompletedTask
+
+    let release =
+        lazy
+            (task {
+                let pending =
+                    Galatea.Sync.withLock gate (fun () ->
+                        releasing <- true
+                        cancelled)
+
+                try
+                    do! pending
+                finally
+                    source.Dispose()
+            })
+
+    member _.Token = token
+    member _.IsCancellationRequested = token.IsCancellationRequested
+
+    member _.Cancel() =
+        Galatea.Sync.withLock gate (fun () ->
+            if not releasing && not token.IsCancellationRequested then
+                // CancelAsync marks the token immediately and invokes registered callbacks asynchronously.
+                cancelled <- source.CancelAsync()
+
+            cancelled)
+
+    member _.Run(work: unit -> Task<'value>, ?preserveCancelledResult: 'value -> bool) =
+        task {
+            let! outcome =
+                task {
+                    try
+                        let! result = work ()
+                        return Ok result
+                    // boundary: The worker owns the source even when its operation fails.
+                    with failure ->
+                        return Error failure
+                }
+
+            match outcome with
+            | Error failure ->
+                try
+                    do! release.Value
+                // boundary: Cancellation callback faults are secondary to a failed worker operation.
+                with cleanup ->
+                    failure.Data["Cancellation cleanup"] <- cleanup
+
+                ExceptionDispatchInfo.Throw failure
+                return Unchecked.defaultof<_>
+            | Ok result ->
+                try
+                    do! release.Value
+                with cleanup when
+                    token.IsCancellationRequested
+                    && (preserveCancelledResult |> Option.exists (fun preserve -> preserve result)) ->
+                    Diagnostics.Trace.TraceError("Cancellation cleanup failed: {0}", cleanup)
+
+                return result
+        }
 
 /// Both lanes have a single reader. Settlement has its own capacity even at peak admission.
 type internal ScheduleOwner() =
     let lane size =
         Channel.CreateBounded<unit -> unit>(BoundedChannelOptions(size, SingleReader = true))
 
-    let settling = new ThreadLocal<bool>()
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private SettlementOwners: ScheduleOwner list option
+
     let requests = lane 128
     let completions = lane 128
+    let reader = Lock()
 
-    let signal =
-        Channel.CreateBounded<unit>(BoundedChannelOptions(1, SingleReader = true, AllowSynchronousContinuations = true))
+    let drain untilReplied =
+        let mutable action = Unchecked.defaultof<unit -> unit>
+        let mutable more = true
 
-    let drain =
-        task {
-            let mutable open_ = true
+        while more && not (untilReplied ()) do
+            let completed = completions.Reader.TryRead(&action)
 
-            while open_ do
-                let! ready = signal.Reader.WaitToReadAsync()
-                open_ <- ready
-                let mutable wake = ()
+            if completed then
+                action ()
 
-                while signal.Reader.TryRead(&wake) do
-                    let mutable action = Unchecked.defaultof<unit -> unit>
-                    let mutable more = true
+            let admitted = requests.Reader.TryRead(&action)
 
-                    while more do
-                        let settling = completions.Reader.TryRead(&action)
+            if admitted then
+                action ()
 
-                        if settling then
-                            action ()
-
-                        let admitted = requests.Reader.TryRead(&action)
-
-                        if admitted then
-                            action ()
-
-                        more <- settling || admitted
-        }
+            more <- completed || admitted
 
     let submit (queue: Channel<unit -> unit>) action =
-        let reply =
-            TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable reply = ValueNone
 
         let run () =
             try
-                reply.SetResult(action ())
+                reply <- ValueSome(Ok(action ()))
             // boundary: A failed scheduling command returns its error to the submitting operation.
             with error ->
-                reply.SetException error
+                reply <- ValueSome(Error error)
 
-        queue.Writer.WriteAsync(run).AsTask().GetAwaiter().GetResult()
-        signal.Writer.TryWrite() |> ignore
-        reply.Task.GetAwaiter().GetResult()
+        // Register even when full. Reading promotes blocked writers in FIFO order.
+        let written = queue.Writer.WriteAsync(run)
+        Galatea.Sync.withLock reader (fun () -> drain (fun () -> reply.IsSome))
+
+        // The reader either ran this command or sealed its lane and refused the write.
+        if not written.IsCompleted then
+            invalidOp "A scheduling write remained pending after draining its lane."
+
+        written.GetAwaiter().GetResult()
+
+        match reply.Value with
+        | Ok value -> value
+        | Error failure ->
+            ExceptionDispatchInfo.Throw failure
+            raise failure
 
     // Settlement callbacks can publish, wake another step and register its worker synchronously.
     // Keep that whole chain on its own lane without passing priority into the next asynchronous turn.
     member internal _.AdmissionWriter = requests.Writer
 
-    member _.DuringSettlement(action) =
-        let previous = settling.Value
-        settling.Value <- true
+    member this.DuringSettlement(action) =
+        let previous = ScheduleOwner.SettlementOwners
+        ScheduleOwner.SettlementOwners <- Some(this :: Option.defaultValue [] previous)
 
         try
             action ()
         finally
-            settling.Value <- previous
+            ScheduleOwner.SettlementOwners <- previous
 
-    member _.ReadOrChange(action) =
-        submit (if settling.Value then completions else requests) action
+    member this.ReadOrChange(action) =
+        let queue =
+            match ScheduleOwner.SettlementOwners with
+            | Some owners when List.contains this owners -> completions
+            | _ -> requests
+
+        submit queue action
 
     member _.Settle(action) = submit completions action
 
     member _.Complete() =
-        requests.Writer.TryComplete() |> ignore
-        completions.Writer.TryComplete() |> ignore
-        signal.Writer.TryWrite() |> ignore
-        signal.Writer.TryComplete() |> ignore
-        drain.GetAwaiter().GetResult()
-        settling.Dispose()
+        Galatea.Sync.withLock reader (fun () ->
+            requests.Writer.TryComplete() |> ignore
+            completions.Writer.TryComplete() |> ignore
+            drain (fun () -> false))
 
+[<NoComparison>]
 type internal RootCharges =
     {
         active: int

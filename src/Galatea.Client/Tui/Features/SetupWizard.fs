@@ -57,6 +57,7 @@ module SetupWizard =
         | Uncertain of string
         | Conflict of Result<SettingsSnapshot, string>
 
+    [<NoEquality; NoComparison>]
     type Services =
         {
             settings: CancellationToken -> Task<Result<SettingsSnapshot, string>>
@@ -79,7 +80,7 @@ module SetupWizard =
                     -> Task<Result<CompanionPack, string>>
             save:
                 string -> ConfigurationSection list -> CancellationToken -> Task<Result<SettingsSnapshot, SaveFailure>>
-            saveCompanion: CompanionOptions -> CompanionOptions -> Result<ClientPreferences, string>
+            saveCompanion: CompanionOptions -> CompanionOptions -> Task<Result<ClientPreferences, string>>
             sandboxHint: unit -> string option
         }
 
@@ -88,6 +89,7 @@ module SetupWizard =
         | Existing of string
         | Preset of ProviderPreset
 
+    [<NoComparison>]
     type ProviderForm =
         {
             choice: ProviderChoice
@@ -112,6 +114,7 @@ module SetupWizard =
             existing: bool
         }
 
+    [<NoComparison>]
     type ApiCredential =
         | ExistingEnv of name: string * ready: bool
         | File of path: string * ready: bool
@@ -122,6 +125,7 @@ module SetupWizard =
         | Registered of Registration
         | SigningIn of id: Guid * status: Registration * prompt: LoginPrompt option * cancelling: bool
 
+    [<NoComparison>]
     type Credential<'Registration> =
         | ApiKey of ApiProvider * ApiCredential
         | ChatGpt of ChatGptProvider * 'Registration
@@ -137,6 +141,7 @@ module SetupWizard =
         | WritingKey of Guid
         | SavingConfig of Guid * pendingKey: string option
 
+    [<NoComparison>]
     type ModelForm =
         {
             credential: Credential<Registration>
@@ -150,15 +155,36 @@ module SetupWizard =
             save: ModelSave
         }
 
+    [<NoComparison>]
+    type DownloadScope =
+        | Single of Guid * PackReleaseSpec
+        | Batch of active: Map<Guid, PackReleaseSpec> * pending: PackReleaseSpec list
+
+    [<NoComparison>]
     type Download =
         {
-            active: Map<Guid, PackReleaseSpec>
-            pending: PackReleaseSpec list
-            single: bool
+            scope: DownloadScope
             progress: Map<string, CompanionDownloadProgress>
             cancelling: bool
         }
 
+        member this.active =
+            match this.scope with
+            | Single(id, spec) -> Map.ofList [ id, spec ]
+            | Batch(active, _) -> active
+
+        member this.pending =
+            match this.scope with
+            | Single _ -> []
+            | Batch(_, pending) -> pending
+
+        member this.tryRelease id =
+            match this.scope with
+            | Single(key, spec) when key = id -> Some spec
+            | Single _ -> None
+            | Batch(active, _) -> active.TryFind id
+
+    [<NoComparison>]
     type CompanionActivity =
         | OfferDownload
         | Idle
@@ -166,6 +192,7 @@ module SetupWizard =
         | Downloading of Download
         | SavingCompanion of Guid
 
+    [<NoComparison>]
     type CompanionForm =
         {
             options: CompanionOptions
@@ -174,6 +201,7 @@ module SetupWizard =
             activity: CompanionActivity
         }
 
+    [<NoComparison>]
     type Step =
         | Provider of ProviderForm
         | Credential of Credential<ChatGptPhase>
@@ -200,15 +228,32 @@ module SetupWizard =
         | Providers
         | ChooseModel
 
+    [<NoComparison>]
+    type Baseline =
+        | Loading of Guid
+        | LoadFailed of string
+        | ReadySettings of SettingsSnapshot
+
+    [<RequireQualifiedAccess; NoComparison>]
+    type ProviderHint =
+        | Keep
+        | Custom
+        | Character of PackReleaseSpec
+
+    module ProviderHint =
+        let release =
+            function
+            | ProviderHint.Character spec -> Some spec
+            | _ -> None
+
+    [<NoComparison>]
     type Model =
         {
             mode: EntryMode
-            baseline: SettingsSnapshot option
-            baselineError: string option
-            loading: Guid option
+            settings: Baseline
             packScan: Guid option
             companionSync: (Guid * CompanionOptions) option
-            providerHint: PackReleaseSpec option option
+            providerHint: ProviderHint
             providers: ProviderForm
             preferences: ClientPreferences
             packDiagnostics: string list
@@ -221,6 +266,21 @@ module SetupWizard =
             restart: bool
             retryModel: TextEditor option
         }
+
+        member this.baseline =
+            match this.settings with
+            | ReadySettings baseline -> Some baseline
+            | _ -> None
+
+        member this.baselineError =
+            match this.settings with
+            | LoadFailed reason -> Some reason
+            | _ -> None
+
+        member this.loading =
+            match this.settings with
+            | Loading id -> Some id
+            | _ -> None
 
         member this.error =
             match this.feedback with
@@ -245,6 +305,7 @@ module SetupWizard =
         | SettingsUpdate of version: string * sections: ConfigurationSection list
 
     [<RequireQualifiedAccess>]
+    [<NoComparison>]
     type Effect =
         | Load of Guid
         | CheckSandbox
@@ -262,6 +323,7 @@ module SetupWizard =
         | SaveCompanion of Guid * baseline: CompanionOptions * edited: CompanionOptions
 
     [<RequireQualifiedAccess>]
+    [<NoComparison>]
     type Msg =
         | SelectProvider of ProviderChoice
         | ToggleAdvanced
@@ -368,17 +430,17 @@ module SetupWizard =
 
     let private initial mode attached preferences baseline choice =
         let form = providerForm baseline choice
-        let loading = if baseline.IsNone then Some(Guid.NewGuid()) else None
         let packScan = Guid.NewGuid()
 
         {
             mode = mode
-            baseline = baseline
-            baselineError = None
-            loading = loading
+            settings =
+                match baseline with
+                | Some snapshot -> ReadySettings snapshot
+                | None -> Loading(Guid.NewGuid())
             packScan = Some packScan
             companionSync = None
-            providerHint = None
+            providerHint = ProviderHint.Keep
             providers = form
             preferences = preferences
             packDiagnostics = []
@@ -580,7 +642,7 @@ module SetupWizard =
         | ApiKey(provider, _) -> provider.defaultModel
         | ChatGpt _ -> None
 
-    let private configuredModels state credential =
+    let private configuredModels (state: Model) credential =
         let name = providerName credential
 
         state.baseline
@@ -620,7 +682,7 @@ module SetupWizard =
 
         AvailableModel.reasoning live kind endpoint slug
 
-    let private selectReasoning state form =
+    let private selectReasoning (state: Model) form =
         let saved =
             state.baseline
             |> Option.bind _.config.model
@@ -660,7 +722,7 @@ module SetupWizard =
             |> List.tryHead
             |> Option.orElseWith (fun () ->
                 match credential, state.providerHint with
-                | ChatGpt({ existing = false }, _), Some(Some _) -> ProviderPresets.chatGpt.model
+                | ChatGpt({ existing = false }, _), ProviderHint.Character _ -> ProviderPresets.chatGpt.model
                 | _ -> None)
             |> Option.defaultValue ""
 
@@ -781,7 +843,9 @@ module SetupWizard =
         match state.step with
         | _ when state.preferences.avatar.IsSome -> None
         | Companion form ->
-            tiles[form.focus]
+            tiles
+            |> List.tryItem form.focus
+            |> Option.flatten
             |> Option.bind (installed state)
             |> Option.map (fun pack -> form.options, pack)
         | _ when options.Mode = CompanionMode.Off -> None
@@ -798,7 +862,7 @@ module SetupWizard =
         | Credential credential -> credentialPreview (presetModel credential) credential
         | Model form -> credentialPreview (optional (text form.model)) form.credential
 
-    let reaction state =
+    let reaction (state: Model) =
         let waiting =
             state.loading.IsSome
             || (match state.step with
@@ -893,11 +957,10 @@ module SetupWizard =
             Some(focusKey next)
         | _ -> None
 
-    let private prepareSave (state: Model) (form: ModelForm) =
+    let private prepareSave (baseline: SettingsSnapshot) (form: ModelForm) =
         let model = text form.model
         let name = providerName form.credential
-        let baseline = state.baseline.Value
-        let existing = providers state.baseline
+        let existing = providers (Some baseline)
 
         let reuse, kind =
             match form.credential with
@@ -977,7 +1040,12 @@ module SetupWizard =
                         })
 
     let private startSave pendingKey state form =
-        match prepareSave state form with
+        let plan =
+            match state.settings with
+            | ReadySettings baseline -> prepareSave baseline form
+            | _ -> Error "Load settings before saving a model."
+
+        match plan with
         | Error reason ->
             { state with
                 step = Model { form with save = Editing }
@@ -1044,9 +1112,9 @@ module SetupWizard =
             let id = Guid.NewGuid()
 
             let provider =
-                hint
-                |> Option.map (suggestedProvider current.baseline >> providerForm current.baseline)
-                |> Option.defaultValue current.providers
+                match hint with
+                | ProviderHint.Keep -> current.providers
+                | _ -> providerForm current.baseline (suggestedProvider current.baseline (ProviderHint.release hint))
 
             effects (
                 { current with
@@ -1065,21 +1133,7 @@ module SetupWizard =
 
         let saveSelection = saveSelectionFrom state
 
-        let schedule (current: Model) form job =
-            let starting, pending =
-                List.splitAt (min (4 - job.active.Count) job.pending.Length) job.pending
-
-            let slots = starting |> List.map (fun spec -> Guid.NewGuid(), spec)
-
-            let active =
-                List.fold (fun (active: Map<_, _>) (id, spec) -> active.Add(id, spec)) job.active slots
-
-            let job =
-                { job with
-                    active = active
-                    pending = pending
-                }
-
+        let download (current: Model) form job slots =
             effects (
                 { current with
                     step = Companion { form with activity = Downloading job }
@@ -1087,33 +1141,40 @@ module SetupWizard =
                 List.map Effect.Download slots
             )
 
-        let download form single releases =
-            schedule
-                { state with feedback = None }
+        let scheduleBatch
+            (current: Model)
+            form
+            job
+            (active: Map<Guid, PackReleaseSpec>)
+            (pending: PackReleaseSpec list)
+            =
+            let starting, pending = List.splitAt (min (4 - active.Count) pending.Length) pending
+            let slots = starting |> List.map (fun spec -> Guid.NewGuid(), spec)
+
+            let active =
+                List.fold (fun (active: Map<_, _>) (id, spec) -> active.Add(id, spec)) active slots
+
+            download
+                current
                 form
-                {
-                    active = Map.empty
-                    pending = releases
-                    progress = Map.empty
-                    single = single
-                    cancelling = false
+                { job with
+                    scope = Batch(active, pending)
                 }
+                slots
 
         match message, state.step with
         | Msg.SettingsLoaded(id, result), _ when state.loading = Some id ->
             match result with
             | Ok snapshot ->
                 let form =
-                    state.providerHint
-                    |> Option.map (suggestedProvider (Some snapshot))
-                    |> Option.defaultWith (fun () -> List.head (providerChoices (Some snapshot)))
+                    match state.providerHint with
+                    | ProviderHint.Keep -> providerChoices (Some snapshot) |> List.head
+                    | hint -> suggestedProvider (Some snapshot) (ProviderHint.release hint)
                     |> providerForm (Some snapshot)
 
                 stay
                     { state with
-                        baseline = Some snapshot
-                        baselineError = None
-                        loading = None
+                        settings = ReadySettings snapshot
                         step =
                             (match state.step with
                              | Provider _ -> Provider form
@@ -1123,8 +1184,7 @@ module SetupWizard =
             | Error reason ->
                 stay
                     { state with
-                        loading = None
-                        baselineError = Some reason
+                        settings = LoadFailed reason
                         feedback =
                             match state.step with
                             | Provider _ -> None
@@ -1189,7 +1249,7 @@ module SetupWizard =
                 { state with
                     step = Provider form
                     providers = form
-                    providerHint = None
+                    providerHint = ProviderHint.Keep
                     feedback = None
                 }
         | Msg.ToggleRegion,
@@ -1240,16 +1300,19 @@ module SetupWizard =
 
             effects (
                 { state with
-                    loading = Some id
-                    baselineError = None
+                    settings = Loading id
                     feedback = None
                 },
                 [ Effect.Load id ]
             )
         | Msg.Advance, Provider form when state.baseline.IsSome ->
-            match credentialFrom state.baseline.Value (Option.flatten state.providerHint) form with
-            | Error reason -> error reason
-            | Ok credential ->
+            match
+                state.baseline
+                |> Option.map (fun baseline -> credentialFrom baseline (ProviderHint.release state.providerHint) form)
+            with
+            | None -> stay state
+            | Some(Error reason) -> error reason
+            | Some(Ok credential) ->
                 let next, work =
                     match credential with
                     | ChatGpt(provider, _) -> checkRegistration provider state
@@ -1286,7 +1349,9 @@ module SetupWizard =
                 match choice with
                 | CredentialChoice.Paste -> Paste(editor "")
                 | CredentialChoice.ExistingFile ->
-                    savedCredential state.baseline.Value provider |> Option.defaultValue current
+                    state.baseline
+                    |> Option.bind (fun baseline -> savedCredential baseline provider)
+                    |> Option.defaultValue current
 
             stay
                 { state with
@@ -1542,8 +1607,7 @@ module SetupWizard =
 
                 effects (
                     { state with
-                        baseline = None
-                        loading = Some refresh
+                        settings = Loading refresh
                         providers = fallback
                         step = Provider fallback
                         feedback = Some(Problem("Save outcome unknown. Review settings before retrying. " + reason))
@@ -1585,7 +1649,7 @@ module SetupWizard =
 
                     effects (
                         { state with
-                            baseline = baseline
+                            settings = baseline |> Option.map ReadySettings |> Option.defaultValue state.settings
                             providers = provider
                             step = Provider provider
                             feedback =
@@ -1603,7 +1667,7 @@ module SetupWizard =
                     | ApiKey(provider, _), Some path when discardPendingKey path failure ->
                         stay
                             { state with
-                                baseline = baseline
+                                settings = baseline |> Option.map ReadySettings |> Option.defaultValue state.settings
                                 retryModel = Some form.model
                                 step = Credential(ApiKey(provider, Paste(editor "")))
                                 feedback = Some(Problem(withCleanup (reason + " Paste the API key again.")))
@@ -1611,7 +1675,7 @@ module SetupWizard =
                     | _ ->
                         stay
                             { state with
-                                baseline = baseline
+                                settings = baseline |> Option.map ReadySettings |> Option.defaultValue state.settings
                                 step = Model { form with save = Editing }
                                 feedback = Some(Problem(withCleanup (reason + " Review your edits and retry.")))
                             }
@@ -1620,7 +1684,7 @@ module SetupWizard =
                 let model = text form.model
 
                 { state with
-                    baseline = Some settings
+                    settings = ReadySettings settings
                     feedback = None
                 },
                 cancelModelDiscovery form,
@@ -1639,7 +1703,7 @@ module SetupWizard =
                             Mode = CompanionMode.Off
                         }
                 }
-                None
+                ProviderHint.Keep
         | Msg.ScrollTiles delta, Companion({ activity = Idle } as form) ->
             let index = (form.focus + sign delta + tiles.Length) % tiles.Length
 
@@ -1679,13 +1743,18 @@ module SetupWizard =
                                 }
                         feedback = None
                     }
-            | _ -> saveSelection form (Some release)
+            | _ ->
+                saveSelection
+                    form
+                    (release
+                     |> Option.map ProviderHint.Character
+                     |> Option.defaultValue ProviderHint.Custom)
         | Msg.SelectCompanion(CompanionMode.Auto | CompanionMode.Off as mode), Companion({ activity = Idle } as form) ->
             saveSelection
                 { form with
                     options = { form.options with Mode = mode }
                 }
-                None
+                ProviderHint.Keep
         | Msg.ChangeDisplay delta, Companion({ activity = Idle } as form) ->
             let displays = CellDisplay.Ordered
             let index = List.findIndex ((=) form.options.Display) displays
@@ -1716,79 +1785,94 @@ module SetupWizard =
         | Msg.Download, Companion form ->
             match form.activity with
             | ConfirmDownload spec ->
+                let id = Guid.NewGuid()
+
                 download
+                    { state with feedback = None }
                     { form with
                         failures = form.failures.Remove spec.Id
                     }
-                    true
-                    [ spec ]
+                    {
+                        scope = Single(id, spec)
+                        progress = Map.empty
+                        cancelling = false
+                    }
+                    [ id, spec ]
             | OfferDownload when state.packScan.IsNone ->
-                download { form with failures = Map.empty } false CompanionReleaseCatalog.all
+                scheduleBatch
+                    { state with feedback = None }
+                    { form with failures = Map.empty }
+                    {
+                        scope = Batch(Map.empty, [])
+                        progress = Map.empty
+                        cancelling = false
+                    }
+                    Map.empty
+                    CompanionReleaseCatalog.all
             | _ -> stay state
-        | Msg.DownloadProgress(id, progress), Companion({ activity = Downloading job } as form) when
-            job.active.ContainsKey id && not job.cancelling
-            ->
-            let spec = job.active[id]
-
-            let job =
-                { job with
-                    progress = job.progress.Add(spec.Id, progress)
-                }
-
-            stay
-                { state with
-                    step = Companion { form with activity = Downloading job }
-                }
-        | Msg.DownloadFinished(id, result), Companion({ activity = Downloading job } as form) when
-            job.active.ContainsKey id
-            ->
-            let spec = job.active[id]
-
-            let next, failures =
-                match result with
-                | Ok pack ->
-                    { state with
-                        packs = pack :: (state.packs |> List.filter (fun old -> old.Id <> pack.Id))
-                    },
-                    form.failures
-                | Error reason when not job.cancelling ->
-                    { state with
-                        feedback = Some(Problem(tileName spec + " · " + reason))
-                    },
-                    form.failures.Add(spec.Id, reason)
-                | Error _ -> state, form.failures
-
-            let form =
-                { form with
-                    activity = Idle
-                    failures = failures
-                }
-
-            let job =
-                { job with
-                    active = job.active.Remove id
-                    progress = job.progress.Remove spec.Id
-                }
-
-            match result with
-            | Ok _ when job.single && not job.cancelling -> saveSelectionFrom next form (Some(Some spec))
-            | _ when job.pending.IsEmpty && job.active.IsEmpty ->
-                let activity =
-                    if
-                        not job.single
-                        && not job.cancelling
-                        && not failures.IsEmpty
-                        && not (hasRelease next)
-                    then
-                        OfferDownload
-                    else
-                        Idle
+        | Msg.DownloadProgress(id, progress), Companion({ activity = Downloading job } as form) when not job.cancelling ->
+            match job.tryRelease id with
+            | None -> stay state
+            | Some spec ->
+                let job =
+                    { job with
+                        progress = job.progress.Add(spec.Id, progress)
+                    }
 
                 stay
-                    { next with
-                        step = Companion { form with activity = activity }
+                    { state with
+                        step = Companion { form with activity = Downloading job }
                     }
-            | _ -> schedule next form job
+        | Msg.DownloadFinished(id, result), Companion({ activity = Downloading job } as form) ->
+            match job.tryRelease id with
+            | None -> stay state
+            | Some spec ->
+                let next, failures =
+                    match result with
+                    | Ok pack ->
+                        { state with
+                            packs = pack :: (state.packs |> List.filter (fun old -> old.Id <> pack.Id))
+                        },
+                        form.failures
+                    | Error reason when not job.cancelling ->
+                        { state with
+                            feedback = Some(Problem(tileName spec + " · " + reason))
+                        },
+                        form.failures.Add(spec.Id, reason)
+                    | Error _ -> state, form.failures
+
+                let form =
+                    { form with
+                        activity = Idle
+                        failures = failures
+                    }
+
+                let finish activity =
+                    stay
+                        { next with
+                            step = Companion { form with activity = activity }
+                        }
+
+                match job.scope, result with
+                | Single _, Ok _ when not job.cancelling -> saveSelectionFrom next form (ProviderHint.Character spec)
+                | Single _, _ -> finish Idle
+                | Batch(active, pending), _ ->
+                    let active = active.Remove id
+
+                    if pending.IsEmpty && active.IsEmpty then
+                        if not job.cancelling && not failures.IsEmpty && not (hasRelease next) then
+                            finish OfferDownload
+                        else
+                            finish Idle
+                    else
+                        scheduleBatch
+                            next
+                            form
+                            { job with
+                                progress = job.progress.Remove spec.Id
+                            }
+                            active
+                            pending
         | Msg.CompanionSaved(id, result), _ ->
             // FIFO receipts confirm the disk state even when a newer selection owns the preview.
             let next =
@@ -1823,7 +1907,10 @@ module SetupWizard =
                                     Downloading
                                         { job with
                                             cancelling = true
-                                            pending = []
+                                            scope =
+                                                match job.scope with
+                                                | Batch(active, _) -> Batch(active, [])
+                                                | single -> single
                                         }
                             }
                 },

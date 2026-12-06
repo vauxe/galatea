@@ -104,9 +104,9 @@ module internal GroupEditor =
                     | _ -> false, member_.muted
 
                 let coordinator =
-                    defaultArg
-                        editor.coordinatorChange
+                    Change.apply
                         (group.members |> List.tryFind _.is_coordinator |> Option.map _.session_id)
+                        editor.coordinatorChange
                         =
                         Some id
 

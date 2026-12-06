@@ -381,16 +381,20 @@ let private integration =
                 Expect.equal theme.Selected.Background Default "selection keeps native terminal background"
 
                 Expect.isTrue
-                    (theme.Selected.Attributes.HasFlag TextAttributes.Reverse)
+                    ((theme.Selected.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
                     "selection uses cyan reverse video"
 
-                Expect.isTrue (theme.FocusedBorder.Attributes.HasFlag TextAttributes.Bold) "focus remains visible"
+                Expect.isTrue
+                    ((theme.FocusedBorder.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                    "focus remains visible"
 
                 Expect.isTrue
-                    (theme.Attention.Attributes.HasFlag TextAttributes.Bold)
+                    ((theme.Attention.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
                     "attention retains a non-color cue"
 
-                Expect.isTrue (theme.Error.Attributes.HasFlag TextAttributes.Bold) "error retains a non-color cue"
+                Expect.isTrue
+                    ((theme.Error.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                    "error retains a non-color cue"
             testCase "reported terminal backgrounds keep native canvas and choose vivid dark or light foregrounds"
             <| fun () ->
                 for label, bg in
@@ -668,7 +672,10 @@ let private updateCorruptPreferences =
                 (Error "Preferences file cannot be a link.")
                 "refuse the link before applying the edit"
 
-            Expect.isTrue ((File.GetAttributes path).HasFlag FileAttributes.ReparsePoint) "link remains in place"
+            Expect.isTrue
+                (((File.GetAttributes path) &&& FileAttributes.ReparsePoint = FileAttributes.ReparsePoint))
+                "link remains in place"
+
             Expect.equal (ClientPreferences.load target) (Ok expected) "link target is intact")
 
 let private clipboardRoutes =
@@ -771,10 +778,114 @@ let private nativeLimits =
                 Expect.isError refused "native helper rejects invalid input"
         }
 
+let private cancelledClipboardWaiter =
+    testCaseTask "cancelling a queued copy never admits a later copy during the active write"
+    <| fun () ->
+        task {
+            use middleCancellation = new CancellationTokenSource()
+
+            let firstStarted =
+                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let releaseFirst =
+                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let thirdStarted =
+                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let deadline = TimeSpan.FromSeconds 5.
+
+            let copy =
+                ClientClipboard.orderedWrites (fun text _ ->
+                    task {
+                        match text with
+                        | "first" ->
+                            firstStarted.SetResult()
+                            do! releaseFirst.Task
+                        | "third" -> thirdStarted.SetResult()
+                        | _ -> failtest "The cancelled copy must never start."
+
+                        return Ok ClipboardDelivery.Native
+                    })
+
+            let first = copy "first" CancellationToken.None
+            do! firstStarted.Task.WaitAsync deadline
+            let middle = copy "middle" middleCancellation.Token
+            middleCancellation.Cancel()
+
+            let third =
+                task {
+                    try
+                        let! _ = middle.WaitAsync deadline
+                        failtest "The middle receipt should be cancelled."
+                    with :? OperationCanceledException ->
+                        ()
+
+                    return! copy "third" CancellationToken.None
+                }
+
+            try
+                try
+                    do! thirdStarted.Task.WaitAsync(TimeSpan.FromMilliseconds 100.)
+                    failtest "The third copy entered while the first still held the writer."
+                with :? TimeoutException ->
+                    ()
+            finally
+                releaseFirst.SetResult()
+
+            let! firstResult = first.WaitAsync deadline
+            let! thirdResult = third.WaitAsync deadline
+            Expect.equal firstResult (Ok ClipboardDelivery.Native) "first copy finishes"
+            Expect.equal thirdResult (Ok ClipboardDelivery.Native) "third copy finishes after the first"
+        }
+
+let private preferenceWriterRecovers =
+    testCaseTask "a failed delivery leaves the next preference save available"
+    <| fun () ->
+        task {
+            let writer = ClientPreferences.Writer()
+            let rejected = InvalidOperationException("injected delivery failure")
+
+            let expected =
+                { ClientPreferences.defaults with
+                    theme = ClientTheme.Dark
+                }
+
+            let mutable confirmed = None
+
+            let first =
+                writer.Enqueue((fun () -> Ok ClientPreferences.defaults), (fun _ -> Task.FromException<unit> rejected))
+
+            let second =
+                writer.Enqueue(
+                    (fun () -> Ok expected),
+                    (fun receipt ->
+                        confirmed <- Some receipt
+                        Task.FromResult())
+                )
+
+            try
+                do! first
+                failtest "The original caller must receive the delivery failure."
+            with :? InvalidOperationException as failure ->
+                Expect.equal failure rejected "the first receipt preserves the failure"
+
+            do! second
+            Expect.equal confirmed (Some(Ok expected)) "the next write and its delivery both run"
+        }
+
 let tests =
     testList
         "client preferences"
         [
-            testList "unit" [ clipboardRoutes; nativeLimits; updateCorruptPreferences ]
+            testList
+                "unit"
+                [
+                    clipboardRoutes
+                    nativeLimits
+                    updateCorruptPreferences
+                    cancelledClipboardWaiter
+                    preferenceWriterRecovers
+                ]
             integration
         ]

@@ -25,7 +25,11 @@ module internal AlertsPanel =
             hidden
             |> List.map (fun (_, draft) ->
                 match draft.surface with
-                | ActiveSurface.Group cid -> "group " + (state.groupView cid).Value.snapshot.title
+                | ActiveSurface.Group cid ->
+                    "group "
+                    + (state.groupView cid
+                       |> Option.map (fun view -> view.snapshot.title)
+                       |> Option.defaultValue cid)
                 | ActiveSurface.Session _ -> "other chats")
             |> List.distinct
 

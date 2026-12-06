@@ -336,7 +336,7 @@ let private unitTests =
                 let snapshot = group [ memberFixture "me" ]
                 let drawer, effects = act (ClientAction.OpenHubGroups) (baseState ())
                 let id = groupRequest (GroupRequest.List(None, None)) effects
-                let back = drawer.panel.Value.keyScope.key "scroll"
+                let back = drawer.panel.Value.ControlKey "scroll"
 
                 let list = PanelList.Hub.terminalKey
 
@@ -354,7 +354,7 @@ let private unitTests =
 
                 Expect.equal
                     drawer.focusOrigin.key
-                    (Some(drawer.panel.Value.keyScope.key (list)))
+                    (Some(drawer.panel.Value.ControlKey(list)))
                     "initial empty list receives focus"
 
                 for initial in [ drawer; focus back drawer ] do
@@ -1043,7 +1043,11 @@ let private unitTests =
                     let bravo = waiting "bravo" (question "shared" "Bravo question" [])
 
                     let mutable state =
-                        enter (group [ alpha; bravo ]) { baseState () with connected = true }
+                        enter
+                            (group [ alpha; bravo ])
+                            { baseState () with
+                                connection = ConnectionState.Connected
+                            }
                         |> fst
                         |> apply (ClientAction.OpenGroupQuestion alpha.session_id)
                         |> apply (ClientAction.AppendQuestionAnswer(alpha.session_id, "shared", "Alpha draft"))
@@ -1770,7 +1774,11 @@ let private unitTests =
                 checkForm found detail
 
                 let offline, _ =
-                    groupAction (GroupAction.PickExisting None) { detail with connected = false }
+                    groupAction
+                        (GroupAction.PickExisting None)
+                        { detail with
+                            connection = ConnectionState.Disconnected
+                        }
 
                 let screen, _ = ClientPanelTestFixture.frame 100 40 ignore offline
                 Expect.stringContains screen "Reconnect to load sessions." "offline candidate list"
@@ -2220,9 +2228,7 @@ let private unitTests =
 
                 Expect.equal
                     returned.focusOrigin.key
-                    (Some(
-                        editing.panel.Value.keyScope.key (PanelKeys.entry PanelKind.GroupEditor (FormField.Group field))
-                    ))
+                    (Some(editing.panel.Value.ControlKey(PanelKeys.entry PanelKind.GroupEditor (FormField.Group field))))
                     "workdir regains focus"
 
                 Expect.isEmpty effects "path selection does not save the group"
@@ -4027,7 +4033,7 @@ let private workspaceAndCockpit =
                             { b.interaction with
                                 terminal =
                                     { b.interaction.terminal with
-                                        FocusedKey = b.panel.Value.keyScope.key answer
+                                        FocusedKey = b.panel.Value.ControlKey answer
                                         FocusedRegion = FocusRegion.Panel.key
                                     }
                             }

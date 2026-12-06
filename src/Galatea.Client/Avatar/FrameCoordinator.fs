@@ -3,6 +3,7 @@ namespace Galatea.Avatar
 open System
 open System.Diagnostics
 open System.Numerics
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Terminal
@@ -50,6 +51,7 @@ type AnimationClock(?getTimestamp: unit -> int64) =
                     }
 
 [<Struct>]
+[<NoComparison>]
 type FrameRequest =
     {
         State: SceneState
@@ -79,6 +81,7 @@ module internal FrameRequest =
             previous
 
 /// One UI writer; render workers acquire the entire immutable input atomically.
+[<NoComparison>]
 type RenderInput =
     {
         State: SceneState
@@ -246,6 +249,7 @@ type RenderInputs
             InputChangedAt = input.ChangedAt
         }
 
+[<NoComparison>]
 type CompletedFrame =
     {
         Request: FrameRequest
@@ -263,13 +267,13 @@ type CompletedFrame =
 /// A single owning slot. Replacing or closing it disposes unconsumed values.
 /// Publish returns true only when a consumer notification is required.
 type LatestFrame<'T when 'T :> IDisposable>() =
-    let gate = obj ()
+    let gate = Lock()
     let mutable current: 'T option = None
     let mutable closed = false
 
     member _.Publish(value: 'T) =
         let struct (retired, notify) =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 if closed then
                     struct (Some value, false)
                 else
@@ -281,7 +285,7 @@ type LatestFrame<'T when 'T :> IDisposable>() =
         notify
 
     member _.Take() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let value = current
             current <- None
             value)
@@ -289,7 +293,7 @@ type LatestFrame<'T when 'T :> IDisposable>() =
     interface IDisposable with
         member _.Dispose() =
             let retired =
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     closed <- true
                     let old = current
                     current <- None
@@ -350,7 +354,7 @@ type FrameCoordinator
     let isSoftware = defaultArg isSoftware (fun () -> false)
     let ready = new LatestFrame<CompletedFrame>()
     let changed = new SemaphoreSlim(0, 1)
-    let wakeGate = obj ()
+    let wakeGate = Lock()
     let cancellation = new CancellationTokenSource()
     let token = cancellation.Token
     let frameCancellation = new CancellationTokenSource()
@@ -360,7 +364,7 @@ type FrameCoordinator
     let mutable failure: exn option = None
 
     let mutable started = false
-    let mutable disposed = false
+    let mutable shutdown: Lazy<Task> option = None
 
     let run () =
         task {
@@ -452,17 +456,84 @@ type FrameCoordinator
                 failed ()
         }
 
+    let close grace =
+        let pending =
+            Galatea.Sync.withLock wakeGate (fun () ->
+                match shutdown with
+                | Some pending -> pending
+                | None ->
+                    let pending =
+                        lazy
+                            (task {
+                                try
+                                    use timeout = new CancellationTokenSource()
+
+                                    let grace =
+                                        match grace with
+                                        | Some token -> token
+                                        | None ->
+                                            timeout.CancelAfter(TimeSpan.FromSeconds 1.)
+                                            timeout.Token
+
+                                    let stopping = cancellation.CancelAsync()
+                                    let frameStopping = [| Task.CompletedTask |]
+                                    let mutable primary: ExceptionDispatchInfo option = None
+
+                                    let recordFault key error =
+                                        match primary with
+                                        | None -> primary <- Some(ExceptionDispatchInfo.Capture error)
+                                        | Some first -> first.SourceException.Data[key] <- error
+
+                                    let expiry =
+                                        grace.Register(fun () ->
+                                            Volatile.Write(&frameStopping[0], frameCancellation.CancelAsync()))
+
+                                    try
+                                        try
+                                            do! stopping
+                                        // boundary: Join the frame worker before disposing shared resources and rethrowing.
+                                        with error ->
+                                            recordFault "Cancellation" error
+
+                                        try
+                                            do! worker
+                                        // boundary: Join frame cancellation and dispose shared resources before rethrowing.
+                                        with error ->
+                                            recordFault "Worker shutdown" error
+                                    finally
+                                        expiry.Dispose()
+
+                                    try
+                                        do! Volatile.Read(&frameStopping[0])
+                                    // boundary: Dispose shared resources before propagating frame cancellation faults.
+                                    with error ->
+                                        recordFault "Frame cancellation" error
+
+                                    primary |> Option.iter _.Throw()
+                                finally
+                                    (ready :> IDisposable).Dispose()
+                                    changed.Dispose()
+                                    frameCancellation.Dispose()
+                                    cancellation.Dispose()
+                            }
+                            :> Task)
+
+                    shutdown <- Some pending
+                    pending)
+
+        pending.Value
+
     member _.Wake() =
-        lock wakeGate (fun () ->
-            if not disposed && changed.CurrentCount = 0 then
+        Galatea.Sync.withLock wakeGate (fun () ->
+            if shutdown.IsNone && changed.CurrentCount = 0 then
                 changed.Release() |> ignore)
 
     member _.Take() = ready.Take()
     member _.Failure = failure
 
     member _.Start() =
-        lock wakeGate (fun () ->
-            ObjectDisposedException.ThrowIf(disposed, "FrameCoordinator")
+        Galatea.Sync.withLock wakeGate (fun () ->
+            ObjectDisposedException.ThrowIf(shutdown.IsSome, "FrameCoordinator")
 
             if started then
                 invalidOp "Frame coordinator is already started."
@@ -470,28 +541,9 @@ type FrameCoordinator
             worker <- Task.Run(Func<Task>(fun () -> run () :> Task))
             started <- true)
 
-    member internal _.Stop(grace: CancellationToken) =
-        let release =
-            lock wakeGate (fun () ->
-                if disposed then
-                    false
-                else
-                    disposed <- true
-                    true)
+    member internal _.StopAsync(grace: CancellationToken) = close (Some grace)
 
-        if release then
-            cancellation.Cancel()
+    member _.CloseAsync() = close None
 
-            try
-                use _expiry = grace.Register(fun () -> frameCancellation.Cancel())
-                worker.GetAwaiter().GetResult()
-            finally
-                (ready :> IDisposable).Dispose()
-                changed.Dispose()
-                frameCancellation.Dispose()
-                cancellation.Dispose()
-
-    interface IDisposable with
-        member this.Dispose() =
-            use grace = new CancellationTokenSource(TimeSpan.FromSeconds 1.)
-            this.Stop grace.Token
+    interface IAsyncDisposable with
+        member this.DisposeAsync() = ValueTask(this.CloseAsync())

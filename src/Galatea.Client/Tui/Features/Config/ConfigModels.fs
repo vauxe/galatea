@@ -67,6 +67,7 @@ type ProfileDetail =
     | Edit of name: string * savedPermissionMode: SessionPermissionMode option
     | ConfirmDelete of name: string
 
+[<NoComparison>]
 type SettingsModel =
     {
         fields: Map<FormField, TextEditor>
@@ -87,6 +88,7 @@ type SettingsModel =
             pendingPick = None
         }
 
+[<NoComparison>]
 type ConfigDetailModel =
     {
         selected: string option
@@ -107,6 +109,7 @@ type ConfigDetailModel =
             pendingPathField = None
         }
 
+[<NoComparison>]
 type ModelPickerModel =
     {
         settings: SettingsSnapshot option
@@ -205,6 +208,7 @@ module internal ModelPickerModel =
             availableModels = model.availableModels.Add(provider, outcome)
         }
 
+[<NoComparison>]
 type ProfilesModel =
     {
         names: string list
@@ -223,6 +227,7 @@ type ProfilesModel =
             pendingPick = None
         }
 
+[<NoComparison>]
 type ProfileForm =
     {
         mode: ProfileDetail
@@ -237,6 +242,7 @@ type ProfileForm =
             pendingPick = None
         }
 
+[<NoComparison>]
 type ToolsModel =
     {
         filter: TextEditor

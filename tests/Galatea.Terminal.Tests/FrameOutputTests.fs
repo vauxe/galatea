@@ -89,7 +89,7 @@ let randomFrames seed count =
             y = random.Next height
             text = String.Join("", Array.init (random.Next(1, 7)) (fun _ -> pick pieces))
             style =
-                { Style.Default with
+                {
                     Foreground = pick colors
                     Background = pick colors
                     Attributes = attributes
@@ -523,7 +523,7 @@ let tests =
                     testCase "color deltas retain attributes and independently restore default colors"
                     <| fun () ->
                         let baseStyle =
-                            { Style.Default with
+                            {
                                 Foreground = Rgb(10uy, 20uy, 30uy)
                                 Background = Rgb(40uy, 50uy, 60uy)
                                 Attributes = TextAttributes.Bold ||| TextAttributes.Underline

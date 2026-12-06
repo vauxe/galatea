@@ -137,52 +137,55 @@ let private checkPng (png: byte[]) =
     checkTriangle pixels
 
 let readFrames token (term: Terminal) =
-    let chunk = Regex(@"\x1b_G([^;\x1b]+);([A-Za-z0-9+/=]+)\x1b\\")
-    let payload = StringBuilder()
-    let mutable offset = 0
+    task {
+        let chunk = Regex(@"\x1b_G([^;\x1b]+);([A-Za-z0-9+/=]+)\x1b\\")
+        let payload = StringBuilder()
+        let mutable offset = 0
 
-    for frame in 1..2 do
-        if frame = 2 then
-            // The terminal retains an unchanged image. Request a repaint at the same PTY dimensions.
-            if Galatea.Tests.UnixPty.kill (term.Pid, 28) <> 0 then
-                nativeError "SIGWINCH"
+        for frame in 1..2 do
+            if frame = 2 then
+                // The terminal retains an unchanged image. Request a repaint at the same PTY dimensions.
+                if Galatea.Tests.UnixPty.kill (term.Pid, 28) <> 0 then
+                    nativeError "SIGWINCH"
 
-        until token 45. $"Incomplete Kitty PNG frame {frame}" (fun () ->
-            term.Pump()
-            let output = term.Text
+            do!
+                until token 45. $"Incomplete Kitty PNG frame {frame}" (fun () ->
+                    term.Pump()
+                    let output = term.Text
 
-            let start =
-                if payload.Length = 0 then
-                    output.IndexOf("\u001b_Ga=T,f=100,", offset, StringComparison.Ordinal)
-                else
-                    offset
+                    let start =
+                        if payload.Length = 0 then
+                            output.IndexOf("\u001b_Ga=T,f=100,", offset, StringComparison.Ordinal)
+                        else
+                            offset
 
-            let mutable packet =
-                if start < 0 then
-                    Match.Empty
-                else
-                    chunk.Match(output, start)
+                    let mutable packet =
+                        if start < 0 then
+                            Match.Empty
+                        else
+                            chunk.Match(output, start)
 
-            let mutable complete = false
+                    let mutable complete = false
 
-            while packet.Success && not complete do
-                let header = packet.Groups[1].Value
+                    while packet.Success && not complete do
+                        let header = packet.Groups[1].Value
 
-                if payload.Length = 0 then
-                    require
-                        (header.StartsWith("a=T,f=100,", StringComparison.Ordinal))
-                        $"Unexpected Kitty header: {header}"
+                        if payload.Length = 0 then
+                            require
+                                (header.StartsWith("a=T,f=100,", StringComparison.Ordinal))
+                                $"Unexpected Kitty header: {header}"
 
-                payload.Append(packet.Groups[2].Value) |> ignore
-                offset <- packet.Index + packet.Length
-                complete <- header.Split(',') |> Array.contains "m=0"
+                        payload.Append(packet.Groups[2].Value) |> ignore
+                        offset <- packet.Index + packet.Length
+                        complete <- header.Split(',') |> Array.contains "m=0"
 
-                if not complete then
-                    packet <- packet.NextMatch()
+                        if not complete then
+                            packet <- packet.NextMatch()
 
-            if complete then
-                checkPng (Convert.FromBase64String(payload.ToString()))
-                payload.Clear() |> ignore
-                Some()
-            else
-                None)
+                    if complete then
+                        checkPng (Convert.FromBase64String(payload.ToString()))
+                        payload.Clear() |> ignore
+                        Some()
+                    else
+                        None)
+    }

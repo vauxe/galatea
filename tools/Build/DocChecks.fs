@@ -42,13 +42,16 @@ let private extractAnchors (document: MarkdownDocument) =
     for heading in document.Descendants<HeadingBlock>() do
         let text = StringBuilder()
 
-        for (node: MarkdownObject) in ((nonNull heading.Inline) :> MarkdownObject).Descendants() do
-            match node with
-            | :? LiteralInline as literal -> text.Append(literal.Content.ToString()) |> ignore
-            | :? CodeInline as code -> text.Append(code.Content) |> ignore
-            | :? AutolinkInline as autolink -> text.Append(autolink.Url) |> ignore
-            | :? LineBreakInline -> text.Append(' ') |> ignore
-            | _ -> ()
+        let content = heading.Inline |> Option.ofObj |> Option.toList
+
+        for inlineContent in content do
+            for node in (inlineContent :> MarkdownObject).Descendants() do
+                match node with
+                | :? LiteralInline as literal -> text.Append(literal.Content.ToString()) |> ignore
+                | :? CodeInline as code -> text.Append(code.Content) |> ignore
+                | :? AutolinkInline as autolink -> text.Append(autolink.Url) |> ignore
+                | :? LineBreakInline -> text.Append(' ') |> ignore
+                | _ -> ()
 
         let baseAnchor = headingAnchor (text.ToString())
 
@@ -65,10 +68,15 @@ let private extractAnchors (document: MarkdownDocument) =
 let private links (document: MarkdownDocument) =
     seq {
         for (node: MarkdownObject) in (document :> MarkdownObject).Descendants() do
-            match node with
-            | :? LinkInline as link when isNull link.Reference -> yield link.Line + 1, link.Url |> nonNull
-            | :? LinkReferenceDefinition as reference -> yield reference.Line + 1, reference.Url |> nonNull
-            | _ -> ()
+            let destination =
+                match node with
+                | :? LinkInline as link when isNull link.Reference ->
+                    link.Url |> Option.ofObj |> Option.map (fun url -> link.Line + 1, url)
+                | :? LinkReferenceDefinition as reference ->
+                    reference.Url |> Option.ofObj |> Option.map (fun url -> reference.Line + 1, url)
+                | _ -> None
+
+            yield! Option.toList destination
     }
     |> Seq.sortBy fst
 

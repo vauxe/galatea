@@ -13,6 +13,7 @@ type internal MemberWorkspace =
     | Prepared of GroupMemberSession
     | Checkout of Settings * repository: string
 
+[<NoEquality; NoComparison>]
 type internal PreparedGroupMember =
     {
         sessionId: SessionId
@@ -124,10 +125,10 @@ module internal GroupCommands =
         | GroupDispatch.All order -> Galatea.Agent.GroupDispatch.All(coreOrder order)
         | GroupDispatch.Handles(names, order) -> Galatea.Agent.GroupDispatch.Handles(names, coreOrder order)
 
-    let request (host: Host) acquire discard prepareMember id command (ct: CancellationToken) =
-        let get group =
-            host.GetGroup(GroupId group) |> ofOption "Group is unavailable."
+    let private get (host: Host) group =
+        host.GetGroup(GroupId group) |> ofOption "Group is unavailable."
 
+    let private save acquire discard prepareMember (ct: CancellationToken) retained specs commit =
         let acquireMembers planned commit =
             let acquired = ResizeArray<WorktreeRef>()
             let mutable committed = false
@@ -196,115 +197,104 @@ module internal GroupCommands =
                 return! attempt
             }
 
-        let save retained specs commit =
-            result {
-                let! planned = traverse prepareMember specs
+        result {
+            let! planned = traverse prepareMember specs
 
-                let roster =
-                    retained
-                    @ (planned |> List.map (fun m -> m.sessionId, m.handle, m.isCoordinator))
+            let roster =
+                retained
+                @ (planned |> List.map (fun m -> m.sessionId, m.handle, m.isCoordinator))
 
-                let handles = roster |> List.map (fun (_, name, _) -> name.ToLowerInvariant())
-                let sessions = roster |> List.map (fun (sid, _, _) -> sid)
-                do! check (List.distinct handles = handles) "Member handles must be unique."
-                do! check (List.distinct sessions = sessions) "Member Sessions must be unique."
+            let handles = roster |> List.map (fun (_, name, _) -> name.ToLowerInvariant())
+            let sessions = roster |> List.map (fun (sid, _, _) -> sid)
+            do! check (List.distinct handles = handles) "Member handles must be unique."
+            do! check (List.distinct sessions = sessions) "Member Sessions must be unique."
 
-                do!
-                    check
-                        (roster
-                         |> List.filter (fun (_, _, coordinator) -> coordinator)
-                         |> List.length
-                         |> (>=) 1)
-                        "A Group can have one coordinator."
+            do!
+                check
+                    (roster
+                     |> List.filter (fun (_, _, coordinator) -> coordinator)
+                     |> List.length
+                     |> (>=) 1)
+                    "A Group can have one coordinator."
 
-                return planned
-            }
-            |> function
-                | Error reason -> Task.FromResult(Error reason)
-                | Ok planned -> acquireMembers planned commit
-
-        match command with
-        | GroupRequest.CreateFromPreset _ -> invalidOp "Resolve the preset before creating a group."
-        | GroupRequest.Create(title, specs) ->
-            save [] specs (fun edits -> host.CreatePreparedGroup(GroupId(Guid.NewGuid().ToString("N")), title, edits))
-        | GroupRequest.Edit(group, changes) ->
-            let edits =
-                changes.members
-                |> List.map (function
-                    | GroupMemberEdit.Remove id -> Galatea.Agent.GroupMemberEdit.Remove(SessionId id)
-                    | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute)
-                    | GroupMemberEdit.SetCoordinator id -> Galatea.Agent.GroupMemberEdit.SetCoordinator(SessionId id))
-
-            match get group with
+            return planned
+        }
+        |> function
             | Error reason -> Task.FromResult(Error reason)
-            | Ok existing ->
-                let removed =
-                    edits
-                    |> List.choose (function
-                        | Galatea.Agent.GroupMemberEdit.Remove sid -> Some sid
-                        | _ -> None)
-                    |> Set.ofList
+            | Ok planned -> acquireMembers planned commit
 
-                let promotion =
-                    edits
-                    |> List.tryPick (function
-                        | Galatea.Agent.GroupMemberEdit.SetCoordinator sid -> Some sid
-                        | _ -> None)
+    let create (host: Host) acquire discard prepareMember title specs ct =
+        save acquire discard prepareMember ct [] specs (fun edits ->
+            host.CreatePreparedGroup(GroupId(Guid.NewGuid().ToString("N")), title, edits))
 
-                let retained =
-                    existing.members
-                    |> List.filter (fun m -> not (removed.Contains m.sessionId))
-                    |> List.map (fun m ->
-                        m.sessionId,
-                        m.handle,
-                        (match promotion with
-                         | Some sid -> sid = m.sessionId
-                         | None -> m.isCoordinator && not changes.clear_coordinator))
+    let edit (host: Host) acquire discard prepareMember group (changes: Galatea.Protocol.GroupEdit) ct =
+        let edits =
+            changes.members
+            |> List.map (function
+                | GroupMemberEdit.Remove id -> Galatea.Agent.GroupMemberEdit.Remove(SessionId id)
+                | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute)
+                | GroupMemberEdit.SetCoordinator id -> Galatea.Agent.GroupMemberEdit.SetCoordinator(SessionId id))
 
-                save retained changes.additions (fun additions ->
-                    host.EditPreparedGroup(
-                        GroupId group,
-                        (fun () ->
-                            {
-                                title = changes.title
-                                archived = changes.archived
-                                clearCoordinator = changes.clear_coordinator
-                                members = edits @ additions ()
-                            })
-                    ))
-        | GroupRequest.List(query, cursor) -> GroupListing.page host query cursor |> Ok |> Task.FromResult
-        | GroupRequest.Subscribe _ -> invalidOp "Capture subscriptions at the publication boundary."
-        | GroupRequest.Delete group ->
-            host.DeleteGroup(GroupId group)
-            |> Result.map (fun () -> GroupReply.Deleted group)
-            |> Task.FromResult
-        | GroupRequest.Post(group, content, dispatch) ->
-            host.PostGroupMessage(GroupId group, content, coreDispatch dispatch, postId = id)
-            |> Result.map (wireMessage >> GroupReply.Posted)
-            |> Task.FromResult
-        | GroupRequest.Continue group ->
-            host.ContinueGroup(GroupId group)
-            |> Result.map (fun () -> GroupReply.Continued group)
-            |> Task.FromResult
-        | GroupRequest.History(group, after) ->
-            get group
-            |> Result.map (fun _ ->
-                let limit = GroupLimits.historyPageSize
+        match get host group with
+        | Error reason -> Task.FromResult(Error reason)
+        | Ok existing ->
+            let removed =
+                edits
+                |> List.choose (function
+                    | Galatea.Agent.GroupMemberEdit.Remove sid -> Some sid
+                    | _ -> None)
+                |> Set.ofList
 
-                let rows =
-                    host.GroupHistory(GroupId group, defaultArg after 0L, limit + 1)
-                    |> List.map wireMessage
+            let promotion =
+                edits
+                |> List.tryPick (function
+                    | Galatea.Agent.GroupMemberEdit.SetCoordinator sid -> Some sid
+                    | _ -> None)
 
-                let messages = List.truncate limit rows
+            let retained =
+                existing.members
+                |> List.filter (fun m -> not (removed.Contains m.sessionId))
+                |> List.map (fun m ->
+                    m.sessionId,
+                    m.handle,
+                    (match promotion with
+                     | Some sid -> sid = m.sessionId
+                     | None -> m.isCoordinator && not changes.clear_coordinator))
 
-                GroupReply.History
-                    {
-                        group_id = group
-                        messages = messages
-                        next_after =
-                            if rows.Length > limit then
-                                Some((List.last messages).seq)
-                            else
-                                None
-                    })
-            |> Task.FromResult
+            save acquire discard prepareMember ct retained changes.additions (fun additions ->
+                host.EditPreparedGroup(
+                    GroupId group,
+                    (fun () ->
+                        {
+                            title = changes.title
+                            archived = changes.archived
+                            clearCoordinator = changes.clear_coordinator
+                            members = edits @ additions ()
+                        })
+                ))
+
+    let post (host: Host) id group content dispatch =
+        host.PostGroupMessage(GroupId group, content, coreDispatch dispatch, postId = id)
+        |> Result.map (wireMessage >> GroupReply.Posted)
+
+    let history (host: Host) group after =
+        get host group
+        |> Result.map (fun _ ->
+            let limit = GroupLimits.historyPageSize
+
+            let rows =
+                host.GroupHistory(GroupId group, defaultArg after 0L, limit + 1)
+                |> List.map wireMessage
+
+            let messages = List.truncate limit rows
+
+            GroupReply.History
+                {
+                    group_id = group
+                    messages = messages
+                    next_after =
+                        if rows.Length > limit then
+                            Some((List.last messages).seq)
+                        else
+                            None
+                })

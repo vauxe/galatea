@@ -181,7 +181,14 @@ let private finish (app: UiApp) (running: Task) (cancellation: CancellationToken
 let private withRunning app running cancellation action =
     withAsyncCleanup action (fun () -> finish app running cancellation)
 
-type private FaultingDevice(inner: TestTerminalDevice, ?failStart: bool, ?failRead: bool, ?failRestoreWrite: bool) =
+type private FaultingDevice
+    (
+        inner: TestTerminalDevice,
+        ?failStart: bool,
+        ?failRead: bool,
+        ?failRestoreWrite: bool,
+        ?onRead: CancellationToken -> unit
+    ) =
     let mutable stopped = false
 
     member _.Stopped = stopped
@@ -200,6 +207,8 @@ type private FaultingDevice(inner: TestTerminalDevice, ?failStart: bool, ?failRe
             (inner :> ITerminalDevice).Stop()
 
         member _.Read(token) =
+            onRead |> Option.iter (fun register -> register token)
+
             if defaultArg failRead false then
                 Task.FromException<byte array>(IO.IOException "input failed")
             else
@@ -362,7 +371,7 @@ let private selectionTests =
         sprintf "\u001b[<32;%d;%dM" (x + 1) (y + 1)
 
     let isSelected (device: TestTerminalDevice) x y =
-        device.Read(fun screen -> screen[x, y].Style.Attributes.HasFlag TextAttributes.Reverse)
+        device.Read(fun screen -> (screen[x, y].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
 
     let run view action =
         task {
@@ -754,6 +763,62 @@ let tests =
                             Expect.equal inner.Output "" "cancelled Start never enters terminal modes"
                             Expect.isFalse executed "stop abandons pending work"
                             Expect.isFalse app.Running "run finished"
+                        }
+
+                    testCaseTask "lifecycle keeps the render failure when stopping input also fails"
+                    <| fun () ->
+                        task {
+                            let primary = IO.IOException "Render failed."
+                            let secondary = InvalidOperationException "Input stop failed."
+                            let inner = TestTerminalDevice(24, 3)
+
+                            let device =
+                                FaultingDevice(
+                                    inner,
+                                    onRead = (fun token -> token.Register(fun () -> raise secondary) |> ignore)
+                                )
+
+                            let run = UiRun()
+                            use _inbox = run.Inbox
+                            use _cancellation = run.Cancellation
+
+                            let callbacks: TerminalRunCallbacks<unit> =
+                                {
+                                    Starting = ignore
+                                    Stopped = ignore
+                                    ClearSelection = ignore
+                                    Render = fun () -> raise primary
+                                    PrepareLayout = ignore
+                                    Dispatch = fun _ -> false
+                                    AfterUpdate = ignore
+                                    FrameCompleted = ignore
+                                    CapabilitiesChanged = ignore
+                                }
+
+                            let loop =
+                                TerminalRunLoop(
+                                    device,
+                                    (fun _ -> None),
+                                    TimeSpan.Zero,
+                                    TerminalModeState(),
+                                    TerminalPresentation<unit>(),
+                                    callbacks,
+                                    (fun _ -> run),
+                                    ignore,
+                                    ignore,
+                                    (fun _ -> Task.FromResult())
+                                )
+
+                            try
+                                do! awaitRun (loop.RunAsync CancellationToken.None)
+                                failtest "The render error should reach the caller."
+                            with :? IO.IOException as observed ->
+                                Expect.isTrue (obj.ReferenceEquals(observed, primary)) "stop preserves the render error"
+                                let cleanup = nonNull observed.Data["Terminal stop"] :?> AggregateException
+                                Expect.equal cleanup.InnerException secondary "the stop failure remains available"
+
+                            Expect.isTrue device.Stopped "device cleanup ran"
+                            Expect.isFalse (inner.Read _.AlternateScreen) "the terminal was restored"
                         }
 
                     testCaseTask "lifecycle retains ownership through cleanup and isolates old parent cancellation"

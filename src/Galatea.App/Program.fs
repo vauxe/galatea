@@ -184,31 +184,56 @@ let private stop selector =
         })
 
 /// Runs `work` with a token that Ctrl+C, SIGTERM, and SIGHUP cancel, so shutdown is orderly.
-let private withShutdown (work: CancellationToken -> 'value) =
-    use shutdown = new CancellationTokenSource()
+let private shutdownHandlers (shutdown: CancellationTokenSource) =
+    let gate = Lock()
+    let mutable disposed = false
+
+    let requestShutdown () =
+        Galatea.Sync.withLock gate (fun () ->
+            if not disposed then
+                shutdown.Cancel())
 
     let cancel =
         ConsoleCancelEventHandler(fun _ event ->
             event.Cancel <- true
-            shutdown.Cancel())
+            requestShutdown ())
 
-    Console.CancelKeyPress.AddHandler cancel
+    let register signal =
+        PosixSignalRegistration.Create(
+            signal,
+            fun context ->
+                context.Cancel <- true
+                requestShutdown ()
+        )
 
-    let signals =
-        [ PosixSignal.SIGTERM; PosixSignal.SIGHUP ]
-        |> List.map (fun signal ->
-            PosixSignalRegistration.Create(
-                signal,
-                fun context ->
-                    context.Cancel <- true
-                    shutdown.Cancel()
-            ))
+    let term = register PosixSignal.SIGTERM
 
     try
-        work shutdown.Token
-    finally
-        signals |> List.iter _.Dispose()
-        Console.CancelKeyPress.RemoveHandler cancel
+        let hangup = register PosixSignal.SIGHUP
+        Console.CancelKeyPress.AddHandler cancel
+
+        { new IDisposable with
+            member _.Dispose() =
+                Galatea.Sync.withLock gate (fun () -> disposed <- true)
+                Console.CancelKeyPress.RemoveHandler cancel
+                hangup.Dispose()
+                term.Dispose()
+        }
+    with _ ->
+        term.Dispose()
+        reraise ()
+
+let private withShutdown (work: CancellationToken -> 'value) =
+    use shutdown = new CancellationTokenSource()
+    use _handlers = shutdownHandlers shutdown
+    work shutdown.Token
+
+let private withShutdownAsync (work: CancellationToken -> Task<'value>) =
+    task {
+        use shutdown = new CancellationTokenSource()
+        use _handlers = shutdownHandlers shutdown
+        return! work shutdown.Token
+    }
 
 let private finish (execution: Task<Result<unit, string>>) =
     match execution.GetAwaiter().GetResult() with
@@ -225,40 +250,39 @@ let private attachSelected selection =
         | SessionSelection.ContinueWorkdir path -> path
         | _ -> Directory.GetCurrentDirectory()
 
-    let attached =
-        withShutdown (fun cancellation -> (connectHost true cancellation).GetAwaiter().GetResult())
+    task {
+        match! withShutdownAsync (connectHost true) with
+        | Error reason -> return Error reason
+        | Ok connection ->
+            return!
+                withConnection connection (fun connection ->
+                    task {
+                        let startup = ResizeArray<ServerFrame>()
 
-    (match attached with
-     | Error reason -> Task.FromResult(Error reason)
-     | Ok connection ->
-         withConnection connection (fun connection ->
-             task {
-                 let startup = ResizeArray<ServerFrame>()
+                        let observe =
+                            function
+                            | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as packet ->
+                                startup.Add packet
+                            | _ -> ()
 
-                 let observe =
-                     function
-                     | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as packet ->
-                         startup.Add packet
-                     | _ -> ()
-
-                 let resolved =
-                     withShutdown (fun cancellation ->
-                         (PrintClient.resolveWith observe connection cancellation selection).GetAwaiter().GetResult())
-
-                 match resolved with
-                 | Error reason -> return Error reason
-                 | Ok session ->
-                     return!
-                         TerminalClient.runWithStartup
-                             startup
-                             (SetupCommand.services (AgentDirectory.defaultPath ()) true)
-                             false
-                             preferences
-                             workdir
-                             (session |> Option.map _.session)
-                             connection
-                             CancellationToken.None
-             }))
+                        match!
+                            withShutdownAsync (fun cancellation ->
+                                PrintClient.resolveWith observe connection cancellation selection)
+                        with
+                        | Error reason -> return Error reason
+                        | Ok session ->
+                            return!
+                                TerminalClient.runWithStartup
+                                    startup
+                                    (SetupCommand.services (AgentDirectory.defaultPath ()) true)
+                                    false
+                                    preferences
+                                    workdir
+                                    (session |> Option.map _.session)
+                                    connection
+                                    CancellationToken.None
+                    })
+    }
     |> finish
 
 let private print options =
@@ -742,5 +766,5 @@ let main arguments =
         | None -> run arguments
     // boundary: Process entry point reports fatal or unhandled exceptions and exits with code 2.
     with error ->
-        Console.Error.WriteLine($"galatea: {ProviderErrors.describeException error}")
+        Console.Error.WriteLine($"galatea: {error.Message}")
         2

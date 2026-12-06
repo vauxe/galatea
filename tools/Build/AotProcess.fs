@@ -4,6 +4,7 @@ open System
 open System.ComponentModel
 open System.Diagnostics
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
@@ -13,102 +14,114 @@ let require condition message =
     if not condition then
         invalidOp message
 
-let until (token: CancellationToken) seconds description probe =
-    let timer = Stopwatch.StartNew()
+let until (token: CancellationToken) (seconds: float) description probe =
+    task {
+        let timer = Stopwatch.StartNew()
+        let mutable result = None
 
-    let rec loop () =
-        token.ThrowIfCancellationRequested()
+        while result.IsNone do
+            token.ThrowIfCancellationRequested()
+            result <- probe ()
 
-        match probe () with
-        | Some value -> value
-        | None when timer.Elapsed.TotalSeconds >= seconds -> raise (TimeoutException description)
-        | None ->
-            Thread.Sleep 20
-            loop ()
+            if result.IsNone then
+                let remaining = TimeSpan.FromSeconds seconds - timer.Elapsed
 
-    loop ()
+                if remaining <= TimeSpan.Zero then
+                    raise (TimeoutException description)
+
+                do! Task.Delay(min (TimeSpan.FromMilliseconds 20.) remaining, token)
+
+        return result.Value
+    }
 
 let capture (token: CancellationToken) directory environment executable arguments =
-    let info =
-        ProcessStartInfo(
-            executable,
-            WorkingDirectory = directory,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true
-        )
+    task {
+        let info =
+            ProcessStartInfo(
+                executable,
+                WorkingDirectory = directory,
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            )
 
-    info.Environment.Clear()
+        info.Environment.Clear()
 
-    for KeyValue(key, value) in environment do
-        info.Environment.Add(key, value)
+        for KeyValue(key, value) in environment do
+            info.Environment.Add(key, value)
 
-    for arg in arguments do
-        info.ArgumentList.Add arg
+        for arg in arguments do
+            info.ArgumentList.Add arg
 
-    use child = new Process(StartInfo = info)
-    require (child.Start()) $"Could not start {executable}"
+        use child = new Process(StartInfo = info)
+        require (child.Start()) $"Could not start {executable}"
 
-    try
-        child.StandardInput.Close()
-        use deadline = CancellationTokenSource.CreateLinkedTokenSource(token)
-        deadline.CancelAfter(TimeSpan.FromSeconds 90.)
-        let limit = 4 * 1024 * 1024
-        let tailLength = 2600
+        try
+            child.StandardInput.Close()
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource(token)
+            deadline.CancelAfter(TimeSpan.FromSeconds 90.)
+            let limit = 4 * 1024 * 1024
+            let tailLength = 2600
 
-        let drain name (reader: StreamReader) =
-            task {
-                use bytes = new MemoryStream()
-                let buffer = Array.zeroCreate<byte> 8192
-                let mutable reading = true
+            let drain name (reader: StreamReader) =
+                task {
+                    use bytes = new MemoryStream()
+                    let buffer = Array.zeroCreate<byte> 8192
+                    let mutable reading = true
 
-                while reading do
-                    let! count = reader.BaseStream.ReadAsync(buffer.AsMemory(), deadline.Token)
-                    bytes.Write(buffer, 0, count)
+                    while reading do
+                        let! count = reader.BaseStream.ReadAsync(buffer.AsMemory(), deadline.Token)
+                        bytes.Write(buffer, 0, count)
 
-                    if bytes.Length > int64 limit then
-                        deadline.Cancel()
+                        if bytes.Length > int64 limit then
+                            deadline.Cancel()
 
-                        let tail =
-                            reader.CurrentEncoding.GetString(
-                                bytes.GetBuffer(),
-                                int bytes.Length - tailLength,
-                                tailLength
-                            )
+                            let tail =
+                                reader.CurrentEncoding.GetString(
+                                    bytes.GetBuffer(),
+                                    int bytes.Length - tailLength,
+                                    tailLength
+                                )
 
-                        invalidOp $"{executable} {name} exceeded {limit} bytes: {tail}"
+                            invalidOp $"{executable} {name} exceeded {limit} bytes: {tail}"
 
-                    reading <- count <> 0
+                        reading <- count <> 0
 
-                bytes.Position <- 0L
-                use text = new StreamReader(bytes, reader.CurrentEncoding)
-                return text.ReadToEnd()
-            }
+                    bytes.Position <- 0L
+                    use text = new StreamReader(bytes, reader.CurrentEncoding)
+                    return text.ReadToEnd()
+                }
 
-        let streams =
-            Task
-                .WhenAll(drain "stdout" child.StandardOutput, drain "stderr" child.StandardError)
-                .GetAwaiter()
-                .GetResult()
+            let! streams =
+                Task.WhenAll(drain "stdout" child.StandardOutput, drain "stderr" child.StandardError)
 
-        child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult()
-        let output, error = streams[0], streams[1]
+            do! child.WaitForExitAsync(deadline.Token)
+            let output, error = streams[0], streams[1]
 
-        if child.ExitCode <> 0 then
-            failwithf
-                "%s %s exited %d: %s %s"
-                executable
-                (String.concat " " arguments)
-                child.ExitCode
-                error[max 0 (error.Length - tailLength) ..]
-                output[max 0 (output.Length - tailLength) ..]
+            if child.ExitCode <> 0 then
+                failwithf
+                    "%s %s exited %d: %s %s"
+                    executable
+                    (String.concat " " arguments)
+                    child.ExitCode
+                    error[max 0 (error.Length - tailLength) ..]
+                    output[max 0 (output.Length - tailLength) ..]
 
-        output
-    finally
-        if not child.HasExited then
-            child.Kill(true)
-            child.WaitForExit()
+            return output
+        with error ->
+            // boundary: Reap the process before propagating the original capture failure.
+            if not child.HasExited then
+                try
+                    child.Kill(true)
+                with :? InvalidOperationException when child.HasExited ->
+                    ()
+
+                do! child.WaitForExitAsync()
+
+            ExceptionDispatchInfo.Throw error
+            return raise error
+    }
 
 [<DllImport("libc", SetLastError = true)>]
 extern int private prctl(int option, nativeint value, nativeint a, nativeint b, nativeint c)
@@ -178,27 +191,36 @@ let private cleanup () =
     until CancellationToken.None 10. "Could not reap smoke descendants" sweep
 
 let withDescendants action =
-    use cancel = new CancellationTokenSource()
+    task {
+        use cancel = new CancellationTokenSource()
 
-    let handle (context: PosixSignalContext) =
-        context.Cancel <- true
-        cancel.Cancel()
+        let handle (context: PosixSignalContext) =
+            context.Cancel <- true
+            cancel.Cancel()
 
-    use interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, handle)
-    use terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, handle)
-    use hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, handle)
+        use _interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, handle)
+        use _terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, handle)
+        use _hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, handle)
 
-    if prctl (36, 1n, 0n, 0n, 0n) <> 0 then
-        nativeError "PR_SET_CHILD_SUBREAPER"
-
-    try
-        let root = Directory.CreateTempSubdirectory("ga-aot-")
+        if prctl (36, 1n, 0n, 0n, 0n) <> 0 then
+            nativeError "PR_SET_CHILD_SUBREAPER"
 
         try
-            action cancel.Token root.FullName
+            let root = Directory.CreateTempSubdirectory("ga-aot-")
+
+            use _cleanup =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                do! cleanup ()
+                                root.Delete true
+                            }
+                        )
+                }
+
+            return! action cancel.Token root.FullName
         finally
-            cleanup ()
-            root.Delete true
-    finally
-        if prctl (36, 0n, 0n, 0n, 0n) <> 0 then
-            nativeError "PR_SET_CHILD_SUBREAPER"
+            if prctl (36, 0n, 0n, 0n, 0n) <> 0 then
+                nativeError "PR_SET_CHILD_SUBREAPER"
+    }

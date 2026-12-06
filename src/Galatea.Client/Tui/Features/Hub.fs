@@ -131,7 +131,9 @@ module internal Hub =
     let private attentionDestination (state: ClientSnapshot) id =
         let snapshot = HubActions.session id state
         let listed = state.sessions.row id
-        let blocked = ClientState.blockedCalls id state |> List.tryHead |> Option.map _.call
+
+        let blocked =
+            ClientState.blockedCalls id state |> List.tryHead |> Option.map _.reference
 
         if
             blocked.IsSome
@@ -171,15 +173,12 @@ module internal Hub =
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
-            if groups.IsEmpty && ClientGroups.groupListPending state then
-                [ None, "Loading groups…" ]
-            elif groups.IsEmpty && not state.connected then
-                [ None, "Reconnect to load groups" ]
-            elif groups.IsEmpty && state.groupListError.IsSome then
-                [ None, "Group search failed · " + state.groupListError.Value ]
-            elif groups.IsEmpty && query = "" then
-                [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
-            else
+            match groups, state.groupListError with
+            | [], _ when ClientGroups.groupListPending state -> [ None, "Loading groups…" ]
+            | [], _ when not state.connected -> [ None, "Reconnect to load groups" ]
+            | [], Some reason -> [ None, "Group search failed · " + reason ]
+            | [], None when query = "" -> [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
+            | _ ->
                 [
                     for group in groups do
                         Some(HubRowId.Group group.group_id), groupLabel group
@@ -490,9 +489,9 @@ module internal Hub =
                             match rowAt index with
                             | Some(HubRowId.Session id) when canAct && sessions[id].hasChildren ->
                                 let label = sessions[id].label
-                                let marker = label.IndexOfAny([| '▾'; '▸' |])
+                                let marker = label.AsSpan().IndexOfAny('▾', '▸')
 
-                                if args.LocalColumn = 2 + TextWidth.measure (label.Substring(0, marker)) then
+                                if args.LocalColumn = 2 + TextWidth.measureSpan (label.AsSpan(0, marker)) then
                                     toggleTree id
                                     true
                                 else
@@ -552,7 +551,7 @@ module internal Hub =
             if not confirmation.IsEmpty then
                 yield
                     { PanelContent.empty with
-                        footer = [ Ui.vertical confirmation |> Ui.key (panel.keyScope.key "confirmation") ]
+                        footer = [ Ui.vertical confirmation |> Ui.key (panel.ControlKey "confirmation") ]
                     }
             else
                 yield actionBar

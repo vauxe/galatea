@@ -7,6 +7,7 @@ open System.Reflection.Metadata
 open System.Reflection.Metadata.Ecma335
 open System.Reflection.PortableExecutable
 open System.Text.RegularExpressions
+open System.Threading
 open Expecto
 open Galatea
 
@@ -115,6 +116,58 @@ let tests =
                         (name, [ "System.ReadOnlySpan`1[System.Char]"; "System.ReadOnlySpan`1[System.Char]" ])
                         $"MemoryExtensions.{name}<char> MemberReference"
 
+            testCase "monitor gate rejects type references and forbidden lock members"
+            <| fun () ->
+                let gate = obj ()
+                Monitor.Enter gate
+                Monitor.Exit gate
+
+                let path = Path.Combine(AppContext.BaseDirectory, "Galatea.App.Tests.dll")
+                let emitted = MonitorLockGate.violationsInFile path
+                Expect.contains emitted "System.Threading.Monitor" "Monitor type"
+                Expect.contains emitted "System.Threading.Monitor.Enter" "Monitor call"
+                Expect.contains emitted "System.Threading.Monitor.Exit" "Monitor call"
+
+                // F# inlines Operators.Lock, so emit the direct MemberReference separately.
+                let builder = MetadataBuilder()
+
+                let scope: EntityHandle =
+                    builder.AddModule(
+                        0,
+                        builder.GetOrAddString "LockGateFixture",
+                        builder.GetOrAddGuid(Guid.NewGuid()),
+                        GuidHandle(),
+                        GuidHandle()
+                    )
+                    |> ModuleDefinitionHandle.op_Implicit
+
+                let addType ns name : EntityHandle =
+                    builder.AddTypeReference(scope, builder.GetOrAddString ns, builder.GetOrAddString name)
+                    |> TypeReferenceHandle.op_Implicit
+
+                let addMember owner name =
+                    let signature = builder.GetOrAddBlob [| 0uy; 0uy; 1uy |]
+
+                    builder.AddMemberReference(owner, builder.GetOrAddString name, signature)
+                    |> ignore
+
+                addType "System.Threading" "Monitor" |> ignore
+                let operators = addType "Microsoft.FSharp.Core" "Operators"
+                addMember operators "Lock"
+                addMember operators "Ignore"
+                addMember (addType "System.Threading" "Lock") "Enter"
+                addMember (addType "Example" "Monitor") "Enter"
+                addMember (addType "Example" "Operators") "Lock"
+
+                let blob = BlobBuilder()
+                MetadataRootBuilder(builder).Serialize(blob, 0, 0)
+                use fixture = MetadataReaderProvider.FromMetadataImage(blob.ToImmutableArray())
+
+                Expect.equal
+                    (MonitorLockGate.violations (fixture.GetMetadataReader()))
+                    [ "System.Threading.Monitor"; "Microsoft.FSharp.Core.Operators.Lock" ]
+                    "a bare Monitor type is forbidden and valid lookalikes are allowed"
+
             testCase "source and build scripts use static contracts"
             <| fun () ->
                 let forbidden =
@@ -158,6 +211,7 @@ let tests =
                     let forbidden =
                         [
                             yield! StringComparisonGate.violations metadata
+                            yield! MonitorLockGate.violations metadata
 
                             for h in metadata.AssemblyReferences do
                                 let name = metadata.GetString(metadata.GetAssemblyReference(h).Name)

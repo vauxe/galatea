@@ -3,7 +3,9 @@ namespace Galatea.Tui
 open System
 open System.Diagnostics
 open System.Numerics
+open System.Runtime.ExceptionServices
 open System.Threading
+open System.Threading.Tasks
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
@@ -45,6 +47,28 @@ type internal AvatarView
             60.,
             isSoftware = (fun () -> renderer.IsSoftware)
         )
+
+    let close =
+        lazy
+            (task {
+                use grace = new CancellationTokenSource(WorkerProcess.deadlines.Shutdown)
+
+                let mutable coordinatorFailure = None
+
+                try
+                    do! coordinator.StopAsync grace.Token
+                // boundary: Close the renderer and measurements even if the coordinator fails to stop.
+                with failure ->
+                    coordinatorFailure <- Some(ExceptionDispatchInfo.Capture failure)
+
+                try
+                    do! renderer.CloseAsync grace.Token
+                finally
+                    measurements |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+
+                coordinatorFailure |> Option.iter (fun error -> error.Throw())
+            }
+            :> Task)
 
     let mutable image: TerminalFrame.Image option = None
     let mutable columns, rows = 0, 0
@@ -503,34 +527,17 @@ type internal AvatarView
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))
 
-    interface IDisposable with
-        member _.Dispose() =
-            use grace = new CancellationTokenSource(WorkerProcess.deadlines.Shutdown)
+    member _.CloseAsync() = close.Value
 
-            try
-                try
-                    coordinator.Stop grace.Token
-                // boundary: Coordinator rethrows its recorded render fault on Dispose; AvatarView already observed it.
-                with _ when coordinator.Failure.IsSome ->
-                    ()
-            finally
-                try
-                    renderer.Close grace.Token
-                finally
-                    measurements |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+    interface IAsyncDisposable with
+        member this.DisposeAsync() = ValueTask(this.CloseAsync())
 
 module internal AvatarView =
     let create options invalidate =
-        let adapter = new WorkerRenderer(options)
+        let measurements =
+            Environment.GetEnvironmentVariable("GALATEA_FRAME_METRICS")
+            |> Option.ofObj
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            |> Option.map (fun path -> new FrameMeasurements(path))
 
-        try
-            let measurements =
-                Environment.GetEnvironmentVariable("GALATEA_FRAME_METRICS")
-                |> Option.ofObj
-                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                |> Option.map (fun path -> new FrameMeasurements(path))
-
-            new AvatarView(options, adapter, invalidate, ?measurements = measurements)
-        with _ ->
-            (adapter :> IDisposable).Dispose()
-            reraise ()
+        new AvatarView(options, new WorkerRenderer(options), invalidate, ?measurements = measurements)

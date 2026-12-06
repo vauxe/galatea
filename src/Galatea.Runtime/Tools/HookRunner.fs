@@ -195,7 +195,10 @@ module internal HookRunner =
 
                     exchange.ContinueWith(
                         (fun (finished: Task) -> finished.Exception |> ignore),
+                        CancellationToken.None,
                         TaskContinuationOptions.OnlyOnFaulted
+                        ||| TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
                     )
                     |> ignore
 

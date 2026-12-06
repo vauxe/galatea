@@ -12,6 +12,7 @@ open Expecto
 open Galatea.App.Common
 open Galatea.TestSupport
 
+[<NoEquality; NoComparison>]
 type internal TimerArm =
     {
         due: TimeSpan

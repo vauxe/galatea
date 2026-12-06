@@ -263,11 +263,14 @@ let private formTests =
                             then
                                 let selection = (TerminalTheme.theme palette).ListSelected
 
-                                if selection.Attributes.HasFlag TextAttributes.Reverse then
+                                if (selection.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse) then
                                     Expect.equal cell.Style selection "ANSI selection keeps reverse video"
                                 else
                                     Expect.equal cell.Style.Background palette.SelectionTint effort
-                                    Expect.isTrue (cell.Style.Attributes.HasFlag TextAttributes.Bold) effort
+
+                                    Expect.isTrue
+                                        ((cell.Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                                        effort
 
                                     Expect.isGreaterThanOrEqual
                                         (TerminalTheme.contrast cell.Style.Foreground palette.SelectionTint)
@@ -765,7 +768,7 @@ let private formTests =
             <| fun () ->
                 let state = config () |> detail (SettingsDetail.Mount None)
                 let screen, tree = frame 40 12 ignore state
-                let keybar = find (state.panel.Value.keyScope.key "keybar") tree
+                let keybar = find (state.panel.Value.ControlKey "keybar") tree
 
                 for button, label in [ "detail:save", "[Save]"; "detail:cancel", "[Cancel]" ] do
                     let node = find (PanelKeys.button PanelKind.SettingsDetail button) tree
@@ -789,7 +792,7 @@ let private formTests =
 
                     let save = find (PanelKeys.button PanelKind.SettingsDetail "detail:save") tree
 
-                    let keybar = find (state.panel.Value.keyScope.key "keybar") tree
+                    let keybar = find (state.panel.Value.ControlKey "keybar") tree
                     Expect.isLessThan save.Bounds.Y keybar.Bounds.Y "Save remains above keybar"
                     Expect.stringContains screen "[Save]" "save visible"
                     Expect.stringContains screen "[Cancel]" "cancel visible"
@@ -868,7 +871,7 @@ let private externalTests =
                 let alerts = apply (ClientAction.OpenPanel PanelKind.Notice) saved
                 let actions = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 actions.Add alerts
-                press "Enter" (find (alerts.panel.Value.keyScope.key ("copy-recovered:" + draftId)) tree)
+                press "Enter" (find (alerts.panel.Value.ControlKey("copy-recovered:" + draftId)) tree)
 
                 let _, effects =
                     actions
@@ -902,7 +905,7 @@ let private externalTests =
 
                     let start =
                         { state.interaction.terminal with
-                            FocusedKey = state.panel.Value.keyScope.key (PanelKeys.entry PanelKind.SettingsDetail env)
+                            FocusedKey = state.panel.Value.ControlKey(PanelKeys.entry PanelKind.SettingsDetail env)
                         }
 
                     let focused =
@@ -913,7 +916,7 @@ let private externalTests =
 
                     Expect.equal
                         focused.FocusedKey
-                        (state.panel.Value.keyScope.key (
+                        (state.panel.Value.ControlKey(
                             PanelKeys.button PanelKind.SettingsDetail ("detail:external-editor:" + expected.key)
                         ))
                         "keyboard reaches explicit button"
@@ -980,7 +983,7 @@ let private externalTests =
 
                     Expect.equal
                         updated.focusOrigin.key
-                        (Some(updated.panel.Value.keyScope.key (PanelKeys.entry PanelKind.SettingsDetail (field id))))
+                        (Some(updated.panel.Value.ControlKey(PanelKeys.entry PanelKind.SettingsDetail (field id))))
                         "focus returns to field"
             testCase "Edit in EDITOR button targets the primary multiline field"
             <| fun () ->
@@ -1040,7 +1043,7 @@ let private externalTests =
                     let alerts = apply (ClientAction.OpenPanel PanelKind.Notice) recovered
                     let _, tree = frame 110 40 ignore alerts
 
-                    find (alerts.panel.Value.keyScope.key ("copy-recovered:" + id)) tree |> ignore
+                    find (alerts.panel.Value.ControlKey("copy-recovered:" + id)) tree |> ignore
             testCase "editor error keeps current form text"
             <| fun () ->
                 let key = field ConfigFieldId.Instructions

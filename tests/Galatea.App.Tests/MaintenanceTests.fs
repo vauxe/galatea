@@ -173,7 +173,8 @@ let tests =
                                     Ok()
 
                                 let result =
-                                    Maintenance.copyStore inspect () directory (fun _ -> Error "publication refused")
+                                    Maintenance.copyStore inspect () directory (fun _ ->
+                                        (Error "publication refused": Result<unit, string>))
 
                                 Expect.equal result (Error "publication refused") "publication failure propagates"
 

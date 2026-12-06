@@ -123,12 +123,12 @@ module internal PanelPickers =
                    _) :: rest ->
                     let focus =
                         {
-                            key = Some(editor.keyScope.key (PanelKeys.entry PanelKind.GroupEditor field))
+                            key = Some(editor.ControlKey(PanelKeys.entry PanelKind.GroupEditor field))
                             region = FocusRegion.Panel
                         }
 
                     { next with
-                        coveredPanels = (editor, focus) :: rest
+                        panelStack = PanelStack.create next.panel ((editor, focus) :: rest)
                     }
                 | _ -> next
 
@@ -195,70 +195,72 @@ module internal PanelPickers =
             let next, effects = apply parent
             next, cleanup @ effects
 
-        let active = state.panel.Value
+        match state.panel with
+        | None -> state, []
+        | Some active ->
+            match outcome with
+            | PathPickerOutcome.Cancelled -> finish (fun next -> next, [])
+            | _ ->
+                let value =
+                    match outcome with
+                    | PathPickerOutcome.Selected path -> path
+                    | _ -> ""
 
-        match outcome with
-        | PathPickerOutcome.Cancelled -> finish (fun next -> next, [])
-        | _ ->
-            let value =
-                match outcome with
-                | PathPickerOutcome.Selected path -> path
-                | _ -> ""
+                let applySetting field =
+                    let parent, cleanup = ClientState.closePanel state
+                    let parent = PanelRouter.update (setPending None) parent
+                    let next, effects = SettingsActions.applyPickedPath field value parent
 
-            let applySetting field =
-                let parent, cleanup = ClientState.closePanel state
-                let parent = PanelRouter.update (setPending None) parent
-                let next, effects = SettingsActions.applyPickedPath field value parent
+                    if obj.ReferenceEquals(next, parent) && effects.IsEmpty then
+                        rejected "The setting cannot be updated right now."
+                    elif
+                        effects.IsEmpty
+                        && next.feedback.conditions <> parent.feedback.conditions
+                        && (next.feedback.actionOwner |> Option.exists next.feedback.conditions.ContainsKey)
+                    then
+                        let message =
+                            next.feedback.actionOwner
+                            |> Option.bind next.feedback.conditions.TryFind
+                            |> Option.map _.text
+                            |> Option.defaultValue "The setting rejected this path."
 
-                if obj.ReferenceEquals(next, parent) && effects.IsEmpty then
-                    rejected "The setting cannot be updated right now."
-                elif
-                    effects.IsEmpty
-                    && next.feedback.conditions <> parent.feedback.conditions
-                    && (next.feedback.actionOwner |> Option.exists next.feedback.conditions.ContainsKey)
-                then
-                    let message =
-                        next.feedback.actionOwner
-                        |> Option.bind next.feedback.conditions.TryFind
-                        |> Option.map _.text
-                        |> Option.defaultValue "The setting rejected this path."
-
-                    rejected message
-                else
-                    next, cleanup @ effects
-
-            match state.coveredPanels with
-            | [] when state.selected = active.owner && state.footerPathPicker = Some active.scope ->
-                applySetting (FormField.Session SettingField.Workdir)
-            | (parent, _) :: _ when parent.owner = active.owner && parent.owner = state.selected ->
-                let setDetail field =
-                    if supportsDetail parent field then
-                        finish (fun next -> ClientPanelUpdate.update (PanelAction.SetFieldText(field, value)) next, [])
+                        rejected message
                     else
-                        rejected "The field is no longer available."
+                        next, cleanup @ effects
 
-                match parent.state with
-                | PanelPage.ProfileDetail {
-                                              mode = ProfileDetail.Edit(name, _)
-                                              pendingPick = Some(scope, profile)
-                                          } when scope = active.scope && name = profile ->
-                    finish (ClientState.startProfile profile value)
-                | PanelPage.Profiles {
-                                         names = names
-                                         pendingPick = Some(scope, profile)
-                                     } when scope = active.scope && List.contains profile names ->
-                    finish (ClientState.startProfile profile value)
-                | PanelPage.SettingsDetail {
-                                               pendingPathField = Some(scope, field)
-                                           } when scope = active.scope -> setDetail (FormField.Detail field)
-                | PanelPage.GroupEditor(GroupDetail.Edit {
-                                                             pendingDirectory = Some(scope, field)
-                                                         }) when scope = active.scope ->
-                    setDetail (FormField.Group field)
-                | PanelPage.Settings { pendingPick = Some(scope, field) } when scope = active.scope ->
-                    applySetting field
-                | _ -> rejected "The field is no longer available."
-            | _ -> rejected "The original destination is no longer available."
+                match state.coveredPanels with
+                | [] when state.selected = active.owner && state.footerPathPicker = Some active.scope ->
+                    applySetting (FormField.Session SettingField.Workdir)
+                | (parent, _) :: _ when parent.owner = active.owner && parent.owner = state.selected ->
+                    let setDetail field =
+                        if supportsDetail parent field then
+                            finish (fun next ->
+                                ClientPanelUpdate.update (PanelAction.SetFieldText(field, value)) next, [])
+                        else
+                            rejected "The field is no longer available."
+
+                    match parent.state with
+                    | PanelPage.ProfileDetail {
+                                                  mode = ProfileDetail.Edit(name, _)
+                                                  pendingPick = Some(scope, profile)
+                                              } when scope = active.scope && name = profile ->
+                        finish (ClientState.startProfile profile value)
+                    | PanelPage.Profiles {
+                                             names = names
+                                             pendingPick = Some(scope, profile)
+                                         } when scope = active.scope && List.contains profile names ->
+                        finish (ClientState.startProfile profile value)
+                    | PanelPage.SettingsDetail {
+                                                   pendingPathField = Some(scope, field)
+                                               } when scope = active.scope -> setDetail (FormField.Detail field)
+                    | PanelPage.GroupEditor(GroupDetail.Edit {
+                                                                 pendingDirectory = Some(scope, field)
+                                                             }) when scope = active.scope ->
+                        setDetail (FormField.Group field)
+                    | PanelPage.Settings { pendingPick = Some(scope, field) } when scope = active.scope ->
+                        applySetting field
+                    | _ -> rejected "The field is no longer available."
+                | _ -> rejected "The original destination is no longer available."
 
     let private focus key (state: ClientSnapshot) =
         { state with
@@ -267,7 +269,7 @@ module internal PanelPickers =
                     focusIntent =
                         FocusIntent.Return(
                             {
-                                key = state.panel |> Option.map (fun panel -> panel.keyScope.key key)
+                                key = state.panel |> Option.map (fun panel -> panel.ControlKey key)
                                 region = FocusRegion.Panel
                             },
                             false
@@ -302,7 +304,7 @@ module internal PanelPickers =
                     && next.reading.IsNone
                     && next.notice.IsNone
                     && state.focusOrigin.key =
-                        (state.panel |> Option.map (fun panel -> panel.keyScope.key PathPicker.filterKey))
+                        (state.panel |> Option.map (fun panel -> panel.ControlKey PathPicker.filterKey))
                     && next.filter.Text = ""
                     && not (PathPicker.tree "" next).IsEmpty
                     && (((PathPicker.tree "" picker).IsEmpty && picker.filter.Text = "")

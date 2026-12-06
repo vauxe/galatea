@@ -3,7 +3,7 @@ namespace Galatea.App.Common
 open System
 open System.Buffers
 open System.Collections.Generic
-open System.Text
+open System.Collections.Frozen
 open System.Text.Json
 open System.Text.Json.Nodes
 open ResultWorkflow
@@ -23,6 +23,7 @@ module JsonCodec =
     type private Definitions = Dictionary<string, obj * JsonNode option>
     type private Schema = Definitions -> JsonNode
 
+    [<NoEquality; NoComparison>]
     type Codec<'T> =
         private
             {
@@ -64,6 +65,16 @@ module JsonCodec =
         else
             path + "[\"" + JsonEncodedText.Encode(key).ToString() + "\"]"
 
+    let private atProperty path key (failure: DecodeError) =
+        { failure with
+            path = propertyPath path key + failure.path
+        }
+
+    let private readProperty path key read element =
+        match read "" element with
+        | Ok _ as value -> value
+        | Error failure -> Error(atProperty path key failure)
+
     let encode codec = codec.write
     let decode codec = codec.read "$"
     let private maxDepth = 64
@@ -101,7 +112,7 @@ module JsonCodec =
     let writeBytes options write = (writeMemory options write).ToArray()
 
     let writeString options write =
-        Encoding.UTF8.GetString((writeMemory options write).Span)
+        Utf8.decodeSpan ((writeMemory options write).Span)
 
     let writeElement write =
         JsonElement.Parse((writeMemory compact write).Span, documentOptions)
@@ -125,7 +136,7 @@ module JsonCodec =
 
         parsed |> Result.bind (fun doc -> use d = doc in decode codec d.RootElement)
 
-    let decodeBytes limit codec (bytes: ReadOnlyMemory<byte>) =
+    let private decodeBytesWith limit read (bytes: ReadOnlyMemory<byte>) =
         if bytes.Length > limit then
             error "$" $"exceeds {limit} UTF-8 bytes"
         else
@@ -135,7 +146,10 @@ module JsonCodec =
                 with :? JsonException as e ->
                     error (defaultArg (Option.ofObj e.Path) "$") e.Message
 
-            parsed |> Result.bind (fun doc -> use d = doc in decode codec d.RootElement)
+            parsed |> Result.bind (fun doc -> use d = doc in read d.RootElement)
+
+    let decodeBytes limit codec bytes =
+        decodeBytesWith limit (decode codec) bytes
 
     let toJsonSchema codec =
         let defs = Definitions(StringComparer.Ordinal)
@@ -256,6 +270,7 @@ module JsonCodec =
         codec (fun writer value -> inner.write writer (backward value)) read inner.schema
 
     // A refinement binds its wire keywords to the corresponding wire representation before imap.
+    [<NoEquality; NoComparison>]
     type Constraint<'T> = private Constraint of Codec<'T> * ('T -> bool) * (unit -> (string * JsonNode) list)
 
     let private bounds fromKey toKey count low high inner =
@@ -334,13 +349,27 @@ module JsonCodec =
         |> Result.bind (fun x -> check x |> Result.mapError (fun msg -> { path = "$"; message = msg }))
 
     let enumeration entries =
-        let byKey = Dictionary<string, _>(StringComparer.Ordinal)
+        let keys = Dictionary<string, _>(StringComparer.Ordinal)
+
+        let values =
+            Dictionary<struct (_ * unit), struct (string * JsonEncodedText)>(HashIdentity.Structural)
 
         for value, key in entries do
-            byKey.Add(key, value)
+            keys.Add(key, value)
+
+            values.TryAdd(struct (value, ()), struct (key, JsonEncodedText.Encode key))
+            |> ignore
+
+        let byKey = keys.ToFrozenDictionary(StringComparer.Ordinal)
+        let byValue = values.ToFrozenDictionary(values.Comparer)
 
         let write (w: Utf8JsonWriter) x =
-            w.WriteStringValue(entries |> List.find (fst >> (=) x) |> snd)
+            let struct (raw, encoded) = byValue[struct (x, ())]
+
+            if isNull w.Options.Encoder then
+                w.WriteStringValue encoded
+            else
+                w.WriteStringValue raw
 
         let read p e =
             string.read p e
@@ -378,12 +407,11 @@ module JsonCodec =
                     return! error p "contains an invalid property name"
 
                 let key = field.Name
-                let path = propertyPath p key
 
                 if values.ContainsKey key then
-                    return! error path "is repeated"
+                    return! error (propertyPath p key) "is repeated"
 
-                let! x = read path field.Value
+                let! x = readProperty p key read field.Value
                 values.Add(key, x)
 
             return values
@@ -439,7 +467,17 @@ module JsonCodec =
             schemaObject [ "type", textNode "array"; "items", inner.schema defs ])
 
     let list inner =
-        array inner |> imap Array.toList List.toArray
+        let items = array inner
+
+        let write (w: Utf8JsonWriter) xs =
+            w.WriteStartArray()
+
+            for x in xs do
+                inner.write w x
+
+            w.WriteEndArray()
+
+        codec write (fun p e -> items.read p e |> Result.map Array.toList) items.schema
 
     let dict inner : Codec<IDictionary<string, 'T>> =
         let emit (w: Utf8JsonWriter) (xs: IDictionary<_, _>) =
@@ -462,7 +500,16 @@ module JsonCodec =
         bounds "minItems" "maxItems" Array.length low high (array item)
 
     let nonemptyList inner =
-        arrayLength 1 Int32.MaxValue inner |> refine |> imap Array.toList List.toArray
+        Constraint(
+            list inner,
+            (List.isEmpty >> not),
+            fun () ->
+                [
+                    "minItems", JsonValue.Create 1 :> JsonNode
+                    "maxItems", JsonValue.Create Int32.MaxValue :> JsonNode
+                ]
+        )
+        |> refine
 
     let uniqueList inner =
         Constraint(
@@ -477,6 +524,7 @@ module JsonCodec =
 
     type private Members = Dictionary<string, JsonElement>
 
+    [<NoEquality; NoComparison>]
     type Fields<'R, 'C> =
         private
             {
@@ -496,26 +544,30 @@ module JsonCodec =
         if prev.properties |> List.exists (fun (k, _, _) -> k = name) then
             invalidArg "name" "Duplicate codec field."
 
+        let encoded = JsonEncodedText.Encode(name: string)
+
         let emit w r =
             prev.emit w r
 
             get r
             |> Option.iter (fun x ->
-                w.WritePropertyName(name: string)
+                if isNull w.Options.Encoder then
+                    w.WritePropertyName encoded
+                else
+                    w.WritePropertyName name
+
                 inner.write w x)
 
         let build p (xs: Members) =
             result {
-                let path = propertyPath p name
-
                 match xs.TryGetValue name with
                 | true, e ->
-                    let! value = inner.read path e
+                    let! value = readProperty p name inner.read e
                     let! construct = prev.build p xs
                     return construct (present value)
                 | _ ->
                     let! construct = prev.build p xs
-                    let! value = absent path
+                    let! value = absent () |> Result.mapError (atProperty p name)
                     return construct value
             }
 
@@ -526,7 +578,7 @@ module JsonCodec =
         }
 
     let req name inner get =
-        field name true inner id (fun p -> error p "is required") (get >> Some)
+        field name true inner id (fun () -> error "" "is required") (get >> Some)
 
     let opt name inner get =
         field name false inner Some (fun _ -> Ok None) get
@@ -559,10 +611,17 @@ module JsonCodec =
             ]
 
     let private build fields =
-        let known = fields.properties |> List.map (fun (k, _, _) -> k) |> Set.ofList
+        let known =
+            (fields.properties |> Seq.map (fun (k, _, _) -> k)).ToFrozenSet(StringComparer.Ordinal)
 
         fun path (xs: Members) ->
-            match xs.Keys |> Seq.tryFind (known.Contains >> not) with
+            let mutable unknown = None
+
+            for key in xs.Keys do
+                if unknown.IsNone && not (known.Contains key) then
+                    unknown <- Some key
+
+            match unknown with
             | Some key -> error (propertyPath path key) "is not a known field"
             | None -> fields.build path xs
 
@@ -571,6 +630,15 @@ module JsonCodec =
 
     let objectCodec fields =
         codec (writeObject fields.emit) (objectRead (build fields)) (objectSchema fields.properties)
+
+    let internal inputReq name inner =
+        field name true inner id (fun () -> error "" "is required") (fun () -> None)
+
+    let internal inputOpt name inner =
+        field name false inner Some (fun _ -> Ok None) (fun () -> None)
+
+    let internal decodeObjectBytes limit (fields: Fields<unit, 'T>) bytes =
+        decodeBytesWith limit (objectRead (build fields) "$") bytes
 
     let private objectRule accepts message keywords inner =
         let checkedCodec = Constraint(inner, accepts, keywords) |> refineWith message
@@ -604,14 +672,17 @@ module JsonCodec =
                     ]
             ])
 
+    [<NoEquality; NoComparison>]
     type Case<'T> =
         private
             {
                 tag: string
+                encodedTag: JsonEncodedText
                 properties: (string * bool * Schema) list
                 parse: string -> Members -> Result<'T, DecodeError>
             }
 
+    [<NoEquality; NoComparison>]
     type Selected<'T> = private Selected of Case<'T> * (Utf8JsonWriter -> unit)
 
     let case name inject (fields: Fields<'Payload, 'Payload>) =
@@ -620,6 +691,7 @@ module JsonCodec =
         let c =
             {
                 tag = name
+                encodedTag = JsonEncodedText.Encode(name: string)
                 properties = fields.properties
                 parse = fun p xs -> build p xs |> Result.map inject
             }
@@ -627,16 +699,19 @@ module JsonCodec =
         c, fun payload -> Selected(c, fun w -> fields.emit w payload)
 
     let tagged (tag: string) cases select =
-        let byName = Dictionary<string, _>(StringComparer.Ordinal)
+        let encoded = JsonEncodedText.Encode tag
+        let names = Dictionary<string, _>(StringComparer.Ordinal)
 
         for c in cases do
             if c.properties |> List.exists (fun (k, _, _) -> k = tag) then
                 invalidArg "tag" "Tag collides with a field."
 
-            byName.Add(c.tag, c)
+            names.Add(c.tag, c)
 
-        if byName.Count = 0 then
+        if names.Count = 0 then
             invalidArg "cases" "Expected at least one case."
+
+        let byName = names.ToFrozenDictionary(StringComparer.Ordinal)
 
         let emit (w: Utf8JsonWriter) v =
             let (Selected(c, write)) = select v
@@ -644,20 +719,22 @@ module JsonCodec =
             if not (Object.ReferenceEquals(byName[c.tag], c)) then
                 invalidOp "Unregistered case."
 
-            w.WriteString(tag, c.tag)
+            if isNull w.Options.Encoder then
+                w.WriteString(encoded, c.encodedTag)
+            else
+                w.WriteString(tag, c.tag)
+
             write w
 
         let parse p (xs: Members) =
             result {
-                let path = propertyPath p tag
-
                 match xs.TryGetValue tag with
-                | false, _ -> return! error path "is required"
+                | false, _ -> return! error (propertyPath p tag) "is required"
                 | true, v ->
-                    let! key = string.read path v
+                    let! key = readProperty p tag string.read v
 
                     match byName.TryGetValue key with
-                    | false, _ -> return! error path "is not a known case"
+                    | false, _ -> return! error (propertyPath p tag) "is not a known case"
                     | true, c ->
                         xs.Remove tag |> ignore
                         return! c.parse p xs
@@ -696,6 +773,7 @@ module JsonCodec =
 
         req name literal (fun _ -> value) add
 
+    [<NoEquality; NoComparison>]
     type Variant<'T> =
         private
             {
@@ -704,6 +782,7 @@ module JsonCodec =
                 shape: Schema
             }
 
+    [<NoEquality; NoComparison>]
     type VariantWriter<'T> = private VariantWriter of Variant<'T> * (Utf8JsonWriter -> unit)
 
     let variant name inject inner =
@@ -717,7 +796,12 @@ module JsonCodec =
         v, fun payload -> VariantWriter(v, fun w -> inner.write w payload)
 
     let variants discriminatorPath discriminate (cases: Variant<'T> list) select =
-        let byName = cases |> Seq.map (fun c -> c.name, c) |> Map.ofSeq
+        let names = Dictionary<string, Variant<'T>>(StringComparer.Ordinal)
+
+        for variant in cases do
+            names[variant.name] <- variant
+
+        let byName = names.ToFrozenDictionary(StringComparer.Ordinal)
 
         let write w value =
             let (VariantWriter(c, emit)) = select value
@@ -729,8 +813,10 @@ module JsonCodec =
 
         let read p e =
             match discriminate e with
-            | Some name when byName.ContainsKey name -> byName[name].readVariant p e
-            | Some _ -> error (List.fold propertyPath p discriminatorPath) "is not a known case"
+            | Some name ->
+                match byName.TryGetValue name with
+                | true, variant -> variant.readVariant p e
+                | _ -> error (List.fold propertyPath p discriminatorPath) "is not a known case"
             | None -> error (List.fold propertyPath p discriminatorPath) "is required and must be a unique string"
 
         codec write read (fun defs ->

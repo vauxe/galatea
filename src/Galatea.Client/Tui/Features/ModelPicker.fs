@@ -69,13 +69,13 @@ module internal ModelPicker =
                             let id, next = requestId state
 
                             let context =
-                                if alsoSaveDefault then
+                                match alsoSaveDefault, snapshot with
+                                | true, Some config ->
                                     RequestContext.SaveDefaultAfterBind(
-                                        snapshot.Value.version,
+                                        config.version,
                                         ConfigurationSection.Model(Some replacement)
                                     )
-                                else
-                                    RequestContext.Default
+                                | _ -> RequestContext.Default
 
                             sendRequest context (Request.Control(id, ControlRequest.Bind(session, binding))) next
                         | None ->
@@ -93,15 +93,15 @@ module internal ModelPicker =
                         next, effects
                     else
                         let next, saves =
-                            if alsoSaveDefault && view.session.IsNone then
+                            match alsoSaveDefault, view.session, snapshot with
+                            | true, None, Some config ->
                                 saveChatDefault
                                     state.selected
                                     true
-                                    snapshot.Value.version
+                                    config.version
                                     (ConfigurationSection.Model(Some replacement))
                                     next
-                            else
-                                next, []
+                            | _ -> next, []
 
                         let closed, cleanup = closePanel next
 

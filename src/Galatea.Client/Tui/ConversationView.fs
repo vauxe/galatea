@@ -30,31 +30,32 @@ module ConversationView =
     /// The text color of a code or diff token, or None for the row color.
     let private tokenColor (palette: TerminalPalette) token =
         match token with
-        | Plain -> None
-        | Keyword -> Some palette.Keyword
-        | Literal -> Some palette.Literal
-        | Comment -> Some palette.Comment
-        | Number -> Some palette.Number
-        | TypeName -> Some palette.TypeName
-        | Function -> Some palette.Function
-        | Operator -> Some palette.Operator
-        | Punctuation -> Some palette.Punctuation
-        | Constant -> Some palette.Constant
-        | Property -> Some palette.Property
-        | Added -> Some palette.Added
-        | Removed -> Some palette.Removed
-        | Hunk -> Some palette.Hunk
-        | Macro -> Some palette.Macro
-        | Variable -> Some palette.Variable
-        | Section -> Some palette.Section
-        | Regex -> Some palette.Regex
-        | MdHeading -> Some palette.Heading
-        | MdHeadingPunctuation -> Some palette.HeadingPunctuation
-        | MdQuote -> Some palette.Quote
-        | MdCode -> Some palette.InlineCode
-        | MdList -> Some palette.ListMarker
-        | MdLink -> Some palette.Link
-        | Meta -> Some palette.Muted
+        | TokenKind.Plain -> None
+        | TokenKind.Keyword -> Some palette.Keyword
+        | TokenKind.Literal -> Some palette.Literal
+        | TokenKind.Comment -> Some palette.Comment
+        | TokenKind.Number -> Some palette.Number
+        | TokenKind.TypeName -> Some palette.TypeName
+        | TokenKind.Function -> Some palette.Function
+        | TokenKind.Operator -> Some palette.Operator
+        | TokenKind.Punctuation -> Some palette.Punctuation
+        | TokenKind.Constant -> Some palette.Constant
+        | TokenKind.Property -> Some palette.Property
+        | TokenKind.Added -> Some palette.Added
+        | TokenKind.Removed -> Some palette.Removed
+        | TokenKind.Hunk -> Some palette.Hunk
+        | TokenKind.Macro -> Some palette.Macro
+        | TokenKind.Variable -> Some palette.Variable
+        | TokenKind.Section -> Some palette.Section
+        | TokenKind.Regex -> Some palette.Regex
+        | TokenKind.MdHeading -> Some palette.Heading
+        | TokenKind.MdHeadingPunctuation -> Some palette.HeadingPunctuation
+        | TokenKind.MdQuote -> Some palette.Quote
+        | TokenKind.MdCode -> Some palette.InlineCode
+        | TokenKind.MdList -> Some palette.ListMarker
+        | TokenKind.MdLink -> Some palette.Link
+        | TokenKind.Meta -> Some palette.Muted
+        | _ -> None
 
     let private alertColor (palette: TerminalPalette) =
         function
@@ -74,7 +75,7 @@ module ConversationView =
                      TextAttributes.Bold
                  else
                      TextAttributes.None)
-            ||| (if has InlineStyle.Emphasis || cell.token = Comment then
+            ||| (if has InlineStyle.Emphasis || cell.token = TokenKind.Comment then
                      TextAttributes.Italic
                  else
                      TextAttributes.None)
@@ -86,7 +87,7 @@ module ConversationView =
                      TextAttributes.Underline
                  else
                      TextAttributes.None)
-            ||| (if cell.token = Meta then
+            ||| (if cell.token = TokenKind.Meta then
                      TextAttributes.Bold
                  else
                      TextAttributes.None)
@@ -96,7 +97,7 @@ module ConversationView =
                 row.Foreground
             elif has InlineStyle.Link then
                 palette.Link
-            elif cell.token <> Plain then
+            elif cell.token <> TokenKind.Plain then
                 tokenColor palette cell.token |> Option.defaultValue row.Foreground
             elif muted then
                 row.Foreground
@@ -126,6 +127,7 @@ module ConversationView =
             Link = link
         }
 
+    [<NoComparison>]
     type internal Viewport =
         {
             reader: TranscriptState
@@ -301,8 +303,11 @@ module ConversationView =
                     Background =
                         if not hasBackdrop && row.style = Code then
                             match row.FirstSourceCell with
-                            | Some { token = Added } -> palette.AddedBackground
-                            | Some { token = Removed; text = "-" } -> palette.RemovedBackground
+                            | Some { token = TokenKind.Added } -> palette.AddedBackground
+                            | Some {
+                                       token = TokenKind.Removed
+                                       text = "-"
+                                   } -> palette.RemovedBackground
                             | _ -> canvas.Background
                         else
                             canvas.Background
@@ -324,6 +329,7 @@ module ConversationView =
             let mutable index = row.FirstVisibleCell left
             let right = left + painter.Width
             let mutable lastSelectable = -1
+            let isActive = active = Some row.entryId
 
             while index < row.cells.Length && row.CellColumn(index + 1) <= right do
                 let cell = row.cells[index]
@@ -381,9 +387,7 @@ module ConversationView =
                                 { normal with
                                     Foreground = palette.Added
                                 }
-                            | DetailHeader, _ when
-                                blockHovered || (active = Some row.entryId && cell.role = CellRole.Disclosure)
-                                ->
+                            | DetailHeader, _ when blockHovered || (isActive && cell.role = CellRole.Disclosure) ->
                                 { normal with
                                     Foreground = palette.Accent
                                 }
@@ -397,7 +401,7 @@ module ConversationView =
                                 }
                             | _ when
                                 row.kind = Reasoning
-                                && cell.token = Plain
+                                && cell.token = TokenKind.Plain
                                 && cell.link = ""
                                 && cell.sourceStart >= 0
                                 ->
@@ -411,7 +415,7 @@ module ConversationView =
                                     | Prose
                                     | AlertBody _ -> true
                                     | _ -> false)
-                                && cell.token = Plain
+                                && cell.token = TokenKind.Plain
                                 && cell.sourceStart >= 0
                                 && not (cell.emphasis.HasFlag InlineStyle.Code)
                                 && not (cell.emphasis.HasFlag InlineStyle.Link)
@@ -453,7 +457,7 @@ module ConversationView =
                             | _ when
                                 blockHovered
                                 && not toolPreview
-                                && cell.token = Plain
+                                && cell.token = TokenKind.Plain
                                 && cell.link = ""
                                 && (row.kind = Reasoning
                                     || row.kind = Compacted
@@ -502,7 +506,7 @@ module ConversationView =
                         y,
                         { Cell.space style with
                             Text =
-                                if active = Some row.entryId && cell.role = CellRole.Disclosure && cell.text <> " " then
+                                if isActive && cell.role = CellRole.Disclosure && cell.text <> " " then
                                     pulse
                                 else
                                     cell.text
@@ -514,7 +518,7 @@ module ConversationView =
             if
                 not hasBackdrop
                 && row.style = Code
-                && (row.FirstToken = Some Added || row.FirstToken = Some Removed)
+                && (row.FirstToken = Some TokenKind.Added || row.FirstToken = Some TokenKind.Removed)
             then
                 for x = lastSelectable + 1 to painter.Width - 1 do
                     painter.PlaceCell(

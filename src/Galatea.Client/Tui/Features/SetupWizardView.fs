@@ -301,7 +301,7 @@ module internal SetupWizardView =
                 yield providerControls width palette dispatch form
         ]
 
-    let private credentialBody (palette: TerminalPalette) dispatch state credential =
+    let private credentialBody (palette: TerminalPalette) dispatch (state: Model) credential =
         let switch id label choice =
             button dispatch id label (Msg.SelectCredential choice)
 
@@ -332,7 +332,11 @@ module internal SetupWizardView =
             | Paste value ->
                 [
                     entry Field.Key value "Paste API key" "Hidden input" true
-                    if (savedCredential state.baseline.Value provider).IsSome then
+                    if
+                        (state.baseline
+                         |> Option.bind (fun baseline -> savedCredential baseline provider))
+                            .IsSome
+                    then
                         switch "keep-key" "Keep existing key" CredentialChoice.ExistingFile
                 ]
         | ChatGpt(_, Checking _) -> [ note palette.Muted "● ChatGPT · Checking saved sign-in…" ]
@@ -720,7 +724,7 @@ module internal SetupWizardView =
                          primary "advance" (if state.attached then "Save & launch" else "Save & finish") Msg.Advance
                          back
                      ])
-            | Companion _ -> invalidOp "The roster owns the character step."
+            | Companion _ -> "", "", [], []
 
         let step = stepNumber state
 

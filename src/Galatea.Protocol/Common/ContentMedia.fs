@@ -1,28 +1,34 @@
 namespace Galatea.App.Common
 
 open System
-open System.Text
 
 module internal ContentMedia =
     let maximumAttachmentBytes = 64L * 1024L * 1024L
 
-    let image (bytes: byte[]) =
-        let starts (prefix: byte[]) =
-            bytes.AsSpan().StartsWith(prefix.AsSpan())
+    let private png = [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
+    let private jpeg = [| 255uy; 216uy; 255uy |]
+    let private gif87 = "GIF87a"B
+    let private gif89 = "GIF89a"B
+    let private riff = "RIFF"B
+    let private webp = "WEBP"B
 
-        if starts [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |] then
+    let private startsWith (bytes: ReadOnlySpan<byte>) (signature: byte[]) =
+        bytes.Length >= signature.Length
+        && bytes.Slice(0, signature.Length).SequenceEqual signature
+
+    let image (bytes: byte[]) =
+        let header = ReadOnlySpan bytes
+
+        if startsWith header png then
             Some "image/png"
-        elif starts [| 255uy; 216uy; 255uy |] then
+        elif startsWith header jpeg then
             Some "image/jpeg"
-        elif
-            starts (Encoding.ASCII.GetBytes "GIF87a")
-            || starts (Encoding.ASCII.GetBytes "GIF89a")
-        then
+        elif startsWith header gif87 || startsWith header gif89 then
             Some "image/gif"
         elif
-            bytes.Length >= 12
-            && starts (Encoding.ASCII.GetBytes "RIFF")
-            && Encoding.ASCII.GetString(bytes, 8, 4) = "WEBP"
+            header.Length >= 12
+            && startsWith header riff
+            && header.Slice(8, 4).SequenceEqual webp
         then
             Some "image/webp"
         else

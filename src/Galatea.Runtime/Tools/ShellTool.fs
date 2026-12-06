@@ -12,7 +12,7 @@ open Galatea.App.Common.ResultWorkflow
 
 /// Combined command output, written through as it arrives and retained with a bounded head and tail.
 type internal ShellCapture(limit: int, write: string -> unit) =
-    let gate = obj ()
+    let gate = Lock()
     let half = limit / 2
     let head = StringBuilder()
     let tail = lazy (Array.zeroCreate<char> half)
@@ -23,7 +23,7 @@ type internal ShellCapture(limit: int, write: string -> unit) =
     member _.Add(text: string) =
         write text
 
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let leading = min (half - head.Length) text.Length
             head.Append(text, 0, leading) |> ignore
             let count = text.Length - leading
@@ -39,7 +39,7 @@ type internal ShellCapture(limit: int, write: string -> unit) =
                 tailLength <- min half (tailLength + retained))
 
     member _.Text =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let output = StringBuilder(head.Length + tailLength)
             output.Append(head) |> ignore
 
@@ -232,7 +232,7 @@ module ShellTool =
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
     let private pump (stream: Stream) (sink: string -> unit) =
         task {
-            let decoder = UTF8Encoding(false).GetDecoder()
+            let decoder = Encoding.UTF8.GetDecoder()
             let bytes = Array.zeroCreate<byte> 8192
             let chars = Array.zeroCreate<char>(Encoding.UTF8.GetMaxCharCount bytes.Length)
             let mutable reading = true
@@ -258,13 +258,17 @@ module ShellTool =
                 else
                     TimeSpan.FromSeconds 2.
 
-            let! _ = Task.WhenAny(pumps, Task.Delay limit)
-
-            return
-                match pumps.Exception |> Option.ofObj with
-                | _ when not pumps.IsCompleted -> ShellCaptureEnd.PipeHeldOpen
-                | Some failure -> ShellCaptureEnd.Failed(failure.GetBaseException().Message)
-                | None -> ShellCaptureEnd.Complete
+            try
+                do! pumps.WaitAsync limit
+                return ShellCaptureEnd.Complete
+            with
+            | :? TimeoutException when not pumps.IsCompleted -> return ShellCaptureEnd.PipeHeldOpen
+            // boundary: Output failures are reflected in the recorded shell capture status.
+            | _ ->
+                return
+                    match Option.ofObj pumps.Exception with
+                    | Some failure -> ShellCaptureEnd.Failed(failure.GetBaseException().Message)
+                    | None -> ShellCaptureEnd.Complete
         }
 
     /// Runs one command, streaming combined output to `context.write`.
@@ -280,7 +284,7 @@ module ShellTool =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            let started =
+            let prepared =
                 result {
                     if
                         request.launch <> ShellLaunch.Sandboxed ShellAccess.ReadOnly
@@ -306,16 +310,32 @@ module ShellTool =
                         return! Error "Managed worktrees require an offline sandbox."
                     | _ -> ()
 
-                    let! (root, allowed) = context.worktreeReads ()
+                    return workdir
+                }
 
-                    match root, context.settings.workspace with
-                    | Some _, Workspace.Worktree(wt, _) ->
-                        do! check (List.contains wt.path allowed) "The mounted worktree is unavailable."
-                    | Some root, _ when HostFilePath.within root workdir ->
-                        return! Error "Shell access here requires a managed worktree mount."
-                    | _ -> ()
+            let! started =
+                task {
+                    match prepared with
+                    | Error reason -> return Error reason
+                    | Ok workdir ->
+                        let! reads = context.worktreeReads cancellation
 
-                    return! start backend request.launch keepEnvironment workdir (root, allowed) request.command
+                        return
+                            result {
+                                let! root, allowed = reads
+
+                                match root, context.settings.workspace with
+                                | Some _, Workspace.Worktree(wt, _) ->
+                                    do! check (List.contains wt.path allowed) "The mounted worktree is unavailable."
+                                | Some root, _ when HostFilePath.within root workdir ->
+                                    return! Error "Shell access here requires a managed worktree mount."
+                                | _ -> ()
+
+                                cancellation.ThrowIfCancellationRequested()
+
+                                return!
+                                    start backend request.launch keepEnvironment workdir (root, allowed) request.command
+                            }
                 }
 
             match started with
@@ -342,7 +362,10 @@ module ShellTool =
 
                     output.ContinueWith(
                         (fun (finished: Task) -> finished.Exception |> ignore),
+                        CancellationToken.None,
                         TaskContinuationOptions.OnlyOnFaulted
+                        ||| TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
                     )
                     |> ignore
 
@@ -382,10 +405,12 @@ module ShellTool =
                     stopRegistration.Dispose()
 
                     let ending =
-                        if timeout.IsCancellationRequested && not cancellation.IsCancellationRequested then
-                            ShellEnd.TimedOut request.timeoutMs.Value
-                        else
-                            ending
+                        match request.timeoutMs with
+                        | Some milliseconds when
+                            timeout.IsCancellationRequested && not cancellation.IsCancellationRequested
+                            ->
+                            ShellEnd.TimedOut milliseconds
+                        | _ -> ending
 
                     let ending =
                         match ending, release.Value with

@@ -77,7 +77,7 @@ let state stepping =
     let current = session stepping
 
     { initial with
-        connected = true
+        connection = ConnectionState.Connected
         sessions = QueryResponseFixtures.cached [ "main", current ]
         conversations =
             initial.conversations.Add(
@@ -291,7 +291,8 @@ type Renderer(?settledFrames: SemaphoreSlim, ?firstFrameRelease: Task) =
                 return frame
             }
 
-        member this.Close _ = (this :> IDisposable).Dispose()
+        member this.CloseAsync _ =
+            task { (this :> IDisposable).Dispose() }
 
     interface IDisposable with
         member _.Dispose() =

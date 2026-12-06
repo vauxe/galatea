@@ -280,15 +280,13 @@ module RecordProjection =
                  |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
          )
          |> ClientItem.diff (outcome |> Option.bind _.diff)
-         |> ClientItem.metadata (
-             if state = ItemState.Blocked then
-                 Some
-                     { ItemMetadata.empty with
-                         awaiting_approval = true
-                     }
-             else
-                 None
-         ))
+         |> fun item ->
+             match item.body with
+             | ClientItemBody.Tool tool when state = ItemState.Blocked ->
+                 { item with
+                     body = ClientItemBody.Tool { tool with awaitingApproval = true }
+                 }
+             | _ -> item)
 
     let internal messageItems (message: MessageSnapshot) =
         [
@@ -301,13 +299,8 @@ module RecordProjection =
                 yield
                     ({ baseItem message inputId ItemKind.User "You" (Some text) content.complete with
                         state = ItemState.Included
-                     }
-                     |> ClientItem.metadata (
-                         Some
-                             { ItemMetadata.empty with
-                                 starts_turn = Some true
-                             }
-                     ))
+                        body = ClientItemBody.User(Some true)
+                    })
                     |> withParts content
             | MessageContent.Input(InputSource.Peer(origin, _), content, _) ->
                 yield
@@ -332,16 +325,12 @@ module RecordProjection =
                                 ItemState.Shared
                             else
                                 ItemState.None
-                     }
-                     |> ClientItem.metadata (
-                         if name = "user-shell" then
-                             Some
-                                 { ItemMetadata.empty with
-                                     shell = Some(ShellMetadata.Retained None)
-                                 }
-                         else
-                             None
-                     ))
+                        body =
+                            if name = "user-shell" then
+                                ClientItemBody.CapturedShell(ShellMetadata.Retained None)
+                            else
+                                ClientItemBody.Context
+                    })
                     |> withParts content
             | MessageContent.Input _ -> ()
             | MessageContent.Assistant(content, reasoning, _) ->
@@ -476,10 +465,10 @@ module RecordProjection =
 
         {
             session = task.session
-            call =
-                issuing
-                |> Option.map (fun message -> callKey message.id task.call_id)
-                |> Option.defaultValue ("task/" + task.id)
+            reference =
+                match issuing with
+                | Some message -> CallRef.Call(callKey message.id task.call_id)
+                | None -> CallRef.Task task.id
             target = CallTargetView.Tool(ToolIdentity.ofName task.name)
             state = callState task.state
             sequence = issuing |> Option.map _.sequence |> Option.defaultValue 0L
@@ -495,7 +484,7 @@ module RecordProjection =
     let modelCall session turn sequence state : CallSnapshot =
         {
             session = session
-            call = turn
+            reference = CallRef.Call turn
             target = CallTargetView.Model
             state = state
             sequence = sequence

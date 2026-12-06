@@ -55,10 +55,10 @@ module private ShellCapture =
                 if count = 0 then
                     finished <- true
                 elif not capture.Truncated then
-                    lock captureGate (fun () -> capture.Feed(ReadOnlyMemory(buffer, 0, count)))
+                    Galatea.Sync.withLock captureGate (fun () -> capture.Feed(ReadOnlyMemory(buffer, 0, count)))
                     do! writer.WriteAsync(ShellCaptureUpdate.Output, cancellation)
 
-            lock captureGate (fun () -> capture.Complete() |> ignore)
+            Galatea.Sync.withLock captureGate (fun () -> capture.Complete() |> ignore)
             do! writer.WriteAsync(ShellCaptureUpdate.Output, cancellation)
         }
 
@@ -104,12 +104,10 @@ module private ShellCapture =
                     active <- available
 
                     if available then
-                        let mutable update = Unchecked.defaultof<ShellCaptureUpdate>
-
-                        while reader.TryRead(&update) do
-                            match update with
-                            | ShellCaptureUpdate.Output -> dirty <- true
-                            | ShellCaptureUpdate.Tick -> do! publish false
+                        match reader.TryRead() with
+                        | true, ShellCaptureUpdate.Output -> dirty <- true
+                        | true, ShellCaptureUpdate.Tick -> do! publish false
+                        | _ -> ()
             with :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 ()
 
@@ -121,143 +119,194 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
     let stopSource = new CancellationTokenSource()
     let stopping = stopSource.Token
 
-    member _.Stop() =
-        try
-            stopSource.Cancel()
-        with :? ObjectDisposedException ->
-            ()
+    let stopGate = Lock()
+    let mutable disposed = false
+    let mutable stoppingStarted = false
+    let mutable active = 0
+
+    let release () =
+        Galatea.Sync.withLock stopGate (fun () ->
+            active <- active - 1
+
+            if disposed && active = 0 then
+                stopSource.Dispose())
+
+    let stop dispose =
+        let cancel =
+            Galatea.Sync.withLock stopGate (fun () ->
+                if disposed then
+                    false
+                else
+                    disposed <- dispose
+
+                    if stoppingStarted then
+                        if disposed && active = 0 then
+                            stopSource.Dispose()
+
+                        false
+                    else
+                        stoppingStarted <- true
+                        active <- active + 1
+                        true)
+
+        if cancel then
+            try
+                stopSource.Cancel()
+            finally
+                release ()
+
+    member _.Stop() = stop false
 
     member this.Interrupt() = this.Stop()
 
     member this.Run(cancellation: CancellationToken) =
         task {
-            let stdout = TerminalOutputCapture(maximumBytes = 131072)
-            let stderr = TerminalOutputCapture(maximumBytes = 131072)
-            let mutable exitCode = None
-            let mutable problem = None
-            let mutable started = false
+            let admitted =
+                Galatea.Sync.withLock stopGate (fun () ->
+                    if disposed then
+                        false
+                    else
+                        active <- active + 1
+                        true)
 
             try
-                cancellation.ThrowIfCancellationRequested()
-                stopping.ThrowIfCancellationRequested()
+                let stdout = TerminalOutputCapture(maximumBytes = 131072)
+                let stderr = TerminalOutputCapture(maximumBytes = 131072)
+                let mutable exitCode = None
+                let mutable problem = None
+                let mutable started = false
 
-                if not (Path.IsPathFullyQualified directory && Directory.Exists directory) then
-                    problem <- Some "Choose an existing local directory before running a command."
-                else
-                    use child = CommandProcess.Start(command, directory)
-                    started <- true
-                    // Register also stops a process whose launch raced an earlier Stop.
-                    use _stop = stopping.Register(fun () -> child.Stop())
-                    use _cancel = cancellation.Register(fun () -> this.Stop())
-                    use io = new CancellationTokenSource()
-                    let options = BoundedChannelOptions 4
-                    options.SingleReader <- true
-                    options.SingleWriter <- false
-                    options.FullMode <- BoundedChannelFullMode.Wait
-                    let updates = Channel.CreateBounded<ShellCaptureUpdate> options
+                try
+                    cancellation.ThrowIfCancellationRequested()
 
-                    let stdoutGate, stderrGate = obj (), obj ()
+                    if not admitted then
+                        raise (OperationCanceledException stopping)
 
-                    let snapshot () =
-                        ShellOutput.format
-                            (lock stdoutGate (fun () -> stdout.Text))
-                            (lock stderrGate (fun () -> stderr.Text))
+                    stopping.ThrowIfCancellationRequested()
 
-                    let outReading =
-                        ShellCapture.read child.StandardOutput stdoutGate stdout updates.Writer io.Token
+                    if not (Path.IsPathFullyQualified directory && Directory.Exists directory) then
+                        problem <- Some "Choose an existing local directory before running a command."
+                    else
+                        use child = CommandProcess.Start(command, directory)
+                        started <- true
+                        // Register also stops a process whose launch raced an earlier Stop.
+                        use _stop = stopping.Register(fun () -> child.Stop())
+                        use _cancel = cancellation.Register(fun () -> this.Stop())
+                        use io = new CancellationTokenSource()
+                        let options = BoundedChannelOptions 4
+                        options.SingleReader <- true
+                        options.SingleWriter <- false
+                        options.FullMode <- BoundedChannelFullMode.Wait
+                        let updates = Channel.CreateBounded<ShellCaptureUpdate> options
 
-                    let errReading =
-                        ShellCapture.read child.StandardError stderrGate stderr updates.Writer io.Token
+                        let stdoutGate, stderrGate = Lock(), Lock()
 
-                    let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
+                        let snapshot () =
+                            ShellOutput.format
+                                (Galatea.Sync.withLock stdoutGate (fun () -> stdout.Text))
+                                (Galatea.Sync.withLock stderrGate (fun () -> stderr.Text))
 
-                    reading.ContinueWith(
-                        (fun (completed: Task) ->
-                            let error =
-                                match completed.Exception with
-                                | null -> null
-                                | failure -> failure.InnerException
+                        let outReading =
+                            ShellCapture.read child.StandardOutput stdoutGate stdout updates.Writer io.Token
 
-                            updates.Writer.TryComplete error |> ignore),
-                        CancellationToken.None,
-                        TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default
-                    )
-                    |> ignore
+                        let errReading =
+                            ShellCapture.read child.StandardError stderrGate stderr updates.Writer io.Token
 
-                    let preview = ShellCapture.collect updates.Reader snapshot onOutput io.Token
-                    let ticking = ShellCapture.clock updates.Writer io.Token
-                    let exiting = child.WaitForExitAsync CancellationToken.None
+                        let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
 
-                    try
-                        let mutable pending =
-                            [ outReading :> Task; errReading :> Task; preview :> Task; ticking :> Task ]
+                        reading.ContinueWith(
+                            (fun (completed: Task) ->
+                                let error =
+                                    match completed.Exception with
+                                    | null -> null
+                                    | failure -> failure.InnerException
 
-                        while not exiting.IsCompleted && not pending.IsEmpty do
-                            let! finished = Task.WhenAny(Array.ofList ((exiting :> Task) :: pending))
+                                updates.Writer.TryComplete error |> ignore),
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default
+                        )
+                        |> ignore
 
-                            if finished.IsFaulted then
-                                do! finished
+                        let preview = ShellCapture.collect updates.Reader snapshot onOutput io.Token
+                        let ticking = ShellCapture.clock updates.Writer io.Token
+                        let exiting = child.WaitForExitAsync CancellationToken.None
 
-                            pending <- pending |> List.filter (fun work -> not (obj.ReferenceEquals(work, finished)))
-
-                        let! code = exiting
-                        exitCode <- Some code
-                        let drained = Task.WhenAll(reading, preview :> Task)
-                        let! completed = Task.WhenAny(drained, Task.Delay 2000)
-
-                        if obj.ReferenceEquals(completed, drained) then
-                            do! drained
-                        else
-                            problem <- Some "Command output remained open after exit; capture is incomplete."
-                    // boundary: Command wait/drain records failure so child.Stop() and task joins still run.
-                    with error ->
-                        problem <- Some error.Message
-
-                    child.Stop()
-                    io.Cancel()
-
-                    for work in
-                        [
-                            outReading :> Task
-                            errReading :> Task
-                            preview :> Task
-                            ticking :> Task
-                            exiting :> Task
-                        ] do
                         try
-                            do! work
-                        with
-                        | :? OperationCanceledException -> ()
-                        // boundary: Joining owned pipe and timer tasks retains the first unexpected failure.
-                        | error ->
-                            if problem.IsNone then
-                                problem <- Some error.Message
-            with
-            | :? OperationCanceledException when
-                cancellation.IsCancellationRequested || stopping.IsCancellationRequested
-                ->
-                ()
-            // boundary: User shell launch or supervision failure completes the command record with problem text.
-            | error -> problem <- Some error.Message
+                            let mutable pending =
+                                [ outReading :> Task; errReading :> Task; preview :> Task; ticking :> Task ]
 
-            return
-                {
-                    command = command
-                    directory = directory
-                    stdout = stdout.Complete()
-                    stderr = stderr.Complete()
-                    exitCode = exitCode
-                    interrupted = cancellation.IsCancellationRequested || stopping.IsCancellationRequested
-                    truncated = stdout.Truncated || stderr.Truncated
-                    captured = started
-                    screenOmitted = stdout.ScreenOmitted || stderr.ScreenOmitted
-                    partial = stdout.Partial || stderr.Partial || (started && problem.IsSome)
-                    problem = problem
-                }
+                            while not exiting.IsCompleted && not pending.IsEmpty do
+                                let! finished = Task.WhenAny(Array.ofList ((exiting :> Task) :: pending))
+
+                                if finished.IsFaulted || finished.IsCanceled then
+                                    do! finished
+
+                                pending <-
+                                    pending |> List.filter (fun work -> not (obj.ReferenceEquals(work, finished)))
+
+                            let! code = exiting
+                            exitCode <- Some code
+                            let drained = Task.WhenAll(reading, preview :> Task)
+
+                            try
+                                do! drained.WaitAsync(TimeSpan.FromSeconds 2.)
+                            with :? TimeoutException ->
+                                problem <- Some "Command output remained open after exit; capture is incomplete."
+                        // boundary: Command wait/drain records failure so child.Stop() and task joins still run.
+                        with error ->
+                            problem <- Some error.Message
+
+                        child.Stop()
+                        do! io.CancelAsync()
+
+                        for work in
+                            [
+                                outReading :> Task
+                                errReading :> Task
+                                preview :> Task
+                                ticking :> Task
+                                exiting :> Task
+                            ] do
+                            try
+                                do! work
+                            with
+                            | :? OperationCanceledException -> ()
+                            // boundary: Joining owned pipe and timer tasks retains the first unexpected failure.
+                            | error ->
+                                if problem.IsNone then
+                                    problem <- Some error.Message
+                with
+                | :? OperationCanceledException when
+                    not admitted
+                    || cancellation.IsCancellationRequested
+                    || stopping.IsCancellationRequested
+                    ->
+                    ()
+                // boundary: User shell launch or supervision failure completes the command record with problem text.
+                | error -> problem <- Some error.Message
+
+                return
+                    {
+                        command = command
+                        directory = directory
+                        stdout = stdout.Complete()
+                        stderr = stderr.Complete()
+                        exitCode = exitCode
+                        interrupted =
+                            not admitted
+                            || cancellation.IsCancellationRequested
+                            || stopping.IsCancellationRequested
+                        truncated = stdout.Truncated || stderr.Truncated
+                        captured = started
+                        screenOmitted = stdout.ScreenOmitted || stderr.ScreenOmitted
+                        partial = stdout.Partial || stderr.Partial || (started && problem.IsSome)
+                        problem = problem
+                    }
+            finally
+                if admitted then
+                    release ()
         }
 
     interface IDisposable with
-        member this.Dispose() =
-            this.Stop()
-            stopSource.Dispose()
+        member _.Dispose() = stop true

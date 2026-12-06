@@ -105,6 +105,7 @@ type MouseArgs =
 
 /// A drag in progress. The element that began it receives every later
 /// movement and the release, even outside its bounds.
+[<NoEquality; NoComparison>]
 type DragSession =
     {
         Move: MouseArgs -> unit
@@ -265,6 +266,16 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
         else
             column + TextWidth.measure text
 
+    member internal _.Write(column: int, row: int, text: string, start: int, finish: int, style: Style) =
+        let y = bounds.Y + row
+        let x = bounds.X + column
+
+        if y >= visible.Y && y < visible.Bottom && x < visible.Right then
+            buffer.WriteRange(x, y, text, start, finish, style, visible.Right, visible.X, false, [])
+            - bounds.X
+        else
+            column + TextWidth.measureSpan (text.AsSpan(start, finish - start))
+
     member internal _.MarkSoftWrap(column, row, spaces, ?indent) =
         let x, y = bounds.X + column, bounds.Y + row
 
@@ -281,15 +292,15 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
         buffer.MarkNoSelect(visible.X, visible.Y, visible.Width, visible.Height)
 
     member _.Fill(column: int, row: int, columns: int, rows: int, style: Style) =
-        let area =
+        let requested =
             {
                 X = bounds.X + column
                 Y = bounds.Y + row
                 Width = columns
                 Height = rows
             }
-                .Intersect
-                visible
+
+        let area = requested.Intersect visible
 
         if area.Width > 0 && area.Height > 0 then
             buffer.Fill(area.X, area.Y, area.Width, area.Height, style)
@@ -382,6 +393,7 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
             visible
         )
 
+[<NoEquality; NoComparison>]
 type ButtonSpec =
     {
         Label: string
@@ -406,6 +418,7 @@ type ListRangeStyle =
 /// A list with one highlighted item. `Selected` is the owner's current choice;
 /// the list follows it whenever it changes, and reports keyboard or pointer
 /// movement through `OnFocus`.
+[<NoEquality; NoComparison>]
 type ListSpec =
     {
         Items: ImmutableArray<string>
@@ -442,6 +455,7 @@ type ListSpec =
         && not (this.Dividers.Contains index)
 
 
+[<NoEquality; NoComparison>]
 type EditSpec =
     {
         Editor: TextEditor
@@ -463,6 +477,7 @@ type EditSpec =
         MaximumRows: int
     }
 
+[<NoEquality; NoComparison>]
 type CanvasSpec =
     {
         Draw: Painter -> unit
@@ -479,6 +494,7 @@ type BorderSpec =
         Title: string
     }
 
+[<NoEquality; NoComparison>]
 type Element =
     {
         Node: Node
@@ -501,7 +517,7 @@ type Element =
         Configure: (Bindings -> unit) list
     }
 
-and Layer =
+and [<NoEquality; NoComparison>] Layer =
     {
         Content: Element
         Kind: LayerKind
@@ -517,12 +533,12 @@ and Layer =
         | LayerKind.Modal action -> action
         | _ -> None
 
-and [<RequireQualifiedAccess>] LayerKind =
+and [<RequireQualifiedAccess; NoEquality; NoComparison>] LayerKind =
     | Backdrop
     | Overlay
     | Modal of onOutsideClick: (unit -> unit) option
 
-and Node =
+and [<NoEquality; NoComparison>] Node =
     | Empty
     | Label of Span list list * TextMode
     | Stack of Axis * Element list

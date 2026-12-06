@@ -41,37 +41,21 @@ module internal Presentation =
             presented = Map.empty
         }
 
-    /// The Session an event concerns.
+    /// Identifies Session events and whether their projection needs a fresh observation.
     let sessionOf =
         function
         | Event.Delta(id, _, _, _)
         | Event.Retry(id, _, _, _)
         | Event.SessionFault(id, _)
-        | Event.TurnFinished(id, _)
-        | Event.SessionChanged id -> id
-        | Event.MessageAppended stored -> stored.message.session
+        | Event.TurnFinished(id, _) -> ValueSome(struct (id, false))
+        | Event.SessionChanged id -> ValueSome(struct (id, true))
+        | Event.MessageAppended stored -> ValueSome(struct (stored.message.session, true))
         | Event.TaskChanged task
-        | Event.PermissionRequested task -> task.session
+        | Event.PermissionRequested task -> ValueSome(struct (task.session, true))
         | Event.GroupUpdated _
         | Event.GroupMessage _
         | Event.GroupDelta _
-        | Event.GroupDeleted _ -> invalidArg "event" "Expected a Session event."
-
-    /// Whether presenting an event needs current Session facts.
-    let observes event =
-        match event with
-        | Event.GroupUpdated _
-        | Event.GroupMessage _
-        | Event.GroupDelta _
-        | Event.GroupDeleted _
-        | Event.Delta _
-        | Event.Retry _
-        | Event.SessionFault _
-        | Event.TurnFinished _ -> false
-        | Event.MessageAppended _
-        | Event.TaskChanged _
-        | Event.PermissionRequested _
-        | Event.SessionChanged _ -> true
+        | Event.GroupDeleted _ -> ValueNone
 
     /// A snapshot notification when the Session changed since the last one published.
     let session context (observed: Observed) presentation =
@@ -478,7 +462,7 @@ module internal Capabilities =
                 match query.cursor with
                 | None -> Ok 0
                 | Some cursor ->
-                    match Int32.TryParse cursor with
+                    match Int32.TryParse(cursor, CultureInfo.InvariantCulture) with
                     | true, value when value >= 0 && value <= matches.Length -> Ok value
                     | _ -> Error "Capabilities changed or cursor does not match; refresh the list."
 

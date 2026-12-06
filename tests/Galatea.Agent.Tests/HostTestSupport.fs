@@ -148,6 +148,7 @@ let tool name kind inlineWait (run: string -> CancellationToken -> Task<Outcome>
 let returned text =
     Task.FromResult(Outcome.Returned [ Part.Text text ])
 
+[<NoEquality; NoComparison>]
 type Fixture =
     {
         directory: string
@@ -389,7 +390,14 @@ let historyText =
     | outcome -> failtestf "Expected an inline history result, got %O." outcome
 
 let sendWhenIdle (f: Fixture) id text =
-    f.host.SendWhenIdle(id, Source.User, [ Part.Text text ], { id = text; digest = "digest:" + text }, None, None)
+    f.host.SendWhenIdle(
+        id,
+        Source.User,
+        [ Part.Text text ],
+        { id = text; digest = "digest:" + text },
+        None,
+        (None: int64 option)
+    )
     |> Result.defaultWith failtest
 
 let commandModel onRequest =

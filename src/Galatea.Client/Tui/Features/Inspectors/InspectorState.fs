@@ -15,7 +15,12 @@ module internal ContextPanelState =
         | ContextMsg.Compact -> PanelOutcome.Route HostIntent.CompactContext
         | ContextMsg.BrowseTools -> PanelOutcome.Route HostIntent.BrowseTools
 
-type CallPanelState = { callId: string }
+type CallPanelState =
+    {
+        reference: CallRef
+    }
+
+    member this.callId = this.reference.label
 
 module internal CallPanelState =
     let focusCandidates = [ "reader-call"; "scroll" ]
@@ -111,7 +116,7 @@ module internal ItemPanelState =
             match state.mode with
             | ItemMode.Actions -> route (HostIntent.CopyRecordAndDismiss(id, content))
             | ItemMode.Diagnostics -> route (HostIntent.CopyRecord(id, content))
-        | ItemMsg.InspectCall id -> route (HostIntent.OpenCall id)
+        | ItemMsg.InspectCall id -> route (HostIntent.OpenCall(CallRef.Call id))
         | ItemMsg.OpenLink url -> route (HostIntent.OpenLink url)
         | ItemMsg.Rewind input -> route (HostIntent.Rewind input)
         | ItemMsg.Fork input -> route (HostIntent.ForkBefore(input, false))

@@ -1287,11 +1287,16 @@ let tests =
                             { config with
                                 discardWorktree =
                                     fun wt ->
-                                        store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
-                                        |> Result.map (fun () ->
-                                            Expect.isTrue
-                                                (store.RemoveReclaimedWorktree wt.id)
-                                                "registration reclaimed")
+                                        task {
+                                            do! Task.Yield()
+
+                                            return
+                                                store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
+                                                |> Result.map (fun () ->
+                                                    Expect.isTrue
+                                                        (store.RemoveReclaimedWorktree wt.id)
+                                                        "registration reclaimed")
+                                        }
                                 acquireWorktree =
                                     fun child repo token ->
                                         preparing.SetResult()
@@ -1329,19 +1334,20 @@ let tests =
                     | state -> failtestf "Unexpected spawn state %O" state
                 }
 
-            testCase "rewind refuses an outdated active head"
+            testCaseTask "rewind refuses an outdated active head"
             <| fun () ->
-                use f = fixture id
-                let root = createdIn f (settings PermissionMode.Ask)
+                task {
+                    use f = fixture id
+                    let root = createdIn f (settings PermissionMode.Ask)
 
-                let newer =
-                    f.store.Append(root.id, MessageBody.Notice "newer", DateTimeOffset.UtcNow)
+                    let newer =
+                        f.store.Append(root.id, MessageBody.Notice "newer", DateTimeOffset.UtcNow)
 
-                Expect.isError
-                    (f.host.Rewind(root.id, None, expectedHead = root.head))
-                    "a stale decision cannot detach a newer head"
+                    let! rewound = f.host.Rewind(root.id, None, expectedHead = root.head)
+                    Expect.isError rewound "a stale decision cannot detach a newer head"
 
-                Expect.equal (f.store.Session root.id).Value.head (Some newer.message.id) "the newer head remains"
+                    Expect.equal (f.store.Session root.id).Value.head (Some newer.message.id) "the newer head remains"
+                }
 
             testCaseTask "delegation refuses to create a child after its parent is marked closed"
             <| fun () ->
@@ -1357,11 +1363,16 @@ let tests =
                             { config with
                                 discardWorktree =
                                     fun wt ->
-                                        store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
-                                        |> Result.map (fun () ->
-                                            Expect.isTrue
-                                                (store.RemoveReclaimedWorktree wt.id)
-                                                "registration reclaimed")
+                                        task {
+                                            do! Task.Yield()
+
+                                            return
+                                                store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
+                                                |> Result.map (fun () ->
+                                                    Expect.isTrue
+                                                        (store.RemoveReclaimedWorktree wt.id)
+                                                        "registration reclaimed")
+                                        }
                                 acquireWorktree =
                                     fun child repo token ->
                                         preparing.SetResult()
@@ -1676,7 +1687,8 @@ let tests =
                         |> ignore
 
                         try
-                            Expect.isOk (f.host.Rewind(root.id, Some kept)) "rewind succeeds with active child"
+                            let! rewound = f.host.Rewind(root.id, Some kept)
+                            Expect.isOk rewound "rewind succeeds with active child"
                             Expect.isTrue childToken.IsCancellationRequested "the abandoned child loop stops"
 
                             Expect.isTrue (f.store.Session abandoned.id).Value.closed "abandoned child is closed"
@@ -1744,10 +1756,8 @@ let tests =
                         (f.host.PreviewRequest(s.id).Value.suspended)
                         "preview identifies the parked tool turn"
 
-                    Expect.equal
-                        (f.host.Rewind(s.id, head))
-                        (Error "Stop the Session before rewinding it.")
-                        "step guard"
+                    let! blocked = f.host.Rewind(s.id, head)
+                    Expect.equal blocked (Error "Stop the Session before rewinding it.") "step guard"
 
                     f.host.Interrupt s.id
                     let! idle = f.host.WhenStepsIdle within
@@ -1763,7 +1773,8 @@ let tests =
 
                     Expect.equal waiting.state (TaskState.Done Outcome.Cancelled) "interrupt settles the question"
 
-                    Expect.isOk (f.host.Rewind(s.id, head)) "rewind is allowed while tasks are unfinished"
+                    let! rewound = f.host.Rewind(s.id, head)
+                    Expect.isOk rewound "rewind is allowed while tasks are unfinished"
 
                     Expect.equal
                         (f.store.Task waiting.id).Value.state
@@ -1879,7 +1890,7 @@ let tests =
                     f.store.AttachQueued abandoned.id |> ignore
                     let mutable deletion: Task<Result<SessionId list, DeleteSessionError>> option = None
 
-                    let rewinding = Task.Run(fun () -> f.host.Rewind(s.id, None))
+                    let rewinding = f.host.Rewind(s.id, None)
 
                     try
                         do! cancelling.Task.WaitAsync within
@@ -1932,6 +1943,119 @@ let tests =
                     do! settle f
 
                     Expect.isFalse committedObservation "the abandoned running tool cannot restore an observation"
+                }
+
+            testCaseTask "rewind refuses while a child deletion owns its rows"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let parent = createdIn f (settings PermissionMode.Ask)
+                    let child = childOf f parent
+                    f.host.Close child.id
+                    let head = (f.store.Session parent.id).Value.head
+                    let entered, release = signal (), signal ()
+
+                    let deleting =
+                        f.host.Delete(
+                            child.id,
+                            false,
+                            finalizeDeletion =
+                                fun _ remove ->
+                                    task {
+                                        entered.SetResult()
+                                        do! release.Task.WaitAsync within
+                                        return remove ()
+                                    }
+                        )
+
+                    try
+                        do! entered.Task.WaitAsync within
+                        let! result = f.host.Rewind(parent.id, None).WaitAsync within
+
+                        Expect.equal
+                            result
+                            (Error "The Session subtree has a deletion in progress.")
+                            "deletion owns the child"
+
+                        Expect.equal (f.store.Session parent.id).Value.head head "the refusal leaves the head intact"
+                    finally
+                        release.TrySetResult() |> ignore
+
+                    let! deleted = deleting.WaitAsync within
+                    Expect.equal deleted (Ok [ child.id ]) "the child deletion finishes"
+                }
+
+            testCaseTask "rewind joins throwing callbacks and settles every abandoned child"
+            <| fun () ->
+                task {
+                    let fault = InvalidOperationException "First callback failed."
+                    let firstStarted, secondStarted, secondCancelled = signal (), signal (), signal ()
+                    let published = ConcurrentQueue<SessionId>()
+                    let mutable failingPublications = Set.empty
+
+                    let run arguments (token: CancellationToken) =
+                        task {
+                            token.Register(fun () ->
+                                if arguments = "first" then
+                                    raise fault
+                                else
+                                    secondCancelled.SetResult())
+                            |> ignore
+
+                            (if arguments = "first" then firstStarted else secondStarted).SetResult()
+                            do! Task.Delay(Timeout.InfiniteTimeSpan, token)
+                            return failtest "Rewind must stop this tool."
+                        }
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                toolSnapshot =
+                                    fun () ->
+                                        { config.toolSnapshot () with
+                                            adapters = [ tool "probe" ToolKind.Read TimeSpan.Zero run ]
+                                        }
+                                publish =
+                                    fun event ->
+                                        config.publish event
+
+                                        match event with
+                                        | Event.SessionChanged id when failingPublications.Contains id ->
+                                            published.Enqueue id
+                                            raise (IOException "Child publication failed.")
+                                        | _ -> ()
+                            })
+
+                    use _shutdown = (f.host :> IAsyncDisposable)
+                    let parent = createdIn f (settings PermissionMode.Ask)
+
+                    f.model.Reply(fun _ ->
+                        turn "starting" [ call "first" "probe" "first"; call "second" "probe" "second" ])
+
+                    f.model.Reply(fun _ -> turn "started" [])
+                    send f parent.id "start both"
+                    do! Task.WhenAll(firstStarted.Task :> Task, secondStarted.Task :> Task).WaitAsync within
+                    let! idle = f.host.WhenStepsIdle within
+                    Expect.isTrue idle "background tasks outlive the turn"
+                    let children = [ (childOf f parent).id; (childOf f parent).id ] |> Set.ofList
+                    failingPublications <- children
+
+                    try
+                        let! _ = f.host.Rewind(parent.id, None).WaitAsync within
+                        failtest "The original cancellation failure should reach the caller."
+                    with :? AggregateException as observed ->
+                        Expect.equal observed.InnerException fault "the first failing callback is preserved"
+                        let secondary = nonNull observed.Data["Rewind settlement"] :?> AggregateException
+                        Expect.hasLength secondary.InnerExceptions 2 "both failed child publications are retained"
+
+                    Expect.isTrue secondCancelled.Task.IsCompletedSuccessfully "the other task was cancelled"
+                    Expect.equal (Set.ofSeq published) children "every closed child went through settlement"
+                    Expect.isNone (f.store.Session parent.id).Value.head "rewind committed before cancellation"
+                    failingPublications <- Set.empty
+
+                    do! settle f
+                    let! again = f.host.Rewind(parent.id, None).WaitAsync within
+                    Expect.isOk again "the lifecycle fence was released"
                 }
 
             testCaseTask "disabling host commands while an approval waits prevents adapter dispatch"

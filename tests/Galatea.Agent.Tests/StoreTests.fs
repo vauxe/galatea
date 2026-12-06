@@ -671,38 +671,45 @@ let private storageRegressions =
                     cleanDirectory root
             }
 
-        testCase "rewind accepts only attached messages owned by the target Session"
+        testCaseTask "rewind accepts only attached messages owned by the target Session"
         <| fun () ->
-            withDirectory (fun directory ->
-                use store = Store.Open directory
-                let root = created store (settings, None, None, now, None)
-                let other = created store (settings, None, None, now, None)
-                let attached = store.Append(root.id, user "kept", now).message.id
-                let foreign = store.Append(other.id, user "foreign", now).message.id
+            task {
+                let directory = temporaryDirectory ()
 
-                let pending =
-                    (store.Queue(root.id, user "queued", now) |> Result.defaultWith failtest).message.id
+                try
+                    use store = Store.Open directory
+                    let root = created store (settings, None, None, now, None)
+                    let other = created store (settings, None, None, now, None)
+                    let attached = store.Append(root.id, user "kept", now).message.id
+                    let foreign = store.Append(other.id, user "foreign", now).message.id
 
-                let before = store.Log root.id
+                    let pending =
+                        (store.Queue(root.id, user "queued", now) |> Result.defaultWith failtest).message.id
 
-                let model _ =
-                    failtest "invalid rewind cannot call the model"
+                    let before = store.Log root.id
 
-                use host = new Host(store, HostConfig.defaults store model [])
+                    let model _ =
+                        failtest "invalid rewind cannot call the model"
 
-                for id in [ foreign; pending; MessageId "missing" ] do
-                    Expect.isError (host.Rewind(root.id, Some id)) "Host rejects the invalid target"
+                    use host = new Host(store, HostConfig.defaults store model [])
 
-                    Expect.throwsT<ArgumentException>
-                        (fun () -> store.MoveHead(root.id, Some id, detachQueued = [ pending ]))
-                        "Store independently rejects the invalid target"
+                    for id in [ foreign; pending; MessageId "missing" ] do
+                        let! rewound = host.Rewind(root.id, Some id)
+                        Expect.isError rewound "Host rejects the invalid target"
 
-                Expect.equal (store.Log root.id) before "invalid rewind did not detach queued input"
+                        Expect.throwsT<ArgumentException>
+                            (fun () -> store.MoveHead(root.id, Some id, detachQueued = [ pending ]))
+                            "Store independently rejects the invalid target"
 
-                Expect.equal
-                    (store.Session root.id |> Option.bind _.head)
-                    (Some attached)
-                    "the original head is intact")
+                    Expect.equal (store.Log root.id) before "invalid rewind did not detach queued input"
+
+                    Expect.equal
+                        (store.Session root.id |> Option.bind _.head)
+                        (Some attached)
+                        "the original head is intact"
+                finally
+                    cleanDirectory directory
+            }
 
         testCase "rewinding an open private child settles its restored answer and clears an empty head"
         <| fun () ->
@@ -2720,7 +2727,58 @@ let tests =
                                     (readers |> Array.forall (fun reader -> not reader.IsCompleted))
                                     "all calls in flight"
 
-                                (store :> IDisposable).Dispose()
+                                use release = new ManualResetEventSlim()
+                                let held = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                let occupying =
+                                    Task.Run(fun () ->
+                                        store.ReadTransaction(fun _ ->
+                                            held.SetResult()
+
+                                            Expect.isTrue
+                                                (release.Wait(TimeSpan.FromSeconds 10.))
+                                                "read gate released"))
+
+                                let deadline = TimeSpan.FromSeconds 3.
+
+                                let disposing =
+                                    task {
+                                        do! held.Task.WaitAsync deadline
+                                        do! Task.Run(fun () -> (store :> IDisposable).Dispose())
+                                    }
+
+                                let! results =
+                                    task {
+                                        try
+                                            let! results = Task.WhenAll(readers).WaitAsync deadline
+
+                                            Expect.isFalse
+                                                disposing.IsCompleted
+                                                "connection disposal is waiting for the read gate"
+
+                                            let! refused =
+                                                Task
+                                                    .Run(fun () ->
+                                                        store.QueryHistory(
+                                                            session,
+                                                            "SELECT 1",
+                                                            30000,
+                                                            CancellationToken.None
+                                                        ))
+                                                    .WaitAsync(deadline)
+
+                                            Expect.equal
+                                                refused
+                                                (Error "Store is closed.")
+                                                "new readers can see closure without waiting for disposal"
+
+                                            return results
+                                        finally
+                                            release.Set()
+                                    }
+
+                                do! occupying.WaitAsync deadline
+                                do! disposing.WaitAsync deadline
 
                                 use exclusive =
                                     File.Open(
@@ -2731,7 +2789,6 @@ let tests =
                                     )
 
                                 Expect.isTrue exclusive.CanRead "exclusive maintenance can acquire store.lock"
-                                let! results = Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds 1.)
 
                                 Expect.all
                                     results
@@ -3474,7 +3531,7 @@ let tests =
                             let candidates () =
                                 store.RecoveryCandidates() |> List.map _.id |> Set.ofList
 
-                            let unusedPlan _ _ =
+                            let unusedPlan _ _ : RecoveryPlan =
                                 failtest "clean or unfinished Sessions must skip the planner"
 
                             let cleanTurn = store.Append(clean.id, assistant [], now).message.id

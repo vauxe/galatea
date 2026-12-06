@@ -218,7 +218,10 @@ let private withProfileServiceUsing configure body =
             |> fun created -> created.GetAwaiter().GetResult() |> ok
 
         use service =
-            AgentService.Open(root, configuration, store, transport, configure services)
+            AgentService
+                .Open(root, configuration, store, transport, configure services, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
 
         body service transport)
 
@@ -276,7 +279,7 @@ let private profileServiceTests =
 
                     use cancellation = new CancellationTokenSource()
 
-                    let cancelled =
+                    let cancelled: Task<Result<unit, string>> =
                         service.ChangeSessions(
                             [ source.id ],
                             (fun () -> failtest "cancelled waiter acquired the root"),
@@ -653,7 +656,7 @@ let private profileServiceTests =
                             if sql.StartsWith("UPDATE worktrees SET state='sealed'", StringComparison.Ordinal) then
                                 caller.Cancel())
 
-                    SQLitePCL.raw.sqlite3_trace (writer, trace, null)
+                    SQLitePCL.raw.sqlite3_trace (writer, trace, (null: objnull))
 
                     try
                         let result =
@@ -666,7 +669,11 @@ let private profileServiceTests =
                         Expect.equal result (Ok(root.id, 1)) "deletion finished"
                         Expect.isNone (service.Store.Session root.id) "closed row removed"
                     finally
-                        SQLitePCL.raw.sqlite3_trace (writer, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null))
+                        SQLitePCL.raw.sqlite3_trace (
+                            writer,
+                            Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
+                            (null: objnull)
+                        ))
 
             testCase "uncommitted first input leaves no receipt, root, occupied selector or publication"
             <| fun () ->
@@ -804,7 +811,7 @@ let private profileServiceTests =
                                         inserting.Set()
                                         resume.Wait(TimeSpan.FromSeconds 10.) |> ignore)
 
-                            SQLitePCL.raw.sqlite3_trace (writer, trace, null)
+                            SQLitePCL.raw.sqlite3_trace (writer, trace, (null: objnull))
                             let running = Task.Run(fun () -> fork ())
 
                             try
@@ -858,7 +865,7 @@ let private profileServiceTests =
                                     SQLitePCL.raw.sqlite3_trace (
                                         writer,
                                         Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
-                                        null
+                                        (null: objnull)
                                     )
 
                         Expect.isNone (service.Store.Session target) "no orphan Session"
@@ -984,8 +991,15 @@ let private profileServiceTests =
 
                         let! services = factory [ tool ] responder root configuration CancellationToken.None
 
-                        let service =
-                            AgentService.Open(root, configuration, store, transport, services |> ok)
+                        let! service =
+                            AgentService.Open(
+                                root,
+                                configuration,
+                                store,
+                                transport,
+                                services |> ok,
+                                CancellationToken.None
+                            )
 
                         owner <- Some service
 
@@ -1244,8 +1258,8 @@ let private withConfiguredService configure configText (store: Store) root respo
         use transport = SocketInput.create root HostLimits.maxClients ignore
         let! services = factory [] responder root configuration CancellationToken.None
 
-        use service =
-            AgentService.Open(root, configuration, store, transport, configure (ok services))
+        use! service =
+            AgentService.Open(root, configuration, store, transport, configure (ok services), CancellationToken.None)
 
         return! body service
     }
@@ -1780,13 +1794,13 @@ let private routingTests =
 
                                     try
                                         let! _ =
-                                            GroupCommands.request
+                                            GroupCommands.create
                                                 service.Host
                                                 acquire
                                                 discard
                                                 prepare
-                                                "id"
-                                                (GroupRequest.Create("team", specs))
+                                                "team"
+                                                specs
                                                 CancellationToken.None
 
                                         failtest "cleanup failure must reach the caller"
@@ -2223,7 +2237,9 @@ let private subscriptionBoundary =
                 let! services =
                     factory [] (fun _ _ _ -> failtest "no model") root configuration deadline.Token
 
-                use service = AgentService.Open(root, configuration, store, transport, ok services)
+                use! service =
+                    AgentService.Open(root, configuration, store, transport, ok services, CancellationToken.None)
+
                 let gid = GroupId "group"
                 service.Host.CreateGroup(gid, "initial", []) |> ok |> ignore
 
@@ -2255,7 +2271,7 @@ let private subscriptionBoundary =
                                     capturedRead.Set()
                                     resume.Wait(deadline.Token))
 
-                        SQLitePCL.raw.sqlite3_trace (reader, trace, null)
+                        SQLitePCL.raw.sqlite3_trace (reader, trace, (null: objnull))
 
                         try
                             let subscription = AgentRequests.handle service request ct
@@ -2280,7 +2296,7 @@ let private subscriptionBoundary =
                             SQLitePCL.raw.sqlite3_trace (
                                 reader,
                                 Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
-                                null
+                                (null: objnull)
                             )
                     }
 

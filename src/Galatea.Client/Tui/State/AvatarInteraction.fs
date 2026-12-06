@@ -5,6 +5,7 @@ open Galatea.Avatar
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type AvatarAction =
     | ToggleUiOverlay
     | SetUiHidden of bool
@@ -18,6 +19,7 @@ type AvatarAction =
     | Zoom of float32
     | SetPan of Vector3
 
+[<NoComparison>]
 type AvatarCamera =
     {
         yaw: float32
@@ -32,6 +34,7 @@ type StageDisplay =
     | Companion of CellDisplay
     | Pmx of mode: AvatarRenderMode * preferredGraphics: AvatarDisplay option
 
+[<NoComparison>]
 type AvatarInteraction =
     {
         uiHidden: bool

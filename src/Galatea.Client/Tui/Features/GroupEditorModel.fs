@@ -14,6 +14,7 @@ type GroupEditorSelection =
     | Member of string
     | ExistingSessions
 
+[<NoComparison>]
 type GroupEditorModel =
     {
         fields: Map<GroupField, TextEditor>
@@ -22,7 +23,7 @@ type GroupEditorModel =
         drafts: int list
         nextDraft: int
         existing: string list
-        coordinatorChange: string option option
+        coordinatorChange: Change<string>
         members: Map<string, GroupMemberEdit>
         presets: string list option
         selectedPreset: GroupPreset option
@@ -42,7 +43,7 @@ type GroupEditorModel =
             drafts = []
             nextDraft = 0
             existing = []
-            coordinatorChange = None
+            coordinatorChange = Change.Keep
             members = Map.empty
             presets = None
             selectedPreset = None
@@ -55,6 +56,7 @@ type GroupEditorModel =
         }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type GroupDetail =
     | Edit of GroupEditorModel
     | Loading of groupId: string

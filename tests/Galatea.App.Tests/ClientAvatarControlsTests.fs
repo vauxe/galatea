@@ -608,9 +608,10 @@ let private settingsTests =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let setup =
-                            Task.Run(fun () ->
+                            task {
                                 started.SetResult()
-                                (SetupCommand.services directory false).saveCompanion baseline.companion pin)
+                                return! (SetupCommand.services directory false).saveCompanion baseline.companion pin
+                            }
 
                         do! started.Task.WaitAsync timeout.Token
                         do! Task.Delay(75, timeout.Token)

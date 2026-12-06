@@ -10,6 +10,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.Agent
 open Galatea.App.Common.ResultWorkflow
 open System.Text.Json
 open ChatGptOAuth
@@ -17,10 +18,11 @@ open ChatGptOAuth
 module internal ChatGptLogin =
     // A local handoff keeps retained ID-token hints out of terminal output and logs.
     // Only the random handoff URL is displayed; the browser receives the authorization URL.
+    [<NoEquality; NoComparison>]
     type Services =
         {
-            hostId: CancellationToken -> Task<string>
-            openBrowser: string -> unit
+            hostId: CancellationToken -> Task<Result<string, ProviderError * string option>>
+            openBrowser: string -> CancellationToken -> Task
             grant: (string * string) list -> CancellationToken -> Task<GrantResult>
             signingKeys:
                 CancellationToken
@@ -118,16 +120,17 @@ module internal ChatGptLogin =
         | Some _ -> Ok registered
         | None when not (File.Exists pendingPath) -> Ok None
         | None ->
-            let pending = ChatGptCredentials.readText pendingPath
+            result {
+                let! pending = ChatGptCredentials.readText pendingPath
 
-            if
-                String.IsNullOrWhiteSpace pending
-                || pending = dynamicClient
-                || pending.Length > 256
-            then
-                Error(localError "Invalid pending ChatGPT client registration.")
-            else
-                Ok(
+                do!
+                    check
+                        (not (String.IsNullOrWhiteSpace pending)
+                         && pending <> dynamicClient
+                         && pending.Length <= 256)
+                        (localError "Invalid pending ChatGPT client registration.")
+
+                return
                     Some
                         {
                             clientId = pending
@@ -135,7 +138,7 @@ module internal ChatGptLogin =
                             email = None
                             tokens = None
                         }
-                )
+            }
 
     let private receiveAuthorization services host consent existing cancellation =
         task {
@@ -150,7 +153,7 @@ module internal ChatGptLogin =
             let attempt = attempt (origin + "/auth/callback") existing
             let authorization = authorizationUrl host consent attempt
             let handoff = "/continue/" + random ()
-            services.openBrowser (origin + handoff)
+            do! services.openBrowser (origin + handoff) deadline.Token
 
             let mutable received = None
 
@@ -239,41 +242,51 @@ module internal ChatGptLogin =
                 match! receiveAuthorization services host consent existing cancellation with
                 | Error error -> return Error error
                 | Ok(attempt, clientId, code) ->
-                    if registered.IsNone then
-                        ChatGptCredentials.writeText pendingPath clientId
+                    let pending =
+                        if registered.IsNone then
+                            ChatGptCredentials.writeText pendingPath clientId
+                        else
+                            Ok()
 
-                    match! redeem services attempt clientId code with
-                    | Ok registration when
-                        registered
-                        |> Option.exists (fun saved ->
-                            saved.subject <> registration.subject || saved.clientId <> clientId)
-                        ->
-                        return
-                            Error(
-                                localError "ChatGPT returned a different account. Use a separate authentication file."
-                            )
-                    | Ok registration ->
-                        ChatGptCredentials.write path registration
-                        File.Delete pendingPath
-                        SafeFs.delete (path + ".refreshing")
-                        return Ok registration
+                    match pending with
                     | Error error -> return Error error
+                    | Ok() ->
+                        let! redeemed = redeem services attempt clientId code
+
+                        return
+                            result {
+                                let! registration = redeemed
+
+                                do!
+                                    check
+                                        (registered
+                                         |> Option.forall (fun saved ->
+                                             saved.subject = registration.subject && saved.clientId = clientId))
+                                        (localError
+                                            "ChatGPT returned a different account. Use a separate authentication file.")
+
+                                do! ChatGptCredentials.write path registration
+                                File.Delete pendingPath
+                                SafeFs.delete (path + ".refreshing")
+                                return registration
+                            }
         }
 
     let loginWith services path consent (cancellation: CancellationToken) =
         task {
-            let! host = services.hostId cancellation
-
-            match! ChatGptCredentials.tryAcquire path cancellation with
-            | Error error -> return orRaise (Error error)
-            | Ok held ->
-                use _held = held
-                let! outcome = signIn services host path consent cancellation
-                return orRaise outcome
+            match! services.hostId cancellation with
+            | Error error -> return Error error
+            | Ok host ->
+                match! ChatGptCredentials.tryAcquire path cancellation with
+                | Error error -> return Error error
+                | Ok held ->
+                    use _held = held
+                    return! signIn services host path consent cancellation
         }
 
     let login path consent cancellation =
-        let openBrowser url =
+        let openBrowser url (ct: CancellationToken) =
+            ct.ThrowIfCancellationRequested()
             Console.Error.WriteLine($"Continue with ChatGPT: {url}")
             Console.Error.WriteLine("This login expires in five minutes. Keep this terminal open.")
 
@@ -309,6 +322,8 @@ module internal ChatGptLogin =
                     Console.Error.WriteLine("The browser could not be opened automatically.")
                     manualLogin ()
 
+            Task.CompletedTask
+
         loginWith
             {
                 hostId = ChatGptCredentials.hostId
@@ -340,65 +355,86 @@ module internal ChatGptLogin =
         else
             None
 
-    let openBrowserInteractiveWith remote resolve (start: ProcessStartInfo -> Process | null) (url: string) =
-        if remote then
-            let port = Uri(url).Port
+    let openBrowserInteractiveWith
+        remote
+        resolve
+        (start: ProcessStartInfo -> Process | null)
+        (url: string)
+        (ct: CancellationToken)
+        =
+        task {
+            ct.ThrowIfCancellationRequested()
 
-            {
-                url = url
-                sshCommand =
-                    Some $"ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
-                browserOpened = false
-            }
-        else
-            let opened =
-                try
-                    if OperatingSystem.IsWindows() then
-                        use browser = start (ProcessStartInfo(url, UseShellExecute = true))
-                        not (isNull browser)
-                    else
-                        match resolve () with
-                        | None -> false
-                        | Some opener ->
-                            let info =
-                                ProcessStartInfo(
-                                    "/bin/sh",
-                                    UseShellExecute = false,
-                                    RedirectStandardInput = true,
-                                    RedirectStandardOutput = true,
-                                    RedirectStandardError = true
-                                )
+            if remote then
+                let port = Uri(url).Port
 
-                            for arg in [ "-c"; """exec "$1" "$2" </dev/null >/dev/null 2>&1"""; "_"; opener; url ] do
-                                info.ArgumentList.Add arg
+                return
+                    {
+                        url = url
+                        sshCommand =
+                            Some
+                                $"ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
+                        browserOpened = false
+                    }
+            else
+                let! opened =
+                    task {
+                        try
+                            if OperatingSystem.IsWindows() then
+                                use browser = start (ProcessStartInfo(url, UseShellExecute = true))
+                                return not (isNull browser)
+                            else
+                                match resolve () with
+                                | None -> return false
+                                | Some opener ->
+                                    let info =
+                                        ProcessStartInfo(
+                                            "/bin/sh",
+                                            UseShellExecute = false,
+                                            RedirectStandardInput = true,
+                                            RedirectStandardOutput = true,
+                                            RedirectStandardError = true
+                                        )
 
-                            match start info with
-                            | null -> false
-                            | browser ->
-                                use owned = browser
-                                browser.StandardInput.Close()
-                                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+                                    for arg in
+                                        [ "-c"; """exec "$1" "$2" </dev/null >/dev/null 2>&1"""; "_"; opener; url ] do
+                                        info.ArgumentList.Add arg
 
-                                let drain (reader: StreamReader) =
-                                    reader.BaseStream.CopyToAsync(Stream.Null, deadline.Token)
+                                    match start info with
+                                    | null -> return false
+                                    | browser ->
+                                        use browser = browser
+                                        browser.StandardInput.Close()
+                                        use deadline = CancellationTokenSource.CreateLinkedTokenSource ct
+                                        deadline.CancelAfter(TimeSpan.FromSeconds 2.)
 
-                                Task
-                                    .WhenAll(drain browser.StandardOutput, drain browser.StandardError)
-                                    .GetAwaiter()
-                                    .GetResult()
-                                // Some openers stay alive with the browser after detaching their streams.
-                                not (browser.WaitForExit 300) || browser.ExitCode = 0
-                with
-                | :? ComponentModel.Win32Exception
-                | :? IOException
-                | :? UnauthorizedAccessException
-                | :? OperationCanceledException -> false
+                                        let drain (reader: StreamReader) =
+                                            reader.BaseStream.CopyToAsync(Stream.Null, deadline.Token)
 
-            {
-                url = url
-                sshCommand = None
-                browserOpened = opened
-            }
+                                        do! Task.WhenAll(drain browser.StandardOutput, drain browser.StandardError)
+
+                                        // Some openers stay alive with the browser after detaching their streams.
+                                        deadline.CancelAfter(TimeSpan.FromMilliseconds 300.)
+
+                                        try
+                                            do! browser.WaitForExitAsync deadline.Token
+                                            return browser.ExitCode = 0
+                                        with :? OperationCanceledException when not ct.IsCancellationRequested ->
+                                            return true
+                        with
+                        | :? ComponentModel.Win32Exception
+                        | :? IOException
+                        | :? UnauthorizedAccessException -> return false
+                        | :? OperationCanceledException when not ct.IsCancellationRequested -> return false
+                    }
+
+                return
+                    {
+                        url = url
+                        sshCommand = None
+                        browserOpened = opened
+                    }
+        }
 
     let loginInteractive (onPrompt: LoginPrompt -> unit) path consent cancellation =
         let hasEnv name =
@@ -408,8 +444,14 @@ module internal ChatGptLogin =
             List.exists hasEnv [ "SSH_CONNECTION"; "SSH_CLIENT"; "SSH_TTY" ]
             || (OperatingSystem.IsLinux() && not (hasEnv "DISPLAY" || hasEnv "WAYLAND_DISPLAY"))
 
-        let openBrowser url =
-            openBrowserInteractiveWith remote resolveOpener Process.Start url |> onPrompt
+        let openBrowser url cancellation =
+            task {
+                let! prompt =
+                    openBrowserInteractiveWith remote resolveOpener Process.Start url cancellation
+
+                onPrompt prompt
+            }
+            :> Task
 
         loginWith
             {
@@ -489,26 +531,33 @@ module internal ChatGptLogin =
 
     let logoutWith revoke path cancellation =
         task {
-            use! _held = ChatGptCredentials.acquire path cancellation
+            match! ChatGptCredentials.tryAcquire path cancellation with
+            | Error error -> return Error error
+            | Ok held ->
+                use _held = held
 
-            match ChatGptCredentials.read path with
-            | None -> return true
-            | Some registration ->
-                let mutable confirmed = registration.tokens.IsNone
+                match ChatGptCredentials.tryRead path with
+                | Error error -> return Error error
+                | Ok None -> return Ok true
+                | Ok(Some registration) ->
+                    let mutable confirmed = registration.tokens.IsNone
 
-                match registration.tokens |> Option.bind _.refreshToken with
-                | None -> ()
-                | Some refresh ->
-                    try
-                        let! revoked = revoke registration refresh cancellation
-                        confirmed <- revoked
-                    // boundary: Revocation is best effort; local credentials are cleared either way.
-                    with _ ->
-                        ()
+                    match registration.tokens |> Option.bind _.refreshToken with
+                    | None -> ()
+                    | Some refresh ->
+                        try
+                            let! revoked = revoke registration refresh cancellation
+                            confirmed <- revoked
+                        // boundary: Revocation is best effort; local credentials are cleared either way.
+                        with _ ->
+                            ()
 
-                ChatGptCredentials.write path { registration with tokens = None }
-                SafeFs.delete (path + ".refreshing")
-                return confirmed
+                    return
+                        result {
+                            do! ChatGptCredentials.write path { registration with tokens = None }
+                            SafeFs.delete (path + ".refreshing")
+                            return confirmed
+                        }
         }
 
     let logout path cancellation =
@@ -560,7 +609,7 @@ module internal ChatGptLogin =
 
     let queryModels = queryModelsWith getJsonWith
 
-    let private requestModels path cancellation =
+    let models path cancellation =
         task {
             use authorization = new ChatGptAuth.AuthorizationLifetime()
 
@@ -571,10 +620,4 @@ module internal ChatGptLogin =
             match source with
             | Error error -> return Error error
             | Ok source -> return! queryModels source cancellation
-        }
-
-    let models path cancellation =
-        task {
-            let! outcome = requestModels path cancellation
-            return orRaise outcome
         }

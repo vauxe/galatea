@@ -26,6 +26,7 @@ let main argv =
                         [
                             testCase "Build" (fun () ->
                                 let path = Path.Combine(AppContext.BaseDirectory, "Build.dll")
-                                Expect.isEmpty (StringComparisonGate.violationsInFile path) path)
+                                Expect.isEmpty (StringComparisonGate.violationsInFile path) path
+                                Expect.isEmpty (MonitorLockGate.violationsInFile path) path)
                         ]
                 ])

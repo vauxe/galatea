@@ -284,26 +284,33 @@ let tests =
                                                 return new CellFrame(request.Columns, request.Rows)
                                             }
 
-                                        member _.Close token =
+                                        member _.CloseAsync token =
                                             cancelledAtClose <- Some token.IsCancellationRequested
+                                            Task.CompletedTask
                                     }
 
                                 let view = new AvatarView(options, renderer, ignore)
 
-                                try
-                                    view.Publish(
-                                        60,
-                                        13,
-                                        AvatarInteraction.create options,
-                                        ClientState.create root "main"
-                                    )
+                                do!
+                                    Galatea.TestSupport.withAsyncCleanup
+                                        (fun () ->
+                                            task {
+                                                view.Publish(
+                                                    60,
+                                                    13,
+                                                    AvatarInteraction.create options,
+                                                    ClientState.create root "main"
+                                                )
 
-                                    view.Start()
-                                    do! entered.Task.WaitAsync watchdog
-                                finally
-                                    elapsed.Start()
-                                    (view :> IDisposable).Dispose()
-                                    elapsed.Stop()
+                                                view.Start()
+                                                do! entered.Task.WaitAsync watchdog
+                                            })
+                                        (fun () ->
+                                            task {
+                                                elapsed.Start()
+                                                do! view.CloseAsync()
+                                                elapsed.Stop()
+                                            })
 
                                 Expect.isLessThan
                                     elapsed.Elapsed
@@ -771,7 +778,7 @@ let tests =
                                             Vector3.Zero
                                             "camera metadata is usable"
 
-                                        (renderer :> IDisposable).Dispose()
+                                        do! renderer.CloseAsync()
                                         do! waitFor "graceful worker exit" (fun () -> exited pid)
 
                                         return
@@ -811,7 +818,7 @@ let tests =
 
                                 try
                                     do! started.Task.WaitAsync(TimeSpan.FromSeconds 3.)
-                                    (renderer :> IDisposable).Dispose()
+                                    do! renderer.CloseAsync()
                                 finally
                                     continueLaunch.TrySetResult() |> ignore
 
@@ -854,7 +861,7 @@ let tests =
                                                     (fun () -> task { do! running.WaitAsync(limit.Token) })
                                                     mode
 
-                                            (renderer :> IDisposable).Dispose()
+                                            do! renderer.CloseAsync()
                                             return! waitFor "timed-out worker exit" (fun () -> exited pid)
                                         })
 
@@ -884,7 +891,7 @@ let tests =
                                                         })
                                                     "cancellation")
 
-                                            (renderer :> IDisposable).Dispose()
+                                            do! renderer.CloseAsync()
                                             return! waitFor "cancelled worker exit" (fun () -> exited pid)
                                         })
 
@@ -898,7 +905,12 @@ let tests =
                                 use! _frame = renderer.Render(request, CancellationToken.None).WaitAsync(watchdog)
                                 let! pid = workerInPhase marker (Some "render")
                                 use grace = new CancellationTokenSource()
-                                let closing = Task.Run(fun () -> (renderer :> IAvatarRenderer).Close grace.Token)
+                                let closing = (renderer :> IAvatarRenderer).CloseAsync grace.Token
+                                let joining = renderer.CloseAsync()
+
+                                Expect.isTrue
+                                    (obj.ReferenceEquals(closing, joining))
+                                    "repeated close joins the same task"
 
                                 try
                                     let! stopping = workerInPhase marker (Some "shutdown")
@@ -907,7 +919,7 @@ let tests =
                                 finally
                                     grace.Cancel()
 
-                                do! closing.WaitAsync watchdog
+                                do! Task.WhenAll(closing, joining).WaitAsync watchdog
                                 Expect.isTrue (exited pid) "Close waited for the worker to exit"
 
                                 if OperatingSystem.IsLinux() then
@@ -922,7 +934,7 @@ let tests =
                                     task {
                                         let marker = Path.Combine(root, "worker")
 
-                                        use renderer =
+                                        let renderer =
                                             new WorkerRenderer(
                                                 options,
                                                 launch = launch "shutdown-error" marker,
@@ -932,9 +944,15 @@ let tests =
                                         use! _frame = renderer.Render(request, CancellationToken.None)
                                         let! pid = workerPid marker
 
-                                        Expect.throwsT<IOException>
-                                            (fun () -> (renderer :> IDisposable).Dispose())
-                                            "failed child cleanup must not be treated as success"
+                                        do!
+                                            Galatea.TestSupport.throwsTask<IOException>
+                                                (fun () -> task { do! renderer.CloseAsync() })
+                                                "failed child cleanup must not be treated as success"
+
+                                        do!
+                                            Galatea.TestSupport.throwsTask<IOException>
+                                                (fun () -> task { do! renderer.CloseAsync() })
+                                                "subsequent close observes the same failure"
 
                                         return! waitFor "failed cleanup worker exit" (fun () -> exited pid)
                                     })
@@ -962,7 +980,7 @@ let tests =
                                                     mode
 
                                             let! pid = workerPid marker
-                                            (renderer :> IDisposable).Dispose()
+                                            do! renderer.CloseAsync()
                                             return! waitFor "failed worker exit" (fun () -> exited pid)
                                         })
 

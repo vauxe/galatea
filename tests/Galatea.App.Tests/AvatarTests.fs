@@ -506,7 +506,8 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                 Pan = state.Pan + Vector3(float32 dx, float32 dy, 0.f)
             }
 
-        member this.Close _ = (this :> IDisposable).Dispose()
+        member this.CloseAsync _ =
+            task { (this :> IDisposable).Dispose() }
 
     interface IDisposable with
         member _.Dispose() =
@@ -668,6 +669,27 @@ let tests =
                             Matrix4x4.Identity
                             "the deepest rest transform cancels its bind pose"
 
+                    testCaseTask "material and secondary motion tryLoad reject missing and oversized JSON files"
+                    <| fun () ->
+                        temporary (fun root ->
+                            task {
+                                let path = Path.Combine(root, "profile.json")
+                                Expect.isError (MaterialProfile.tryLoad model (Some path)) "missing material profile"
+                                Expect.isError (SecondaryMotion.tryLoad model path) "missing motion profile"
+
+                                File.WriteAllText(path, String(' ', 128 * 1024 + 1))
+
+                                match SecondaryMotion.tryLoad model path with
+                                | Error detail -> Expect.stringContains detail "exceeds" "motion file size limit"
+                                | Ok _ -> failtest "oversized motion profile loaded"
+
+                                File.WriteAllText(path, String(' ', 1024 * 1024 + 1))
+
+                                match MaterialProfile.tryLoad model (Some path) with
+                                | Error detail -> Expect.stringContains detail "exceeds" "material file size limit"
+                                | Ok _ -> failtest "oversized material profile loaded"
+                            })
+
                     testCaseTask "external avatar profiles report missing fields without property lookup exceptions"
                     <| fun () ->
                         temporary (fun root ->
@@ -729,91 +751,93 @@ let tests =
                                     Expect.stringContains detail "direction" "wrong primitive type names its field"
                                 | Ok _ -> failtest "invalid lighting loaded"
                             })
-                    testCase "avatar orbit and pan consume the final release delta exactly once"
+                    testCaseTask "avatar orbit and pan consume the final release delta exactly once"
                     <| fun () ->
-                        use renderer = new FakeRenderer()
-                        use view = new AvatarView(options, renderer, ignore)
+                        task {
+                            use renderer = new FakeRenderer()
+                            use view = new AvatarView(options, renderer, ignore)
 
-                        let focus =
-                            { new IFocusControl with
-                                member _.FocusNext() = ()
-                                member _.FocusPrevious() = ()
-                                member _.FocusVertical _ = ()
-                                member _.FocusHorizontal _ = ()
-                                member _.Focus _ = ()
-                            }
-
-                        for width, height in [ 40, 12; 24, 8 ] do
-                            let actions = ResizeArray<ClientAction>()
-
-                            let stage =
-                                view.RenderBackdrop(
-                                    width,
-                                    height,
-                                    AvatarInteraction.create options,
-                                    actions.Add,
-                                    TerminalTheme.createForBackground None
-                                )
-
-                            let bounds =
-                                { Rect.Empty with
-                                    Width = width
-                                    Height = height
+                            let focus =
+                                { new IFocusControl with
+                                    member _.FocusNext() = ()
+                                    member _.FocusPrevious() = ()
+                                    member _.FocusVertical _ = ()
+                                    member _.FocusHorizontal _ = ()
+                                    member _.Focus _ = ()
                                 }
 
-                            let bindings = Bindings(focus, bounds)
-                            stage.Configure |> List.iter (fun configure -> configure bindings)
+                            for width, height in [ 40, 12; 24, 8 ] do
+                                let actions = ResizeArray<ClientAction>()
 
-                            let start =
-                                {
-                                    Column = 5
-                                    Row = 3
-                                    LocalColumn = 5
-                                    LocalRow = 3
-                                    Bounds = bounds
-                                    Button = MouseButton.Left
-                                    Modifiers = Modifiers.None
-                                    ClickCount = 1
-                                }
+                                let stage =
+                                    view.RenderBackdrop(
+                                        width,
+                                        height,
+                                        AvatarInteraction.create options,
+                                        actions.Add,
+                                        TerminalTheme.createForBackground None
+                                    )
 
-                            let next =
-                                { start with
-                                    Column = 7
-                                    Row = 6
-                                    LocalColumn = 7
-                                    LocalRow = 6
-                                }
+                                let bounds =
+                                    { Rect.Empty with
+                                        Width = width
+                                        Height = height
+                                    }
 
-                            let orbit = (bindings.Drag.Value start).Value
+                                let bindings = Bindings(focus, bounds)
+                                stage.Configure |> List.iter (fun configure -> configure bindings)
 
-                            let pan =
-                                (bindings.RightDrag.Value
+                                let start =
+                                    {
+                                        Column = 5
+                                        Row = 3
+                                        LocalColumn = 5
+                                        LocalRow = 3
+                                        Bounds = bounds
+                                        Button = MouseButton.Left
+                                        Modifiers = Modifiers.None
+                                        ClickCount = 1
+                                    }
+
+                                let next =
                                     { start with
-                                        Button = MouseButton.Right
-                                    })
-                                    .Value
+                                        Column = 7
+                                        Row = 6
+                                        LocalColumn = 7
+                                        LocalRow = 6
+                                    }
 
-                            let moved =
-                                { next with
-                                    Column = 6
-                                    LocalColumn = 6
-                                }
+                                let orbit = (bindings.Drag.Value start).Value
 
-                            orbit.Move moved
-                            orbit.Finish next
-                            pan.Finish next
+                                let pan =
+                                    (bindings.RightDrag.Value
+                                        { start with
+                                            Button = MouseButton.Right
+                                        })
+                                        .Value
 
-                            let stationary = (bindings.Drag.Value start).Value
-                            stationary.Finish start
+                                let moved =
+                                    { next with
+                                        Column = 6
+                                        LocalColumn = 6
+                                    }
 
-                            Expect.sequenceEqual
-                                actions
-                                [
-                                    ClientAction.Avatar(AvatarAction.Drag(height, 1, 3))
-                                    ClientAction.Avatar(AvatarAction.Drag(height, 1, 0))
-                                    ClientAction.PanAvatar(width, height, 2, 3)
-                                ]
-                                "orbit and pan use the drawable rows"
+                                orbit.Move moved
+                                orbit.Finish next
+                                pan.Finish next
+
+                                let stationary = (bindings.Drag.Value start).Value
+                                stationary.Finish start
+
+                                Expect.sequenceEqual
+                                    actions
+                                    [
+                                        ClientAction.Avatar(AvatarAction.Drag(height, 1, 3))
+                                        ClientAction.Avatar(AvatarAction.Drag(height, 1, 0))
+                                        ClientAction.PanAvatar(width, height, 2, 3)
+                                    ]
+                                    "orbit and pan use the drawable rows"
+                        }
 
                     testCase "overlay visibility preserves the draft and Escape restores the UI"
                     <| fun () ->
@@ -1793,8 +1817,67 @@ let tests =
                                 (Some(problem :> exn))
                                 "the original error reaches the client"
 
-                            (coordinator :> IDisposable).Dispose()
+                            do! coordinator.CloseAsync()
                         }
+                    testCaseTask "concurrent frame coordinator stops await the pending frame together"
+                    <| fun () ->
+                        task {
+                            let entered =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let release =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let inputs = RenderInputs(Scene.initial, AnimationClock().Snapshot, 80, 20)
+
+                            let render (request: FrameRequest) _ =
+                                task {
+                                    entered.SetResult()
+                                    do! release.Task
+                                    return new CellFrame(request.Columns, request.Rows)
+                                }
+
+                            use coordinator = new FrameCoordinator(inputs.Capture, render, ignore, ignore, 60.)
+                            coordinator.Start()
+                            let deadline = TimeSpan.FromSeconds 3.
+                            do! entered.Task.WaitAsync deadline
+
+                            let closing = coordinator.StopAsync CancellationToken.None
+                            let joining = coordinator.CloseAsync()
+
+                            try
+                                Expect.isTrue (obj.ReferenceEquals(closing, joining)) "both callers join one cleanup"
+                                Expect.isFalse joining.IsCompleted "the active frame still belongs to the coordinator"
+                            finally
+                                release.SetResult()
+
+                            do! Task.WhenAll(closing, joining).WaitAsync deadline
+                            Expect.isNone (coordinator.Take()) "the retired frame was released"
+                        }
+
+                    testCaseTask "an expired shutdown grace cancels the frame without reporting a renderer fault"
+                    <| fun () ->
+                        task {
+                            let entered =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let inputs = RenderInputs(Scene.initial, AnimationClock().Snapshot, 80, 20)
+
+                            let render _ (token: CancellationToken) =
+                                task {
+                                    entered.SetResult()
+                                    do! Task.Delay(Timeout.InfiniteTimeSpan, token)
+                                    return failtest "The frame must be cancelled."
+                                }
+
+                            use coordinator = new FrameCoordinator(inputs.Capture, render, ignore, ignore, 60.)
+                            coordinator.Start()
+                            let deadline = TimeSpan.FromSeconds 3.
+                            do! entered.Task.WaitAsync deadline
+                            do! coordinator.StopAsync(CancellationToken(true)).WaitAsync deadline
+                            Expect.isNone coordinator.Failure "expired grace is an ordinary shutdown"
+                        }
+
                     testList
                         "interruptible frame pacing"
                         [
@@ -2466,7 +2549,11 @@ let tests =
                             view.Start()
                             Volatile.Write(&timestamp, 3L * Stopwatch.Frequency)
 
-                            do! waitFor "parked pose" (fun () -> renderer.Count > 0 && renderer.Request.IsSettledSleep)
+                            do!
+                                waitFor "parked pose" (fun () ->
+                                    let request = renderer.Request
+                                    renderer.Count > 0 && request.IsSettledSleep)
+
                             let parked = renderer.Request.State
                             Volatile.Write(&timestamp, 28L * Stopwatch.Frequency)
                             view.NotifyUserActivity()
@@ -2611,7 +2698,8 @@ let tests =
 
                                             do!
                                                 waitFor "settled asleep after the idle deadline" (fun () ->
-                                                    renderer.Request.IsSettledSleep)
+                                                    let request = renderer.Request
+                                                    request.IsSettledSleep)
 
                                         Expect.isNone (view.BeforeFrame()) "the initial frame is available for picking"
                                         let initial = renderer.Request.State
@@ -2912,7 +3000,7 @@ let tests =
 
                         let groupMorph =
                             { Morph.vertex "笑い" [||] with
-                                Data = MorphData.Group [| 0, 1.f |]
+                                Data = MorphData.Group [| struct (0, 1.f) |]
                             }
 
                         let source =
@@ -3086,7 +3174,7 @@ let tests =
 
                         let group =
                             { Morph.vertex "笑い" [||] with
-                                Data = MorphData.Group [| 0, 2.f |]
+                                Data = MorphData.Group [| struct (0, 2.f) |]
                             }
 
                         let source =
@@ -3810,6 +3898,49 @@ let tests =
                                                     ]
                                             )
 
+                                        File.WriteAllText(profilePath, json)
+
+                                        let texturePath = Path.Combine(root, "normal.bmp")
+
+                                        let checkTexture detail =
+                                            let withMap =
+                                                json.Replace(
+                                                    "\"role\":\"face\"",
+                                                    "\"role\":\"face\",\"normalMap\":\"normal.bmp\"",
+                                                    StringComparison.Ordinal
+                                                )
+
+                                            File.WriteAllText(profilePath, withMap)
+
+                                            match MaterialProfile.tryLoad loaded (Some profilePath) with
+                                            | Error error ->
+                                                Expect.stringContains
+                                                    error
+                                                    "normalMap"
+                                                    "the invalid texture field is named"
+
+                                                Expect.stringContains error detail "the texture rejection is explained"
+                                            | Ok _ -> failtest "invalid texture loaded"
+
+                                        checkTexture "normal.bmp"
+                                        File.WriteAllBytes(texturePath, [| 0uy; 1uy |])
+                                        checkTexture "Unsupported or invalid"
+
+                                        writeTwoPixelBmp texturePath
+
+                                        do
+                                            use texture = File.OpenWrite texturePath
+                                            texture.Position <- 18L
+                                            use writer = new BinaryWriter(texture)
+                                            writer.Write 4097
+
+                                        checkTexture "dimensions exceed"
+
+                                        do
+                                            use texture = File.OpenWrite texturePath
+                                            texture.SetLength(128L * 1024L * 1024L + 1L)
+
+                                        checkTexture "exceeds 128 MiB"
                                         File.WriteAllText(profilePath, json)
 
                                         let settings = MaterialProfile.load loaded (Some profilePath)
@@ -5639,8 +5770,8 @@ let tests =
                                                         Morph.vertex
                                                             "blink"
                                                             [|
-                                                                8, Vector3(0.f, -0.04f, 0.f)
-                                                                9, Vector3(0.f, -0.04f, 0.f)
+                                                                struct (8, Vector3(0.f, -0.04f, 0.f))
+                                                                struct (9, Vector3(0.f, -0.04f, 0.f))
                                                             |]
                                                     |]
                                                 RigidBodies = [| hairRb |]

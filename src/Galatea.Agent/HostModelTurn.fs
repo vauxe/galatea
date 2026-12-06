@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type internal HostModelTurnPorts =
     {
         store: Store

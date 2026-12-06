@@ -1,6 +1,7 @@
 namespace Galatea.App.Providers
 
 open System
+open System.Buffers.Text
 open System.Collections.Generic
 open System.Net.Http
 open System.Security.Cryptography
@@ -21,11 +22,8 @@ module internal ChatGptOAuth =
     let usageUrl = "https://chatgpt.com/settings/usage"
     let limit = 1024 * 1024
 
-    let localError message = ProviderErrors.localError message, None
-
-    let orRaise outcome =
-        outcome
-        |> Result.defaultWith (fun (error, code) -> raise (ProviderErrors.Failure(error, code)))
+    let localError message =
+        ProviderErrors.localError message, (None: string option)
 
     let objectOf (raw: string) =
         StrictJson.parseObject "ChatGPT authentication" raw
@@ -77,8 +75,7 @@ module internal ChatGptOAuth =
             >> ofOption ("Expected strings in ChatGPT authentication field: " + name)
         )
 
-    let base64 (bytes: byte array) =
-        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    let base64 (bytes: byte array) = Base64Url.EncodeToString bytes
 
     let random () =
         RandomNumberGenerator.GetBytes 32 |> base64
@@ -407,6 +404,7 @@ module internal ChatGptOAuth =
     let signingKeys cancellation =
         getJson (issuer + "/.well-known/jwks.json") cancellation
 
+    [<NoComparison>]
     type GrantResult =
         | Granted of JsonElement
         | InvalidReply of string

@@ -265,16 +265,16 @@ module SessionTarget =
         let hash =
             Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes("root\n" + selector))
 
-        "s" + Convert.ToHexStringLower(hash).Substring(0, 32)
+        "s" + Convert.ToHexStringLower(hash.AsSpan(0, 16))
 
     let canonicalName (name: string) =
         let guid =
             if name.Length = 33 && name[0] = 's' then
-                name.Substring 1
+                name.AsSpan(1)
             else
-                name
+                name.AsSpan()
 
-        Guid.TryParseExact(guid, "N") |> fst
+        Guid.TryParseExact(guid, "N".AsSpan()) |> fst
 
     let fromName name =
         if canonicalName name then name else ofSelector name

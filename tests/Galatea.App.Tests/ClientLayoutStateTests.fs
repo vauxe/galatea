@@ -110,7 +110,7 @@ let private withSession sessionState runningCalls blockedCalls =
         |> fun tasks -> SessionRecords.addTasks tasks SessionRecords.empty
 
     { initial with
-        connected = true
+        connection = ConnectionState.Connected
         sessions = QueryResponseFixtures.cached [ session.session, session ]
         records = Map.ofList [ session.session, records ]
         conversations =
@@ -188,7 +188,7 @@ let tests =
                         for width, height in [ 80, 24; 126, 40 ] do
                             let compact = frame width height picker
                             let drawer = bounds "compact.dock" compact
-                            let rule = bounds (picker.panel.Value.keyScope.key "heading") compact
+                            let rule = bounds (picker.panel.Value.ControlKey "heading") compact
                             let transcript = bounds "conversation" compact
 
                             Expect.equal
@@ -210,7 +210,7 @@ let tests =
                                 "the transcript still has reading rows above the divider"
 
                             Expect.equal
-                                (bounds (picker.panel.Value.keyScope.key (PanelList.Models.terminalKey)) compact).X
+                                (bounds (picker.panel.Value.ControlKey(PanelList.Models.terminalKey)) compact).X
                                 2
                                 "the drawer has two horizontal padding cells"
 

@@ -3,6 +3,8 @@ namespace Galatea.Terminal
 open System
 open System.Buffers
 open System.Globalization
+open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
 open System.Text
 
 type ColorDepth =
@@ -33,6 +35,7 @@ type OutputOptions =
 /// A drawn frame: its cells and the terminal cursor, which is shown at the
 /// given column and row or hidden when absent. Input methods draw their
 /// composition at the visible cursor.
+[<NoComparison>]
 type Frame =
     {
         CursorColor: Color
@@ -306,12 +309,14 @@ module FrameOutput =
         else
             value.ToString(CultureInfo.InvariantCulture)
 
+    let private linkControls =
+        SearchValues.Create(Array.init 65 (fun index -> char (if index < 32 then index else index + 95)))
+
     /// Reject hyperlink targets that could end or extend the OSC sequence.
     let private safeLink (target: string) =
         target.Length > 0
         && target.Length <= 2048
-        && target
-           |> Seq.forall (fun c -> c >= ' ' && c <> '\u007f' && (c < '\u0080' || c > '\u009f'))
+        && not (target.AsSpan().ContainsAny linkControls)
 
     let private reduce depth color =
         match depth, color with
@@ -455,13 +460,37 @@ module FrameOutput =
             .Append('H')
         |> ignore
 
+    [<Literal>]
+    let private joinCapacity = 64
+
+    [<Struct; InlineArray(joinCapacity)>]
+    type private JoinBuffer =
+        val mutable First: char
+
+    let private joinsIn (buffer: Span<char>) (previous: string) (text: string) =
+        previous.AsSpan().CopyTo buffer
+        text.AsSpan().CopyTo(buffer.Slice(previous.Length))
+        StringInfo.GetNextTextElementLength(Span<char>.op_Implicit(buffer)) > previous.Length
+
     let internal joins (previous: string) (text: string) =
         if previous.Length = 0 || text.Length = 0 then
             false
         elif previous[previous.Length - 1] <= '~' && text[0] >= ' ' && text[0] <= '~' then
             false
         else
-            StringInfo.GetNextTextElementLength(previous + text, 0) > previous.Length
+            let length = previous.Length + text.Length
+
+            if length <= joinCapacity then
+                let mutable storage = JoinBuffer()
+                joinsIn (MemoryMarshal.CreateSpan(&storage.First, length)) previous text
+            else
+                let pool = ArrayPool<char>.Shared
+                let rented = pool.Rent length
+
+                try
+                    joinsIn (rented.AsSpan(0, length)) previous text
+                finally
+                    pool.Return rented
 
     let inline private coveredBy (placement: GraphicsPlacement<GraphicsPayload> voption) x y =
         match placement with

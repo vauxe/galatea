@@ -63,6 +63,7 @@ module GpuRaster =
 
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
+    [<NoComparison>]
     type internal Float8 =
         {
             Low: Vector4
@@ -76,6 +77,7 @@ module GpuRaster =
             }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
+    [<NoComparison>]
     type internal AvatarMaterialDesc =
         {
             First: int
@@ -98,6 +100,7 @@ module GpuRaster =
         }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
+    [<NoComparison>]
     type internal AvatarFrameDescriptor =
         val mutable Target: Vector3
         val mutable Distance: float32
@@ -539,11 +542,11 @@ module GpuRaster =
                     let morph = model.Morphs[m]
 
                     for k = 0 to (Morph.vertices morph).Length - 1 do
-                        let vertex, _ = (Morph.vertices morph)[k]
+                        let struct (vertex, _) = (Morph.vertices morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
 
                     for k = 0 to (Morph.uvs morph).Length - 1 do
-                        let vertex, _ = (Morph.uvs morph)[k]
+                        let struct (vertex, _) = (Morph.uvs morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
 
                 let morphStarts = Array.zeroCreate<int> vCount
@@ -567,7 +570,7 @@ module GpuRaster =
                     let offsets = (Morph.vertices model.Morphs[m])
 
                     for k = 0 to offsets.Length - 1 do
-                        let vertex, delta = offsets[k]
+                        let struct (vertex, delta) = offsets[k]
                         let dst = morphCursors[vertex] * 4
                         morphCursors[vertex] <- morphCursors[vertex] + 1
                         morphs[dst] <- bits delta.X
@@ -579,7 +582,7 @@ module GpuRaster =
                     let uvOffsets = (Morph.uvs model.Morphs[m])
 
                     for k = 0 to uvOffsets.Length - 1 do
-                        let vertex, uvDelta = uvOffsets[k]
+                        let struct (vertex, uvDelta) = uvOffsets[k]
                         let dst = morphCursors[vertex] * 4
                         morphCursors[vertex] <- morphCursors[vertex] + 1
                         morphs[dst] <- bits uvDelta.X

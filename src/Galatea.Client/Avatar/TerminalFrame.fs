@@ -1,15 +1,27 @@
 namespace Galatea.Avatar
 
 open System
-open System.Collections.Concurrent
+open System.Threading
 open Galatea.Terminal
+
+/// The two glyph lookups retain a fixed number of entries, including for arbitrary worker input.
+type internal AvatarGlyphCache<'T>(create: int -> 'T) =
+    let slots = Array.zeroCreate<struct (int * 'T) option> 1024
+
+    member _.Get(codepoint: int) =
+        let index = codepoint &&& (slots.Length - 1)
+
+        match Volatile.Read(&slots[index]) with
+        | Some(struct (key, value)) when key = codepoint -> value
+        | _ ->
+            let value = create codepoint
+            Volatile.Write(&slots[index], Some(struct (codepoint, value)))
+            value
 
 /// Converts only frames selected for presentation. No GPU or animation policy.
 module TerminalFrame =
-    let private glyphText =
-        Func<int, PreparedGlyph>(fun cp -> PreparedGlyph.Create(Char.ConvertFromUtf32 cp))
-
-    let private glyphs = ConcurrentDictionary<int, PreparedGlyph>()
+    let private glyphs =
+        AvatarGlyphCache(fun cp -> PreparedGlyph.Create(Char.ConvertFromUtf32 cp))
 
     /// Immutable compact snapshot. Event handlers may retain it after another frame is presented.
     /// Copy once at presentation; pooled GPU storage never escapes its owner.
@@ -61,4 +73,4 @@ module TerminalFrame =
                             Style.foreground (color packed[i + 1])
                             |> Style.withBackground (color packed[i + 2])
 
-                        painter.WriteGlyph(x, y, glyphs.GetOrAdd(int packed[i], glyphText), style)
+                        painter.WriteGlyph(x, y, glyphs.Get(int packed[i]), style)

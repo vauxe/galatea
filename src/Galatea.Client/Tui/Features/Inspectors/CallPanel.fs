@@ -18,15 +18,17 @@ module internal CallPanel =
 
         let call =
             view.session
-            |> Option.bind (fun session -> ClientState.call session selectedCall state)
+            |> Option.bind (fun session -> ClientState.call session local.reference state)
 
-        let resolvedCall = call |> Option.map _.call
+        let resolvedCall = call |> Option.bind (fun call -> call.reference.callId)
 
         let retained =
             view.items
             |> Map.toList
             |> List.map snd
-            |> List.filter (fun item -> item.call = Some selectedCall || (item.call.IsSome && item.call = resolvedCall))
+            |> List.filter (fun item ->
+                item.call.IsSome
+                && (item.call = local.reference.callId || item.call = resolvedCall))
 
         let unknown =
             (call |> Option.exists (fun call -> call.state = CallRunState.Unknown))

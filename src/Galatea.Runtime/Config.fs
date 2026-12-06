@@ -2,7 +2,6 @@ namespace Galatea.App
 
 open System
 open System.IO
-open System.Runtime.CompilerServices
 open System.Text
 open Galatea.Protocol
 open Galatea.App.Common
@@ -10,19 +9,19 @@ open Galatea.App.Providers
 open Galatea.App.Tools
 
 module internal PermissionModes =
-    let private modes =
-        [
-            Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
-            Galatea.Agent.PermissionMode.Ask, SessionPermissionMode.Ask
-            Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
-            Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass
-        ]
+    let ofCore =
+        function
+        | Galatea.Agent.PermissionMode.Auto -> SessionPermissionMode.Auto
+        | Galatea.Agent.PermissionMode.Ask -> SessionPermissionMode.Ask
+        | Galatea.Agent.PermissionMode.Plan -> SessionPermissionMode.Plan
+        | Galatea.Agent.PermissionMode.Bypass -> SessionPermissionMode.Bypass
 
-    let ofCore mode =
-        modes |> List.find (fst >> (=) mode) |> snd
-
-    let toCore mode =
-        modes |> List.find (snd >> (=) mode) |> fst
+    let toCore =
+        function
+        | SessionPermissionMode.Auto -> Galatea.Agent.PermissionMode.Auto
+        | SessionPermissionMode.Ask -> Galatea.Agent.PermissionMode.Ask
+        | SessionPermissionMode.Plan -> Galatea.Agent.PermissionMode.Plan
+        | SessionPermissionMode.Bypass -> Galatea.Agent.PermissionMode.Bypass
 
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
@@ -69,17 +68,17 @@ type ProjectConfigDto =
     {
         provider: string option
         model: string option
-        reasoning_effort: string option
+        reasoningEffort: string option
     }
 
 type ProviderProfile =
     {
         name: string
         definition: ProviderDto
-        max_tokens: int64
-        context_window: int64
-        context_window_auto: bool option
-        reasoning_summary: string option
+        maxTokens: int64
+        contextWindow: int64
+        contextWindowAuto: bool option
+        reasoningSummary: string option
     }
 
 module Config =
@@ -92,29 +91,29 @@ module Config =
             {
                 provider = provider
                 model = model
-                reasoning_effort = effort
+                reasoningEffort = effort
             })
         |> JsonCodec.opt "provider" JsonCodec.string _.provider
         |> JsonCodec.opt "model" JsonCodec.string _.model
-        |> JsonCodec.opt "reasoning_effort" JsonCodec.string _.reasoning_effort
+        |> JsonCodec.opt "reasoning_effort" JsonCodec.string _.reasoningEffort
         |> JsonCodec.objectCodec
 
     let private profileFile: JsonCodec.Codec<ProviderProfile> =
-        JsonCodec.record (fun name definition max_tokens context_window context_window_auto reasoning_summary ->
+        JsonCodec.record (fun name definition maxTokens contextWindow contextWindowAuto reasoningSummary ->
             {
                 name = name
                 definition = definition
-                max_tokens = max_tokens
-                context_window = context_window
-                context_window_auto = context_window_auto
-                reasoning_summary = reasoning_summary
+                maxTokens = maxTokens
+                contextWindow = contextWindow
+                contextWindowAuto = contextWindowAuto
+                reasoningSummary = reasoningSummary
             })
         |> JsonCodec.req "name" JsonCodec.string (fun (value: ProviderProfile) -> value.name)
         |> JsonCodec.req "definition" ProtocolCodecs.providerDto _.definition
-        |> JsonCodec.req "max_tokens" JsonCodec.int64 _.max_tokens
-        |> JsonCodec.req "context_window" JsonCodec.int64 _.context_window
-        |> JsonCodec.opt "context_window_auto" JsonCodec.bool _.context_window_auto
-        |> JsonCodec.opt "reasoning_summary" JsonCodec.string _.reasoning_summary
+        |> JsonCodec.req "max_tokens" JsonCodec.int64 _.maxTokens
+        |> JsonCodec.req "context_window" JsonCodec.int64 _.contextWindow
+        |> JsonCodec.opt "context_window_auto" JsonCodec.bool _.contextWindowAuto
+        |> JsonCodec.opt "reasoning_summary" JsonCodec.string _.reasoningSummary
         |> JsonCodec.objectCodec
 
     let internal storeDirectory directory = Path.Combine(directory, "agent")
@@ -291,37 +290,24 @@ module Config =
                             key_file = model.keyFile
                             auth_file = model.authFile
                         }
-                    max_tokens = model.maxOutputTokens
-                    context_window_auto = if (explicitWindow model).IsNone then Some true else None
-                    context_window = model.contextWindow
-                    reasoning_summary = model.reasoningSummary |> Option.map _.key
+                    maxTokens = model.maxOutputTokens
+                    contextWindowAuto = if (explicitWindow model).IsNone then Some true else None
+                    contextWindow = model.contextWindow
+                    reasoningSummary = model.reasoningSummary |> Option.map _.key
                 }
 
             JsonCodec.encodeToString profileFile profile)
 
-    let private profiles =
-        ConditionalWeakTable<
-            string,
-            Lazy<Result<ProviderProfile * ProviderDefinition * ReasoningSummary option, string>>
-         >()
-
     let private readProfile raw =
-        profiles
-            .GetValue(
-                raw,
-                fun raw ->
-                    lazy
-                        (result {
-                            let! profile = JsonCodec.decodeText profileFile raw |> Result.mapError string
-                            let! definition = validateProvider "$.provider" profile.definition
+        result {
+            let! profile = JsonCodec.decodeText profileFile raw |> Result.mapError string
+            let! definition = validateProvider "$.provider" profile.definition
 
-                            let! summary =
-                                validateSummary "$.reasoning_summary" definition.kind profile.reasoning_summary
+            let! summary =
+                validateSummary "$.reasoning_summary" definition.kind profile.reasoningSummary
 
-                            return profile, definition, summary
-                        })
-            )
-            .Value
+            return profile, definition, summary
+        }
 
     let sessionModel (settings: Galatea.Agent.Settings) =
         settings.providerProfile
@@ -334,11 +320,11 @@ module Config =
                     settings.model
                     settings.effort
                     summary
-                    (if profile.context_window_auto = Some true then
-                         ContextWindow.Automatic profile.context_window
+                    (if profile.contextWindowAuto = Some true then
+                         ContextWindow.Automatic profile.contextWindow
                      else
-                         ContextWindow.Explicit profile.context_window)
-                    profile.max_tokens))
+                         ContextWindow.Explicit profile.contextWindow)
+                    profile.maxTokens))
 
     let secretEnvironment (config: HostConfiguration) =
         [
@@ -736,6 +722,6 @@ module Config =
 
                     let! dto = JsonCodec.decodeText projectFile raw |> Result.mapError string
                     let! model = validateSetting "$.model" dto.model
-                    let! effort = validateSetting "$.reasoning_effort" dto.reasoning_effort
+                    let! effort = validateSetting "$.reasoning_effort" dto.reasoningEffort
                     return! modelDefaults offlineWindow config fallback dto.provider model (Option.map Some effort)
         }

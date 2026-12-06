@@ -5,16 +5,23 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+type internal YieldSignal() =
+    let mutable requested = 0
+    member _.Request() = Volatile.Write(&requested, 1)
+    member _.IsRequested = Volatile.Read(&requested) <> 0
+
 [<RequireQualifiedAccess>]
+[<NoEquality; NoComparison>]
 type internal CallReply =
     | Answered of TaskReply
     | Inline of TaskId * Outcome
     | Waiting of TaskRecord * reviewedTarget: Target * adapter: ToolAdapter option
 
+[<NoEquality; NoComparison>]
 type internal SuspendedTurn =
     {
         replies: (string * CallReply) list
-        yieldRequested: int ref
+        yieldRequested: YieldSignal
         interrupted: bool
         settled: TaskCompletionSource<unit>
     }
@@ -50,11 +57,11 @@ type internal ActiveGroupTurn =
 /// Compound Store and scheduling operations enter the lifecycle boundary before the operation gate.
 /// The channel reader only changes in-memory state and never acquires either gate.
 type internal HostRuntime(onFault: SessionId -> exn -> unit) =
-    let gate = obj ()
+    let gate = Lock()
     let owner = ScheduleOwner()
     let groupTurns = Dictionary<SessionId, ActiveGroupTurn>()
     let preferOrdinary = HashSet<SessionId>()
-    let closing = obj ()
+    let closing = Lock()
     let mutable stopped = false
     let mutable sealedAdmission = 0
     let mutable state = HostState.empty
@@ -72,7 +79,7 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     let toolChanges = Dictionary<SessionId, Set<string> -> Set<string>>()
     let promptNotifications = Dictionary<TaskId, TaskCompletionSource<unit>>()
 
-    let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
+    let stepTokens = Dictionary<SessionId, OperationCancellation>()
     let clientTurns = Dictionary<SessionId, ClientTurn>()
     let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
@@ -84,7 +91,7 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
 
     let admit mutex refused action =
         if Volatile.Read(&sealedAdmission) = 0 then
-            lock mutex (fun () ->
+            Galatea.Sync.withLock mutex (fun () ->
                 if Volatile.Read(&sealedAdmission) = 0 then
                     action ()
                 else
@@ -92,12 +99,12 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
         else
             refused
 
-    member _.Stopped = lock gate (fun () -> stopped)
+    member _.Stopped = Volatile.Read(&stopped)
 
     member _.Complete() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             owner.Complete()
-            stopped <- true)
+            Volatile.Write(&stopped, true))
 
     member _.TrySeal() =
         Interlocked.Exchange(&sealedAdmission, 1) = 0
@@ -163,18 +170,22 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
                                                 released = chargeSignal ()
                                             }
 
+                                    let mutable released = 0
+
                                     let release =
                                         { new IDisposable with
                                             member _.Dispose() =
-                                                owner.Settle(fun () ->
-                                                    budgetRevision <- budgetRevision + 1L
-                                                    let entry = charges[root.id]
+                                                if Interlocked.Exchange(&released, 1) = 0 then
+                                                    owner.Settle(fun () ->
+                                                        budgetRevision <- budgetRevision + 1L
+                                                        let entry = charges[root.id]
 
-                                                    if entry.active = 1 then
-                                                        charges.Remove root.id |> ignore
-                                                        entry.released.SetResult()
-                                                    else
-                                                        charges[root.id] <- { entry with active = entry.active - 1 })
+                                                        if entry.active = 1 then
+                                                            charges.Remove root.id |> ignore
+                                                            entry.released.SetResult()
+                                                        else
+                                                            charges[root.id] <-
+                                                                { entry with active = entry.active - 1 })
                                         }
 
                                     Ok(Choice1Of2 release))
@@ -300,8 +311,8 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
             return active.Length = 0
         }
 
-    member _.Run(action: unit -> 'T) = lock gate action
-    member _.Close(action: unit -> 'T) = lock closing action
+    member _.Run(action: unit -> 'T) = Galatea.Sync.withLock gate action
+    member _.Close(action: unit -> 'T) = Galatea.Sync.withLock closing action
     member _.State = owner.ReadOrChange(fun () -> state)
     member _.StepsIdle = owner.ReadOrChange(fun () -> stepsIdle)
 

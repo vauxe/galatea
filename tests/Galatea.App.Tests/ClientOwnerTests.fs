@@ -123,7 +123,7 @@ let private integrationTests =
                                 Task.FromException(IOException "pipe closed during teardown")
                         }
 
-                    let result = Error "helper exited with code 1"
+                    let result: Result<unit, string> = Error "helper exited with code 1"
                     do! ClientClipboard.drainOutput stream CancellationToken.None
 
                     Expect.equal
@@ -445,7 +445,7 @@ let private integrationTests =
                                         (fun state ->
                                             state.panel
                                             |> Option.exists (fun panel ->
-                                                state.focusOrigin.key = Some(panel.keyScope.key "query")))
+                                                state.focusOrigin.key = Some(panel.ControlKey "query")))
                                         "Search focuses its own editor"
 
                             client.Push "test filter"
@@ -911,8 +911,8 @@ let private copyTests =
                     let terminal = client.Terminal
                     do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel PanelKind.Rename))
                     let! opened = client.Snapshot(deadline.Token)
-                    let key = opened.panel.Value.keyScope.key "title"
-                    let copyKey = opened.panel.Value.keyScope.key "copy-selection"
+                    let key = opened.panel.Value.ControlKey "title"
+                    let copyKey = opened.panel.Value.ControlKey "copy-selection"
                     do! terminal.WaitForFocusedMetric(key, deadline.Token)
                     terminal.Push "alpha beta"
 

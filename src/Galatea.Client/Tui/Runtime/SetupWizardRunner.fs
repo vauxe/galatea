@@ -1,6 +1,8 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Threading
 open System.IO
 open System.Net.Http
@@ -138,15 +140,17 @@ module internal SetupWizardRunner =
             lifetime: CancellationToken,
             ?preferenceWriter: ClientPreferences.Writer
         ) =
-        let operations = Collections.Generic.Dictionary<Guid, CancellationTokenSource>()
+        let operations =
+            ConcurrentDictionary<string, CancellationTokenSource>(StringComparer.Ordinal)
 
         let preferenceWriter = defaultArg preferenceWriter (ClientPreferences.Writer())
 
-        let cancel id =
-            lock operations (fun () ->
-                match operations.TryGetValue id with
-                | true, source -> source.Cancel()
-                | _ -> ())
+        let cancel (id: Guid) =
+            match operations.TryRemove(id.ToString("N")) with
+            | true, signal ->
+                use signal = signal
+                signal.Cancel()
+            | _ -> ()
 
         let startWork effect action =
             Task.Run(
@@ -162,17 +166,27 @@ module internal SetupWizardRunner =
 
         let work effect action = startWork effect action |> track
 
-        let cancellable effect id action =
-            let source = CancellationTokenSource.CreateLinkedTokenSource lifetime
-            lock operations (fun () -> operations.Add(id, source))
+        let cancellable effect (id: Guid) action =
+            let key = id.ToString("N")
+            // Removing the signal claims its disposal. The worker owns a separate
+            // linked source so its token stays usable until the operation returns.
+            let signal = new CancellationTokenSource()
+            let source = CancellationTokenSource.CreateLinkedTokenSource(lifetime, signal.Token)
+
+            if not (operations.TryAdd(key, signal)) then
+                source.Dispose()
+                signal.Dispose()
+                invalidArg "id" "A setup operation with this ID is already active."
 
             work effect (fun () ->
                 task {
+                    use source = source
+
                     try
                         return! action source.Token
                     finally
-                        lock operations (fun () -> operations.Remove id |> ignore)
-                        source.Dispose()
+                        if operations.TryRemove(KeyValuePair(key, signal)) then
+                            signal.Dispose()
                 })
 
         member _.Run(effect) =
@@ -271,7 +285,7 @@ module internal SetupWizardRunner =
                             ()
                     }
 
-                preferenceWriter.Enqueue((fun () -> services.saveCompanion baseline options), deliver)
+                preferenceWriter.EnqueueAsync((fun () -> services.saveCompanion baseline options), deliver)
                 |> track
 
     let runWith attach (device: ITerminalDevice) services preferencesPath preferences cancellation =
@@ -293,8 +307,18 @@ module internal SetupWizardRunner =
             let mutable invalidate = ignore
             let mutable report: string option = None
             let snapshot = ClientState.create "" "setup"
-            let workers = ResizeArray<Task>()
-            let workersLock = obj ()
+            let workers = ConcurrentDictionary<Task, byte>()
+
+            let track (work: Task) =
+                if workers.TryAdd(work, 0uy) then
+                    work.ContinueWith(
+                        Action<Task>(fun finished -> workers.TryRemove finished |> ignore),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously
+                        ||| TaskContinuationOptions.NotOnFaulted,
+                        TaskScheduler.Default
+                    )
+                    |> ignore
 
             use companion =
                 new CompanionView(None, (fun () -> invalidate ()), discoverOnCreate = false)
@@ -338,7 +362,7 @@ module internal SetupWizardRunner =
                             text
                             token),
                     (fun message -> dispatch message),
-                    (fun task -> lock workersLock (fun () -> workers.Add task)),
+                    track,
                     lifetime.Token
                 )
 
@@ -392,9 +416,9 @@ module internal SetupWizardRunner =
                         return Error failure
                 }
 
-            lifetime.Cancel()
+            do! lifetime.CancelAsync()
 
-            do! Task.WhenAll(lock workersLock workers.ToArray)
+            do! Task.WhenAll(workers.Keys)
 
             return result
         }

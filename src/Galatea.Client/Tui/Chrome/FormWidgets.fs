@@ -17,6 +17,7 @@ module internal FormWidgets =
     let cancel frame =
         renderButton frame "detail:cancel" "Cancel" (renderClose frame)
 
+    [<NoEquality; NoComparison>]
     type internal FieldBinding =
         {
             key: FormField

@@ -157,7 +157,7 @@ module internal UiDraw =
             let width, height = painter.Width, painter.Height
 
             if width >= 2 && height >= 2 then
-                let line = String.replicate (width - 2) horizontal
+                let line = String(horizontal[0], width - 2)
                 painter.Write(0, 0, topLeft + line + topRight, style, noSelect = true) |> ignore
 
                 painter.Write(0, height - 1, bottomLeft + line + bottomRight, style, noSelect = true)
@@ -239,13 +239,7 @@ module internal UiDraw =
                 let index = top + y
 
                 if index < count && spec.Dividers.Contains index then
-                    painter.Write(
-                        0,
-                        y,
-                        String.replicate painter.Width "─",
-                        resolve inherited theme.Border,
-                        noSelect = true
-                    )
+                    painter.Write(0, y, String('─', painter.Width), resolve inherited theme.Border, noSelect = true)
                     |> ignore
                 elif index < count then
                     let header = spec.SectionHeaders.Contains index
@@ -413,31 +407,58 @@ module internal UiDraw =
                     let mutable position = positionStart
                     let mutable last = -1
 
-                    while position < row.Finish && x < painter.Width do
+                    while position < row.Finish && x < promptWidth do
                         let length =
-                            min
-                                (row.Finish - position)
-                                (Globalization.StringInfo.GetNextTextElementLength(text, position))
+                            Globalization.StringInfo.GetNextTextElementLength(
+                                text.AsSpan(position, row.Finish - position)
+                            )
 
-                        let style =
-                            if position >= selectionStart && position < selectionEnd then
-                                selectedStyle
-                            else
-                                textStyle
+                        x <-
+                            x
+                            + (if masked then
+                                   1
+                               else
+                                   max 1 (TextWidth.cluster text position length))
 
-                        let cluster = if masked then "•" else text.Substring(position, length)
+                        position <- position + length
 
-                        if x >= promptWidth then
-                            let finish = painter.Write(x, y, cluster, style, noSelect = masked)
+                    let writeSegment start finish style =
+                        if start < finish && x < painter.Width then
+                            let finish =
+                                if masked then
+                                    let mutable count = 0
+                                    let mutable offset = start
+
+                                    while offset < finish && count < painter.Width - x do
+                                        offset <-
+                                            offset
+                                            + Globalization.StringInfo.GetNextTextElementLength(
+                                                text.AsSpan(offset, finish - offset)
+                                            )
+
+                                        count <- count + 1
+
+                                    painter.Write(x, y, String('•', count), style, noSelect = true)
+                                else
+                                    painter.Write(x, y, text, start, finish, style)
 
                             if finish <= painter.Width && finish > x then
                                 last <- finish - 1
 
                             x <- finish
-                        else
-                            x <- x + max 1 (TextWidth.measure cluster)
 
-                        position <- position + length
+                    if
+                        selectionStart < selectionEnd
+                        && selectionStart < row.Finish
+                        && selectionEnd > position
+                    then
+                        let first = max position selectionStart
+                        let lastSelected = min row.Finish selectionEnd
+                        writeSegment position first textStyle
+                        writeSegment first lastSelected selectedStyle
+                        writeSegment lastSelected row.Finish textStyle
+                    else
+                        writeSegment position row.Finish textStyle
 
                     if
                         not masked

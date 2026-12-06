@@ -401,20 +401,13 @@ module TerminalCapabilities =
 
             let! _ = writer.WriteTextAsync(probeQueries, cancellation)
             let mutable found = TerminalCapabilities.Unknown
-            let deadline = Stopwatch.GetTimestamp()
             let mutable answered = false
             let mutable sawDeviceAttributes = false
+            use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            timeout.CancelAfter(TimeSpan.FromMilliseconds 300.)
 
-            while not answered && Stopwatch.GetElapsedTime(deadline).TotalMilliseconds < 300. do
-                let remaining = 300. - Stopwatch.GetElapsedTime(deadline).TotalMilliseconds
-
-                use timeout =
-                    new CancellationTokenSource(TimeSpan.FromMilliseconds(max 1. remaining))
-
-                use linked =
-                    CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellation)
-
-                try
+            try
+                while not answered && not timeout.IsCancellationRequested do
                     match inbox.TryTake() with
                     | Some delivery ->
                         match delivery.Message with
@@ -460,9 +453,12 @@ module TerminalCapabilities =
                         | Run _ -> buffered.Enqueue delivery
                     | None ->
                         inbox.TakeSignals() |> ignore
-                        do! inbox.WaitAsync linked.Token
-                with :? OperationCanceledException ->
-                    answered <- true
+                        do! inbox.WaitAsync timeout.Token
+            with :? OperationCanceledException when
+                timeout.IsCancellationRequested && not cancellation.IsCancellationRequested ->
+                ()
+
+            cancellation.ThrowIfCancellationRequested()
 
             return found, finishRequested
         }

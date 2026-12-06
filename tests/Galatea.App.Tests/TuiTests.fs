@@ -101,7 +101,7 @@ let private session =
 let private call state _observation sequence =
     {
         session = "s"
-        call = "turn"
+        reference = CallRef.Call "turn"
         target = CallTargetView.Model
         state = state
         sequence = sequence
@@ -604,8 +604,7 @@ let tests =
                                 2
                                 (marker + " appears once")
 
-                        let metadata =
-                            finished.conversations["main"].items["shell:run"].metadata.Value.shell.Value
+                        let metadata = finished.conversations["main"].items["shell:run"].shell.Value
 
                         use submitted = JsonDocument.Parse(ClientProtocol.encode (Request.Message sent))
 
@@ -1608,8 +1607,7 @@ let tests =
                             "/tmp"
                             "display body is captured output, without execution metadata"
 
-                        let metadata =
-                            retained.conversations["main"].items["shell:run"].metadata.Value.shell.Value
+                        let metadata = retained.conversations["main"].items["shell:run"].shell.Value
 
                         match metadata with
                         | ShellMetadata.Completed capture ->
@@ -1722,7 +1720,7 @@ let tests =
                         let item = finished.conversations["main"].items["shell:terminal"]
                         Expect.equal item.state ItemState.LocalOnly "local result is marked unshared"
                         Expect.equal item.text "" "no invented output or metadata preamble"
-                        let metadata = item.metadata.Value.shell.Value
+                        let metadata = item.shell.Value
 
                         match metadata with
                         | ShellMetadata.Completed { command = "top"; warnings = warnings } ->
@@ -1957,9 +1955,37 @@ let tests =
                                     use hostStop = new CancellationTokenSource()
                                     let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                                    let finishTurn =
+                                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                    let factory directory configuration cancellation =
+                                        task {
+                                            let! services = Fixtures.services directory configuration cancellation
+
+                                            return
+                                                services
+                                                |> Result.map (fun service ->
+                                                    { service with
+                                                        model =
+                                                            fun thinking settings ->
+                                                                let echo = service.model thinking settings
+
+                                                                {
+                                                                    stream =
+                                                                        fun request onDelta stop ->
+                                                                            task {
+                                                                                do! finishTurn.Task.WaitAsync stop
+
+                                                                                return!
+                                                                                    echo.stream request onDelta stop
+                                                                            }
+                                                                }
+                                                    })
+                                        }
+
                                     let host =
                                         AgentBackend.start
-                                            Fixtures.services
+                                            factory
                                             directory
                                             None
                                             ignore
@@ -2142,6 +2168,9 @@ let tests =
                                     Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
                                     let! observer = SocketClientConnection.AttachRunning(directory, timeout.Token)
                                     let observer = observer |> Result.defaultWith failtest
+
+                                    // A new client receives live summaries from registration onward.
+                                    finishTurn.SetResult()
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup

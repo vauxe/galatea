@@ -23,12 +23,18 @@ module internal TranscriptPane =
         ClientState.selectedSession state |> Option.bind _.parent
 
     let back (state: ClientSnapshot) =
-        match state.active, state.groupReturn, parent state with
-        | ActiveSurface.Group _, _, _ -> ClientActions.actOpenHub HubStart.Groups state
-        | _, Some _, _ -> ClientGroups.returnToGroup state
-        | _, None, _ when ClientState.selectedSession state |> Option.bind _.group_id |> Option.isSome ->
-            ClientGroups.openGroup (ClientState.selectedSession state |> Option.bind _.group_id |> Option.get) state
-        | _, None, Some id -> ClientState.selectSession true id state
+        let session = ClientState.selectedSession state
+
+        match
+            state.active,
+            state.groupReturn,
+            Option.bind (fun (view: SessionDetail) -> view.group_id) session,
+            Option.bind (fun (view: SessionDetail) -> view.parent) session
+        with
+        | ActiveSurface.Group _, _, _, _ -> ClientActions.actOpenHub HubStart.Groups state
+        | _, Some _, _, _ -> ClientGroups.returnToGroup state
+        | _, None, Some cid, _ -> ClientGroups.openGroup cid state
+        | _, None, None, Some id -> ClientState.selectSession true id state
         | _ -> ClientActions.actOpenPanel PanelKind.Hub state
 
     let private children parent (state: ClientSnapshot) =
@@ -55,7 +61,10 @@ module internal TranscriptPane =
         | None ->
             let peers =
                 match state.groupReturn with
-                | Some returning -> members (state.groupView returning.groupId).Value
+                | Some returning ->
+                    state.groupView returning.groupId
+                    |> Option.map members
+                    |> Option.defaultValue []
                 | None ->
                     parent state
                     |> Option.map (fun id -> children id state |> List.map _.session)

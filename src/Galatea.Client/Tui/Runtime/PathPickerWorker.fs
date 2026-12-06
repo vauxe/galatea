@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -17,14 +18,17 @@ type internal PathPickerWorker
         cancellation: CancellationToken
     ) =
     let wake =
-        Channel.CreateBounded<unit>(BoundedChannelOptions(1, SingleReader = true))
+        Channel.CreateBounded<unit>(
+            BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
+        )
 
-    let gate = obj ()
+    let gate = Lock()
     let mutable picker = None
     let mutable reference = None
     let mutable pendingPicker = None
     let mutable pendingReference = None
     let mutable active: (PathWork * CancellationTokenSource) option = None
+    let mutable stopping = Task.CompletedTask
 
     let isCurrent =
         function
@@ -32,7 +36,7 @@ type internal PathPickerWorker
         | SearchReferences(id, _, _, _) -> reference = Some id
 
     let take () =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let work =
                 match pendingPicker with
                 | Some _ as read ->
@@ -61,70 +65,102 @@ type internal PathPickerWorker
                 | error -> Error error.Message
 
             ClientEvent.PathPickerRead(id, result)
-        | SearchReferences(id, directory, query, delayMs) ->
-            if delayMs > 0 then
-                token.WaitHandle.WaitOne delayMs |> ignore
-
-            token.ThrowIfCancellationRequested()
-            ClientEvent.PathsFound(id, LocalPaths.find directory query token)
+        | SearchReferences(id, directory, query, _) -> ClientEvent.PathsFound(id, LocalPaths.find directory query token)
 
     let run (work, source: CancellationTokenSource) =
-        use source = source
+        task {
+            use source = source
+            let token = source.Token
 
-        try
+            let! outcome =
+                task {
+                    try
+                        match work with
+                        | SearchReferences(_, _, _, delayMs) when delayMs > 0 -> do! Task.Delay(delayMs, token)
+                        | _ -> ()
+
+                        // Enumeration is synchronous and must leave the shared pool free for UI work.
+                        let! message =
+                            Task.Factory.StartNew(
+                                (fun () -> perform work token),
+                                token,
+                                TaskCreationOptions.LongRunning,
+                                TaskScheduler.Default
+                            )
+
+                        if not token.IsCancellationRequested then
+                            do! post message
+
+                        return Ok()
+                    with
+                    | :? OperationCanceledException when token.IsCancellationRequested -> return Ok()
+                    // boundary: Join cancellation before disposing and rethrowing the worker failure.
+                    | error -> return Error(ExceptionDispatchInfo.Capture error)
+                }
+
+            let stop =
+                Galatea.Sync.withLock gate (fun () ->
+                    active <- None
+                    let stop = stopping
+                    stopping <- Task.CompletedTask
+                    stop)
+
             try
-                source.Token.ThrowIfCancellationRequested()
-                let result = perform work source.Token
+                do! stop
+            // boundary: Preserve the primary worker fault if cancellation cleanup also throws.
+            with stopError ->
+                match outcome with
+                | Ok() -> ExceptionDispatchInfo.Throw stopError
+                | Error error -> error.SourceException.Data["Cancellation cleanup"] <- stopError
 
-                if not source.IsCancellationRequested then
-                    (post result).GetAwaiter().GetResult()
-            with :? OperationCanceledException when source.IsCancellationRequested ->
-                ()
-        finally
-            lock gate (fun () -> active <- None)
+            match outcome with
+            | Ok() -> ()
+            | Error error -> error.Throw()
+        }
 
-    let loop () =
-        try
-            while not cancellation.IsCancellationRequested do
-                wake.Reader.ReadAsync(cancellation).AsTask().GetAwaiter().GetResult()
-                let mutable work = take ()
-
-                while work.IsSome do
-                    run work.Value
-                    work <- take ()
-        with :? OperationCanceledException when cancellation.IsCancellationRequested ->
-            ()
-
-    // Directory enumeration is synchronous. A dedicated worker leaves the UI and
-    // cancellation callers runnable even when the thread pool has one worker.
     let worker =
         lazy
-            Task.Factory.StartNew(
-                Action loop,
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default
-            )
+            (task {
+                try
+                    while not cancellation.IsCancellationRequested do
+                        do! wake.Reader.ReadAsync cancellation
+                        let mutable draining = true
+
+                        while draining do
+                            match take () with
+                            | Some work -> do! run work
+                            | None -> draining <- false
+                with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                    ()
+            }
+            :> Task)
 
     let submit work =
-        lock gate (fun () ->
-            if isCurrent work then
-                match work with
-                | ReadPicker _ -> pendingPicker <- Some work
-                | SearchReferences _ -> pendingReference <- Some work)
+        let queued =
+            Galatea.Sync.withLock gate (fun () ->
+                if isCurrent work then
+                    match work with
+                    | ReadPicker _ -> pendingPicker <- Some work
+                    | SearchReferences _ -> pendingReference <- Some work
 
-        worker.Force() |> ignore
-        wake.Writer.TryWrite() |> ignore
+                    true
+                else
+                    false)
+
+        if queued then
+            worker.Force() |> ignore
+            wake.Writer.TryWrite() |> ignore
 
     member _.Reconcile(nextPicker, nextReference) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             picker <- nextPicker
             reference <- nextReference
             pendingPicker <- pendingPicker |> Option.filter isCurrent
             pendingReference <- pendingReference |> Option.filter isCurrent
 
             match active with
-            | Some(work, source) when not (isCurrent work) -> source.Cancel()
+            | Some(work, source) when not (isCurrent work) && not source.IsCancellationRequested ->
+                stopping <- source.CancelAsync()
             | _ -> ())
 
     member _.Read(id, request) = submit (ReadPicker(id, request))

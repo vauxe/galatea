@@ -18,16 +18,9 @@ type internal Fault =
 
 module internal Fault =
     let bounded limit (value: string) =
-        if value.Length <= limit then
-            value
-        else
-            let n =
-                if Char.IsHighSurrogate value[limit - 1] then
-                    limit - 1
-                else
-                    limit
-
-            value.Substring(0, n) + "…"
+        if limit <= 0 then ""
+        elif value.Length <= limit then value
+        else TextBoundary.prefix limit value + "…"
 
     let create kind message =
         {
@@ -64,9 +57,6 @@ module internal Fault =
 /// Classification of provider and credential-service failures into the core's `ProviderError`. The provider
 /// adapters and the ChatGPT credential modules share it.
 module internal ProviderErrors =
-    /// A classified failure raised by credential code. `code` keeps the native error code callers branch on.
-    exception Failure of error: ProviderError * code: string option
-
     let private grantCodes =
         set
             [
@@ -254,8 +244,6 @@ module internal ProviderErrors =
         Fault.create ProviderErrorKind.Authentication (Fault.bounded 300 message)
         |> Fault.toProviderError false
 
-    let local message = Failure(localError message, None)
-
     let private nonBlank value =
         value |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
@@ -431,8 +419,3 @@ module internal ProviderErrors =
     let notSentError (failure: exn) =
         Fault.create ProviderErrorKind.Unavailable (Fault.bounded 300 failure.Message)
         |> Fault.toProviderError false
-
-    let describeException (error: exn) =
-        match error with
-        | Failure(error, _) -> error.message
-        | _ -> error.Message

@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open type TokenKind
+
 open System
 open System.Collections.Generic
 open System.Globalization
@@ -12,7 +14,11 @@ open Markdig.Syntax.Inlines
 
 module internal TranscriptMarkdown =
     let private lineNumberGutter =
-        System.Text.RegularExpressions.Regex(@"^\s*([0-9]+)(\t|\s*│\s?|\s*\|\s)")
+        System.Text.RegularExpressions.Regex(
+            @"^\s*([0-9]+)(\t|\s*│\s?|\s*\|\s)",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant
+            ||| System.Text.RegularExpressions.RegexOptions.NonBacktracking
+        )
 
     let private gutterPrefixes (lines: string array) =
         let gutters = lines |> Array.map lineNumberGutter.Match
@@ -22,7 +28,9 @@ module internal TranscriptMarkdown =
             |> Array.mapi (fun index gutter -> index, gutter)
             |> Array.choose (fun (index, gutter) ->
                 if gutter.Success then
-                    match Int64.TryParse gutter.Groups[1].Value with
+                    match
+                        Int64.TryParse(gutter.Groups[1].ValueSpan, NumberStyles.Integer, CultureInfo.InvariantCulture)
+                    with
                     | true, number -> Some(number - int64 index, gutter.Groups[2].Value.Trim())
                     | _ -> None
                 else
@@ -125,7 +133,7 @@ module internal TranscriptMarkdown =
                         ending >= 0
                         && (ending = 2
                             || ending <> line.Length - closer.Length
-                            || String.IsNullOrWhiteSpace(line.Substring(2, ending - 2)))
+                            || line.AsSpan(2, ending - 2).IsWhiteSpace())
                     then
                         BlockState.None
                     else
@@ -357,6 +365,7 @@ module internal TranscriptMarkdown =
         else
             start
 
+    [<NoComparison>]
     type private InlineMap =
         {
             hidden: bool array
@@ -1065,7 +1074,7 @@ module internal TranscriptMarkdown =
 
                 let isMath =
                     fence.FencedChar = '`'
-                    && line.Substring(infoStart).Trim().Equals("math", StringComparison.OrdinalIgnoreCase)
+                    && line.AsSpan(infoStart).Trim().Equals("math".AsSpan(), StringComparison.OrdinalIgnoreCase)
 
                 if isMath then
                     let last = lineAt (fencedEnd fence)
@@ -1104,7 +1113,7 @@ module internal TranscriptMarkdown =
                     lines[first + 1 .. lastBody]
                     |> Array.map (fun (line, _, _) -> line)
                     |> codeCopyPrefixes (
-                        language |> Option.exists (fun language -> language.Family = CodeHighlight.Diff)
+                        language |> Option.exists (fun language -> language.family = CodeHighlight.Diff)
                     )
                     |> Array.iteri (fun index prefix -> copyPrefixes[first + 1 + index] <- prefix)
 
@@ -1175,7 +1184,7 @@ module internal TranscriptMarkdown =
                     while position < line.Length && (line[position] = ' ' || line[position] = '>') do
                         position <- position + 1
 
-                    if line.Substring(0, position).Contains('>') then
+                    if line.AsSpan(0, position).Contains('>') then
                         hide offset (offset + position)
 
                 match alert with

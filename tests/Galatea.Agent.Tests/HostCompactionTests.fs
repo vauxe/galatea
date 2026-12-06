@@ -272,7 +272,8 @@ let compactionTests =
                     "large history pages produce no saved conversation files"
 
                 expectNoArchive f s.id
-                Expect.equal (f.host.Rewind(s.id, Some head.id)) (Ok()) "rewind keeps the original tool results"
+                let! rewound = f.host.Rewind(s.id, Some head.id)
+                Expect.equal rewound (Ok()) "rewind keeps the original tool results"
                 expectObservation f s.id "rewind restores full result costs" |> ignore
                 f.model.Reply(fun _ -> turn "after rewind" [])
                 send f s.id "branch"
@@ -488,7 +489,8 @@ let compactionTests =
                         structural
                         "a path without the trusted ID uses structural costs"
 
-                    Expect.isOk (host.Rewind(s.id, current.head)) "rewind onto the pre-summary history"
+                    let! rewound = host.Rewind(s.id, current.head)
+                    Expect.isOk rewound "rewind onto the pre-summary history"
                     Expect.isFalse (report ()).anchoredToReported "the abandoned turn cannot anchor the rewound branch"
                     Expect.equal (report ()).estimatedInput structural "the old pinned reply is still untrusted"
                 }
@@ -635,7 +637,8 @@ let compactionTests =
                 Expect.equal afterSummary (prefix + " /work") "successful reactive Summary refreshes the prefix"
 
                 prefix <- "after rewind"
-                Expect.equal (f.host.Rewind(s.id, firstHead)) (Ok()) "rewind succeeds"
+                let! rewound = f.host.Rewind(s.id, firstHead)
+                Expect.equal rewound (Ok()) "rewind succeeds"
                 let! rewound = reply s.id
                 Expect.equal rewound (prefix + " /work") "rewind refreshes the prefix"
 

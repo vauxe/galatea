@@ -34,7 +34,7 @@ let tests =
 
                         Expect.equal
                             state.focusOrigin.key
-                            (Some(state.panel.Value.keyScope.key (listKey)))
+                            (Some(state.panel.Value.ControlKey(listKey)))
                             "list owns initial focus"
 
                         let spec = list state
@@ -112,7 +112,7 @@ let tests =
 
                         Expect.equal
                             active.focusOrigin.key
-                            (Some(active.panel.Value.keyScope.key (filterKey)))
+                            (Some(active.panel.Value.ControlKey(filterKey)))
                             "slash activates filter"
 
                         let screen, tree = frame 84 24 ignore active
@@ -149,7 +149,7 @@ let tests =
 
                         Expect.equal
                             cleared.focusOrigin.key
-                            (Some(cleared.panel.Value.keyScope.key (listKey)))
+                            (Some(cleared.panel.Value.ControlKey(listKey)))
                             "Escape restores list"
 
                         Expect.isNone (apply ClientAction.Escape cleared).panel "next Escape closes Config"
@@ -161,7 +161,7 @@ let tests =
 
                         Expect.equal
                             empty.focusOrigin.key
-                            (Some(empty.panel.Value.keyScope.key (listKey)))
+                            (Some(empty.panel.Value.ControlKey(listKey)))
                             "empty active filter also exits"
                     testCase "the Config filter keeps its title and query at 24 columns"
                     <| fun () ->
@@ -188,7 +188,7 @@ let tests =
 
                             Expect.equal
                                 focused.focusOrigin.key
-                                (Some(focused.panel.Value.keyScope.key (listKey)))
+                                (Some(focused.panel.Value.ControlKey(listKey)))
                                 "focus returns to the list"
 
                             let screen, _ = frame 24 24 ignore focused
@@ -202,7 +202,7 @@ let tests =
 
                         Expect.equal
                             returned.focusOrigin.key
-                            (Some(returned.panel.Value.keyScope.key (listKey)))
+                            (Some(returned.panel.Value.ControlKey(listKey)))
                             "list focus is restored"
 
                         let actions = ResizeArray<ClientAction>()
@@ -333,7 +333,7 @@ let tests =
 
                         Expect.equal
                             returned.focusOrigin.key
-                            (Some(returned.panel.Value.keyScope.key (listKey)))
+                            (Some(returned.panel.Value.ControlKey(listKey)))
                             "list focus restored"
                     for loaded, limit, expected in
                         [ false, None, "Unavailable"; true, None, "No limit"; true, Some 123L, "123" ] do
@@ -447,7 +447,7 @@ let tests =
 
                             Expect.equal
                                 saved.focusOrigin.key
-                                (Some(saved.panel.Value.keyScope.key (listKey)))
+                                (Some(saved.panel.Value.ControlKey(listKey)))
                                 "returns to list"
                     for value in [ "-1"; "bad"; "9223372036854775808" ] do
                         testCase ("budget rejects " + value)
@@ -1315,7 +1315,7 @@ let tests =
 
                             Expect.equal
                                 selected.focusOrigin.key
-                                (Some(selected.panel.Value.keyScope.key (listKey)))
+                                (Some(selected.panel.Value.ControlKey(listKey)))
                                 "list focus"
 
                         testCase (sprintf "Advanced model form active=%b preserves chat and limits" active)

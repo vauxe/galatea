@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open Galatea.Terminal
 open Galatea.Protocol
 
+[<NoComparison>]
 type RenameState =
     {
         title: TextEditor
@@ -12,6 +13,7 @@ type RenameState =
     member this.edited = this.title.Text <> this.original
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type RenameMsg =
     | Edit of TextEditor
     | Submit

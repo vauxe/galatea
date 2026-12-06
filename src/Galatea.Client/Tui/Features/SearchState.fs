@@ -4,6 +4,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 /// A conversation page as the client displays it: items derived from the page's messages and tasks.
+[<NoComparison>]
 type HistoryPage =
     {
         snapshot: int64 option
@@ -12,6 +13,7 @@ type HistoryPage =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type SearchMsg =
     | Edit of TextEditor
     | Select of string
@@ -19,6 +21,7 @@ type SearchMsg =
     | Reveal of RecordId * entry: string
     | Unavailable
 
+[<NoComparison>]
 type SearchState =
     {
         submittedQuery: string

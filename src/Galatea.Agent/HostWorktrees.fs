@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+[<NoComparison>]
 type private WorktreeOperation =
     | Seal of Task<Result<WorktreeRecord, string>>
     | Reclaim of Task<Result<WorktreeRecord, string>>

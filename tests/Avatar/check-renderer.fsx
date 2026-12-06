@@ -510,7 +510,7 @@ let checkSdef () =
                             Weights = [| weight; 1.f - weight |]
                             Sdef = Some control
                         })
-                Morphs = [| Morph.vertex "test" [| 0, Vector3(0.05f, 0.02f, 0.f) |] |]
+                Morphs = [| Morph.vertex "test" [| struct (0, Vector3(0.05f, 0.02f, 0.f)) |] |]
             }
 
         let matrices =
@@ -1314,7 +1314,11 @@ let checkAnimeAndPipelineExtensions () =
                         { Morph.vertex "にこり" [||] with
                             Data =
                                 MorphData.Uv
-                                    [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |]
+                                    [|
+                                        struct (0, Vector2(0.7f, 0.6f))
+                                        struct (1, Vector2(0.7f, 0.6f))
+                                        struct (2, Vector2(0.7f, 0.6f))
+                                    |]
                         }
                         { Morph.vertex "びっくり" [||] with
                             Data =

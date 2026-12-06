@@ -2,6 +2,7 @@ namespace Galatea.App.Common
 
 open System
 open System.Threading.Tasks
+open Galatea
 
 /// One wait budget for independent host resources. A timeout does not prove termination.
 module internal ResourceCleanup =
@@ -49,7 +50,7 @@ module internal ResourceCleanup =
 /// Serializes operations and drains admitted waiters before disposing the semaphore.
 type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
     let gate = new System.Threading.SemaphoreSlim(1, 1)
-    let sync = obj ()
+    let sync = System.Threading.Lock()
 
     let drained =
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -60,7 +61,7 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
     let close =
         lazy
             (task {
-                lock sync (fun () ->
+                Sync.withLock sync (fun () ->
                     closing <- true
 
                     if active = 0 then
@@ -73,7 +74,7 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
 
     member _.Use(cancellation, action: System.Threading.CancellationToken -> Task<'T>) =
         task {
-            lock sync (fun () ->
+            Sync.withLock sync (fun () ->
                 if closing then
                     raise (OperationCanceledException stopped)
 
@@ -86,7 +87,7 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
                 linked.Token.ThrowIfCancellationRequested()
                 return! action linked.Token
             finally
-                lock sync (fun () ->
+                Sync.withLock sync (fun () ->
                     active <- active - 1
 
                     if closing && active = 0 then

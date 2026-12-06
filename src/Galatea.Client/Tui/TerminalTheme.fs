@@ -239,24 +239,24 @@ module TerminalTheme =
                 | _ -> BuiltInThemes.dark
 
             let defaults =
-                if data.IsLight then
+                if data.isLight then
                     BuiltInThemes.light
                 else
                     BuiltInThemes.dark
 
             let first keys =
-                List.tryPick (fun key -> Map.tryFind key data.Colors) keys
+                List.tryPick (fun key -> Map.tryFind key data.colors) keys
 
-            let fallback key = Map.find key defaults.Colors
+            let fallback key = Map.find key defaults.colors
 
             let sample key related =
                 first (key :: related) |> Option.defaultWith (fun () -> fallback key)
 
             let editor =
                 (first [ "editor.background" ]
-                 |> Option.orElse data.GlobalBackground
+                 |> Option.orElse data.globalBackground
                  |> Option.defaultWith (fun () -> fallback "editor.background"))
-                    .Color
+                    .color
 
             let paint = VsCodeTheme.composite editor
             let color key related = sample key related |> paint
@@ -264,11 +264,11 @@ module TerminalTheme =
             let syntax scopes semantics fallback =
                 scopes
                 |> List.tryPick (VsCodeTheme.tryToken data)
-                |> Option.orElseWith (fun () -> semantics |> List.tryPick (fun key -> data.SemanticTokens.TryFind key))
+                |> Option.orElseWith (fun () -> semantics |> List.tryPick (fun key -> data.semanticTokens.TryFind key))
                 |> Option.map paint
                 |> Option.defaultWith fallback
 
-            let seedSyntax key () = defaults.Scopes[key] |> paint
+            let seedSyntax key () = defaults.scopes[key] |> paint
 
             let keyword =
                 syntax
@@ -375,7 +375,7 @@ module TerminalTheme =
                 else
                     safeFill tint
 
-            let washed (sample: VsCodeTheme.Swatch) = wash sample.Color sample.Alpha
+            let washed (sample: VsCodeTheme.Swatch) = wash sample.color sample.alpha
 
             let overlay keys tint opacity =
                 first keys
@@ -433,7 +433,7 @@ module TerminalTheme =
 
             let editorFg =
                 first [ "editor.foreground" ]
-                |> Option.orElse data.GlobalForeground
+                |> Option.orElse data.globalForeground
                 |> Option.orElseWith (fun () -> first [ "foreground" ])
                 |> Option.defaultWith (fun () -> fallback "editor.foreground")
                 |> paint
@@ -478,7 +478,7 @@ module TerminalTheme =
                         |> Option.filter (fun c -> contrast ink c > contrast ink background)
                         |> Option.orElseWith (fun () ->
                             first [ "widget.shadow" ]
-                            |> Option.filter (fun s -> s.Alpha = 1.)
+                            |> Option.filter (fun s -> s.alpha = 1.)
                             |> Option.map paint)
                         |> Option.defaultWith (fun () -> ColorPalette.blend background away 0.15)
                         |> safeFill
@@ -716,7 +716,7 @@ module TerminalTheme =
             | _ when capabilities.Output.ColorDepth = Palette16 -> ClientTheme.Auto, None
             | ClientTheme.Custom id ->
                 match customThemes.TryFind id with
-                | Some custom -> theme, Some custom.Data
+                | Some custom -> theme, Some custom.data
                 | None -> ClientTheme.Auto, None
             | _ -> theme, None
 

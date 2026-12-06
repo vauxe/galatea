@@ -1,9 +1,10 @@
 namespace Galatea.App.Backend
 
 open System
-open System.Collections.Generic
+open System.Collections.Concurrent
 open System.ComponentModel
 open System.Diagnostics
+open System.Globalization
 open System.IO
 open System.Security.Cryptography
 open System.Text
@@ -42,7 +43,7 @@ module internal WorktreeHost =
             return actual
         }
 
-    let private capture (reader: StreamReader) =
+    let private capture (reader: StreamReader) ct =
         task {
             let text = StringBuilder()
             let buffer = Array.zeroCreate<char> 4096
@@ -50,7 +51,7 @@ module internal WorktreeHost =
             let mutable truncated = false
 
             while reading do
-                let! n = reader.ReadAsync(buffer.AsMemory())
+                let! n = reader.ReadAsync(buffer.AsMemory(), ct)
                 reading <- n > 0
                 let retained = min n (16384 - text.Length)
                 truncated <- truncated || n > retained
@@ -59,7 +60,7 @@ module internal WorktreeHost =
             return text.ToString().TrimEnd('\r', '\n'), truncated
         }
 
-    let private capturePatch (stream: Stream) (file: string) =
+    let private capturePatch (stream: Stream) (file: string) ct =
         task {
             // Close the pipe even if the temporary file fails, so the Git child can exit.
             use stream = stream
@@ -70,12 +71,12 @@ module internal WorktreeHost =
             let mutable reading = true
 
             while reading && not overflow do
-                let! count = stream.ReadAsync(buffer.AsMemory())
+                let! count = stream.ReadAsync(buffer.AsMemory(), ct)
                 reading <- count > 0
                 overflow <- overflow || output.Length + int64 count > limit
 
                 if reading && not overflow then
-                    do! output.WriteAsync(buffer.AsMemory(0, count))
+                    do! output.WriteAsync(buffer.AsMemory(0, count), ct)
 
             return "", overflow
         }
@@ -127,25 +128,51 @@ module internal WorktreeHost =
             try
                 ct.ThrowIfCancellationRequested()
                 use child = new Process(StartInfo = info)
-                child.Start() |> ignore
 
-                let output =
-                    match patch with
-                    | Some file -> capturePatch child.StandardOutput.BaseStream file
-                    | None -> capture child.StandardOutput
-
-                let errors = capture child.StandardError
+                if not (child.Start()) then
+                    raise (IOException "Could not start Git.")
 
                 use _stop =
                     ct.Register(fun () ->
                         try
                             child.Kill(true)
-                        with :? InvalidOperationException when child.HasExited ->
-                            ())
+                        with
+                        | :? InvalidOperationException when child.HasExited -> ()
+                        | :? Win32Exception -> ())
 
-                do! child.WaitForExitAsync()
-                let! out, truncated = output
-                let! err, _ = errors
+                let output =
+                    match patch with
+                    | Some file -> capturePatch child.StandardOutput.BaseStream file ct
+                    | None -> capture child.StandardOutput ct
+
+                let errors = capture child.StandardError ct
+
+                let finished =
+                    Task.WhenAll(child.WaitForExitAsync(), output :> Task, errors :> Task)
+
+                try
+                    do! finished.WaitAsync ct
+                with
+                // boundary: Git cancellation must wait for the process and pipes before releasing its files.
+                | _ when ct.IsCancellationRequested ->
+                    do!
+                        finished
+                            .WaitAsync(ResourceCleanup.timeout)
+                            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+
+                    finished.ContinueWith(
+                        (fun (work: Task) -> work.Exception |> ignore),
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted
+                        ||| TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
+                    )
+                    |> ignore
+
+                    ct.ThrowIfCancellationRequested()
+
+                let out, truncated = output.Result
+                let err, _ = errors.Result
                 ct.ThrowIfCancellationRequested()
 
                 return
@@ -175,9 +202,6 @@ module internal WorktreeHost =
 
             return result |> Result.bind HostFilePath.resolveRealPath |> Result.toOption
         }
-
-    let tryGitCommonDir directory =
-        (gitCommonDir directory CancellationToken.None).GetAwaiter().GetResult()
 
     let private filterOverrides directory ct =
         task {
@@ -431,11 +455,11 @@ module internal WorktreeHost =
 
     // Different sealed worktrees can apply concurrently to the same repository checkout.
     let private applyingTargets =
-        HashSet<string>(StringComparer.FromComparison Galatea.HostPaths.comparison)
+        ConcurrentDictionary<string, byte>(StringComparer.FromComparison Galatea.HostPaths.comparison)
 
     let private applyPatch (wt: WorktreeRef) target patch ct =
         task {
-            if not (lock applyingTargets (fun () -> applyingTargets.Add target)) then
+            if not (applyingTargets.TryAdd(target, 0uy)) then
                 return Error "Another worktree is being applied to the target repository."
             else
                 try
@@ -473,7 +497,7 @@ module internal WorktreeHost =
                                 ct.ThrowIfCancellationRequested()
                                 return! apply [] CancellationToken.None
                 finally
-                    lock applyingTargets (fun () -> applyingTargets.Remove target |> ignore)
+                    applyingTargets.TryRemove target |> ignore
         }
 
     let private applyChanges (wt: WorktreeRef) path target ct =
@@ -728,7 +752,7 @@ module internal WorktreeHost =
                             count
                             |> Result.toOption
                             |> Option.bind (fun n ->
-                                match Int32.TryParse n with
+                                match Int32.TryParse(n, CultureInfo.InvariantCulture) with
                                 | true, value -> Some value
                                 | _ -> None)
 
@@ -765,7 +789,7 @@ module internal WorktreeHost =
                             let ahead =
                                 match count with
                                 | Ok text ->
-                                    match Int32.TryParse text with
+                                    match Int32.TryParse(text, CultureInfo.InvariantCulture) with
                                     | true, value -> Some value
                                     | _ -> None
                                 | Error _ -> None
@@ -849,9 +873,6 @@ module internal WorktreeHost =
                             check (store.RemoveReclaimedWorktree wt.id) "Worktree registration changed during cleanup.")
         }
 
-    let discardUnclaimed data store wt =
-        (discardUnclaimedAsync data store wt).GetAwaiter().GetResult()
-
     let private reconcileCreating store worktreeId (path: string) =
         let inspect () =
             let attributes =
@@ -874,73 +895,82 @@ module internal WorktreeHost =
 
         BoundedIO.tryFile inspect |> Result.mapError _.Message |> Result.bind id
 
-    let reconcileStartup data (store: Store) =
-        root data |> Result.defaultWith invalidOp |> ignore
+    let reconcileStartup data (store: Store) (ct: CancellationToken) =
+        task {
+            root data |> Result.defaultWith invalidOp |> ignore
+            let notices = ResizeArray<string>()
 
-        [
-            for wt in
-                store.ListWorktrees()
-                |> List.filter (fun wt -> wt.state <> WorktreeState.Reclaimed) do
-                match ownedPath data wt.reference with
-                | Error reason ->
-                    if wt.state = WorktreeState.Active || wt.state = WorktreeState.Creating then
-                        store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
-                        |> Result.defaultWith invalidOp
+            let reconcileSealed (wt: WorktreeRecord) =
+                task {
+                    let marked =
+                        if wt.state = WorktreeState.Active then
+                            store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
+                        else
+                            Ok()
 
-                        yield "Sealed worktree outside this host's managed root: " + wt.path + ". " + reason
-                    else
-                        yield reason + " " + wt.path
-                | Ok path when wt.state = WorktreeState.Creating && wt.ownerSession.IsNone ->
-                    match reconcileCreating store wt.id path with
-                    | Ok notice -> yield! Option.toList notice
-                    | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
-                | Ok path when
-                    (wt.state = WorktreeState.Active && wt.ownerSession.IsNone)
-                    || (wt.state = WorktreeState.Sealed
-                        && wt.diffSummary.IsNone
-                        && Directory.Exists path)
-                    ->
-                    let settled =
-                        result {
-                            if wt.state = WorktreeState.Active then
-                                do! store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
+                    match marked with
+                    | Error reason -> return Error reason
+                    | Ok() ->
+                        match! sealWorktree data wt.reference ct with
+                        | Error reason -> return Error reason
+                        | Ok seal ->
+                            match store.SealWorktree(wt.id, seal.diffSummary, DateTimeOffset.UtcNow) with
+                            | Error reason -> return Error reason
+                            | Ok() when not seal.clean -> return Ok seal
+                            | Ok() ->
+                                match store.TryBeginAutoReclaimWorktree(wt.id, DateTimeOffset.UtcNow) with
+                                | Error reason -> return Error reason
+                                | Ok false -> return Ok seal
+                                | Ok true ->
+                                    // Finish the physical removal and record it once reclamation is reserved.
+                                    match! reclaimWorktree data wt.reference CancellationToken.None with
+                                    | Error reason -> return Error reason
+                                    | Ok() ->
+                                        return
+                                            store.MarkWorktreeReclaimed(wt.id, DateTimeOffset.UtcNow)
+                                            |> Result.map (fun () -> seal)
+                }
 
-                            let! seal =
-                                (sealWorktree data wt.reference CancellationToken.None).GetAwaiter().GetResult()
+            for wt in store.ListWorktrees() do
+                ct.ThrowIfCancellationRequested()
 
-                            do! store.SealWorktree(wt.id, seal.diffSummary, DateTimeOffset.UtcNow)
+                if wt.state <> WorktreeState.Reclaimed then
+                    match ownedPath data wt.reference with
+                    | Error reason ->
+                        if wt.state = WorktreeState.Active || wt.state = WorktreeState.Creating then
+                            store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
+                            |> Result.defaultWith invalidOp
 
-                            if seal.clean then
-                                let! reclaim = store.TryBeginAutoReclaimWorktree(wt.id, DateTimeOffset.UtcNow)
+                            notices.Add("Sealed worktree outside this host's managed root: " + wt.path + ". " + reason)
+                        else
+                            notices.Add(reason + " " + wt.path)
+                    | Ok path when wt.state = WorktreeState.Creating && wt.ownerSession.IsNone ->
+                        match reconcileCreating store wt.id path with
+                        | Ok notice -> Option.iter notices.Add notice
+                        | Error reason -> notices.Add("Could not reconcile managed worktree " + path + ": " + reason)
+                    | Ok path when
+                        (wt.state = WorktreeState.Active && wt.ownerSession.IsNone)
+                        || (wt.state = WorktreeState.Sealed
+                            && wt.diffSummary.IsNone
+                            && Directory.Exists path)
+                        ->
+                        match! reconcileSealed wt with
+                        | Error reason -> notices.Add("Could not reconcile managed worktree " + path + ": " + reason)
+                        | Ok seal when wt.ownerSession.IsNone && not seal.clean ->
+                            notices.Add("Preserved unclaimed worktree for inspection: " + path)
+                        | _ -> ()
+                    | Ok path when
+                        wt.ownerSession.IsNone
+                        || wt.state = WorktreeState.Creating
+                        || wt.state = WorktreeState.ReclaimPending
+                        ->
+                        notices.Add("Preserved managed worktree requiring inspection: " + path)
+                    | Ok path when Directory.Exists path ->
+                        match! filteredGit path [ "status"; "--porcelain" ] ct with
+                        | Ok "" -> ()
+                        | Ok _ -> notices.Add("Preserved dirty managed worktree: " + path)
+                        | Error reason -> notices.Add("Could not inspect managed worktree " + path + ": " + reason)
+                    | Ok path -> notices.Add("Managed worktree directory is missing: " + path)
 
-                                if reclaim then
-                                    do!
-                                        (reclaimWorktree data wt.reference CancellationToken.None)
-                                            .GetAwaiter()
-                                            .GetResult()
-
-                                    do! store.MarkWorktreeReclaimed(wt.id, DateTimeOffset.UtcNow)
-
-                            return seal
-                        }
-
-                    match settled with
-                    | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
-                    | Ok seal when wt.ownerSession.IsNone && not seal.clean ->
-                        yield "Preserved unclaimed worktree for inspection: " + path
-                    | _ -> ()
-                | Ok path when
-                    wt.ownerSession.IsNone
-                    || wt.state = WorktreeState.Creating
-                    || wt.state = WorktreeState.ReclaimPending
-                    ->
-                    yield "Preserved managed worktree requiring inspection: " + path
-                | Ok path when Directory.Exists path ->
-                    match
-                        (filteredGit path [ "status"; "--porcelain" ] CancellationToken.None).GetAwaiter().GetResult()
-                    with
-                    | Ok "" -> ()
-                    | Ok _ -> yield "Preserved dirty managed worktree: " + path
-                    | Error reason -> yield "Could not inspect managed worktree " + path + ": " + reason
-                | Ok path -> yield "Managed worktree directory is missing: " + path
-        ]
+            return List.ofSeq notices
+        }

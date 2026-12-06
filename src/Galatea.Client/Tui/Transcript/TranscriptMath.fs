@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Frozen
 open System.Text
 
 module internal TranscriptMath =
@@ -94,286 +95,288 @@ module internal TranscriptMath =
         }
 
     let private symbols =
-        dict
-            [
-                "alpha", "α"
-                "beta", "β"
-                "gamma", "γ"
-                "delta", "δ"
-                "epsilon", "ϵ"
-                "zeta", "ζ"
-                "eta", "η"
-                "theta", "θ"
-                "iota", "ι"
-                "kappa", "κ"
-                "lambda", "λ"
-                "mu", "μ"
-                "nu", "ν"
-                "xi", "ξ"
-                "omicron", "ο"
-                "pi", "π"
-                "rho", "ρ"
-                "sigma", "σ"
-                "tau", "τ"
-                "upsilon", "υ"
-                "phi", "ϕ"
-                "chi", "χ"
-                "psi", "ψ"
-                "omega", "ω"
-                "Alpha", "Α"
-                "Beta", "Β"
-                "Gamma", "Γ"
-                "Delta", "Δ"
-                "Epsilon", "Ε"
-                "Zeta", "Ζ"
-                "Eta", "Η"
-                "Theta", "Θ"
-                "Iota", "Ι"
-                "Kappa", "Κ"
-                "Lambda", "Λ"
-                "Mu", "Μ"
-                "Nu", "Ν"
-                "Xi", "Ξ"
-                "Omicron", "Ο"
-                "Pi", "Π"
-                "Rho", "Ρ"
-                "Sigma", "Σ"
-                "Tau", "Τ"
-                "Upsilon", "Υ"
-                "Phi", "Φ"
-                "Chi", "Χ"
-                "Psi", "Ψ"
-                "Omega", "Ω"
-                "varepsilon", "ε"
-                "varphi", "φ"
-                "vartheta", "ϑ"
-                "varrho", "ϱ"
-                "varsigma", "ς"
-                "varpi", "ϖ"
-                "varkappa", "ϰ"
-                "times", "×"
-                "cdot", "⋅"
-                "div", "÷"
-                "pm", "±"
-                "mp", "∓"
-                "le", "≤"
-                "leq", "≤"
-                "ge", "≥"
-                "geq", "≥"
-                "ne", "≠"
-                "neq", "≠"
-                "approx", "≈"
-                "equiv", "≡"
-                "cong", "≅"
-                "sim", "∼"
-                "simeq", "≃"
-                "propto", "∝"
-                "ll", "≪"
-                "gg", "≫"
-                "in", "∈"
-                "notin", "∉"
-                "ni", "∋"
-                "subset", "⊂"
-                "subseteq", "⊆"
-                "supset", "⊃"
-                "supseteq", "⊇"
-                "cup", "∪"
-                "cap", "∩"
-                "setminus", "∖"
-                "emptyset", "∅"
-                "varnothing", "∅"
-                "forall", "∀"
-                "exists", "∃"
-                "nexists", "∄"
-                "neg", "¬"
-                "lnot", "¬"
-                "land", "∧"
-                "wedge", "∧"
-                "lor", "∨"
-                "vee", "∨"
-                "top", "⊤"
-                "bot", "⊥"
-                "to", "→"
-                "rightarrow", "→"
-                "leftarrow", "←"
-                "leftrightarrow", "↔"
-                "Rightarrow", "⇒"
-                "implies", "⇒"
-                "Leftarrow", "⇐"
-                "Leftrightarrow", "⇔"
-                "iff", "⇔"
-                "mapsto", "↦"
-                "uparrow", "↑"
-                "downarrow", "↓"
-                "infty", "∞"
-                "partial", "∂"
-                "nabla", "∇"
-                "sum", "∑"
-                "prod", "∏"
-                "coprod", "∐"
-                "int", "∫"
-                "iint", "∬"
-                "iiint", "∭"
-                "oint", "∮"
-                "dots", "…"
-                "ldots", "…"
-                "cdots", "⋯"
-                "vdots", "⋮"
-                "ddots", "⋱"
-                "angle", "∠"
-                "perp", "⊥"
-                "parallel", "∥"
-                "deg", "°"
-                "degree", "°"
-                "prime", "′"
-                "hbar", "ℏ"
-                "ell", "ℓ"
-                "Re", "ℜ"
-                "Im", "ℑ"
-                "aleph", "ℵ"
-                "langle", "⟨"
-                "rangle", "⟩"
-                "lfloor", "⌊"
-                "rfloor", "⌋"
-                "lceil", "⌈"
-                "rceil", "⌉"
-                "|", "‖"
-                "{", "{"
-                "}", "}"
-                "%", "%"
-                "_", "_"
-                "&", "&"
-                "#", "#"
-                "$", "$"
-                ",", " "
-                ";", " "
-                ":", " "
-                " ", " "
-                "quad", " "
-                "qquad", "  "
-                "!", ""
-            ]
+        [
+            "alpha", "α"
+            "beta", "β"
+            "gamma", "γ"
+            "delta", "δ"
+            "epsilon", "ϵ"
+            "zeta", "ζ"
+            "eta", "η"
+            "theta", "θ"
+            "iota", "ι"
+            "kappa", "κ"
+            "lambda", "λ"
+            "mu", "μ"
+            "nu", "ν"
+            "xi", "ξ"
+            "omicron", "ο"
+            "pi", "π"
+            "rho", "ρ"
+            "sigma", "σ"
+            "tau", "τ"
+            "upsilon", "υ"
+            "phi", "ϕ"
+            "chi", "χ"
+            "psi", "ψ"
+            "omega", "ω"
+            "Alpha", "Α"
+            "Beta", "Β"
+            "Gamma", "Γ"
+            "Delta", "Δ"
+            "Epsilon", "Ε"
+            "Zeta", "Ζ"
+            "Eta", "Η"
+            "Theta", "Θ"
+            "Iota", "Ι"
+            "Kappa", "Κ"
+            "Lambda", "Λ"
+            "Mu", "Μ"
+            "Nu", "Ν"
+            "Xi", "Ξ"
+            "Omicron", "Ο"
+            "Pi", "Π"
+            "Rho", "Ρ"
+            "Sigma", "Σ"
+            "Tau", "Τ"
+            "Upsilon", "Υ"
+            "Phi", "Φ"
+            "Chi", "Χ"
+            "Psi", "Ψ"
+            "Omega", "Ω"
+            "varepsilon", "ε"
+            "varphi", "φ"
+            "vartheta", "ϑ"
+            "varrho", "ϱ"
+            "varsigma", "ς"
+            "varpi", "ϖ"
+            "varkappa", "ϰ"
+            "times", "×"
+            "cdot", "⋅"
+            "div", "÷"
+            "pm", "±"
+            "mp", "∓"
+            "le", "≤"
+            "leq", "≤"
+            "ge", "≥"
+            "geq", "≥"
+            "ne", "≠"
+            "neq", "≠"
+            "approx", "≈"
+            "equiv", "≡"
+            "cong", "≅"
+            "sim", "∼"
+            "simeq", "≃"
+            "propto", "∝"
+            "ll", "≪"
+            "gg", "≫"
+            "in", "∈"
+            "notin", "∉"
+            "ni", "∋"
+            "subset", "⊂"
+            "subseteq", "⊆"
+            "supset", "⊃"
+            "supseteq", "⊇"
+            "cup", "∪"
+            "cap", "∩"
+            "setminus", "∖"
+            "emptyset", "∅"
+            "varnothing", "∅"
+            "forall", "∀"
+            "exists", "∃"
+            "nexists", "∄"
+            "neg", "¬"
+            "lnot", "¬"
+            "land", "∧"
+            "wedge", "∧"
+            "lor", "∨"
+            "vee", "∨"
+            "top", "⊤"
+            "bot", "⊥"
+            "to", "→"
+            "rightarrow", "→"
+            "leftarrow", "←"
+            "leftrightarrow", "↔"
+            "Rightarrow", "⇒"
+            "implies", "⇒"
+            "Leftarrow", "⇐"
+            "Leftrightarrow", "⇔"
+            "iff", "⇔"
+            "mapsto", "↦"
+            "uparrow", "↑"
+            "downarrow", "↓"
+            "infty", "∞"
+            "partial", "∂"
+            "nabla", "∇"
+            "sum", "∑"
+            "prod", "∏"
+            "coprod", "∐"
+            "int", "∫"
+            "iint", "∬"
+            "iiint", "∭"
+            "oint", "∮"
+            "dots", "…"
+            "ldots", "…"
+            "cdots", "⋯"
+            "vdots", "⋮"
+            "ddots", "⋱"
+            "angle", "∠"
+            "perp", "⊥"
+            "parallel", "∥"
+            "deg", "°"
+            "degree", "°"
+            "prime", "′"
+            "hbar", "ℏ"
+            "ell", "ℓ"
+            "Re", "ℜ"
+            "Im", "ℑ"
+            "aleph", "ℵ"
+            "langle", "⟨"
+            "rangle", "⟩"
+            "lfloor", "⌊"
+            "rfloor", "⌋"
+            "lceil", "⌈"
+            "rceil", "⌉"
+            "|", "‖"
+            "{", "{"
+            "}", "}"
+            "%", "%"
+            "_", "_"
+            "&", "&"
+            "#", "#"
+            "$", "$"
+            ",", " "
+            ";", " "
+            ":", " "
+            " ", " "
+            "quad", " "
+            "qquad", "  "
+            "!", ""
+        ]
+        |> fun entries -> entries.ToFrozenDictionary(fst, snd)
+
+    let private symbolLookup = symbols.GetAlternateLookup<ReadOnlySpan<char>>()
 
     let private superscript =
-        dict
-            [
-                '0', '⁰'
-                '1', '¹'
-                '2', '²'
-                '3', '³'
-                '4', '⁴'
-                '5', '⁵'
-                '6', '⁶'
-                '7', '⁷'
-                '8', '⁸'
-                '9', '⁹'
-                '+', '⁺'
-                '-', '⁻'
-                '=', '⁼'
-                '(', '⁽'
-                ')', '⁾'
-                'a', 'ᵃ'
-                'b', 'ᵇ'
-                'c', 'ᶜ'
-                'd', 'ᵈ'
-                'e', 'ᵉ'
-                'f', 'ᶠ'
-                'g', 'ᵍ'
-                'h', 'ʰ'
-                'i', 'ⁱ'
-                'j', 'ʲ'
-                'k', 'ᵏ'
-                'l', 'ˡ'
-                'm', 'ᵐ'
-                'n', 'ⁿ'
-                'o', 'ᵒ'
-                'p', 'ᵖ'
-                'r', 'ʳ'
-                's', 'ˢ'
-                't', 'ᵗ'
-                'u', 'ᵘ'
-                'v', 'ᵛ'
-                'w', 'ʷ'
-                'x', 'ˣ'
-                'y', 'ʸ'
-                'z', 'ᶻ'
-                'A', 'ᴬ'
-                'B', 'ᴮ'
-                'D', 'ᴰ'
-                'E', 'ᴱ'
-                'G', 'ᴳ'
-                'H', 'ᴴ'
-                'I', 'ᴵ'
-                'J', 'ᴶ'
-                'K', 'ᴷ'
-                'L', 'ᴸ'
-                'M', 'ᴹ'
-                'N', 'ᴺ'
-                'O', 'ᴼ'
-                'P', 'ᴾ'
-                'R', 'ᴿ'
-                'T', 'ᵀ'
-                'U', 'ᵁ'
-                'V', 'ⱽ'
-                'W', 'ᵂ'
-                'α', 'ᵅ'
-                'β', 'ᵝ'
-                'γ', 'ᵞ'
-                'δ', 'ᵟ'
-                'ε', 'ᵋ'
-                'ϵ', 'ᵋ'
-                'θ', 'ᶿ'
-                'ι', 'ᶥ'
-                'ɩ', 'ᶥ'
-                'φ', 'ᵠ'
-                'ϕ', 'ᵠ'
-                'χ', 'ᵡ'
-            ]
+        [
+            '0', '⁰'
+            '1', '¹'
+            '2', '²'
+            '3', '³'
+            '4', '⁴'
+            '5', '⁵'
+            '6', '⁶'
+            '7', '⁷'
+            '8', '⁸'
+            '9', '⁹'
+            '+', '⁺'
+            '-', '⁻'
+            '=', '⁼'
+            '(', '⁽'
+            ')', '⁾'
+            'a', 'ᵃ'
+            'b', 'ᵇ'
+            'c', 'ᶜ'
+            'd', 'ᵈ'
+            'e', 'ᵉ'
+            'f', 'ᶠ'
+            'g', 'ᵍ'
+            'h', 'ʰ'
+            'i', 'ⁱ'
+            'j', 'ʲ'
+            'k', 'ᵏ'
+            'l', 'ˡ'
+            'm', 'ᵐ'
+            'n', 'ⁿ'
+            'o', 'ᵒ'
+            'p', 'ᵖ'
+            'r', 'ʳ'
+            's', 'ˢ'
+            't', 'ᵗ'
+            'u', 'ᵘ'
+            'v', 'ᵛ'
+            'w', 'ʷ'
+            'x', 'ˣ'
+            'y', 'ʸ'
+            'z', 'ᶻ'
+            'A', 'ᴬ'
+            'B', 'ᴮ'
+            'D', 'ᴰ'
+            'E', 'ᴱ'
+            'G', 'ᴳ'
+            'H', 'ᴴ'
+            'I', 'ᴵ'
+            'J', 'ᴶ'
+            'K', 'ᴷ'
+            'L', 'ᴸ'
+            'M', 'ᴹ'
+            'N', 'ᴺ'
+            'O', 'ᴼ'
+            'P', 'ᴾ'
+            'R', 'ᴿ'
+            'T', 'ᵀ'
+            'U', 'ᵁ'
+            'V', 'ⱽ'
+            'W', 'ᵂ'
+            'α', 'ᵅ'
+            'β', 'ᵝ'
+            'γ', 'ᵞ'
+            'δ', 'ᵟ'
+            'ε', 'ᵋ'
+            'ϵ', 'ᵋ'
+            'θ', 'ᶿ'
+            'ι', 'ᶥ'
+            'ɩ', 'ᶥ'
+            'φ', 'ᵠ'
+            'ϕ', 'ᵠ'
+            'χ', 'ᵡ'
+        ]
+        |> fun entries -> entries.ToFrozenDictionary(fst, snd)
 
     let private subscript =
-        dict
-            [
-                '0', '₀'
-                '1', '₁'
-                '2', '₂'
-                '3', '₃'
-                '4', '₄'
-                '5', '₅'
-                '6', '₆'
-                '7', '₇'
-                '8', '₈'
-                '9', '₉'
-                '+', '₊'
-                '-', '₋'
-                '=', '₌'
-                '(', '₍'
-                ')', '₎'
-                'a', 'ₐ'
-                'e', 'ₑ'
-                'h', 'ₕ'
-                'i', 'ᵢ'
-                'j', 'ⱼ'
-                'k', 'ₖ'
-                'l', 'ₗ'
-                'm', 'ₘ'
-                'n', 'ₙ'
-                'o', 'ₒ'
-                'p', 'ₚ'
-                'r', 'ᵣ'
-                's', 'ₛ'
-                't', 'ₜ'
-                'u', 'ᵤ'
-                'v', 'ᵥ'
-                'x', 'ₓ'
-                'β', 'ᵦ'
-                'γ', 'ᵧ'
-                'ρ', 'ᵨ'
-                'φ', 'ᵩ'
-                'ϕ', 'ᵩ'
-                'χ', 'ᵪ'
-            ]
+        [
+            '0', '₀'
+            '1', '₁'
+            '2', '₂'
+            '3', '₃'
+            '4', '₄'
+            '5', '₅'
+            '6', '₆'
+            '7', '₇'
+            '8', '₈'
+            '9', '₉'
+            '+', '₊'
+            '-', '₋'
+            '=', '₌'
+            '(', '₍'
+            ')', '₎'
+            'a', 'ₐ'
+            'e', 'ₑ'
+            'h', 'ₕ'
+            'i', 'ᵢ'
+            'j', 'ⱼ'
+            'k', 'ₖ'
+            'l', 'ₗ'
+            'm', 'ₘ'
+            'n', 'ₙ'
+            'o', 'ₒ'
+            'p', 'ₚ'
+            'r', 'ᵣ'
+            's', 'ₛ'
+            't', 'ₜ'
+            'u', 'ᵤ'
+            'v', 'ᵥ'
+            'x', 'ₓ'
+            'β', 'ᵦ'
+            'γ', 'ᵧ'
+            'ρ', 'ᵨ'
+            'φ', 'ᵩ'
+            'ϕ', 'ᵩ'
+            'χ', 'ᵪ'
+        ]
+        |> fun entries -> entries.ToFrozenDictionary(fst, snd)
 
-    let private script (alphabet: Collections.Generic.IDictionary<char, char>) (text: string) =
+    let private script (alphabet: FrozenDictionary<char, char>) (text: string) =
         let mapped = Array.zeroCreate text.Length
         let mutable index = 0
         let mutable valid = true
@@ -492,106 +495,106 @@ module internal TranscriptMath =
                     else
                         index <- index + Globalization.StringInfo.GetNextTextElementLength(source, index)
 
-                let name = raw nameStart
-
-                let requiredGroup convert =
-                    let previous = index
-                    skipSpaces ()
-
-                    if at '{' then
-                        group depth '}' convert
-                    else
-                        index <- previous
-                        None
-
-                match name with
-                | "frac"
-                | "dfrac"
-                | "tfrac" ->
-                    requiredGroup true
-                    |> Option.bind (fun numerator ->
-                        requiredGroup true
-                        |> Option.map (fun denominator -> argument numerator + "/" + argument denominator))
-                    |> Option.defaultWith (fun () -> raw start)
-                | "sqrt" ->
-                    let previous = index
-                    skipSpaces ()
-
-                    if at '[' then
-                        group depth ']' true
-                        |> Option.bind (fun degree ->
-                            requiredGroup true
-                            |> Option.map (fun radicand ->
-                                match script superscript degree with
-                                | Some power -> power + "√(" + radicand + ")"
-                                | None -> "root(" + degree + ", " + radicand + ")"))
-                        |> Option.defaultWith (fun () -> raw start)
-                    else
-                        index <- previous
-
-                        requiredGroup true
-                        |> Option.map (fun radicand -> "√" + argument radicand)
-                        |> Option.defaultWith (fun () -> raw start)
-                | "text"
-                | "mathrm"
-                | "mathbf"
-                | "mathit"
-                | "mathsf"
-                | "mathtt"
-                | "operatorname" -> requiredGroup (name <> "text") |> Option.defaultWith (fun () -> raw start)
-                | "mathbb" ->
-                    match requiredGroup true with
-                    | Some "R" -> "ℝ"
-                    | Some "N" -> "ℕ"
-                    | Some "Z" -> "ℤ"
-                    | Some "Q" -> "ℚ"
-                    | Some "C" -> "ℂ"
-                    | _ -> raw start
-                | "sin"
-                | "cos"
-                | "tan"
-                | "cot"
-                | "sec"
-                | "csc"
-                | "arcsin"
-                | "arccos"
-                | "arctan"
-                | "sinh"
-                | "cosh"
-                | "tanh"
-                | "log"
-                | "ln"
-                | "exp"
-                | "lim"
-                | "max"
-                | "min"
-                | "sup"
-                | "inf"
-                | "det"
-                | "dim"
-                | "ker"
-                | "arg"
-                | "gcd"
-                | "mod" -> name
-                | "bmod" -> "mod"
-                | "pmod" ->
-                    let nameEnd = index
-
-                    requiredGroup true
-                    |> Option.map (fun value -> "(mod " + value + ")")
-                    |> Option.defaultWith (fun () -> if index = nameEnd then "mod" else raw start)
-                | "left"
-                | "right" ->
-                    skipSpaces ()
-
-                    if at '.' then
-                        index <- index + 1
-
-                    ""
+                match symbolLookup.TryGetValue(source.AsSpan(nameStart, index - nameStart)) with
+                | true, value -> value
                 | _ ->
-                    match symbols.TryGetValue name with
-                    | true, value -> value
-                    | false, _ ->
+                    let name = raw nameStart
+
+                    let requiredGroup convert =
+                        let previous = index
+                        skipSpaces ()
+
+                        if at '{' then
+                            group depth '}' convert
+                        else
+                            index <- previous
+                            None
+
+                    match name with
+                    | "frac"
+                    | "dfrac"
+                    | "tfrac" ->
+                        requiredGroup true
+                        |> Option.bind (fun numerator ->
+                            requiredGroup true
+                            |> Option.map (fun denominator -> argument numerator + "/" + argument denominator))
+                        |> Option.defaultWith (fun () -> raw start)
+                    | "sqrt" ->
+                        let previous = index
+                        skipSpaces ()
+
+                        if at '[' then
+                            group depth ']' true
+                            |> Option.bind (fun degree ->
+                                requiredGroup true
+                                |> Option.map (fun radicand ->
+                                    match script superscript degree with
+                                    | Some power -> power + "√(" + radicand + ")"
+                                    | None -> "root(" + degree + ", " + radicand + ")"))
+                            |> Option.defaultWith (fun () -> raw start)
+                        else
+                            index <- previous
+
+                            requiredGroup true
+                            |> Option.map (fun radicand -> "√" + argument radicand)
+                            |> Option.defaultWith (fun () -> raw start)
+                    | "text"
+                    | "mathrm"
+                    | "mathbf"
+                    | "mathit"
+                    | "mathsf"
+                    | "mathtt"
+                    | "operatorname" -> requiredGroup (name <> "text") |> Option.defaultWith (fun () -> raw start)
+                    | "mathbb" ->
+                        match requiredGroup true with
+                        | Some "R" -> "ℝ"
+                        | Some "N" -> "ℕ"
+                        | Some "Z" -> "ℤ"
+                        | Some "Q" -> "ℚ"
+                        | Some "C" -> "ℂ"
+                        | _ -> raw start
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "cot"
+                    | "sec"
+                    | "csc"
+                    | "arcsin"
+                    | "arccos"
+                    | "arctan"
+                    | "sinh"
+                    | "cosh"
+                    | "tanh"
+                    | "log"
+                    | "ln"
+                    | "exp"
+                    | "lim"
+                    | "max"
+                    | "min"
+                    | "sup"
+                    | "inf"
+                    | "det"
+                    | "dim"
+                    | "ker"
+                    | "arg"
+                    | "gcd"
+                    | "mod" -> name
+                    | "bmod" -> "mod"
+                    | "pmod" ->
+                        let nameEnd = index
+
+                        requiredGroup true
+                        |> Option.map (fun value -> "(mod " + value + ")")
+                        |> Option.defaultWith (fun () -> if index = nameEnd then "mod" else raw start)
+                    | "left"
+                    | "right" ->
+                        skipSpaces ()
+
+                        if at '.' then
+                            index <- index + 1
+
+                        ""
+                    | _ ->
                         while at '{' do
                             group depth '}' false |> ignore
 

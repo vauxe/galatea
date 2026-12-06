@@ -328,7 +328,7 @@ let tests =
                     <| fun () ->
                         let initial =
                             { seeded "main" "session" with
-                                connected = true
+                                connection = ConnectionState.Connected
                             }
 
                         let call =
@@ -1090,7 +1090,10 @@ let tests =
                         let initial =
                             seeded "main" "session"
                             |> historyPage old None
-                            |> fun state -> { state with connected = true }
+                            |> fun state ->
+                                { state with
+                                    connection = ConnectionState.Connected
+                                }
 
                         let pending, _ =
                             ClientDrafts.beginMessage

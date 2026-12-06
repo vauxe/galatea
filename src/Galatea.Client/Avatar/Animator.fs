@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Numerics
 
 /// Borrowed until the owning evaluator runs again. Upload before the next evaluation.
+[<NoComparison>]
 type Pose =
     {
         Matrices: Matrix4x4 array
@@ -216,7 +217,7 @@ module Animator =
                         if w <> 0.f && (Morph.groups morphs[m]).Length > 0 then
                             scratchWeights[m] <- 0.f
 
-                            for target, factor in (Morph.groups morphs[m]) do
+                            for struct (target, factor) in (Morph.groups morphs[m]) do
                                 if target >= 0 && target < weights.Length && target <> m then
                                     let prev = weights[target]
                                     let next = Math.Clamp(prev + w * factor, 0.f, 2.f)

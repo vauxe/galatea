@@ -146,7 +146,7 @@ let private existingTests =
 
                     let initial =
                         { initial with
-                            connected = true
+                            connection = ConnectionState.Connected
                             metadataRefresh = [ "main" ]
                             conversations =
                                 initial.conversations.Add(
@@ -364,7 +364,13 @@ let private existingTests =
 
                     Expect.equal (ClientState.composerEditor unavailable).Text "unsent" "keep the original draft"
 
-                    let offline = query "Reconnect" { initial with connected = false }
+                    let offline =
+                        query
+                            "Reconnect"
+                            { initial with
+                                connection = ConnectionState.Disconnected
+                            }
+
                     let reconnected, effects = apply (ClientAction.AcceptOmni None) offline
 
                     Expect.equal effects [ ClientEffect.Reconnect ] "reconnect is an effect"
@@ -375,7 +381,10 @@ let private existingTests =
                         "unsent"
                         "keep the draft through reconnect"
 
-                    let online = { offline with connected = true }
+                    let online =
+                        { offline with
+                            connection = ConnectionState.Connected
+                        }
 
                     let ignored, effects =
                         apply (ClientAction.AcceptOmni(Some ClientAction.Reconnect)) online
@@ -470,7 +479,11 @@ let private existingTests =
                             (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                             (ClientState.create (absolutePath "/project") "main")
 
-                    let initial = { initial with connected = true }
+                    let initial =
+                        { initial with
+                            connection = ConnectionState.Connected
+                        }
+
                     let primed, effects = apply ClientAction.Escape initial
                     Expect.isTrue primed.interaction.backtrackPrimed "first press primes"
                     Expect.isNone primed.panel "first press does not open a view"
@@ -778,7 +791,7 @@ let private existingTests =
                 <| fun () ->
                     let initial =
                         { ClientState.create (absolutePath "/project") "main" with
-                            connected = true
+                            connection = ConnectionState.Connected
                         }
 
                     let reload =
@@ -881,7 +894,7 @@ let private existingTests =
 
                     let initial =
                         { initial with
-                            connected = true
+                            connection = ConnectionState.Connected
                             interaction =
                                 { initial.interaction with
                                     terminal =
@@ -1303,7 +1316,7 @@ let private existingTests =
                             initial
 
                     Expect.equal
-                        (ClientState.call "s" "a/c2" loaded |> Option.map _.state)
+                        (ClientState.call "s" (CallRef.Call "a/c2") loaded |> Option.map _.state)
                         (Some CallRunState.Blocked)
                         "a task waiting for approval restores its Call from history"
 
@@ -1364,7 +1377,7 @@ let private existingTests =
                         "the current item uses the waiting task"
 
                     Expect.equal
-                        (ClientState.call "s" "old/same" state |> Option.bind _.result)
+                        (ClientState.call "s" (CallRef.Call "old/same") state |> Option.bind _.result)
                         (Some "older result")
                         "Call details use the exact task"
 
@@ -2038,7 +2051,7 @@ let private existingTests =
                             "requests omit absent optional text instead of sending null"
 
                     let filters =
-                        { SessionsQuery.empty with
+                        {
                             session_id = Some "session"
                             query = Some "hello"
                             directory = Some(absolutePath "/project")
@@ -2146,7 +2159,7 @@ let private existingTests =
                     let shellItem = (ClientState.conversation running).items["shell:shell"]
 
                     Expect.equal
-                        shellItem.metadata.Value.shell
+                        shellItem.shell
                         (Some(ShellMetadata.Running "pwd"))
                         "the running item carries its command"
 
@@ -2715,7 +2728,11 @@ let private existingTests =
 
                     let initial =
                         { initial with
-                            panel = Some(ClientPanel.create (PanelId 1L) "main" (PanelPage.Tools ToolsModel.Empty))
+                            panelStack =
+                                PanelStack.show (
+                                    (ClientPanel.create (PanelId 1L) "main" (PanelPage.Tools ToolsModel.Empty)),
+                                    []
+                                )
                         }
 
                     let pending, effects =
@@ -3003,7 +3020,7 @@ let private existingTests =
 
                         let initial =
                             { initial with
-                                connected = true
+                                connection = ConnectionState.Connected
                                 interaction =
                                     { initial.interaction with
                                         terminal =
@@ -3098,7 +3115,7 @@ let private existingTests =
 
                     Expect.equal
                         opened.interaction.terminal.FocusedKey
-                        (opened.panel.Value.keyScope.key "query")
+                        (opened.panel.Value.ControlKey "query")
                         "Search focuses its own query instead of reusing the old control"
 
                     let closed, _ = apply ClientAction.ClosePanel opened
@@ -3154,7 +3171,7 @@ let private existingTests =
                                 { browser.interaction with
                                     terminal =
                                         { browser.interaction.terminal with
-                                            FocusedKey = browser.panel.Value.keyScope.key "hub:list"
+                                            FocusedKey = browser.panel.Value.ControlKey "hub:list"
                                             FocusedRegion = "panel"
                                         }
                                 }
@@ -3189,7 +3206,7 @@ let private existingTests =
 
                     Expect.equal
                         restored.interaction.terminal.FocusedKey
-                        (browser.panel.Value.keyScope.key "hub:list")
+                        (browser.panel.Value.ControlKey "hub:list")
                         "identity focus survives inspection"
 
                     let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
@@ -3202,7 +3219,7 @@ let private existingTests =
 
                     Expect.equal
                         restored.interaction.terminal.FocusedKey
-                        (restored.panel.Value.keyScope.key "hub:list")
+                        (restored.panel.Value.ControlKey "hub:list")
                         "Settings restores focus"
 
                     let conversation = step ClientAction.JumpToLatest settings

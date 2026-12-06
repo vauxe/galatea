@@ -425,7 +425,7 @@ let private integration =
                                                 [
                                                     "context_only", box (true)
                                                     "text", box (text)
-                                                    "attachments", box ([])
+                                                    "attachments", box ([]: string list)
                                                     "target",
                                                     box (
                                                         (TestJson.objectValue
@@ -499,8 +499,15 @@ let private integration =
                                 close = fun () -> Task.CompletedTask
                             }
 
-                        use service =
-                            AgentService.Open(directory, configuration, store, transport, services)
+                        use! service =
+                            AgentService.Open(
+                                directory,
+                                configuration,
+                                store,
+                                transport,
+                                services,
+                                CancellationToken.None
+                            )
 
                         let renaming =
                             TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -940,7 +947,7 @@ let private integration =
                                                 [
                                                     "text", box ("saved context")
                                                     "context_only", box (true)
-                                                    "attachments", box ([])
+                                                    "attachments", box ([]: string list)
                                                     "target",
                                                     box (
                                                         (TestJson.objectValue
@@ -1089,7 +1096,7 @@ let private integration =
                                                                     (TestJson.objectValue
                                                                         [
                                                                             "text", box (text)
-                                                                            "attachments", box ([])
+                                                                            "attachments", box ([]: string list)
                                                                             "context_only", box (false)
                                                                             "target",
                                                                             box (
@@ -1126,7 +1133,7 @@ let private integration =
                                                                         [
                                                                             "text", box (text)
                                                                             "context_only", box (true)
-                                                                            "attachments", box ([])
+                                                                            "attachments", box ([]: string list)
                                                                             "target",
                                                                             box (
                                                                                 (JsonElement.Parse

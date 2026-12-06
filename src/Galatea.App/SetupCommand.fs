@@ -169,23 +169,23 @@ module internal SetupCommand =
             try
                 let previous = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
 
-                let! registration = signIn onPrompt path consent cancellation
+                match! signIn onPrompt path consent cancellation with
+                | Error((error: Galatea.Agent.ProviderError), _) -> return LoginOutcome.Failed error.message
+                | Ok registration ->
+                    let changed = accountChanged directory path configuredPaths previous registration
 
-                let changed = accountChanged directory path configuredPaths previous registration
-
-                return
-                    LoginOutcome.SignedIn(
-                        changed
-                        && (BackendDiscovery.running directory
-                            |> Result.toOption
-                            |> Option.flatten
-                            |> Option.isSome)
-                    )
+                    return
+                        LoginOutcome.SignedIn(
+                            changed
+                            && (BackendDiscovery.running directory
+                                |> Result.toOption
+                                |> Option.flatten
+                                |> Option.isSome)
+                        )
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> return LoginOutcome.Cancelled
             | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                 return LoginOutcome.Failed "ChatGPT sign-in timed out. Please try again."
-            | ProviderErrors.Failure(error, _) -> return LoginOutcome.Failed error.message
             | :? InvalidDataException
             | :? Text.DecoderFallbackException
             | :? NotSupportedException
@@ -227,7 +227,7 @@ module internal SetupCommand =
                             })
                 | LocalRegistration custom ->
                     let! models = ChatGptLogin.models (path custom) deadline.Token
-                    return Ok models
+                    return models |> Result.mapError (fun (error, _) -> error.message)
                 | AnthropicApi(endpoint, credential) ->
                     return! queryApi AnthropicModels.queryModels ProviderKind.Anthropic endpoint credential
                 | OpenAiApi(kind, endpoint, credential) ->
@@ -235,7 +235,6 @@ module internal SetupCommand =
             with
             | :? OperationCanceledException when deadline.IsCancellationRequested ->
                 return Error "Model discovery timed out or was cancelled."
-            | ProviderErrors.Failure(error, _) -> return Error error.message
             | :? IOException as error -> return Error error.Message
             | :? UnauthorizedAccessException as error -> return Error error.Message
         }
@@ -272,7 +271,7 @@ module internal SetupCommand =
                     saveOfflineOrHost directory
             saveCompanion =
                 fun baseline edited ->
-                    ClientPreferences.update prefs (fun disk ->
+                    ClientPreferences.updateAsync prefs (fun disk ->
                         ClientPreferences.mergeEdit
                             { disk with companion = baseline }
                             { disk with companion = edited }

@@ -100,6 +100,18 @@ let tests =
                         "nested runtime assets are preserved"
 
                     expectClean root bin 1))
+            testCase "refuses a symbolic install lock before invoking publish" (fun () ->
+                withDirectory (fun root bin ->
+                    Directory.CreateDirectory root |> ignore
+                    let target = Path.Combine(root, "unrelated")
+                    File.WriteAllText(target, "untouched")
+                    File.CreateSymbolicLink(Path.Combine(root, "install.lock"), target) |> ignore
+
+                    Expect.throwsT<IOException>
+                        (fun () -> LocalInstall.install root bin (fun _ -> failtest "publish ran") |> ignore)
+                        "a symbolic lock is refused"
+
+                    Expect.equal (File.ReadAllText target) "untouched" "the linked file remains intact"))
             testCase "reinstalling an earlier identical payload reuses its immutable directory" (fun () ->
                 withDirectory (fun root bin ->
                     let command = LocalInstall.install root bin (publish "first")

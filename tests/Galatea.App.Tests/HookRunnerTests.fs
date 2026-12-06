@@ -285,7 +285,7 @@ let tests =
                                             }
                                         directory = Some directory
                                         sessionDirectory = directory
-                                        worktreeReads = fun () -> Ok(None, [])
+                                        worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
                                         reviewedPath = None
                                         commitObservation = fun commit -> commit ()
                                         yieldTurn = ignore

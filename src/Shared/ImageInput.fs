@@ -1,6 +1,7 @@
 module internal Galatea.Imaging.ImageInput
 
 open System
+open System.Buffers
 open System.Buffers.Binary
 open System.IO
 open System.IO.Compression
@@ -30,8 +31,10 @@ let private crcTable =
 
 // ZLibStream checks Adler-32 but normally accepts underlying EOF as a short read.
 // Only the zlib end marker may terminate this stream.
-type private IdatStream() =
-    inherit MemoryStream()
+type private IdatStream(buffer: byte[]) =
+    inherit MemoryStream(buffer, 0, buffer.Length, true, false)
+
+    do base.SetLength(0)
 
     override this.Read(buffer, offset, count) =
         if count > 0 && this.Position = this.Length then
@@ -79,8 +82,14 @@ let private scanlineBytes (info: ImageInfo) (png: PngInfo) =
     else
         pass (0, 0, 1, 1)
 
-let private checkPng (data: byte[]) info png =
-    use compressed = new IdatStream()
+let private idat = "IDAT"B
+let private iccp = "iCCP"B
+let private iend = "IEND"B
+let private iccProfile = "ICC_PROFILE\000"B
+let private webpExtended = "VP8X"B
+
+let private checkPngChunks (data: byte[]) compressedBuffer readBuffer info png =
+    use compressed = new IdatStream(compressedBuffer)
     let mutable hasIcc = false
     let mutable pos = 8
     let mutable ended = false
@@ -95,7 +104,7 @@ let private checkPng (data: byte[]) info png =
             incomplete ()
 
         let count = int length
-        let chunk = data.AsSpan(pos + 4, count + 4)
+        let chunk = ReadOnlySpan(data, pos + 4, count + 4)
 
         let crc =
             BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan<byte>(data, pos + 8 + count, 4))
@@ -110,12 +119,12 @@ let private checkPng (data: byte[]) info png =
 
         let kind = chunk.Slice(0, 4)
 
-        if kind.SequenceEqual("IDAT"B) then
+        if kind.SequenceEqual idat then
             compressed.Write(data, pos + 8, count)
-        elif kind.SequenceEqual("iCCP"B) then
+        elif kind.SequenceEqual iccp then
             hasIcc <- true
 
-        ended <- kind.SequenceEqual("IEND"B)
+        ended <- kind.SequenceEqual iend
 
         if ended && count <> 0 then
             incomplete ()
@@ -124,10 +133,9 @@ let private checkPng (data: byte[]) info png =
 
     compressed.Position <- 0
     use inflater = new ZLibStream(compressed, CompressionMode.Decompress)
-    let buffer = Array.zeroCreate<byte> 8192
     let expected = scanlineBytes info png
     let mutable total = 0L
-    let mutable count = inflater.Read(buffer)
+    let mutable count = inflater.Read(readBuffer, 0, 8192)
 
     while count > 0 do
         total <- total + int64 count
@@ -135,12 +143,26 @@ let private checkPng (data: byte[]) info png =
         if total > expected then
             incomplete ()
 
-        count <- inflater.Read(buffer)
+        count <- inflater.Read(readBuffer, 0, 8192)
 
     if total <> expected then
         incomplete ()
 
     hasIcc
+
+let private checkPng (data: byte[]) info png =
+    let pool = ArrayPool<byte>.Shared
+    let compressed = pool.Rent data.Length
+
+    try
+        let buffer = pool.Rent 8192
+
+        try
+            checkPngChunks data compressed buffer info png
+        finally
+            pool.Return(buffer, clearArray = true)
+    finally
+        pool.Return(compressed, clearArray = true)
 
 let private checkJpeg (data: byte[]) =
     // Skip length-delimited metadata. Inside entropy scans FF00 is a stuffed data byte.
@@ -181,7 +203,8 @@ let private checkJpeg (data: byte[]) =
 
             if
                 marker = 0xe2uy
-                && data.AsSpan(pos + 2, length - 2).StartsWith("ICC_PROFILE\000"B)
+                && length - 2 >= iccProfile.Length
+                && ReadOnlySpan(data, pos + 2, iccProfile.Length).SequenceEqual iccProfile
             then
                 hasIcc <- true
 
@@ -202,7 +225,7 @@ let load (data: byte[]) (info: ImageInfo) options =
                 | "image/jpeg" -> checkJpeg data
                 | "image/webp" ->
                     data.Length >= 21
-                    && data.AsSpan(12, 4).SequenceEqual("VP8X"B)
+                    && ReadOnlySpan(data, 12, 4).SequenceEqual webpExtended
                     && data[20] &&& 0x20uy <> 0uy
                 | _ -> false
 

@@ -58,6 +58,9 @@ module internal RequestImage =
 type internal RequestContent(body: JsonObject) =
     inherit HttpContent()
 
+    let flushThreshold = 16 * 1024
+    let textChunk = 4096
+
     let encode (json: ReadOnlyMemory<byte> -> Task) (base64: byte[] -> Task) =
         let buffer = ArrayBufferWriter<byte>()
         let writer = new Utf8JsonWriter(buffer, JsonCodec.compact)
@@ -100,15 +103,15 @@ type internal RequestContent(body: JsonObject) =
                         buffer.ResetWrittenCount()
                     | _ ->
                         match value.TryGetValue<string>() with
-                        | true, NonNull text when text.Length > 4096 ->
-                            for offset in 0..4096 .. text.Length - 1 do
-                                let count = min 4096 (text.Length - offset)
+                        | true, NonNull text when text.Length > textChunk ->
+                            for offset in 0..textChunk .. text.Length - 1 do
+                                let count = min textChunk (text.Length - offset)
                                 writer.WriteStringValueSegment(text.AsSpan(offset, count), offset + count = text.Length)
                                 do! flush ()
                         | _ -> value.WriteTo writer
                 | _ -> invalidOp "Unexpected JSON node."
 
-                if writer.BytesPending + buffer.WrittenCount >= 16 * 1024 then
+                if writer.BytesPending + buffer.WrittenCount >= flushThreshold then
                     do! flush ()
             }
 
@@ -139,15 +142,52 @@ type internal RequestContent(body: JsonObject) =
     override _.SerializeToStreamAsync(output, _, cancellation) = copy output cancellation
 
     override _.TryComputeLength(result: byref<int64>) =
-        let mutable length = 0L
+        let buffer = ArrayBufferWriter<byte>()
+        use writer = new Utf8JsonWriter(buffer, JsonCodec.compact)
+        let mutable imageBytes = 0L
 
-        let count bytes =
-            length <- length + bytes
-            Task.CompletedTask
-        // Neither length callback performs I/O.
-        (encode (fun bytes -> count (int64 bytes.Length)) (fun bytes -> count ((int64 bytes.Length + 2L) / 3L * 4L)))
-            .GetAwaiter()
-            .GetResult()
+        let flush () =
+            writer.Flush()
+            buffer.ResetWrittenCount()
 
-        result <- length
+        let rec measure (node: JsonNode | null) =
+            match node with
+            | null -> writer.WriteNullValue()
+            | :? JsonObject as fields ->
+                writer.WriteStartObject()
+
+                for field in fields do
+                    writer.WritePropertyName field.Key
+                    measure field.Value
+
+                writer.WriteEndObject()
+            | :? JsonArray as items ->
+                writer.WriteStartArray()
+
+                for item in items do
+                    measure item
+
+                writer.WriteEndArray()
+            | :? JsonValue as value ->
+                match value.TryGetValue<RequestImage>() with
+                | true, NonNull image ->
+                    writer.WriteStringValue image.prefix
+                    imageBytes <- imageBytes + (int64 image.bytes.Length + 2L) / 3L * 4L
+                    flush ()
+                | _ ->
+                    match value.TryGetValue<string>() with
+                    | true, NonNull text when text.Length > textChunk ->
+                        for offset in 0..textChunk .. text.Length - 1 do
+                            let count = min textChunk (text.Length - offset)
+                            writer.WriteStringValueSegment(text.AsSpan(offset, count), offset + count = text.Length)
+                            flush ()
+                    | _ -> value.WriteTo writer
+            | _ -> invalidOp "Unexpected JSON node."
+
+            if writer.BytesPending + buffer.WrittenCount >= flushThreshold then
+                flush ()
+
+        measure body
+        writer.Flush()
+        result <- writer.BytesCommitted + imageBytes
         true

@@ -124,14 +124,14 @@ module PrivateChildRecovery =
     open StoreMessages
 
     type private ChildRecovery =
-        | Finished of Part list
+        | Finished of MessageId * Part list
         | Interrupted
 
     open StoreRecovery
 
     type Store with
         member store.RecoverPrivateChildren(now: DateTimeOffset) =
-            store.WriteTransaction(fun tx ->
+            store.Write(fun tx ->
                 let children =
                     query
                         tx
@@ -157,16 +157,17 @@ module PrivateChildRecovery =
                                 if not child.closed && Loop.needsStep (Some head.body) then
                                     Some(child, Interrupted)
                                 else
-                                    ChildReport.parts head.body |> Option.map (fun parts -> child, Finished parts)))
+                                    ChildReport.parts head.body
+                                    |> Option.map (fun parts -> child, Finished(head.id, parts))))
 
                 for child, state in pending do
                     let headId, parts =
                         match state with
-                        | Finished parts ->
+                        | Finished(head, parts) ->
                             if child.autoClose && not child.closed then
                                 closeSession tx child.id now
 
-                            child.head.Value, parts
+                            head, parts
                         | Interrupted ->
                             attachQueued tx child.id |> ignore
                             let current = (sessionIn tx child.id).Value
@@ -189,7 +190,4 @@ module PrivateChildRecovery =
                     | Some parent ->
                         appendAfter tx parent.id parent.head [ childReport child.id parts, None, now ]
                         |> ignore
-                    | None -> ()
-
-                Ok())
-            |> Result.defaultWith invalidOp
+                    | None -> ())

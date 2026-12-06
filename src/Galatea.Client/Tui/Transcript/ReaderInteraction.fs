@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ReaderAction =
     | Scroll of int
     | Page of int
@@ -20,7 +21,7 @@ type ReaderAction =
     | ScrollDrag of amount: int * origin: ReaderPointer * current: ReaderPointer
     | FinishDrag of origin: ReaderPointer * current: ReaderPointer
 
-and ReaderPointer =
+and [<NoComparison>] ReaderPointer =
     {
         displayed: TranscriptState
         column: int

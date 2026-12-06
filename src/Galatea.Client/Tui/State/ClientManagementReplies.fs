@@ -199,7 +199,10 @@ module internal ClientManagementReplies =
 
                 let changed =
                     { changed with
-                        coveredPanels = changed.coveredPanels |> List.filter (fst >> removed >> not)
+                        panelStack =
+                            PanelStack.create
+                                changed.panel
+                                (changed.coveredPanels |> List.filter (fst >> removed >> not))
                     }
                     |> PanelRouter.evictClosed
 
@@ -340,7 +343,10 @@ module internal ClientManagementReplies =
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh
                 recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
-                coveredPanels = state.coveredPanels |> List.filter (fun (panel, _) -> keep panel.owner)
+                panelStack =
+                    PanelStack.create
+                        state.panel
+                        (state.coveredPanels |> List.filter (fun (panel, _) -> keep panel.owner))
                 interaction =
                     { interaction with
                         editors = Map.filter keepEditor interaction.editors

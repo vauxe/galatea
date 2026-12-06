@@ -113,7 +113,7 @@ let private previewWizard (stagePack: CompanionPack) theme =
 
     { wizard with
         step = SetupWizard.Provider wizard.providers
-        loading = None
+        settings = SetupWizard.LoadFailed "Host unavailable."
         packs = [ stagePack ]
     }
 
@@ -317,23 +317,23 @@ let tests =
                 let data = VsCodeTheme.parse json |> Result.defaultWith failtest
 
                 Expect.equal
-                    (VsCodeTheme.tryToken data "string.quoted.single" |> Option.get).Alpha
+                    (VsCodeTheme.tryToken data "string.quoted.single" |> Option.get).alpha
                     (128. / 255.)
                     "last equally specific foreground wins"
 
                 Expect.equal
-                    (VsCodeTheme.tryToken data "string.foo" |> Option.get).Color
+                    (VsCodeTheme.tryToken data "string.foo" |> Option.get).color
                     (Rgb(136uy, 170uy, 153uy))
                     "dotted prefix"
 
                 Expect.equal
-                    (VsCodeTheme.tryToken data "constant" |> Option.get).Color
+                    (VsCodeTheme.tryToken data "constant" |> Option.get).color
                     (Rgb(17uy, 34uy, 51uy))
                     "comma inside array selector"
 
                 Expect.isNone (VsCodeTheme.tryToken data "stringish") "whole scope components"
 
-                Expect.equal (VsCodeTheme.hex "#f008").Alpha (136. / 255.) "short alpha"
+                Expect.equal (VsCodeTheme.hex "#f008").alpha (136. / 255.) "short alpha"
 
                 Expect.equal
                     (VsCodeTheme.tryToken data "keyword"
@@ -362,8 +362,8 @@ let tests =
                 for theme, data in [ ClientTheme.Dark, BuiltInThemes.dark; ClientTheme.Light, BuiltInThemes.light ] do
                     let p = palette theme
                     Expect.equal (Array.distinct p.GroupColors).Length 5 "five distinct member hues"
-                    Expect.equal p.CursorColor data.Colors["terminalCursor.foreground"].Color "upstream cursor"
-                    Expect.equal p.Selection data.Colors["button.background"].Color "upstream button"
+                    Expect.equal p.CursorColor data.colors["terminalCursor.foreground"].color "upstream cursor"
+                    Expect.equal p.Selection data.colors["button.background"].color "upstream button"
 
             testCase "discovery merges JSONC, TextMate and semantic colors and isolates broken files"
             <| fun () ->
@@ -438,23 +438,23 @@ let tests =
 
                     Expect.hasLength warnings 11 "one diagnostic per skipped entry, hidden bases are silent"
                     let tokyo = catalog["tokyo-night"]
-                    Expect.equal tokyo.Name "TokyoNight" "single-line display name"
-                    Expect.isFalse tokyo.IsLight "inherited high contrast dark"
-                    Expect.equal tokyo.Data.GlobalForeground (Some(VsCodeTheme.hex "#dedede")) "inherited global ink"
-                    Expect.equal tokyo.Data.Scopes["keyword"] (VsCodeTheme.hex "#fca") "child scope wins"
-                    Expect.equal tokyo.Data.Scopes["comment"] (VsCodeTheme.hex "#aaa") "parent scope retained"
-                    Expect.equal tokyo.Data.SemanticTokens["function"] (VsCodeTheme.hex "#fed") "child semantic wins"
+                    Expect.equal tokyo.name "TokyoNight" "single-line display name"
+                    Expect.isFalse tokyo.isLight "inherited high contrast dark"
+                    Expect.equal tokyo.data.globalForeground (Some(VsCodeTheme.hex "#dedede")) "inherited global ink"
+                    Expect.equal tokyo.data.scopes["keyword"] (VsCodeTheme.hex "#fca") "child scope wins"
+                    Expect.equal tokyo.data.scopes["comment"] (VsCodeTheme.hex "#aaa") "parent scope retained"
+                    Expect.equal tokyo.data.semanticTokens["function"] (VsCodeTheme.hex "#fed") "child semantic wins"
 
                     Expect.equal
-                        tokyo.Data.SemanticTokens["variable"]
+                        tokyo.data.semanticTokens["variable"]
                         (VsCodeTheme.hex "#eee")
                         "parent semantic retained"
 
-                    Expect.equal tokyo.Data.Colors["button.background"] (VsCodeTheme.hex "#3080ff80") "alpha preserved"
+                    Expect.equal tokyo.data.colors["button.background"] (VsCodeTheme.hex "#3080ff80") "alpha preserved"
 
                     for theme in discovered do
                         let p =
-                            TerminalTheme.resolveWith catalog (ClientTheme.Custom theme.Id) (caps TrueColor None)
+                            TerminalTheme.resolveWith catalog (ClientTheme.Custom theme.id) (caps TrueColor None)
 
                         for surface in
                             [
@@ -479,16 +479,16 @@ let tests =
                         readable p.Added p.AddedBackground
                         readable p.Removed p.RemovedBackground
 
-                        match theme.Id with
+                        match theme.id with
                         | "paper" ->
-                            Expect.isTrue theme.IsLight "inferred light canvas"
-                            Expect.equal p.Keyword (VsCodeTheme.hex "#240036").Color "semantic string"
-                            Expect.equal p.Function (VsCodeTheme.hex "#003344").Color "semantic object"
-                            Expect.equal p.Regex (VsCodeTheme.hex "#480011").Color "regexp"
+                            Expect.isTrue theme.isLight "inferred light canvas"
+                            Expect.equal p.Keyword (VsCodeTheme.hex "#240036").color "semantic string"
+                            Expect.equal p.Function (VsCodeTheme.hex "#003344").color "semantic object"
+                            Expect.equal p.Regex (VsCodeTheme.hex "#480011").color "regexp"
                         | "global" ->
-                            Expect.isTrue theme.IsLight "inferred from global TextMate background"
-                            Expect.equal p.Background (VsCodeTheme.hex "#fff").Color "scope-less canvas"
-                        | _ -> Expect.equal p.Surface (VsCodeTheme.hex "#111").Color "panel surface fallback")
+                            Expect.isTrue theme.isLight "inferred from global TextMate background"
+                            Expect.equal p.Background (VsCodeTheme.hex "#fff").color "scope-less canvas"
+                        | _ -> Expect.equal p.Surface (VsCodeTheme.hex "#111").color "panel surface fallback")
 
             testCase "discovery reports duplicate IDs when distinct on-disk names differ only by case"
             <| fun () ->
@@ -502,10 +502,10 @@ let tests =
                         )
 
                     let found, warnings = VsCodeTheme.discover (Some dir.FullName)
-                    Expect.equal (found |> List.map _.Id) [ "sample" ] "one normalized ID"
+                    Expect.equal (found |> List.map _.id) [ "sample" ] "one normalized ID"
 
                     if dir.GetFiles().Length = 2 then
-                        Expect.equal found.Head.FileName "Sample.json" "ordinal first file wins"
+                        Expect.equal found.Head.fileName "Sample.json" "ordinal first file wins"
                         Expect.equal warnings [ "sample.json: Duplicate theme ID." ] "second entry diagnosed"
                     else
                         Expect.isEmpty warnings "single directory entry")
@@ -515,7 +515,7 @@ let tests =
                 withThemes (fun root ->
                     let json = """{"semanticTokenColors":{"keyword":"#abc"}}"""
                     let data = VsCodeTheme.parse json |> Result.defaultWith failtest
-                    Expect.equal data.SemanticTokens["keyword"] (VsCodeTheme.hex "#abc") "semantic swatch"
+                    Expect.equal data.semanticTokens["keyword"] (VsCodeTheme.hex "#abc") "semantic swatch"
                     File.WriteAllText(Path.Combine(root, "semantic.json"), json)
 
                     File.WriteAllText(
@@ -530,7 +530,7 @@ let tests =
                     let resolve id =
                         TerminalTheme.resolveWith catalog (ClientTheme.Custom id) (caps TrueColor None)
 
-                    Expect.equal catalog["semantic"].Data data "discovery retained the parsed semantic theme"
+                    Expect.equal catalog["semantic"].data data "discovery retained the parsed semantic theme"
                     let p = resolve "semantic"
 
                     Expect.equal
@@ -590,7 +590,7 @@ let tests =
                     let found, warnings = VsCodeTheme.discover (Some root)
 
                     Expect.equal
-                        (found |> List.map _.Id)
+                        (found |> List.map _.id)
                         [ for i in 0..63 -> sprintf "%02d" i ]
                         "first 64 in ordinal order"
 
@@ -643,13 +643,13 @@ let tests =
 
                             let selected, _ = pick (ChoicePickerAction.Select option.key) loaded
                             let original = frame selected
-                            Expect.equal original.Background (VsCodeTheme.hex "#162130").Color "custom live preview"
+                            Expect.equal original.Background (VsCodeTheme.hex "#162130").color "custom live preview"
                             write "#101c2f"
                             let updated = discover selected
 
                             Expect.equal
                                 (frame updated).Background
-                                (VsCodeTheme.hex "#101c2f").Color
+                                (VsCodeTheme.hex "#101c2f").color
                                 "cache invalidated"
 
                             Expect.isTrue
@@ -855,7 +855,14 @@ let tests =
 
                 for surface in [ landing; session; group ] do
                     for connected in [ true; false ] do
-                        let state = { surface with connected = connected }
+                        let state =
+                            { surface with
+                                connection =
+                                    (if connected then
+                                         ConnectionState.Connected
+                                     else
+                                         ConnectionState.Disconnected)
+                            }
 
                         let typed, _ = act (ClientAction.TypeComposerText "/") state
                         let slash = CommandRegistry.slash typed |> Option.get |> CommandCompletion.matches
@@ -1335,7 +1342,10 @@ let tests =
                         readable selected.Foreground selected.Background
 
                 let ansi = TerminalTheme.selectionStyle (palette ClientTheme.Auto) Style.Default
-                Expect.isTrue (ansi.Attributes.HasFlag TextAttributes.Reverse) "native reverse fallback"
+
+                Expect.isTrue
+                    ((ansi.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
+                    "native reverse fallback"
 
             testCase "focused button text stays readable on custom selection tints at both rich color depths"
             <| fun () ->
@@ -1358,7 +1368,7 @@ let tests =
                                     (caps depth None)
 
                             let selected = TerminalTheme.selectionStyle p (TerminalTheme.theme p).Selected
-                            Expect.equal selected.Background (VsCodeTheme.hex tint).Color "configured tint retained"
+                            Expect.equal selected.Background (VsCodeTheme.hex tint).color "configured tint retained"
                             readable selected.Foreground selected.Background)
 
             testCase "unattainable selection contrast falls back to the stronger ink"
@@ -1397,77 +1407,77 @@ let tests =
 
                 for lang, text, fragment, kind in
                     [
-                        "python", "@cached", "@cached", Macro
-                        "ts", "@sealed", "@sealed", Macro
-                        "rust", "println!(msg)", "println!", Macro
-                        "rust", "if a!=b {}", "a", Plain
-                        "rust", "if a!=b {}", "!=", Operator
-                        "javascript", "  /foo/.test(x)", "/foo/", Regex
-                        "javascript", "  x / y", "/", Operator
-                        "css", "a:hover { color: red; }", "a", TypeName
-                        "css", "a:hover { color: red; }", "hover", TypeName
-                        "css", "a:hover { color: red; }", "color", Property
-                        "css", "a:hover { color: red; }", "red", Literal
-                        "css", "p::before {", "p", TypeName
-                        "css", "p::before {", "before", TypeName
-                        "css", "div:nth-child(2)", "nth-child", TypeName
-                        "css", "background-color: #fff;", "background-color", Property
-                        "css", "background-color: #fff;", "#fff", Regex
-                        "css", "{color:red}", "color", Property
-                        "css", "{color:red}", "red", Literal
-                        "css", "color:red;", "color", Property
-                        "css", """{content:"{"}""", "content", Property
-                        "css", "/* text */ color:red;", "color", Property
-                        "rust", "unsafe fn run()", "unsafe", Removed
-                        "yaml", "name: &anchor", "&anchor", Macro
-                        "yaml", "copy: *alias", "*alias", Macro
-                        "toml", " [[array.table]] # header", "[[array.table]]", Section
-                        "ini", " [section]", "[section]", Section
-                        "sh", "echo ${HOME}", "${HOME}", Variable
-                        "ps1", "echo $Value", "$Value", Variable
-                        "scss", "$item: 1rem", "$item", Variable
-                        "css", "--custom: 1rem", "--custom", Variable
-                        "less", ".box { color: #aabbcc; }", "#aabbcc", Regex
-                        "sass", "color: red", "color", Property
-                        "css", ".foo {padding: 2rem}", "2rem", Number
-                        "javascript", "const re = /a[b/]/gi;", "/a[b/]/gi", Regex
-                        "python", "cls.run(self)", "cls", Keyword
-                        "python", "cls.run(self)", "self", Keyword
-                        "md", "## Hello", "##", MdHeadingPunctuation
-                        "markdown", "## Hello", "Hello", MdHeading
-                        "md", "> cited", "cited", MdQuote
-                        "md", "2. item", "2. ", MdList
-                        "md", "* item", "* ", MdList
-                        "md", "a `code`", "`code`", MdCode
-                        "md", "[name](url)", "[name](url)", MdLink
-                        "md", "**strong**", "**", Operator
-                        "javascript", "const value = true;", "true", Constant
-                        "python", "value = None", "None", Constant
-                        "python", "Trueish = False", "Trueish", TypeName
-                        "json", "{\"key\": false}", "\"key\"", Property
-                        "json", "{\"key\": false}", "false", Constant
-                        "yaml", "  - long-key: true", "long-key", Property
-                        "yaml", "  key: true", "key", Property
-                        "yaml", "{a: 1, b: 2}", "a", Property
-                        "yaml", "{a: 1, b: 2}", "b", Property
-                        "yaml", "url: https://example.org", "url", Property
-                        "yaml", "url: https://example.org", "https", Plain
-                        "toml", "a.b = 1", "a", Property
-                        "toml", "a.b = 1", "b", Property
-                        "ini", "  key: value", "key", TypeName
-                        "ini", "other key: value", "key", Plain
-                        "toml", "some-key = true", "some-key", Property
-                        "toml", "\"quoted\" = false", "\"quoted\"", Property
-                        "html", "<div data-id='hello'>name=value</div>", "data-id", Property
-                        "html", "<div data-id='hello'>name=value</div>", "'hello'", Literal
-                        "html", "<div>name=value</div>", "name", Plain
-                        "fsharp", "let x = a + b", "+", Operator
-                        "javascript", "call({ x: 1 });", "{", Punctuation
-                        "javascript", "// true + key:", "true", Comment
-                        "python", "'None + 🐱'", "🐱", Literal
-                        "diff", "+++counter", "+++counter", Added
-                        "diff", "---counter", "---counter", Removed
-                        "diff", "+++ b/file.fs", "+++ b/file.fs", Meta
+                        "python", "@cached", "@cached", TokenKind.Macro
+                        "ts", "@sealed", "@sealed", TokenKind.Macro
+                        "rust", "println!(msg)", "println!", TokenKind.Macro
+                        "rust", "if a!=b {}", "a", TokenKind.Plain
+                        "rust", "if a!=b {}", "!=", TokenKind.Operator
+                        "javascript", "  /foo/.test(x)", "/foo/", TokenKind.Regex
+                        "javascript", "  x / y", "/", TokenKind.Operator
+                        "css", "a:hover { color: red; }", "a", TokenKind.TypeName
+                        "css", "a:hover { color: red; }", "hover", TokenKind.TypeName
+                        "css", "a:hover { color: red; }", "color", TokenKind.Property
+                        "css", "a:hover { color: red; }", "red", TokenKind.Literal
+                        "css", "p::before {", "p", TokenKind.TypeName
+                        "css", "p::before {", "before", TokenKind.TypeName
+                        "css", "div:nth-child(2)", "nth-child", TokenKind.TypeName
+                        "css", "background-color: #fff;", "background-color", TokenKind.Property
+                        "css", "background-color: #fff;", "#fff", TokenKind.Regex
+                        "css", "{color:red}", "color", TokenKind.Property
+                        "css", "{color:red}", "red", TokenKind.Literal
+                        "css", "color:red;", "color", TokenKind.Property
+                        "css", """{content:"{"}""", "content", TokenKind.Property
+                        "css", "/* text */ color:red;", "color", TokenKind.Property
+                        "rust", "unsafe fn run()", "unsafe", TokenKind.Removed
+                        "yaml", "name: &anchor", "&anchor", TokenKind.Macro
+                        "yaml", "copy: *alias", "*alias", TokenKind.Macro
+                        "toml", " [[array.table]] # header", "[[array.table]]", TokenKind.Section
+                        "ini", " [section]", "[section]", TokenKind.Section
+                        "sh", "echo ${HOME}", "${HOME}", TokenKind.Variable
+                        "ps1", "echo $Value", "$Value", TokenKind.Variable
+                        "scss", "$item: 1rem", "$item", TokenKind.Variable
+                        "css", "--custom: 1rem", "--custom", TokenKind.Variable
+                        "less", ".box { color: #aabbcc; }", "#aabbcc", TokenKind.Regex
+                        "sass", "color: red", "color", TokenKind.Property
+                        "css", ".foo {padding: 2rem}", "2rem", TokenKind.Number
+                        "javascript", "const re = /a[b/]/gi;", "/a[b/]/gi", TokenKind.Regex
+                        "python", "cls.run(self)", "cls", TokenKind.Keyword
+                        "python", "cls.run(self)", "self", TokenKind.Keyword
+                        "md", "## Hello", "##", TokenKind.MdHeadingPunctuation
+                        "markdown", "## Hello", "Hello", TokenKind.MdHeading
+                        "md", "> cited", "cited", TokenKind.MdQuote
+                        "md", "2. item", "2. ", TokenKind.MdList
+                        "md", "* item", "* ", TokenKind.MdList
+                        "md", "a `code`", "`code`", TokenKind.MdCode
+                        "md", "[name](url)", "[name](url)", TokenKind.MdLink
+                        "md", "**strong**", "**", TokenKind.Operator
+                        "javascript", "const value = true;", "true", TokenKind.Constant
+                        "python", "value = None", "None", TokenKind.Constant
+                        "python", "Trueish = False", "Trueish", TokenKind.TypeName
+                        "json", "{\"key\": false}", "\"key\"", TokenKind.Property
+                        "json", "{\"key\": false}", "false", TokenKind.Constant
+                        "yaml", "  - long-key: true", "long-key", TokenKind.Property
+                        "yaml", "  key: true", "key", TokenKind.Property
+                        "yaml", "{a: 1, b: 2}", "a", TokenKind.Property
+                        "yaml", "{a: 1, b: 2}", "b", TokenKind.Property
+                        "yaml", "url: https://example.org", "url", TokenKind.Property
+                        "yaml", "url: https://example.org", "https", TokenKind.Plain
+                        "toml", "a.b = 1", "a", TokenKind.Property
+                        "toml", "a.b = 1", "b", TokenKind.Property
+                        "ini", "  key: value", "key", TokenKind.TypeName
+                        "ini", "other key: value", "key", TokenKind.Plain
+                        "toml", "some-key = true", "some-key", TokenKind.Property
+                        "toml", "\"quoted\" = false", "\"quoted\"", TokenKind.Property
+                        "html", "<div data-id='hello'>name=value</div>", "data-id", TokenKind.Property
+                        "html", "<div data-id='hello'>name=value</div>", "'hello'", TokenKind.Literal
+                        "html", "<div>name=value</div>", "name", TokenKind.Plain
+                        "fsharp", "let x = a + b", "+", TokenKind.Operator
+                        "javascript", "call({ x: 1 });", "{", TokenKind.Punctuation
+                        "javascript", "// true + key:", "true", TokenKind.Comment
+                        "python", "'None + 🐱'", "🐱", TokenKind.Literal
+                        "diff", "+++counter", "+++counter", TokenKind.Added
+                        "diff", "---counter", "---counter", TokenKind.Removed
+                        "diff", "+++ b/file.fs", "+++ b/file.fs", TokenKind.Meta
                     ] do
                     check lang text fragment kind
 
@@ -1478,38 +1488,47 @@ let tests =
 
                 for name, text, expected in
                     [
-                        "json", repeated 16000 "[" "0," "0]", (fun i -> if i % 2 = 1 then Number else Punctuation)
+                        "json",
+                        repeated 16000 "[" "0," "0]",
+                        (fun i ->
+                            if i % 2 = 1 then
+                                TokenKind.Number
+                            else
+                                TokenKind.Punctuation)
                         "yaml",
                         repeated 4000 "{" "a: 0, " "a: 0}",
                         (fun i ->
                             if i = 0 then
-                                Punctuation
+                                TokenKind.Punctuation
                             else
                                 match (i - 1) % 6 with
-                                | 0 -> Property
+                                | 0 -> TokenKind.Property
                                 | 1
-                                | 4 -> Punctuation
-                                | 3 -> Number
-                                | _ -> Plain)
+                                | 4 -> TokenKind.Punctuation
+                                | 3 -> TokenKind.Number
+                                | _ -> TokenKind.Plain)
                         "toml",
                         repeated 16000 "" "a." "a = 1",
                         (fun i ->
                             if i < 32001 then
-                                (if i % 2 = 0 then Property else Punctuation)
+                                (if i % 2 = 0 then
+                                     TokenKind.Property
+                                 else
+                                     TokenKind.Punctuation)
                             elif i = 32002 then
-                                Operator
+                                TokenKind.Operator
                             elif i = 32004 then
-                                Number
+                                TokenKind.Number
                             else
-                                Plain)
+                                TokenKind.Plain)
                         "ini",
                         repeated 8000 "" "a: " "a: 0",
                         (fun i ->
-                            if i = 0 then TypeName
-                            elif i = 24003 then Number
-                            elif i % 3 = 0 then Plain
-                            elif i % 3 = 1 then Punctuation
-                            else Plain)
+                            if i = 0 then TokenKind.TypeName
+                            elif i = 24003 then TokenKind.Number
+                            elif i % 3 = 0 then TokenKind.Plain
+                            elif i % 3 = 1 then TokenKind.Punctuation
+                            else TokenKind.Plain)
                     ] do
                     let language = CodeHighlight.language name |> Option.get
                     CodeHighlight.line language CodeHighlight.Normal "warmup: 0" |> ignore
@@ -1905,7 +1924,7 @@ let tests =
                     ClientPresentationFixture.renderPanels
                         { palette = p; dispatch = ignore }
                         { initial with
-                            panel = Some panel
+                            panelStack = PanelStack.show (panel, [])
                             sessions = QueryResponseFixtures.listed page.entries
                         }
                         80
@@ -1958,7 +1977,11 @@ let tests =
                 let buffer = Ui.listBox spec |> Ui.key "items" |> draw 40 3 p
                 Expect.stringContains (buffer.RowText 1) "❯ first" "selection cue when another control has focus"
                 Expect.equal buffer[2, 0].Style.Foreground p.SectionHeader "heading color"
-                Expect.isTrue (buffer[2, 0].Style.Attributes.HasFlag TextAttributes.Bold) "bold heading"
+
+                Expect.isTrue
+                    ((buffer[2, 0].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                    "bold heading"
+
                 Expect.equal buffer[2, 1].Style.Background p.InactiveSelectionTint "unfocused selection"
                 readable buffer[2, 1].Style.Foreground buffer[2, 1].Style.Background
 
@@ -2073,15 +2096,19 @@ let tests =
 
                     for y, row in Array.indexed reader.VisibleRows do
                         match row.FirstToken with
-                        | Some Added
-                        | Some Removed when row.style = Code ->
+                        | Some TokenKind.Added
+                        | Some TokenKind.Removed when row.style = Code ->
                             visited <- row.FirstToken.Value :: visited
 
                             let expected =
-                                if mode = 1 then backdrop
-                                elif mode = 2 then Default
-                                elif row.FirstToken = Some Added then p.AddedBackground
-                                else p.RemovedBackground
+                                if mode = 1 then
+                                    backdrop
+                                elif mode = 2 then
+                                    Default
+                                elif row.FirstToken = Some TokenKind.Added then
+                                    p.AddedBackground
+                                else
+                                    p.RemovedBackground
 
                             Expect.equal buffer[0, y].Style.Background expected "diff row background"
 
@@ -2090,9 +2117,15 @@ let tests =
 
                             Expect.equal
                                 ((buffer.RowText y).Trim())
-                                (if row.FirstToken = Some Added then "+new" else "-old")
+                                (if row.FirstToken = Some TokenKind.Added then
+                                     "+new"
+                                 else
+                                     "-old")
                                 "no invented text"
                         | _ -> ()
 
-                    Expect.equal (List.sort visited) (List.sort [ Added; Removed ]) $"both diff rows in mode {mode}"
+                    Expect.equal
+                        (List.sort visited)
+                        (List.sort [ TokenKind.Added; TokenKind.Removed ])
+                        $"both diff rows in mode {mode}"
         ]

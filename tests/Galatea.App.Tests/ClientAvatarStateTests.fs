@@ -231,7 +231,7 @@ let private bridgeTests =
                         observe
                             0.
                             { state false with
-                                panel = Some(ClientPanel.create (PanelId 0L) "main" panel)
+                                panelStack = PanelStack.show ((ClientPanel.create (PanelId 0L) "main" panel), [])
                             }
                             AvatarDirectorFixture.initial
 
@@ -240,7 +240,7 @@ let private bridgeTests =
             <| fun () ->
                 let unconfigured =
                     { ClientState.create "/tmp" "draft" with
-                        connected = true
+                        connection = ConnectionState.Connected
                         conversationDefaults = Some SettingsFixtures.unconfigured
                     }
 
@@ -967,7 +967,14 @@ let private outcomeTests =
 
                 let beforeOutage = empty |> withItems [ tail ]
                 let _, previous = observe 0. beforeOutage AvatarDirectorFixture.initial
-                let _, offline = observe 1. { beforeOutage with connected = false } previous
+
+                let _, offline =
+                    observe
+                        1.
+                        { beforeOutage with
+                            connection = ConnectionState.Disconnected
+                        }
+                        previous
 
                 let replay =
                     beforeOutage
@@ -1253,7 +1260,10 @@ let private outcomeTests =
                                     item "interrupt" ItemKind.Notice ItemState.Complete "Compaction interrupted." None
                                     |> ordered 11L
                                 ]
-                        | "disconnect" -> { snapshot with connected = false }
+                        | "disconnect" ->
+                            { snapshot with
+                                connection = ConnectionState.Disconnected
+                            }
                         | _ -> snapshot
 
                     let input, tracker = observe 1. failed tracker

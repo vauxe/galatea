@@ -151,11 +151,9 @@ module internal ClientState =
             setupAutoOpen = false
             setupCompletedAt = None
             starterDismissed = false
-            panel = None
-            coveredPanels = []
+            panelStack = PanelStack.empty
             interaction = TerminalInteractionState.empty
-            reconnecting = false
-            connected = true
+            connection = ConnectionState.Connected
             feedback = ClientFeedback.empty
             attention = Set.empty
         }
@@ -180,7 +178,8 @@ module internal ClientState =
          |> ConversationState.modelChoice (BindingChoice.Inherited model)
          |> ConversationState.effortChoice (BindingChoice.Inherited effort))
 
-    let conversation state = state.conversations[state.selected]
+    let conversation (state: ClientSnapshot) =
+        ClientConversations.current state.selected state
 
     let modelUnconfigured (state: ClientSnapshot) =
         let view = conversation state
@@ -265,7 +264,7 @@ module internal ClientState =
             | None -> Some key |> Option.filter (String.IsNullOrWhiteSpace >> not)
         | ActiveSurface.Group _ -> None
 
-    let desiredGroupSubscription state =
+    let desiredGroupSubscription (state: ClientSnapshot) =
         match state.panel with
         | Some {
                    state = PanelPage.GroupEditor(GroupDetail.Loading group)
@@ -329,7 +328,7 @@ module internal ClientState =
         let view = conversation state
 
         match view.gitBranchCache with
-        | Some(directory, session, branch) when directory = view.workdir && session = view.session -> branch
+        | Some cache when cache.directory = view.workdir && cache.session = view.session -> cache.branch
         | _ -> None
 
     let selectedSession state =
@@ -491,37 +490,38 @@ module internal ClientState =
                     yield SessionRecords.call records records.tasks[id]
             ]
 
-    let call session id state =
+    let call session reference state =
         activeCalls session state
-        |> List.tryFind (fun call -> call.call = id)
+        |> List.tryFind (fun call -> call.reference = reference)
         |> Option.orElseWith (fun () ->
             state.records.TryFind session
             |> Option.bind (fun records ->
                 let task =
-                    if id.StartsWith("task/", StringComparison.Ordinal) then
-                        records.tasks.TryFind(id.Substring 5)
-                        |> Option.map (SessionRecords.call records)
-                    else
+                    match reference with
+                    | CallRef.Task id -> records.tasks.TryFind id |> Option.map (SessionRecords.call records)
+                    | CallRef.Call _ ->
                         records.tasks
                         |> Map.values
                         |> Seq.filter (fun task -> task.state.settled)
                         |> Seq.map (SessionRecords.call records)
-                        |> Seq.tryFind (fun call -> call.call = id)
+                        |> Seq.tryFind (fun call -> call.reference = reference)
 
                 task
                 |> Option.orElseWith (fun () ->
-                    SessionRecords.chain records
-                    |> List.tryPick (fun message ->
-                        if
-                            (match message.body with
-                             | MessageContent.Assistant _
-                             | MessageContent.Summary _ -> true
-                             | _ -> false)
-                            && RecordProjection.turnAfter session message.parent = id
-                        then
-                            Some(RecordProjection.modelCall session id message.sequence CallRunState.Settled)
-                        else
-                            None))))
+                    reference.callId
+                    |> Option.bind (fun id ->
+                        SessionRecords.chain records
+                        |> List.tryPick (fun message ->
+                            if
+                                (match message.body with
+                                 | MessageContent.Assistant _
+                                 | MessageContent.Summary _ -> true
+                                 | _ -> false)
+                                && RecordProjection.turnAfter session message.parent = id
+                            then
+                                Some(RecordProjection.modelCall session id message.sequence CallRunState.Settled)
+                            else
+                                None)))))
 
     let runningCalls (snapshot: SessionDetail) (state: ClientSnapshot) =
         match state.records.TryFind snapshot.session with
@@ -609,10 +609,7 @@ module internal ClientState =
         let view = conversation state
 
         ConversationItems.ordered view
-        |> List.filter (fun item ->
-            item.kind = ItemKind.User
-            && item.record.IsSome
-            && (item.metadata |> Option.bind _.starts_turn) = Some true)
+        |> List.filter (fun item -> item.kind = ItemKind.User && item.record.IsSome && item.startsTurn = Some true)
 
     let rewindPrompts (state: ClientSnapshot) =
         rewindCandidates state
@@ -749,29 +746,36 @@ module internal ClientState =
         create target
 
     let refreshGitBranch state =
-        let view = state.conversations[state.selected]
+        match state.conversations.TryFind state.selected with
+        | None -> state, []
+        | Some view ->
+            if
+                String.IsNullOrWhiteSpace view.workdir
+                || not (Path.IsPathFullyQualified view.workdir)
+            then
+                state, []
+            elif
+                view.gitBranchRequest
+                |> Option.exists (fun request -> request.directory = view.workdir && request.session = view.session)
+            then
+                state, []
+            else
+                let id, next = requestId state
 
-        if
-            String.IsNullOrWhiteSpace view.workdir
-            || not (Path.IsPathFullyQualified view.workdir)
-        then
-            state, []
-        elif
-            view.gitBranchRequest
-            |> Option.exists (fun (_, directory, session) -> directory = view.workdir && session = view.session)
-        then
-            state, []
-        else
-            let id, next = requestId state
-
-            change
-                state.selected
-                (fun view ->
-                    { view with
-                        gitBranchRequest = Some(id, view.workdir, view.session)
-                    })
-                next,
-            [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
+                change
+                    state.selected
+                    (fun view ->
+                        { view with
+                            gitBranchRequest =
+                                Some
+                                    {
+                                        id = id
+                                        directory = view.workdir
+                                        session = view.session
+                                    }
+                        })
+                    next,
+                [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
     let liveRevision session (state: ClientSnapshot) =
         if state.sessions.live session then
@@ -1066,8 +1070,7 @@ module internal ClientState =
             |> Seq.map snd
             |> Seq.choose (fun item ->
                 if shell then
-                    item.metadata
-                    |> Option.bind _.shell
+                    item.shell
                     |> Option.bind (function
                         | ShellMetadata.Running command -> Some command
                         | ShellMetadata.Completed capture -> Some capture.command
@@ -1223,7 +1226,7 @@ module internal ClientState =
 
         { state with feedback = feedback }
 
-    let validationFailed action text (state: ClientSnapshot) =
+    let validationFailed action text (state: ClientSnapshot) : ClientSnapshot * ClientEffect list =
         { state with
             feedback = localFeedback action text state
         },
@@ -1883,8 +1886,7 @@ module internal ClientState =
                 let selected, effects = selectSession true panel.owner next
 
                 { selected with
-                    panel = next.panel
-                    coveredPanels = next.coveredPanels
+                    panelStack = next.panelStack
                     themePicker = next.themePicker
                     interaction =
                         { selected.interaction with

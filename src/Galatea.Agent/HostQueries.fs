@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type internal HostQueriesPorts =
     {
         config: HostConfig
@@ -17,10 +18,10 @@ type internal HostQueriesPorts =
         isStepping: SessionId -> bool
         isOpen: SessionId -> bool
         track: SessionId -> Task -> unit
-        publishStepRelease: SessionId -> CancellationTokenSource -> (unit -> unit) -> unit
+        publishStepRelease: SessionId -> (unit -> unit) -> unit
         budgetSpent: Session -> bool
         captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
-        finishStep: SessionId -> CancellationTokenSource -> bool -> unit
+        finishStep: SessionId -> OperationCancellation -> bool -> unit
         freezeInstructions: Session -> ModelRequest -> unit
         compact:
             Session
@@ -53,25 +54,37 @@ type internal HostQueries(ports: HostQueriesPorts) =
     let append = ports.append
 
     member _.SideQuestion(id: SessionId, question: string, cancellation: CancellationToken) =
-        let run (current: Session) view assemble path (token: CancellationTokenSource) =
-            task {
-                try
-                    try
-                        token.Token.ThrowIfCancellationRequested()
+        let run (current: Session) view assemble path (token: OperationCancellation) =
+            token.Run(
+                (fun () ->
+                    task {
+                        try
+                            try
+                                token.Token.ThrowIfCancellationRequested()
 
-                        let charge invoke =
-                            runtime.ChargeTurn(store, id, token.Token, invoke)
+                                let charge invoke =
+                                    runtime.ChargeTurn(store, id, token.Token, invoke)
 
-                        return! HostModel.sideQuestion charge config current question view (assemble path) token.Token
-                    with :? OperationCanceledException when token.IsCancellationRequested ->
-                        return Error "The side question was cancelled or timed out."
-                finally
-                    publishStepRelease id token (fun () ->
-                        let again = runtime.Transition(HostState.loopEnded id)
+                                return!
+                                    HostModel.sideQuestion
+                                        charge
+                                        config
+                                        current
+                                        question
+                                        view
+                                        (assemble path)
+                                        token.Token
+                            with :? OperationCanceledException when token.IsCancellationRequested ->
+                                return Error "The side question was cancelled or timed out."
+                        finally
+                            publishStepRelease id (fun () ->
+                                let again = runtime.Transition(HostState.loopEnded id)
 
-                        if again && not shutdown.IsCancellationRequested && isOpen id then
-                            wake id)
-            }
+                                if again && not shutdown.IsCancellationRequested && isOpen id then
+                                    wake id)
+                    }),
+                preserveCancelledResult = Result.isError
+            )
 
         runtime.Admit(
             Task.FromResult(Error "The host is stopping."),
@@ -107,10 +120,11 @@ type internal HostQueries(ports: HostQueriesPorts) =
                             else
                                 let view, _, assemble = captureRequest current (catalog.Adapters current)
 
-                                let token =
+                                let source =
                                     CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
 
-                                token.CancelAfter(TimeSpan.FromSeconds 60.)
+                                source.CancelAfter(TimeSpan.FromSeconds 60.)
+                                let token = OperationCancellation source
                                 runtime.Transition(HostState.tryBegin id) |> ignore
                                 runtime.AddStepToken(id, token)
 
@@ -140,71 +154,74 @@ type internal HostQueries(ports: HostQueriesPorts) =
                 ->
                 Error "The Session is busy; interrupt it or wait before compacting."
             | Ok current ->
-                let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
+                let token =
+                    OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource shutdown.Token)
+
                 runtime.SetStepToken id token
 
                 let run () =
-                    task {
-                        try
+                    token.Run(fun () ->
+                        task {
                             try
-                                token.Token.ThrowIfCancellationRequested()
+                                try
+                                    token.Token.ThrowIfCancellationRequested()
 
-                                match store.Path id with
-                                | [] -> ()
-                                | path ->
-                                    let view, _, assemble =
-                                        runtime.Run(fun () -> captureRequest current (catalog.Adapters current))
+                                    match store.Path id with
+                                    | [] -> ()
+                                    | path ->
+                                        let view, _, assemble =
+                                            runtime.Run(fun () -> captureRequest current (catalog.Adapters current))
 
-                                    let request = assemble path
+                                        let request = assemble path
 
-                                    let prompt =
-                                        HostModel.compactionPrompt
-                                            config
-                                            current
-                                            (HostModel.withFocus focus Loop.compactionInstructions)
+                                        let prompt =
+                                            HostModel.compactionPrompt
+                                                config
+                                                current
+                                                (HostModel.withFocus focus Loop.compactionInstructions)
 
-                                    let candidate =
-                                        { request with
-                                            messages = request.messages @ [ prompt ]
-                                        }
+                                        let candidate =
+                                            { request with
+                                                messages = request.messages @ [ prompt ]
+                                            }
 
-                                    let window = config.contextWindow current.settings
-                                    let reserved = config.reservedOutput current.settings
+                                        let window = config.contextWindow current.settings
+                                        let reserved = config.reservedOutput current.settings
 
-                                    let prefixRequest =
-                                        if
-                                            Context.needsCompaction
-                                                window
-                                                reserved
-                                                (Context.estimate view.ReportedInputAnchor candidate)
-                                        then
-                                            None
-                                        else
-                                            token.Token.ThrowIfCancellationRequested()
-                                            freezeInstructions current request
-                                            Some candidate
+                                        let prefixRequest =
+                                            if
+                                                Context.needsCompaction
+                                                    window
+                                                    reserved
+                                                    (Context.estimate view.ReportedInputAnchor candidate)
+                                            then
+                                                None
+                                            else
+                                                token.Token.ThrowIfCancellationRequested()
+                                                freezeInstructions current request
+                                                Some candidate
 
-                                    let! _ =
-                                        compact
-                                            current
-                                            focus
-                                            prefixRequest
-                                            request.messages
-                                            view.Compaction
-                                            token.Token
+                                        let! _ =
+                                            compact
+                                                current
+                                                focus
+                                                prefixRequest
+                                                request.messages
+                                                view.Compaction
+                                                token.Token
 
-                                    ()
-                            with
-                            | :? OperationCanceledException when token.IsCancellationRequested ->
-                                if not shutdown.IsCancellationRequested then
-                                    append id (MessageBody.Notice "Compaction interrupted.") |> ignore
-                            // boundary: A failed compaction stops with a visible notice; other Sessions continue.
-                            | failure ->
-                                append id (MessageBody.Notice("Compaction failed: " + failure.Message))
-                                |> ignore
-                        finally
-                            finishStep id token false
-                    }
+                                        ()
+                                with
+                                | :? OperationCanceledException when token.IsCancellationRequested ->
+                                    if not shutdown.IsCancellationRequested then
+                                        append id (MessageBody.Notice "Compaction interrupted.") |> ignore
+                                // boundary: A failed compaction stops with a visible notice; other Sessions continue.
+                                | failure ->
+                                    append id (MessageBody.Notice("Compaction failed: " + failure.Message))
+                                    |> ignore
+                            finally
+                                finishStep id token false
+                        })
 
                 track id (Task.Run(fun () -> run () :> Task))
                 Ok())

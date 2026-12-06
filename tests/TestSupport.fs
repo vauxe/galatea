@@ -65,7 +65,7 @@ type TestWait private () =
                 ThreadPool.RegisterWaitForSingleObject(
                     handle,
                     WaitOrTimerCallback(fun _ expired -> completion.TrySetResult(not expired) |> ignore),
-                    null,
+                    (null: objnull),
                     timeout,
                     true
                 )

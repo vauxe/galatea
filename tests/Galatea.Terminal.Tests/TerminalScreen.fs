@@ -8,7 +8,7 @@ open Galatea.Terminal
 /// A cell as the terminal shows it: underline style and color only matter
 /// while the underline attribute is set.
 let canonical (cell: Cell) =
-    if cell.Style.Attributes.HasFlag TextAttributes.Underline then
+    if (cell.Style.Attributes &&& TextAttributes.Underline = TextAttributes.Underline) then
         cell
     else
         { cell with

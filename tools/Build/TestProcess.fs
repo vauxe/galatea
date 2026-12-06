@@ -7,12 +7,13 @@ open System.Threading.Tasks
 open System.Runtime.InteropServices
 open Galatea.App.Common
 
+[<NoEquality; NoComparison>]
 type Running =
     {
-        child: Process
-        completion: Task<int>
-        stop: unit -> unit
-        close: unit -> unit
+        Child: Process
+        Completion: Task<int>
+        Stop: unit -> unit
+        Close: unit -> Task<unit>
     }
 
 [<DllImport("libc", SetLastError = true)>]
@@ -92,16 +93,23 @@ let start (info: ProcessStartInfo) =
         | None -> ()
 
     {
-        child = child
-        completion = completion
-        stop = stop
-        close =
+        Child = child
+        Completion = completion
+        Stop = stop
+        Close =
             fun () ->
-                try
-                    stop ()
-                    child.WaitForExit(5000) |> ignore
-                finally
-                    child.Dispose()
+                task {
+                    try
+                        stop ()
+
+                        try
+                            let! _ = completion.WaitAsync(TimeSpan.FromSeconds 5.)
+                            ()
+                        with :? TimeoutException ->
+                            ()
+                    finally
+                        child.Dispose()
+                }
     }
 
 let runCommand (workingDirectory: string) (fileName: string) (arguments: string list) =

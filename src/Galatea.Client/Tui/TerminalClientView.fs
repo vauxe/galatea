@@ -6,6 +6,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal TerminalClientView =
+    [<NoEquality; NoComparison>]
     type FrameInputs =
         {
             columns: int

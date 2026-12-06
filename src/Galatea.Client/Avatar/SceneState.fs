@@ -35,6 +35,7 @@ type AvatarPresence =
     | Awake
     | Sleeping
 
+[<NoComparison>]
 type SceneState =
     {
         Time: float

@@ -223,7 +223,7 @@ let tests =
                                                 [
                                                     "text", box ("saved context")
                                                     "context_only", box (true)
-                                                    "attachments", box ([])
+                                                    "attachments", box ([]: string list)
                                                     "target",
                                                     box (
                                                         (TestJson.objectValue
@@ -487,7 +487,7 @@ let tests =
                                                 box (
                                                     (JsonElement.Parse """{"binding":{"model":"claude-haiku-4-5"}}""")
                                                 )
-                                                "attachments", box ([])
+                                                "attachments", box ([]: string list)
                                                 "target",
                                                 box (
                                                     (TestJson.objectValue
@@ -530,7 +530,7 @@ let tests =
                                             [
                                                 "text", box ("saved context")
                                                 "context_only", box (true)
-                                                "attachments", box ([])
+                                                "attachments", box ([]: string list)
                                                 "target",
                                                 box (
                                                     (TestJson.objectValue

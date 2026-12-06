@@ -58,8 +58,8 @@ module internal SettingChoices =
         | ClientTheme.Custom id ->
             match themes.TryFind id with
             | Some custom ->
-                let polarity = if custom.IsLight then "light" else "dark"
-                custom.Name, $"Custom {polarity} VS Code theme · {custom.FileName}"
+                let polarity = if custom.isLight then "light" else "dark"
+                custom.name, $"Custom {polarity} VS Code theme · {custom.fileName}"
             | None -> id + " (missing)", "Theme file unavailable."
 
     let describe themes =

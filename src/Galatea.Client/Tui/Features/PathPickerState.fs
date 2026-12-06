@@ -70,6 +70,7 @@ type PathPickerLocation =
         highlighted: string option
     }
 
+[<NoComparison>]
 type PathPickerState =
     {
         start: PathPickerRead
@@ -87,6 +88,7 @@ type PathPickerState =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type PathPickerAction =
     | Activate of path: string
     | Expand of path: string

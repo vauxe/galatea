@@ -2,7 +2,6 @@ namespace Galatea.App.Backend
 
 open System
 open System.IO
-open System.Text
 open Galatea.App
 open Galatea.Protocol
 open Galatea.App.Common
@@ -74,8 +73,7 @@ module internal GroupPresets =
                 let bytes = BoundedIO.readDirectFile maximumBytes "Group preset" path
 
                 let! preset =
-                    JsonCodec.decodeText presetFile (UTF8Encoding(false, true).GetString bytes)
-                    |> Result.mapError string
+                    JsonCodec.decodeText presetFile (Utf8.decode bytes) |> Result.mapError string
 
                 do! check (preset.name = name) "Group preset name must match its filename."
                 return preset
@@ -87,15 +85,18 @@ module internal GroupPresets =
     let expand data name workdir =
         read data name
         |> Result.bind (fun preset ->
-            GroupRequest.Create(preset.title, List.map (GroupPreset.memberSpec workdir) preset.members)
-            |> GroupRequest.validate)
+            let members = List.map (GroupPreset.memberSpec workdir) preset.members
+
+            GroupRequest.Create(preset.title, members)
+            |> GroupRequest.validate
+            |> Result.map (fun _ -> preset.title, members))
 
     let save data (preset: GroupPreset) =
         PresetFiles.guard (fun () ->
             result {
                 let! folder, path = target data preset.name
                 let text = JsonCodec.encodeToString presetFile preset
-                do! check (Encoding.UTF8.GetByteCount text <= maximumBytes) "Group preset exceeds the file size limit."
+                do! check (Utf8.byteCount text <= maximumBytes) "Group preset exceeds the file size limit."
                 do! PresetFiles.write folder path text
                 return preset
             })

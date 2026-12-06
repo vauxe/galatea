@@ -31,7 +31,7 @@ module internal SocketInput =
             true
 
     type Admissions() =
-        let gate = obj ()
+        let gate = Lock()
         let mutable count = 0
         let mutable accepting = true
         let mutable everAdmitted = false
@@ -45,7 +45,7 @@ module internal SocketInput =
             previous.SetResult()
 
         member _.TryAdmit() =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 if accepting then
                     count <- count + 1
                     everAdmitted <- true
@@ -55,15 +55,15 @@ module internal SocketInput =
                     false)
 
         member _.Release() =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 count <- count - 1
                 signal ())
 
         member _.Snapshot() =
-            lock gate (fun () -> count, everAdmitted, changed.Task)
+            Galatea.Sync.withLock gate (fun () -> count, everAdmitted, changed.Task)
 
         member _.TrySeal(observed: Task) =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 if accepting && count = 0 && observed = changed.Task then
                     accepting <- false
                     true
@@ -72,46 +72,54 @@ module internal SocketInput =
 
     type private Publications() =
         let queue =
-            Channel.CreateBounded<unit -> unit>(
-                BoundedChannelOptions(256, SingleReader = true, AllowSynchronousContinuations = true)
-            )
+            Channel.CreateBounded<unit -> unit>(BoundedChannelOptions(256, SingleReader = true))
 
-        let pump =
-            task {
-                let mutable reading = true
+        let reader = Lock()
 
-                while reading do
-                    let! ready = queue.Reader.WaitToReadAsync()
-                    reading <- ready
-                    let mutable action = Unchecked.defaultof<unit -> unit>
+        let drain untilReplied =
+            let mutable reading = true
 
-                    while queue.Reader.TryRead(&action) do
-                        action ()
-            }
+            while reading && not (untilReplied ()) do
+                match queue.Reader.TryRead() with
+                | true, action -> action ()
+                | false, _ -> reading <- false
 
         member _.Run(action: unit -> 'T) =
-            let reply =
-                TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable reply = ValueNone
 
             let run () =
                 try
-                    reply.SetResult(action ())
+                    reply <- ValueSome(Ok(action ()))
                 // boundary: Return a publication failure to its submitting request and keep serving other clients.
                 with error ->
-                    reply.SetException error
+                    reply <- ValueSome(Error error)
 
-            queue.Writer.WriteAsync(run).AsTask().GetAwaiter().GetResult()
-            reply.Task.GetAwaiter().GetResult()
+            // Claim a FIFO position even when full. Reading promotes blocked writers in order.
+            let written = queue.Writer.WriteAsync run
+            Galatea.Sync.withLock reader (fun () -> drain (fun () -> reply.IsSome))
+
+            // The reader either ran this command or sealed the queue and refused the write.
+            if not written.IsCompleted then
+                invalidOp "A publication write remained pending after draining its queue."
+
+            written.GetAwaiter().GetResult()
+
+            match reply.Value with
+            | Ok value -> value
+            | Error failure ->
+                ExceptionDispatchInfo.Throw failure
+                raise failure
 
         member _.Complete() =
-            queue.Writer.TryComplete() |> ignore
-            pump.GetAwaiter().GetResult()
+            Galatea.Sync.withLock reader (fun () ->
+                queue.Writer.TryComplete() |> ignore
+                drain (fun () -> false))
 
     type SocketTransport internal (directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions)
         =
         let instance = Guid.NewGuid().ToString("N")
         let publications = Publications()
-        let lifecycle = obj ()
+        let lifecycle = Lock()
 
         let listener =
             new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
@@ -131,11 +139,14 @@ module internal SocketInput =
 
         let mutable started = false
         let mutable disposed = false
+        let cancel = lazy (shutdown.CancelAsync())
 
         let fail (handlers: ClientHandlers) failure =
             if fatal.TrySetResult failure then
-                handlers.failed failure
-                shutdown.Cancel()
+                try
+                    handlers.failed failure
+                finally
+                    cancel.Value |> ignore
 
         let publish notification =
             let session = NotificationRouting.detailSession notification
@@ -154,8 +165,10 @@ module internal SocketInput =
                 use stream = new NetworkStream(socket, ownsSocket = true)
                 use output = new BufferedStream(stream, 4096)
 
-                use writer =
+                let writer =
                     new ClientOutput(output, ClientTransports.outputBytes, socket.Dispose, CancellationToken.None)
+
+                use _writer = writer :> IAsyncDisposable
 
                 use connection =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
@@ -255,24 +268,27 @@ module internal SocketInput =
                             let! available = requests.Reader.WaitToReadAsync()
                             pending <- available
 
-                            let mutable request = Unchecked.defaultof<Request>
+                            let mutable reading = available
 
-                            while requests.Reader.TryRead(&request) do
-                                if token.IsCancellationRequested then
-                                    unavailable request
-                                else
-                                    match request with
-                                    | Request.Btw _
-                                    | Request.Settings(_, SettingsRequest.AvailableModels _) ->
-                                        // Admission reserves the Session in order. The reply can arrive after later requests.
-                                        if
-                                            not (
-                                                sideQuestions.TryStart(fun () ->
-                                                    respond request sideQuestionLifetime.Token)
-                                            )
-                                        then
-                                            send (SideQuestionRequests.Busy request)
-                                    | _ -> do! respond request token
+                            while reading do
+                                match requests.Reader.TryRead() with
+                                | false, _ -> reading <- false
+                                | true, request ->
+                                    if token.IsCancellationRequested then
+                                        unavailable request
+                                    else
+                                        match request with
+                                        | Request.Btw _
+                                        | Request.Settings(_, SettingsRequest.AvailableModels _) ->
+                                            // Admission reserves the Session in order. The reply can arrive after later requests.
+                                            if
+                                                not (
+                                                    sideQuestions.TryStart(fun () ->
+                                                        respond request sideQuestionLifetime.Token)
+                                                )
+                                            then
+                                                send (SideQuestionRequests.Busy request)
+                                        | _ -> do! respond request token
                     }
 
                 let receive () =
@@ -430,8 +446,9 @@ module internal SocketInput =
                     }
 
                 try
-                    linked.Cancel()
-                    do! Task.WhenAll(active |> Seq.map (fun (_, _, client) -> client))
+                    let stopping = linked.CancelAsync()
+                    let clients = Task.WhenAll(active |> Seq.map (fun (_, _, client) -> client))
+                    do! Task.WhenAll(stopping, clients)
                 finally
                     for _, stop, _ in active do
                         stop.Dispose()
@@ -474,12 +491,41 @@ module internal SocketInput =
                     finished.TrySetResult() |> ignore
             }
 
-        let complete () =
-            lock lifecycle (fun () ->
-                if not disposed then
-                    shutdown.Cancel()
+        let complete =
+            lazy
+                (task {
+                    let running = Galatea.Sync.withLock lifecycle (fun () -> started)
 
-                if started then finished.Task else Task.FromResult())
+                    let stopped =
+                        if running then
+                            finished.Task :> Task
+                        else
+                            Task.CompletedTask
+
+                    do! Task.WhenAll(cancel.Value, stopped)
+                }
+                :> Task)
+
+        let dispose =
+            lazy
+                (task {
+                    let stopped =
+                        Galatea.Sync.withLock lifecycle (fun () ->
+                            disposed <- true
+
+                            if started then
+                                finished.Task :> Task
+                            else
+                                Task.CompletedTask)
+
+                    try
+                        do! Task.WhenAll(complete.Value, stopped)
+                    finally
+                        listener.Dispose()
+                        shutdown.Dispose()
+                        publications.Complete()
+                }
+                :> Task)
 
         member _.CaptureGroupSnapshot command =
             publications.Run(fun () ->
@@ -500,28 +546,23 @@ module internal SocketInput =
             publications.Run(fun () -> publish notification)
 
         member _.Run(handlers, cancellation) =
-            lock lifecycle (fun () ->
+            Galatea.Sync.withLock lifecycle (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, listener)
 
                 if started then
                     invalidOp "The host socket transport has already started."
 
-                started <- true
-                run handlers cancellation)
+                started <- true)
 
-        member _.Complete() = complete ()
+            run handlers cancellation
 
+        member _.Complete() = complete.Value
 
         interface IDisposable with
-            member _.Dispose() =
-                complete().GetAwaiter().GetResult()
+            member _.Dispose() = dispose.Value.GetAwaiter().GetResult()
 
-                lock lifecycle (fun () ->
-                    if not disposed then
-                        disposed <- true
-                        listener.Dispose()
-                        shutdown.Dispose()
-                        publications.Complete())
+        interface IAsyncDisposable with
+            member _.DisposeAsync() = ValueTask(dispose.Value)
 
     let create directory maximumClients ready =
         new SocketTransport(directory, maximumClients, ready, Admissions())

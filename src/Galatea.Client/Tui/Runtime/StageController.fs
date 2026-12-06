@@ -101,7 +101,7 @@ module internal StageController =
 
         let activeData (catalog: Map<string, VsCodeTheme.CustomTheme>) =
             function
-            | ClientTheme.Custom id -> catalog.TryFind id |> Option.map _.Data
+            | ClientTheme.Custom id -> catalog.TryFind id |> Option.map _.data
             | _ -> None
 
         let refreshPalette catalog theme =
@@ -150,30 +150,21 @@ module internal StageController =
         let takeAvatar () =
             let current = avatar
             avatar <- None
-            current |> Option.map (fun (view, _) -> view :> IDisposable)
+            current |> Option.map fst
 
         let clearAvatar () =
-            let previous = takeAvatar ()
-
-            previous
+            takeAvatar ()
             |> Option.iter (fun old ->
                 let running =
-                    Task.Run(
-                        Func<Task>(fun () ->
-                            task {
-                                try
-                                    old.Dispose()
-                                // boundary: Background avatar disposal reports cleanup failures to the UI loop.
-                                with error ->
-                                    do!
-                                        enqueue (fun () ->
-                                            act (
-                                                ClientAction.Notice(
-                                                    "Avatar renderer cleanup failed: " + error.Message
-                                                )
-                                            ))
-                            })
-                    )
+                    task {
+                        try
+                            do! old.CloseAsync()
+                        // boundary: Report retired renderer cleanup failures to the UI loop.
+                        with error ->
+                            do!
+                                enqueue (fun () ->
+                                    act (ClientAction.Notice("Avatar renderer cleanup failed: " + error.Message)))
+                    }
 
                 trackRetirement running)
 
@@ -432,7 +423,7 @@ module internal StageController =
 
         member _.StopAvatar() =
             takeAvatar ()
-            |> Option.iter (fun value -> Task.Run(value.Dispose) |> trackRetirement)
+            |> Option.iter (fun value -> value.CloseAsync() |> trackRetirement)
 
         member _.Completion =
             Task.WhenAll(

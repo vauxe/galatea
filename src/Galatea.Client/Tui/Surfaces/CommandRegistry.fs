@@ -10,6 +10,7 @@ module CommandRegistry =
         | Root
         | Secondary
 
+    [<NoEquality; NoComparison>]
     type ClientCommand =
         {
             name: string

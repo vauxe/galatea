@@ -5,8 +5,10 @@ open System.IO
 open System.Numerics
 open System.Text
 open System.Security.Cryptography
+open Galatea.App.Common.ResultWorkflow
 
 [<Struct>]
+[<NoComparison>]
 type Sdef =
     {
         Center: Vector3
@@ -15,6 +17,7 @@ type Sdef =
     }
 
 [<Struct>]
+[<NoComparison>]
 type Vertex =
     {
         Position: Vector3
@@ -26,6 +29,7 @@ type Vertex =
         EdgeScale: float32
     }
 
+[<NoComparison>]
 type Material =
     {
         Name: string
@@ -46,6 +50,7 @@ type Material =
     }
 
 [<Struct>]
+[<NoComparison>]
 type IkLink =
     {
         Bone: int
@@ -54,6 +59,7 @@ type IkLink =
         MaximumAngle: Vector3
     }
 
+[<NoComparison>]
 type IkChain =
     {
         Target: int
@@ -62,6 +68,7 @@ type IkChain =
         Links: IkLink array
     }
 
+[<NoComparison>]
 type Bone =
     {
         Name: string
@@ -79,6 +86,7 @@ type Bone =
     }
 
 [<Struct>]
+[<NoComparison>]
 type BoneMorphOffset =
     {
         Bone: int
@@ -87,6 +95,7 @@ type BoneMorphOffset =
     }
 
 [<Struct>]
+[<NoComparison>]
 type MaterialMorphOffset =
     {
         Material: int
@@ -101,18 +110,21 @@ type MaterialMorphOffset =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type MorphData =
-    | Vertex of (int * Vector3) array
-    | Uv of (int * Vector2) array
+    | Vertex of struct (int * Vector3) array
+    | Uv of struct (int * Vector2) array
     | Bone of BoneMorphOffset array
-    | Group of (int * float32) array
+    | Group of struct (int * float32) array
     | Material of MaterialMorphOffset array
     | AdditionalUv
 
+[<NoComparison>]
 type Morph = { Name: string; Data: MorphData }
 
 
 [<Struct>]
+[<NoComparison>]
 type RigidBody =
     {
         Name: string
@@ -130,6 +142,7 @@ type RigidBody =
     }
 
 [<Struct>]
+[<NoComparison>]
 type RigidJoint =
     {
         Name: string
@@ -142,6 +155,7 @@ type RigidJoint =
         SpringRotation: Vector3
     }
 
+[<NoComparison>]
 type Model =
     {
         Name: string
@@ -157,6 +171,7 @@ type Model =
         Height: float32
     }
 
+[<NoComparison>]
 type internal RuntimeRig =
     {
         Bones: Bone array
@@ -293,7 +308,7 @@ module Model =
     let private findTexture (path: string) =
         let exact =
             try
-                not (File.GetAttributes(path).HasFlag FileAttributes.Directory)
+                File.GetAttributes(path) &&& FileAttributes.Directory = enum<FileAttributes> 0
             with
             | :? FileNotFoundException
             | :? DirectoryNotFoundException -> false
@@ -326,20 +341,27 @@ module Model =
         && Single.IsFinite v.Z
         && Single.IsFinite v.W
 
-    let textureBudget (model: Model) =
-        let budget = TextureBudget()
+    let internal tryTextureBudget (model: Model) =
+        result {
+            let budget = TextureBudget()
 
-        for texture in model.Textures do
-            budget.Reserve(int64 texture.Width * int64 texture.Height)
+            for texture in model.Textures do
+                do!
+                    check
+                        (budget.TryReserve(int64 texture.Width * int64 texture.Height))
+                        "Avatar textures exceed the combined 256 Mi-pixel budget."
 
-        budget
+            return budget
+        }
+
+    let textureBudget model =
+        tryTextureBudget model |> Result.defaultWith invalidOp
 
     let private formatError section reason =
         InvalidDataException($"PMX %s{section}: %s{reason}")
 
-    let private parse (path: string) (section: string ref) (fileBytes: byte array) =
-        let invalid reason =
-            raise (formatError section.Value reason)
+    let private parse (path: string) setSection sectionError (fileBytes: byte array) =
+        let invalid reason = raise (sectionError reason)
 
         let sourceSha256 = Convert.ToHexString(SHA256.HashData fileBytes)
         use stream = new MemoryStream(fileBytes, false)
@@ -433,7 +455,7 @@ module Model =
 
             value
 
-        section.Value <- "vertices"
+        setSection "vertices"
 
         let vertices =
             Array.init (count 1000000) (fun _ ->
@@ -510,7 +532,7 @@ module Model =
         if not (Single.IsFinite height) || height <= 0.f then
             invalid "PMX vertex bounds require a finite, positive height."
 
-        section.Value <- "indices"
+        setSection "indices"
 
         let indexCount = count 4000000
 
@@ -528,7 +550,7 @@ module Model =
 
             indices[k] <- idx
 
-        section.Value <- "textures"
+        setSection "textures"
 
         let root =
             Path.GetFullPath(
@@ -539,7 +561,7 @@ module Model =
             + Path.DirectorySeparatorChar.ToString()
 
         let texturePaths = Array.init (count 1024) (fun _ -> str ())
-        section.Value <- "materials"
+        setSection "materials"
 
         let sharedToons = ResizeArray<int>()
 
@@ -634,7 +656,7 @@ module Model =
         if first <> indices.Length then
             invalid "Material ranges do not cover the mesh."
 
-        section.Value <- "bones"
+        setSection "bones"
 
         let bones =
             Array.init (count 10000) (fun _ ->
@@ -727,7 +749,7 @@ module Model =
                     Ik = ik
                 })
 
-        section.Value <- "morphs"
+        setSection "morphs"
 
         let mutable remainingMorphEntries = 1000000
 
@@ -762,7 +784,7 @@ module Model =
                         let factor = r.ReadSingle()
 
                         if target >= 0 && Single.IsFinite factor && factor <> 0.f then
-                            groupOffsets[entries] <- target, Math.Clamp(factor, -4.f, 4.f)
+                            groupOffsets[entries] <- struct (target, Math.Clamp(factor, -4.f, 4.f))
                             entries <- entries + 1
                     | MorphData.Vertex offsets ->
                         let i = index 2 true
@@ -771,7 +793,7 @@ module Model =
                         if i < 0 || i >= vertices.Length then
                             invalid "Invalid morph vertex."
 
-                        offsets[entries] <- i, delta
+                        offsets[entries] <- struct (i, delta)
                         entries <- entries + 1
                     | MorphData.Bone boneOffsets ->
                         let b = index 5 false
@@ -808,7 +830,7 @@ module Model =
                             && Single.IsFinite delta.Y
                             && (delta.X <> 0.f || delta.Y <> 0.f)
                         then
-                            uvOffsets[entries] <- i, Vector2(delta.X, delta.Y)
+                            uvOffsets[entries] <- struct (i, Vector2(delta.X, delta.Y))
                             entries <- entries + 1
                     | MorphData.AdditionalUv ->
                         index 2 true |> ignore
@@ -866,7 +888,7 @@ module Model =
                 })
 
         // Optional trailing PMX sections: DisplayFrames, RigidBodies, Joints.
-        section.Value <- "display frames"
+        setSection "display frames"
 
         if stream.Position < stream.Length then
             let displayFrames = count 10000
@@ -883,7 +905,7 @@ module Model =
                     | 1uy -> index 6 false |> ignore
                     | kind -> invalid $"Unsupported PMX display element %d{kind}."
 
-        section.Value <- "rigid bodies"
+        setSection "rigid bodies"
 
         let rigidBodies =
             if stream.Position < stream.Length then
@@ -921,7 +943,7 @@ module Model =
             else
                 [||]
 
-        section.Value <- "joints"
+        setSection "joints"
 
         let joints =
             if stream.Position < stream.Length then
@@ -958,7 +980,7 @@ module Model =
             else
                 [||]
 
-        section.Value <- "bones"
+        setSection "bones"
 
         for i in 0 .. bones.Length - 1 do
             let mutable parent = bones[i].Parent
@@ -971,14 +993,14 @@ module Model =
                 steps <- steps + 1
                 parent <- bones[parent].Parent
 
-        section.Value <- "vertices"
+        setSection "vertices"
 
         for v in vertices do
             for i in v.Bones do
                 if i < 0 || i >= bones.Length then
                     invalid "Invalid skinning bone."
 
-        section.Value <- "texture files"
+        setSection "texture files"
         let budget = TextureBudget()
 
         let reserve pixels =
@@ -1132,9 +1154,9 @@ module Model =
             input.ReadExactly buf
             buf
 
-        let section = ref "header"
+        let mutable section = "header"
 
         try
-            parse path section fileBytes
-        with :? EndOfStreamException as error when section.Value <> "texture files" ->
-            raise (InvalidDataException($"PMX %s{section.Value}: Truncated PMX data.", error))
+            parse path (fun value -> section <- value) (fun reason -> formatError section reason) fileBytes
+        with :? EndOfStreamException as error when section <> "texture files" ->
+            raise (InvalidDataException($"PMX %s{section}: Truncated PMX data.", error))

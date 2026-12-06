@@ -1,6 +1,7 @@
 namespace Galatea.Terminal
 
 open System
+open System.Buffers
 open System.Globalization
 
 /// One terminal cell. `Width` is 1 or 2 for a cell that starts a character;
@@ -93,7 +94,10 @@ type internal GraphicsPayload =
     | OtherText of string
 
     static member FromText(text: string) =
-        if not (obj.ReferenceEquals(text, null)) && Text.Ascii.IsValid(text.AsSpan()) then
+        if
+            not (obj.ReferenceEquals(text, (null: objnull)))
+            && Text.Ascii.IsValid(text.AsSpan())
+        then
             Ascii(Text.Encoding.ASCII.GetBytes text)
         else
             OtherText text
@@ -441,29 +445,27 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         graphics <- ValueNone
         this.DimRect(0, 0, width, height, tint, amount)
 
-    /// Write text on one row starting at column `x`, drawing only columns from
-    /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
-    /// the left supports horizontal scrolling. Returns the column after the
-    /// text, counting clipped columns, so consecutive writes can continue from it.
-    member _.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect, ?ranges: (int * int * Style) list) =
-        let mutable remaining = defaultArg ranges []
-        let right = min width (defaultArg right width)
-        let left = max 0 (defaultArg left 0)
-        let noSelect = defaultArg noSelect false
+    member internal _.WriteRange
+        (x, y, text: string, first, finish, style: Style, right, left, noSelect, ranges: (int * int * Style) list)
+        =
+        let mutable remaining = ranges
+        let right = min width right
+        let left = max 0 left
         let mutable column = x
-        let mutable start = 0
+        let mutable start = first
 
-        while start < text.Length && column < right do
-            let length = StringInfo.GetNextTextElementLength(text, start)
+        while start < finish && column < right do
+            let length = StringInfo.GetNextTextElementLength(text.AsSpan(start, finish - start))
             let columns = TextWidth.cluster text start length
+            let offsetInRange = start - first
 
             while not remaining.IsEmpty
-                  && (let offset, count, _ = remaining.Head in offset + count <= start) do
+                  && (let offset, count, _ = remaining.Head in offset + count <= offsetInRange) do
                 remaining <- remaining.Tail
 
             let style =
                 match remaining with
-                | (offset, _, highlight) :: _ when offset < start + length ->
+                | (offset, _, highlight) :: _ when offset < offsetInRange + length ->
                     { highlight with
                         Attributes = highlight.Attributes ||| style.Attributes
                     }
@@ -496,6 +498,24 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             start <- start + length
 
         column
+
+    /// Write text on one row starting at column `x`, drawing only columns from
+    /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
+    /// the left supports horizontal scrolling. Returns the column after the
+    /// text, counting clipped columns, so consecutive writes can continue from it.
+    member this.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect, ?ranges: (int * int * Style) list) =
+        this.WriteRange(
+            x,
+            y,
+            text,
+            0,
+            text.Length,
+            style,
+            defaultArg right width,
+            defaultArg left 0,
+            defaultArg noSelect false,
+            defaultArg ranges []
+        )
 
     /// The visible text of one row, for tests and diagnostics.
     member _.RowText(y) =
@@ -537,6 +557,8 @@ type private SelectableCell =
     }
 
 module internal CellSelection =
+    let private tokenPunctuation = SearchValues.Create("_/\\.:@%~+-?&=#".AsSpan())
+
     let private project (cell: Cell) =
         {
             Text = cell.Text
@@ -710,7 +732,7 @@ module internal CellSelection =
                         && cell.Width > 0
                         && (let c = cell.Text[0] in
 
-                            (Char.IsAsciiLetterOrDigit c || "_/\\.:@%~+-?&=#".Contains c)
+                            (Char.IsAsciiLetterOrDigit c || tokenPunctuation.Contains c)
                             || (not (Char.IsAscii c) && cell.Width = 1 && Char.IsLetterOrDigit c))
 
                     let isPadding index =

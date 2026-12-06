@@ -1,6 +1,8 @@
 namespace Galatea.Agent
 
 open System
+open System.Buffers
+open System.Collections.Frozen
 open System.IO
 open System.Net
 open System.Net.Sockets
@@ -196,7 +198,8 @@ module Permissions =
                 None
         | _ -> None
 
-    let private repeatedSlashes = Regex("/{2,}", RegexOptions.NonBacktracking)
+    let private repeatedSlashes =
+        Regex("/{2,}", RegexOptions.NonBacktracking ||| RegexOptions.CultureInvariant)
 
     let private urlPath (uri: Uri) =
         repeatedSlashes.Replace(uri.AbsolutePath, "/")
@@ -278,26 +281,39 @@ module Permissions =
         | DoubleQuoted
         | AnsiQuoted
 
-    let private assignment = Regex("^[a-zA-Z_][a-zA-Z_0-9]*\\+?=")
+    let private identifierCharacters =
+        SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".AsSpan())
+
+    let private isAssignment (word: string) =
+        let equals = word.IndexOf '='
+
+        if equals <= 0 then
+            false
+        else
+            let length = if word[equals - 1] = '+' then equals - 1 else equals
+
+            length > 0
+            && (Char.IsAsciiLetter word[0] || word[0] = '_')
+            && not (word.AsSpan(1, length - 1).ContainsAnyExcept identifierCharacters)
 
     let private compoundWords =
-        set
-            [
-                "!"
-                "if"
-                "then"
-                "elif"
-                "else"
-                "for"
-                "select"
-                "while"
-                "until"
-                "do"
-                "case"
-                "time"
-                "function"
-                "coproc"
-            ]
+        [
+            "!"
+            "if"
+            "then"
+            "elif"
+            "else"
+            "for"
+            "select"
+            "while"
+            "until"
+            "do"
+            "case"
+            "time"
+            "function"
+            "coproc"
+        ]
+        |> fun words -> words.ToFrozenSet(StringComparer.Ordinal)
 
     let private shellParts (command: string) =
         let parts = ResizeArray<string>()
@@ -330,7 +346,7 @@ module Permissions =
 
                 if redirectOperand then
                     redirectOperand <- false
-                elif words.Count = 0 && assignment.IsMatch raw then
+                elif words.Count = 0 && isAssignment raw then
                     ()
                 else
                     if words.Count = 0 && (compoundWords.Contains raw || raw.Contains '=') then

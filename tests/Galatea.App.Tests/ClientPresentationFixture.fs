@@ -23,6 +23,7 @@ let writePreferences path (preferences: ClientPreferences) : Result<unit, string
     System.IO.File.WriteAllText(path, text)
     Ok()
 
+[<NoEquality; NoComparison>]
 type PanelActions =
     {
         dispatch: ClientAction -> unit

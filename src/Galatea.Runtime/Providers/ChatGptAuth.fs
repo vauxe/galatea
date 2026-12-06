@@ -2,7 +2,7 @@ namespace Galatea.App.Providers
 
 open System
 open Galatea.App.Common
-open System.Collections.Generic
+open System.Collections.Concurrent
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -11,6 +11,7 @@ open Galatea.App.Common.ResultWorkflow
 open ChatGptOAuth
 
 module internal ChatGptAuth =
+    [<NoEquality; NoComparison>]
     type Source =
         {
             clientId: string
@@ -98,48 +99,58 @@ module internal ChatGptAuth =
             else
                 cancellation.ThrowIfCancellationRequested()
                 // A rotating grant and its save finish under the lock, even after the caller stops waiting.
-                ChatGptCredentials.writeText marker "Refresh in progress; sign in again if this file remains."
+                match
+                    ChatGptCredentials.writeText marker "Refresh in progress; sign in again if this file remains."
+                with
+                | Error error -> return Error error
+                | Ok() ->
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
 
-                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
-
-                match! refreshFn registration current deadline.Token with
-                | Refreshed next ->
-                    ChatGptCredentials.write path { registration with tokens = Some next }
-                    SafeFs.delete marker
-
-                    cancellation.ThrowIfCancellationRequested()
-
-                    if List.contains permission next.scopes then
-                        return Ok next
-                    else
-                        return
-                            Error(localError "ChatGPT plan permission is no longer granted. Run galatea auth consent.")
-                | Rejected(error, code) ->
-                    let revoked = Option.exists ProviderErrors.isInvalidGrant code
-
-                    if revoked then
-                        ChatGptCredentials.write path { registration with tokens = None }
-
-                    SafeFs.delete marker
-
-                    let detail =
-                        if revoked then
-                            "ChatGPT sign-in was revoked or expired. Run galatea auth login."
-                        else
-                            "ChatGPT token refresh was rejected."
+                    let! refreshed = refreshFn registration current deadline.Token
 
                     return
-                        Error(
-                            { error with
-                                started = false
-                                message = detail + " " + error.message
-                            },
-                            code
-                        )
-                | Uncertain(error, code) -> return Error(error, code)
-                | NotSent error ->
-                    SafeFs.delete marker
-                    return Error(error, None)
+                        result {
+                            match refreshed with
+                            | Refreshed next ->
+                                do! ChatGptCredentials.write path { registration with tokens = Some next }
+                                SafeFs.delete marker
+
+                                cancellation.ThrowIfCancellationRequested()
+
+                                do!
+                                    check
+                                        (List.contains permission next.scopes)
+                                        (localError
+                                            "ChatGPT plan permission is no longer granted. Run galatea auth consent.")
+
+                                return next
+                            | Rejected(error, code) ->
+                                let revoked = Option.exists ProviderErrors.isInvalidGrant code
+
+                                if revoked then
+                                    do! ChatGptCredentials.write path { registration with tokens = None }
+
+                                SafeFs.delete marker
+
+                                let detail =
+                                    if revoked then
+                                        "ChatGPT sign-in was revoked or expired. Run galatea auth login."
+                                    else
+                                        "ChatGPT token refresh was rejected."
+
+                                return!
+                                    Error(
+                                        { error with
+                                            started = false
+                                            message = detail + " " + error.message
+                                        },
+                                        code
+                                    )
+                            | Uncertain(error, code) -> return! Error(error, code)
+                            | NotSent error ->
+                                SafeFs.delete marker
+                                return! Error(error, None)
+                        }
         }
 
     let private authorize refreshFn path pinned cancellation =
@@ -166,26 +177,22 @@ module internal ChatGptAuth =
                                 cancellation.ThrowIfCancellationRequested()
                                 [ "Authorization", "Bearer " + current.accessToken ])
             with
-            | ProviderErrors.Failure(error, code) -> return Error(error, code)
             | :? IOException
             | :? UnauthorizedAccessException ->
                 return Error(localError "ChatGPT credentials could not be read or saved.")
         }
 
     type AuthorizationLifetime() =
-        let gate = obj ()
-        let active = HashSet<Task>()
+        let active = ConcurrentDictionary<Task, byte>()
 
         member _.Wait(pending: Task<'a>, cancellation: CancellationToken) =
-            if not pending.IsCompleted then
-                lock gate (fun () -> active.Add pending |> ignore)
-
+            if not pending.IsCompleted && active.TryAdd(pending, 0uy) then
                 pending.ContinueWith(
                     (fun (settled: Task) ->
                         if settled.IsFaulted then
                             settled.Exception |> ignore
 
-                        lock gate (fun () -> active.Remove settled |> ignore)),
+                        active.TryRemove settled |> ignore),
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default
@@ -195,10 +202,7 @@ module internal ChatGptAuth =
             pending.WaitAsync cancellation
 
         member _.Drain() =
-            task {
-                let pending = lock gate (fun () -> active |> Seq.toArray)
-                do! Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
-            }
+            task { do! Task.WhenAll(active.Keys).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing) }
 
         interface IAsyncDisposable with
             member this.DisposeAsync() = ValueTask(this.Drain())

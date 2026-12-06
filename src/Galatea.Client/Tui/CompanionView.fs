@@ -15,36 +15,39 @@ type private CompanionRenderFailure =
     | GlyphAtlasUnavailable of string
     | PackAssetReadFailed of string
 
+[<NoComparison>]
 type private RenderResult =
     {
-        Version: int64
-        Frame: Result<TerminalFrame.Image, CompanionRenderFailure>
-        Hits: int64
-        Misses: int64
+        version: int64
+        frame: Result<TerminalFrame.Image, CompanionRenderFailure>
+        hits: int64
+        misses: int64
     }
 
+[<NoComparison>]
 type private RenderJob =
     {
-        Version: int64
-        Request: CompanionRenderRequest
-        Reply: TaskCompletionSource<RenderResult option>
+        version: int64
+        request: CompanionRenderRequest
+        reply: TaskCompletionSource<RenderResult option>
     }
 
+[<NoComparison>]
 type private DesiredFrames =
     {
-        Version: int64
-        Stage: RenderJob option
-        Gallery: RenderJob list
+        version: int64
+        stage: RenderJob option
+        gallery: RenderJob list
     }
 
 /// Owns one deadline. Disposing the timer waits for callbacks already in progress.
 type private CompanionWakeup(getTimestamp: unit -> int64, invalidate: unit -> unit) as this =
-    let gate = obj ()
+    let gate = Lock()
     let mutable deadline: (AnimationTime * float) option = None
     let mutable failure: ExceptionDispatchInfo | null = null
 
     let timer =
-        new Timer((fun _ -> this.Tick()), null, Timeout.Infinite, Timeout.Infinite)
+        new Timer((fun _ -> this.Tick()), (null: objnull), Timeout.Infinite, Timeout.Infinite)
 
     let arm seconds =
         timer.Change(TimeSpan.FromMilliseconds(max 1. (ceil (seconds * 1000.))), Timeout.InfiniteTimeSpan)
@@ -55,7 +58,7 @@ type private CompanionWakeup(getTimestamp: unit -> int64, invalidate: unit -> un
             let now = getTimestamp ()
 
             let due =
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     match deadline with
                     | None -> false
                     | Some(timeline, at) ->
@@ -78,17 +81,17 @@ type private CompanionWakeup(getTimestamp: unit -> int64, invalidate: unit -> un
     member _.Schedule(timeline: AnimationTime, at) =
         let remaining = at - timeline.At(getTimestamp ())
 
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             deadline <- Some(timeline, at)
             arm remaining)
 
     member _.Cancel() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if deadline.IsSome then
                 deadline <- None
                 timer.Change(Timeout.Infinite, Timeout.Infinite) |> ignore)
 
-    member _.Scheduled = lock gate (fun () -> deadline.IsSome)
+    member _.Scheduled = Galatea.Sync.withLock gate (fun () -> deadline.IsSome)
 
     member _.Check() =
         match Volatile.Read(&failure) with
@@ -201,9 +204,9 @@ type internal CompanionView
 
     let empty =
         {
-            Version = 0L
-            Stage = None
-            Gallery = []
+            version = 0L
+            stage = None
+            gallery = []
         }
 
     let mutable desired = empty
@@ -215,14 +218,14 @@ type internal CompanionView
 
     let job request =
         {
-            Version = desired.Version + 1L
-            Request = request
-            Reply = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+            version = desired.version + 1L
+            request = request
+            reply = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
         }
 
-    let retire job = job.Reply.TrySetResult None |> ignore
+    let retire job = job.reply.TrySetResult None |> ignore
 
-    let idleGate = obj ()
+    let idleGate = Lock()
 
     let newIdle () =
         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -240,7 +243,7 @@ type internal CompanionView
 
                         let render = defaultArg renderFrame renderer.Render
                         let mutable current = empty
-                        let pending job = not job.Reply.Task.IsCompleted
+                        let pending job = not job.reply.Task.IsCompleted
 
                         while not token.IsCancellationRequested do
                             match work.Reader.TryRead() with
@@ -248,13 +251,13 @@ type internal CompanionView
                             | _ -> ()
 
                             match
-                                current.Stage
+                                current.stage
                                 |> Option.filter pending
-                                |> Option.orElseWith (fun () -> current.Gallery |> List.tryFind pending)
+                                |> Option.orElseWith (fun () -> current.gallery |> List.tryFind pending)
                             with
                             | None ->
-                                lock idleGate (fun () ->
-                                    if current.Version = desired.Version then
+                                Galatea.Sync.withLock idleGate (fun () ->
+                                    if current.version = desired.version then
                                         idle.TrySetResult() |> ignore)
 
                                 let! next = work.Reader.ReadAsync token
@@ -262,7 +265,7 @@ type internal CompanionView
                             | Some job ->
                                 let frame =
                                     try
-                                        Ok(render job.Request)
+                                        Ok(render job.request)
                                     with
                                     | CompanionAtlasUnavailable message -> Error(GlyphAtlasUnavailable message)
                                     | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
@@ -270,19 +273,19 @@ type internal CompanionView
 
                                 let result =
                                     {
-                                        Version = job.Version
-                                        Frame = frame
-                                        Hits = renderer.CacheHits
-                                        Misses = renderer.CacheMisses
+                                        version = job.version
+                                        frame = frame
+                                        hits = renderer.CacheHits
+                                        misses = renderer.CacheMisses
                                     }
 
-                                if job.Reply.TrySetResult(Some result) && not token.IsCancellationRequested then
+                                if job.reply.TrySetResult(Some result) && not token.IsCancellationRequested then
                                     invalidate ()
                     with
                     | :? OperationCanceledException when token.IsCancellationRequested -> ()
                     // boundary: Propagate a worker failure to current and future idle waiters.
                     | error ->
-                        lock idleGate (fun () ->
+                        Galatea.Sync.withLock idleGate (fun () ->
                             if idle.Task.IsCompletedSuccessfully then
                                 idle <- newIdle ()
 
@@ -297,29 +300,29 @@ type internal CompanionView
             worker.GetAwaiter().GetResult()
 
     let ready job =
-        if job.Reply.Task.IsCompletedSuccessfully then
-            job.Reply.Task.Result
-            |> Option.filter (fun result -> result.Version = job.Version)
+        if job.reply.Task.IsCompletedSuccessfully then
+            job.reply.Task.Result
+            |> Option.filter (fun result -> result.version = job.version)
         else
             None
 
     let publish next =
-        lock idleGate (fun () ->
+        Galatea.Sync.withLock idleGate (fun () ->
             if idle.Task.IsCompletedSuccessfully then
                 idle <- newIdle ()
 
-            match desired.Stage, next.Stage with
-            | Some old, next when next |> Option.forall (fun job -> job.Version <> old.Version) -> retire old
+            match desired.stage, next.stage with
+            | Some old, next when next |> Option.forall (fun job -> job.version <> old.version) -> retire old
             | _ -> ()
 
-            if not (obj.ReferenceEquals(desired.Gallery, next.Gallery)) then
-                for old in desired.Gallery do
-                    if not (next.Gallery |> List.exists (fun job -> obj.ReferenceEquals(job, old))) then
+            if not (obj.ReferenceEquals(desired.gallery, next.gallery)) then
+                for old in desired.gallery do
+                    if not (next.gallery |> List.exists (fun job -> obj.ReferenceEquals(job, old))) then
                         retire old
 
             desired <-
                 { next with
-                    Version = desired.Version + 1L
+                    version = desired.version + 1L
                 }
 
             work.Writer.TryWrite desired |> ignore)
@@ -327,8 +330,8 @@ type internal CompanionView
     let clearRequest () =
         speakingFace <- None
 
-        if desired.Stage.IsSome then
-            publish { desired with Stage = None }
+        if desired.stage.IsSome then
+            publish { desired with stage = None }
 
     let resetRender () =
         clearRequest ()
@@ -350,22 +353,22 @@ type internal CompanionView
         wakeup.Check()
 
         match
-            desired.Stage
-            |> Option.filter (fun job -> job.Version <> acceptedStage)
+            desired.stage
+            |> Option.filter (fun job -> job.version <> acceptedStage)
             |> Option.bind (fun job -> ready job |> Option.map (fun result -> job, result))
         with
         | Some(job, result) ->
-            acceptedStage <- job.Version
-            cacheHits <- max cacheHits result.Hits
-            cacheMisses <- max cacheMisses result.Misses
-            let request = job.Request
+            acceptedStage <- job.version
+            cacheHits <- max cacheHits result.hits
+            cacheMisses <- max cacheMisses result.misses
+            let request = job.request
 
             if
                 matchesSelection request
                 && request.CellPixelWidth = cellWidth
                 && request.CellPixelHeight = cellHeight
             then
-                match result.Frame with
+                match result.frame with
                 | Ok frame -> image <- Some(request, frame)
                 | Error problem ->
                     resetRender ()
@@ -459,14 +462,14 @@ type internal CompanionView
                 disposed <- true
                 wakeup.Cancel()
 
-                lock idleGate (fun () ->
+                Galatea.Sync.withLock idleGate (fun () ->
                     idle.TrySetCanceled() |> ignore
-                    cancellation.Cancel()
                     desired <- empty)
 
                 image <- None
 
                 try
+                    do! cancellation.CancelAsync()
                     do! wakeup.CloseAsync()
                     do! worker
                     wakeup.Check()
@@ -477,15 +480,15 @@ type internal CompanionView
     member _.BeforeFrame() =
         takeCompleted ()
 
-        for job in desired.Gallery do
+        for job in desired.gallery do
             match ready job with
             | Some result ->
-                cacheHits <- max cacheHits result.Hits
-                cacheMisses <- max cacheMisses result.Misses
+                cacheHits <- max cacheHits result.hits
+                cacheMisses <- max cacheMisses result.misses
 
-                match result.Frame with
-                | Error problem when healthy job.Request.Pack && supportsDisplay job.Request.Mode ->
-                    reportFailure job.Request problem
+                match result.frame with
+                | Error problem when healthy job.request.Pack && supportsDisplay job.request.Mode ->
+                    reportFailure job.request problem
                 | _ -> ()
             | None -> ()
 
@@ -527,7 +530,8 @@ type internal CompanionView
         setPacks catalog
         invalidate ()
 
-    member _.WaitForRenderAsync() = lock idleGate (fun () -> idle.Task)
+    member _.WaitForRenderAsync() =
+        Galatea.Sync.withLock idleGate (fun () -> idle.Task)
 
     member _.Resolve(snapshot: ClientSnapshot) =
         let model, provider = DirectorInput.activeCharacterHint snapshot
@@ -609,25 +613,25 @@ type internal CompanionView
     member _.GalleryFrame(request) =
         checkWorker ()
 
-        desired.Gallery
-        |> List.tryFind (fun job -> job.Request = request)
+        desired.gallery
+        |> List.tryFind (fun job -> job.request = request)
         |> Option.bind ready
-        |> Option.bind (fun result -> Result.toOption result.Frame)
+        |> Option.bind (fun result -> Result.toOption result.frame)
 
     member _.RequestGallery(requests) =
-        let same job request = job.Request = request
+        let same job request = job.request = request
 
         if
             not disposed
             && not (
-                List.length desired.Gallery = List.length requests
-                && List.forall2 same desired.Gallery requests
+                List.length desired.gallery = List.length requests
+                && List.forall2 same desired.gallery requests
             )
         then
             let jobs = Collections.Generic.Dictionary<CompanionRenderRequest, RenderJob>()
 
-            for existing in desired.Gallery do
-                jobs[existing.Request] <- existing
+            for existing in desired.gallery do
+                jobs[existing.request] <- existing
 
             let gallery =
                 requests
@@ -639,7 +643,7 @@ type internal CompanionView
                         jobs.Add(request, created)
                         created)
 
-            publish { desired with Gallery = gallery }
+            publish { desired with gallery = gallery }
 
     member _.ConfigureTerminal(capabilities: TerminalCapabilities) =
         let width, height = capabilities.CellPixels |> Option.defaultValue (8, 16)
@@ -653,8 +657,8 @@ type internal CompanionView
 
             publish
                 { desired with
-                    Stage = None
-                    Gallery = []
+                    stage = None
+                    gallery = []
                 }
 
     member _.NotifyUserActivity() = runner.NotifyUserActivity()
@@ -713,8 +717,8 @@ type internal CompanionView
         match avatar.display with
         | StageDisplay.Companion mode when canRender width height avatar ->
             if
-                desired.Stage
-                |> Option.map _.Request
+                desired.stage
+                |> Option.map _.request
                 |> Option.exists (fun request ->
                     not (matchesSelection request)
                     || request.Mode <> mode
@@ -802,7 +806,7 @@ type internal CompanionView
                 }
 
             if not disposed then
-                let requested = desired.Stage |> Option.map _.Request
+                let requested = desired.stage |> Option.map _.request
                 let lipSilent = value.Lip = LipStep.Closed && runner.IsLipSilent now
 
                 let request =
@@ -838,7 +842,7 @@ type internal CompanionView
                 if not (requested |> Option.exists ((=) request)) then
                     publish
                         { desired with
-                            Stage = Some(job request)
+                            stage = Some(job request)
                         }
                 elif image |> Option.exists (fun (rendered, _) -> rendered = request) then
                     readyHits <- readyHits + 1L

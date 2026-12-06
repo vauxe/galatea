@@ -44,7 +44,7 @@ let private context: ToolContext =
             }
         directory = Some "/"
         sessionDirectory = "/"
-        worktreeReads = fun () -> Ok(None, [])
+        worktreeReads = fun _ -> Task.FromResult(Ok(None, []))
         reviewedPath = None
         commitObservation = fun commit -> commit ()
         yieldTurn = ignore

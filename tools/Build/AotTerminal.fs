@@ -1,6 +1,7 @@
 module internal AotTerminal
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
@@ -77,28 +78,33 @@ type Terminal(executable, args, work, env: Map<string, string>, token: Cancellat
                 nativeError "read PTY"
 
     member this.Expect(pattern, seconds) =
-        try
-            until token seconds $"PTY did not show {pattern}" (fun () ->
-                this.Pump()
+        task {
+            try
+                return!
+                    until token seconds $"PTY did not show {pattern}" (fun () ->
+                        this.Pump()
 
-                match status () with
-                | Some code -> failwithf "PTY exited with wait status %d" code
-                | None when Regex.IsMatch(this.Plain, pattern, RegexOptions.IgnoreCase) -> Some()
-                | None -> None)
-        with error ->
-            // boundary: Attach the terminal's diagnostic output to a failed interaction.
-            let plain = this.Plain
-            raise (IOException($"{error.Message}: {plain[max 0 (plain.Length - 2200) ..]}", error))
+                        match status () with
+                        | Some code -> failwithf "PTY exited with wait status %d" code
+                        | None when Regex.IsMatch(this.Plain, pattern, RegexOptions.IgnoreCase) -> Some()
+                        | None -> None)
+            with error ->
+                // boundary: Attach the terminal's diagnostic output to a failed interaction.
+                let plain = this.Plain
+                raise (IOException($"{error.Message}: {plain[max 0 (plain.Length - 2200) ..]}", error))
+        }
 
     member this.Finish() =
-        let code =
-            until token 10. "PTY did not exit" (fun () ->
-                this.Pump()
-                status ())
+        task {
+            let! code =
+                until token 10. "PTY did not exit" (fun () ->
+                    this.Pump()
+                    status ())
 
-        if code <> 0 then
-            let plain = this.Plain
-            failwithf "PTY exited with wait status %d: %s" code plain[max 0 (plain.Length - 1800) ..]
+            if code <> 0 then
+                let plain = this.Plain
+                failwithf "PTY exited with wait status %d: %s" code plain[max 0 (plain.Length - 1800) ..]
+        }
 
     interface IDisposable with
         member _.Dispose() =
@@ -120,26 +126,34 @@ type Terminal(executable, args, work, env: Map<string, string>, token: Cancellat
 [<DllImport("libc", SetLastError = true)>]
 extern nativeint private ptrace(int request, int pid, nativeint address, nativeint data)
 
-let finishWithWorker token (term: Terminal) worker =
-    let trace request signal =
-        if ptrace (request, worker, 0n, nativeint signal) = -1n then
-            nativeError "ptrace"
+let finishWithWorker (token: CancellationToken) (term: Terminal) worker =
+    task {
+        let trace request signal =
+            if ptrace (request, worker, 0n, nativeint signal) = -1n then
+                nativeError "ptrace"
 
-    // Observe the real grandchild's exit before its TUI parent reaps it.
-    trace 0x4206 0 // PTRACE_SEIZE
-    term.Send "\u0003"
+        // Observe the real grandchild's exit before its TUI parent reaps it.
+        trace 0x4206 0 // PTRACE_SEIZE
+        term.Send "\u0003"
 
-    until token 12. "Avatar worker did not exit" (fun () ->
-        term.Pump()
+        // ptrace operations must stay on the OS thread that seized the worker.
+        let timer = Stopwatch.StartNew()
+        let mutable exited = false
 
-        match waitPid worker 1 with
-        | Some(0, _) -> None
-        | Some(_, status) when status &&& 0xff = 0x7f ->
-            trace 7 ((status >>> 8) &&& 0xff) // PTRACE_CONT with original signal
-            None
-        | Some(_, status) ->
-            require (status = 0) $"Avatar worker wait status {status}"
-            Some()
-        | None -> invalidOp "Lost traced avatar worker")
+        while not exited do
+            token.ThrowIfCancellationRequested()
+            term.Pump()
 
-    term.Finish()
+            match waitPid worker 1 with
+            | Some(0, _) -> ()
+            | Some(_, status) when status &&& 0xff = 0x7f -> trace 7 ((status >>> 8) &&& 0xff) // PTRACE_CONT with original signal
+            | Some(_, status) ->
+                require (status = 0) $"Avatar worker wait status {status}"
+                exited <- true
+            | None -> invalidOp "Lost traced avatar worker"
+
+            if not exited && timer.Elapsed.TotalSeconds >= 12. then
+                raise (TimeoutException "Avatar worker did not exit")
+
+        return! term.Finish()
+    }

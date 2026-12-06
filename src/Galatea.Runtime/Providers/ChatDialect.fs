@@ -70,6 +70,7 @@ module internal ChatDialect =
             ]
 
     /// Rendered messages and the tool-result images waiting for the next non-result message (newest first).
+    [<NoComparison>]
     type private Rendering =
         {
             messages: JsonNode list
@@ -295,6 +296,7 @@ module internal ChatDialect =
         }
 
     /// One streamed tool call. `arguments` holds fragments newest first.
+    [<NoComparison>]
     type ToolParts =
         {
             id: string option
@@ -305,6 +307,7 @@ module internal ChatDialect =
         }
 
     /// Stream state. Text lists hold fragments newest first.
+    [<NoComparison>]
     type State =
         {
             text: string list

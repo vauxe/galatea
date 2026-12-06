@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.IO
+open System.Threading
 open System.Threading.Tasks
 open System.Text
 open System.Text.Json
@@ -93,33 +94,6 @@ module ClientPreferences =
             backdropDim = 60
         }
 
-    let private gate = obj ()
-
-    type File =
-        {
-            companion: JsonElement option
-            avatar: JsonElement option
-            theme: string option
-            notifications: string option
-            backdrop_dim: int option
-        }
-
-    let private preferencesFile: JsonCodec.Codec<File> =
-        JsonCodec.record (fun companion avatar theme notifications backdrop_dim ->
-            {
-                companion = companion
-                avatar = avatar
-                theme = theme
-                notifications = notifications
-                backdrop_dim = backdrop_dim
-            })
-        |> JsonCodec.opt "companion" JsonCodec.rawJson _.companion
-        |> JsonCodec.opt "avatar" JsonCodec.rawJson _.avatar
-        |> JsonCodec.opt "theme" JsonCodec.string _.theme
-        |> JsonCodec.opt "notifications" JsonCodec.string _.notifications
-        |> JsonCodec.opt "backdrop_dim" JsonCodec.int _.backdrop_dim
-        |> JsonCodec.objectCodec
-
     let validBackdropDim value = value >= 0 && value <= 100
 
     let backdropDimError = "Backdrop dim must be an integer from 0 to 100."
@@ -146,46 +120,46 @@ module ClientPreferences =
         | :? NotSupportedException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    let private fromFile (file: File) : Result<ClientPreferences, string> =
-        result {
-            let! avatar =
-                match file.avatar with
-                | None -> Ok None
-                | Some element ->
-                    AvatarOptions.tryParse element
-                    |> Result.mapError (fun reason ->
-                        if reason.StartsWith("$", StringComparison.Ordinal) then
-                            "$.avatar" + reason.Substring 1
-                        else
-                            "$.avatar." + reason)
+    let private preferencesCodec: JsonCodec.Codec<ClientPreferences> =
+        let companion =
+            JsonCodec.rawJson
+            |> JsonCodec.tryMap
+                (fun value ->
+                    if value.ValueKind = JsonValueKind.Null then
+                        Ok defaults.companion
+                    else
+                        CompanionOptions.tryParse value)
+                CompanionOptions.toJson
 
-            let! companion =
-                match file.companion with
-                | None -> Ok CompanionOptions.defaults
-                | Some element ->
-                    CompanionOptions.tryParse element
-                    |> Result.mapError (fun reason -> "$.companion: " + reason)
+        let avatar =
+            JsonCodec.rawJson
+            |> JsonCodec.tryMap
+                (fun value ->
+                    if value.ValueKind = JsonValueKind.Null then
+                        Error "cannot be null"
+                    else
+                        AvatarOptions.tryParse value |> Result.bind (ofOption "cannot be null"))
+                (Some >> AvatarOptions.toJson)
 
-            let! mode =
-                file.notifications
-                |> Option.defaultValue defaults.notifications.key
-                |> NotificationMode.parse
+        let theme = JsonCodec.string |> JsonCodec.tryMap ClientTheme.parse _.key
 
-            let! theme =
-                file.theme |> Option.defaultValue defaults.theme.key |> ClientTheme.parse
+        let notifications =
+            JsonCodec.string |> JsonCodec.tryMap NotificationMode.parse _.key
 
-            let dim = defaultArg file.backdrop_dim defaults.backdropDim
-            do! check (validBackdropDim dim) backdropDimError
-
-            return
-                {
-                    companion = companion
-                    avatar = avatar
-                    theme = theme
-                    notifications = mode
-                    backdropDim = dim
-                }
-        }
+        JsonCodec.record (fun companion avatar theme notifications backdropDim ->
+            {
+                companion = companion
+                avatar = avatar
+                theme = theme
+                notifications = notifications
+                backdropDim = backdropDim
+            })
+        |> JsonCodec.optDefault "companion" defaults.companion companion _.companion
+        |> JsonCodec.opt "avatar" avatar _.avatar
+        |> JsonCodec.optDefault "theme" defaults.theme theme _.theme
+        |> JsonCodec.optDefault "notifications" defaults.notifications notifications _.notifications
+        |> JsonCodec.optDefault "backdrop_dim" defaults.backdropDim JsonCodec.int _.backdropDim
+        |> JsonCodec.objectCodec
 
     let private parse text =
         StrictJson.withParsedObject "Preferences" text (fun root ->
@@ -195,22 +169,21 @@ module ClientPreferences =
                     do! Error backdropDimError
                 | _ -> ()
 
-                let! file = JsonCodec.decode preferencesFile root |> Result.mapError string
-                // Older files use null for the default companion. Other optional fields require omission.
-                let file =
-                    { file with
-                        companion =
-                            file.companion
-                            |> Option.filter (fun value -> value.ValueKind <> JsonValueKind.Null)
-                    }
+                let! preferences =
+                    JsonCodec.decode preferencesCodec root
+                    |> Result.mapError (fun error ->
+                        match error.path with
+                        | "$.avatar" when error.message.StartsWith("$", StringComparison.Ordinal) ->
+                            error.path + error.message.Substring(1)
+                        | "$.avatar" when error.message <> "cannot be null" -> error.path + "." + error.message
+                        | "$.companion" -> error.path + ": " + error.message
+                        | "$.theme"
+                        | "$.notifications" when (error.message.StartsWith(error.path, StringComparison.Ordinal)) ->
+                            error.message
+                        | _ -> string error)
 
-                do!
-                    check
-                        (file.avatar
-                         |> Option.forall (fun value -> value.ValueKind <> JsonValueKind.Null))
-                        "$.avatar cannot be null"
-
-                return! fromFile file
+                do! check (validBackdropDim preferences.backdropDim) backdropDimError
+                return preferences
             })
         |> Result.bind id
 
@@ -242,7 +215,9 @@ module ClientPreferences =
             | :? UnauthorizedAccessException as failure -> return! Error failure.Message
         }
 
-    let save path (preferences: ClientPreferences) =
+    let private saveGate = Lock()
+
+    let private saveUnlocked path (preferences: ClientPreferences) =
         result {
             do! requireAbsolute path
 
@@ -259,155 +234,133 @@ module ClientPreferences =
 
             do! check (validBackdropDim preferences.backdropDim) backdropDimError
 
-            let serialized =
-                let file: File =
-                    {
-                        companion =
-                            if companion = defaults.companion then
-                                None
-                            else
-                                Some(CompanionOptions.toJson companion)
-                        avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
-                        theme =
-                            if preferences.theme = ClientTheme.Auto then
-                                None
-                            else
-                                Some preferences.theme.key
-                        notifications =
-                            if preferences.notifications = defaults.notifications then
-                                None
-                            else
-                                Some preferences.notifications.key
-                        backdrop_dim =
-                            if preferences.backdropDim = defaults.backdropDim then
-                                None
-                            else
-                                Some preferences.backdropDim
-                    }
+            let validated =
+                { preferences with
+                    companion = companion
+                    avatar = validatedAvatar
+                }
 
-                JsonCodec.writeString JsonCodec.indented (fun w -> JsonCodec.encode preferencesFile w file)
+            let serialized =
+                JsonCodec.writeString JsonCodec.indented (fun w -> JsonCodec.encode preferencesCodec w validated)
                 + "\n"
 
             let encoded = Utf8.encode serialized
             do! check (encoded.Length <= 65_536) "Preferences exceed 64 KiB."
 
-            return!
-                lock gate (fun () ->
-                    result {
-                        let! existed = checkWritableTarget path
-
-                        try
-                            let directory =
-                                Path.GetDirectoryName path
-                                |> Option.ofObj
-                                |> Option.filter (String.IsNullOrEmpty >> not)
-
-                            match directory with
-                            | Some dir when not (Directory.Exists dir) ->
-                                Directory.CreateDirectory(
-                                    dir,
-                                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                                )
-                                |> ignore
-                            | _ -> ()
-
-                            let tempDir = directory |> Option.defaultWith Path.GetTempPath
-
-                            let temporary =
-                                Path.Combine(tempDir, ".tui-" + Guid.NewGuid().ToString("N") + ".tmp")
-
-                            try
-                                do
-                                    use output =
-                                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                                    output.Write encoded
-                                    output.Flush(true)
-
-                                let mode =
-                                    if existed then
-                                        File.GetUnixFileMode path
-                                    else
-                                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
-                                File.SetUnixFileMode(temporary, mode)
-
-                                do! checkWritableTarget path |> Result.map ignore
-                                File.Move(temporary, path, true)
-                                return ()
-                            finally
-                                if File.Exists temporary then
-                                    File.Delete temporary
-                        with
-                        | :? IOException
-                        | :? NotSupportedException
-                        | :? UnauthorizedAccessException as failure -> return! Error failure.Message
-                    })
-        }
-
-    let private lockPreferences path =
-        let elapsed = Diagnostics.Stopwatch.StartNew()
-
-        let rec acquire () =
-            result {
-                let! _ = checkWritableTarget path
-
-                try
-                    return
-                        new FileStream(
-                            path,
-                            FileStreamOptions(
-                                Mode = FileMode.OpenOrCreate,
-                                Access = FileAccess.ReadWrite,
-                                Share = FileShare.None,
-                                UnixCreateMode = Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                            )
-                        )
-                with :? IOException as failure ->
-                    // FileShare.None reports EAGAIN on contention (or a sharing violation).
-                    match failure.HResult &&& 0xffff with
-                    | (11 | 35 | 32) when elapsed.Elapsed < TimeSpan.FromSeconds 2. ->
-                        Threading.Thread.Sleep 20
-                        return! acquire ()
-                    | _ -> return! Error failure.Message
-            }
-
-        acquire ()
-
-    let update path edit =
-        result {
-            do! requireAbsolute path
+            let! existed = checkWritableTarget path
 
             try
-                let parent = Path.GetDirectoryName path |> nonNull
+                let directory =
+                    Path.GetDirectoryName path
+                    |> Option.ofObj
+                    |> Option.filter (String.IsNullOrEmpty >> not)
 
-                Directory.CreateDirectory(
-                    parent,
-                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                )
-                |> ignore
+                match directory with
+                | Some dir when not (Directory.Exists dir) ->
+                    Directory.CreateDirectory(
+                        dir,
+                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                    )
+                    |> ignore
+                | _ -> ()
 
-                use! _held = lockPreferences (path + ".lock")
-                let! exists = checkWritableTarget path
+                let tempDir = directory |> Option.defaultWith Path.GetTempPath
 
-                let latest =
-                    if exists then
-                        try
-                            readContents path |> Result.defaultValue defaults
-                        with :? IOException as failure when BoundedIO.isMissing failure ->
-                            defaults
-                    else
-                        defaults
+                let temporary =
+                    Path.Combine(tempDir, ".tui-" + Guid.NewGuid().ToString("N") + ".tmp")
 
-                let updated = edit latest
-                do! save path updated
-                return updated
+                try
+                    do
+                        use output =
+                            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                        output.Write encoded
+                        output.Flush(true)
+
+                    let mode =
+                        if existed then
+                            File.GetUnixFileMode path
+                        else
+                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
+                    File.SetUnixFileMode(temporary, mode)
+
+                    do! checkWritableTarget path |> Result.map ignore
+                    File.Move(temporary, path, true)
+                    return ()
+                finally
+                    if File.Exists temporary then
+                        File.Delete temporary
             with
             | :? IOException
-            | :? ArgumentException
             | :? NotSupportedException
             | :? UnauthorizedAccessException as failure -> return! Error failure.Message
         }
+
+    let save path preferences =
+        Galatea.Sync.withLock saveGate (fun () -> saveUnlocked path preferences)
+
+    let private lockPreferences lockPath =
+        task {
+            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+
+            try
+                let! held =
+                    Galatea.UnixFileStatus.acquireLockAsync lockPath (TimeSpan.FromMilliseconds 20.) deadline.Token
+
+                return
+                    held
+                    |> Result.mapError (function
+                        | Galatea.UnixFileStatus.FileLockError.SymbolicLink _ -> "Preferences file cannot be a link."
+                        | Galatea.UnixFileStatus.FileLockError.Directory _ -> "Preferences path is a directory."
+                        | failure -> (Galatea.UnixFileStatus.lockException failure).Message)
+            with :? OperationCanceledException when deadline.IsCancellationRequested ->
+                return Error "Cannot acquire preferences lock."
+        }
+
+    let internal updateAsync path edit =
+        task {
+            match requireAbsolute path with
+            | Error reason -> return Error reason
+            | Ok() ->
+                try
+                    let parent = Path.GetDirectoryName path |> nonNull
+
+                    Directory.CreateDirectory(
+                        parent,
+                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                    )
+                    |> ignore
+
+                    let! held = lockPreferences (path + ".lock")
+
+                    return
+                        result {
+                            use! _held = held
+                            let! exists = checkWritableTarget path
+
+                            let latest =
+                                if exists then
+                                    try
+                                        readContents path |> Result.defaultValue defaults
+                                    with :? IOException as failure when BoundedIO.isMissing failure ->
+                                        defaults
+                                else
+                                    defaults
+
+                            let updated = edit latest
+                            do! save path updated
+                            return updated
+                        }
+                with
+                | :? IOException
+                | :? ArgumentException
+                | :? NotSupportedException
+                | :? UnauthorizedAccessException as failure -> return Error failure.Message
+        }
+
+    let update path edit =
+        (updateAsync path edit).GetAwaiter().GetResult()
 
     let mergeEdit (baseline: ClientPreferences) (edited: ClientPreferences) (latest: ClientPreferences) =
         let field before after current =
@@ -433,26 +386,37 @@ module ClientPreferences =
     type internal Writer() =
         let mutable last = Task.CompletedTask
 
-        member _.Enqueue
-            (write: unit -> Result<ClientPreferences, string>, deliver: Result<ClientPreferences, string> -> Task<unit>)
-            =
+        member _.EnqueueAsync
+            (
+                write: unit -> Task<Result<ClientPreferences, string>>,
+                deliver: Result<ClientPreferences, string> -> Task<unit>
+            ) =
             let previous = last
 
             last <-
                 task {
-                    do! previous
+                    try
+                        do! previous
+                    // boundary: A failed write or delivery belongs to its own enqueue receipt.
+                    with _ ->
+                        ()
 
                     let! result =
-                        Task.Run(fun () ->
-                            try
-                                write ()
-                            with
-                            | :? ArgumentException
-                            | :? IOException
-                            | :? InvalidDataException
-                            | :? UnauthorizedAccessException as failure -> Error failure.Message)
+                        Task.Run<Result<ClientPreferences, string>>(fun () ->
+                            task {
+                                try
+                                    return! write ()
+                                with
+                                | :? ArgumentException
+                                | :? IOException
+                                | :? InvalidDataException
+                                | :? UnauthorizedAccessException as failure -> return Error failure.Message
+                            })
 
                     do! deliver result
                 }
 
             last
+
+        member this.Enqueue(write, deliver) =
+            this.EnqueueAsync((fun () -> Task.FromResult(write ())), deliver)

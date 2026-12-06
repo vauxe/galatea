@@ -5,11 +5,12 @@
     <IsPackable>false</IsPackable>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+    <WarningLevel>5</WarningLevel>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RealSig>true</RealSig>
     <ReflectionFree>true</ReflectionFree>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <Nullable>enable</Nullable>
-    <WarnOn>$(WarnOn);1182;3390</WarnOn>
+    <WarnOn>$(WarnOn);1182;3390;3559;3560</WarnOn>
   </PropertyGroup>
 </Project>

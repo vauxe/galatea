@@ -84,15 +84,13 @@ module internal ToolPaths =
     let resolve (directory: string option) (path: string) =
         valid path
         |> Result.bind (fun path ->
-            if directory.IsNone then
-                Error "This Session has no workspace."
-            elif Path.IsPathFullyQualified path then
-                HostFilePath.resolveRealPath path
-            elif Path.IsPathFullyQualified directory.Value then
-                HostFilePath.fullPathFrom directory.Value path
+            match directory with
+            | None -> Error "This Session has no workspace."
+            | Some _ when Path.IsPathFullyQualified path -> HostFilePath.resolveRealPath path
+            | Some directory when Path.IsPathFullyQualified directory ->
+                HostFilePath.fullPathFrom directory path
                 |> Result.bind HostFilePath.resolveRealPath
-            else
-                Error "The Session working directory is not an absolute path.")
+            | Some _ -> Error "The Session working directory is not an absolute path.")
 
     /// The Session-directory reading of a relative `tasks/`, `results/`, or `files/` path, if it stays inside.
     let sessionCandidate (sessionDirectory: string) (path: string) =

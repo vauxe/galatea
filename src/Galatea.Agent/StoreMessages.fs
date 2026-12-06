@@ -733,11 +733,12 @@ module internal StoreMessages =
                                     pending[call] <- outstanding.AddLast anchor
                                 | MessageBody.Assistant turn ->
                                     for call in turn.calls do
-                                        let mutable node = Unchecked.defaultof<LinkedListNode<ConversationAnchor>>
-
-                                        if pending.Remove(call.id, &node) then
+                                        match pending.TryGetValue call.id with
+                                        | true, node ->
+                                            pending.Remove(call.id) |> ignore
                                             outstanding.Remove node
                                             selected <- true
+                                        | _ -> ()
                                 | _ -> ()
 
                                 remaining <- remaining - 1

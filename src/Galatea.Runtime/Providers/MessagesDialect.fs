@@ -386,6 +386,7 @@ module internal MessagesDialect =
         }
 
     /// One streamed content block. Fragment lists are newest first.
+    [<NoComparison>]
     type OpenBlock =
         {
             start: JsonElement
@@ -395,6 +396,7 @@ module internal MessagesDialect =
         }
 
     /// Stream state. `fields` and `usageFields` hold `message_delta` values over the `message_start` message.
+    [<NoComparison>]
     type State =
         {
             message: JsonElement option

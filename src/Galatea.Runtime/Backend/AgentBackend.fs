@@ -559,42 +559,53 @@ module internal AgentRequests =
         }
 
     let private control (service: AgentService) id named action =
-        result {
-            let! session = service.Resolve named
-            let agent = service.Host
+        let prepared =
+            result {
+                let! session = service.Resolve named
+                let agent = service.Host
 
-            let acknowledge = acknowledge service id
+                let acknowledge session =
+                    acknowledge service id session |> Ok |> Task.FromResult
 
-            match action with
-            | ControlAction.Stop input ->
-                service.CancelSession(session.id, input)
-                return acknowledge session
-            | ControlAction.Close ->
-                service.CloseSession session.id
-                return acknowledge session
-            | ControlAction.Compact focus ->
-                do! service.Compact(session.id, focus)
-                return acknowledge session
-            | ControlAction.Rewind before ->
-                let! view = service.Observe session.id
-                let! head = Controls.rewindTarget view before
-                do! agent.Rewind(session.id, head, expectedHead = view.session.head)
-                return acknowledge session
-            | ControlAction.Fork(selector, before) ->
-                let! view = service.Observe session.id
-                let! kept = Controls.forkMessages view before
-                let! created = fork service view.session selector kept
-                return acknowledge created
-            | ControlAction.Budget budget ->
-                agent.SetBudget(session.id, budget)
-                return acknowledge session
-            | ControlAction.Bind change ->
-                do! usable session
-                let! _, apply = prepareBinding service session change
-                do! agent.Bind(session.id, apply)
+                match action with
+                | ControlAction.Stop input ->
+                    service.CancelSession(session.id, input)
+                    return acknowledge session
+                | ControlAction.Close ->
+                    service.CloseSession session.id
+                    return acknowledge session
+                | ControlAction.Compact focus ->
+                    do! service.Compact(session.id, focus)
+                    return acknowledge session
+                | ControlAction.Rewind before ->
+                    let! view = service.Observe session.id
+                    let! head = Controls.rewindTarget view before
 
-                return acknowledge session
-        }
+                    return
+                        task {
+                            match! agent.Rewind(session.id, head, expectedHead = view.session.head) with
+                            | Error reason -> return Error reason
+                            | Ok() -> return! acknowledge session
+                        }
+                | ControlAction.Fork(selector, before) ->
+                    let! view = service.Observe session.id
+                    let! kept = Controls.forkMessages view before
+                    let! created = fork service view.session selector kept
+                    return acknowledge created
+                | ControlAction.Budget budget ->
+                    agent.SetBudget(session.id, budget)
+                    return acknowledge session
+                | ControlAction.Bind change ->
+                    do! usable session
+                    let! _, apply = prepareBinding service session change
+                    do! agent.Bind(session.id, apply)
+
+                    return acknowledge session
+            }
+
+        match prepared with
+        | Ok pending -> pending
+        | Error reason -> Task.FromResult(Error reason)
 
     let private answer (service: AgentService) id selected question reply =
         result {
@@ -826,13 +837,13 @@ module internal AgentRequests =
 
                     match action with
                     | ControlAction.Stop _ ->
-                        service.ChangeSessions(
+                        service.ChangeSessionsAsync(
                             keys,
                             run,
                             cancellation = cancellation,
                             duringCheckout = fun _ -> run ()
                         )
-                    | _ -> service.ChangeSessions(keys, run, cancellation = cancellation))
+                    | _ -> service.ChangeSessionsAsync(keys, run, cancellation = cancellation))
         | Request.Rename(id, request) ->
             runAsync (fun () ->
                 service.ChangeSessions(
@@ -1072,13 +1083,17 @@ module internal AgentBackend =
                             use store = Store.Open(Config.storeDirectory directory)
                             store.RecoverSessionDirectories()
 
-                            use transport =
+                            let transport =
                                 new SocketInput.SocketTransport(directory, maximumClients, onListen, admissions)
+
+                            use _transport = transport :> IAsyncDisposable
 
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                            use service =
-                                AgentService.Open(directory, configuration, store, transport, services)
+                            let! service =
+                                AgentService.Open(directory, configuration, store, transport, services, shutdown.Token)
+
+                            use _service = service :> IAsyncDisposable
 
                             let handlers =
                                 {

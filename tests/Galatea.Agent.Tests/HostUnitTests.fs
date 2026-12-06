@@ -3,6 +3,7 @@ module internal Galatea.Agent.HostUnitTests
 open System
 open System.IO
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
 open Galatea.Agent
@@ -13,6 +14,69 @@ let tests =
     testList
         "unit"
         [
+            testCaseTask "a cancellation callback failure preserves the worker exception"
+            <| fun () ->
+                task {
+                    let operation = OperationCancellation(new CancellationTokenSource())
+                    let original = IOException "Worker failed."
+                    let callback = InvalidOperationException "Cancellation callback failed."
+                    use _callback = operation.Token.Register(fun () -> raise callback)
+                    let cancelled = operation.Cancel()
+                    let worker = operation.Run(fun () -> Task.FromException<unit> original)
+
+                    try
+                        do! worker.WaitAsync within
+                        failtest "The worker should have failed."
+                    with :? IOException as observed ->
+                        Expect.isTrue
+                            (obj.ReferenceEquals(observed, original))
+                            "the worker's original exception escapes"
+
+                        let cleanup = nonNull observed.Data["Cancellation cleanup"] :?> AggregateException
+                        Expect.equal cleanup.InnerException callback "the callback failure remains available"
+                        Expect.isTrue cancelled.IsFaulted "the cancellation has finished"
+                }
+
+            testCaseTask "a side-question cancellation is returned even if a cancellation callback throws"
+            <| fun () ->
+                task {
+                    let entered = signal ()
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                model =
+                                    fun _ ->
+                                        {
+                                            stream =
+                                                fun _ _ token ->
+                                                    task {
+                                                        token.Register(fun () ->
+                                                            raise (
+                                                                InvalidOperationException
+                                                                    "Cancellation callback failed."
+                                                            ))
+                                                        |> ignore
+
+                                                        entered.SetResult()
+                                                        do! Task.Delay(Timeout.InfiniteTimeSpan, token)
+                                                        return failtest "The side question should have been cancelled."
+                                                    }
+                                        }
+                            })
+
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let question = f.host.SideQuestion(session.id, "question", CancellationToken.None)
+                    do! entered.Task.WaitAsync within
+                    f.host.Interrupt session.id
+                    let! result = question.WaitAsync within
+
+                    Expect.equal
+                        result
+                        (Error "The side question was cancelled or timed out.")
+                        "the cancellation is returned"
+                }
+
             testCaseTask "settlement I/O failure reaches waiters and host diagnostics after release"
             <| fun () ->
                 task {
@@ -303,6 +367,117 @@ let tests =
                     do! settle f
                 }
 
+            testCaseTask "ordinary submission drives a full admission lane without a prior wake"
+            <| fun () ->
+                task {
+                    let owner = ScheduleOwner()
+                    let admitted = ResizeArray<int>()
+
+                    try
+                        for index in 1..128 do
+                            Expect.isTrue (owner.AdmissionWriter.TryWrite(fun () -> admitted.Add index)) "fill the lane"
+
+                        Expect.isFalse (owner.AdmissionWriter.TryWrite ignore) "ordinary admission remains bounded"
+
+                        let! observed =
+                            Task.Run(fun () -> owner.ReadOrChange(fun () -> List.ofSeq admitted)).WaitAsync within
+
+                        Expect.equal observed [ 1..128 ] "the submitting caller drives all earlier admissions in order"
+                    finally
+                        owner.Complete()
+                }
+
+            testCaseTask "full admission and settlement callers race with owner completion"
+            <| fun () ->
+                task {
+                    let owner = ScheduleOwner()
+                    let inReader = signal ()
+                    use releaseReader = new ManualResetEventSlim()
+                    use ready = new CountdownEvent(9)
+                    use start = new ManualResetEventSlim()
+                    let admitted = ResizeArray<int>()
+                    let executed = ResizeArray<int>()
+
+                    let dedicated action =
+                        Task.Factory.StartNew(
+                            Func<_>(action),
+                            CancellationToken.None,
+                            TaskCreationOptions.LongRunning,
+                            TaskScheduler.Default
+                        )
+
+                    let reader =
+                        dedicated (fun () ->
+                            owner.Settle(fun () ->
+                                inReader.SetResult()
+
+                                if not (releaseReader.Wait within) then
+                                    failtest "reader was not released"))
+
+                    let compete action =
+                        dedicated (fun () ->
+                            ready.Signal() |> ignore
+
+                            if not (start.Wait within) then
+                                failtest "competitors were not released"
+
+                            action ())
+
+                    let mutable callers = [||]
+                    let mutable shutdown = Task.FromResult()
+
+                    try
+                        do! inReader.Task.WaitAsync within
+
+                        for index in 1..128 do
+                            Expect.isTrue
+                                (owner.AdmissionWriter.TryWrite(fun () -> admitted.Add index))
+                                "fill admission"
+
+                        Expect.isFalse (owner.AdmissionWriter.TryWrite ignore) "ordinary lane stays bounded"
+
+                        callers <-
+                            Array.init 8 (fun index ->
+                                compete (fun () ->
+                                    let change () =
+                                        executed.Add index
+                                        index
+
+                                    try
+                                        if index % 2 = 0 then
+                                            Some(owner.ReadOrChange change)
+                                        else
+                                            Some(owner.DuringSettlement(fun () -> owner.ReadOrChange change))
+                                    with :? ChannelClosedException ->
+                                        None))
+
+                        shutdown <- compete owner.Complete
+                        Expect.isTrue (ready.Wait within) "all dedicated competitors are ready"
+                        start.Set()
+                    finally
+                        start.Set()
+                        releaseReader.Set()
+
+                    let! accepted = Task.WhenAll(callers).WaitAsync within
+                    do! Task.WhenAll(reader :> Task, shutdown :> Task).WaitAsync within
+                    owner.Complete()
+
+                    Expect.sequenceEqual admitted [ 1..128 ] "completion drains every admitted command in order"
+
+                    Expect.sequenceEqual
+                        (Seq.sort executed)
+                        (accepted |> Array.choose id)
+                        "each successful command runs exactly once"
+
+                    Expect.throwsT<ChannelClosedException>
+                        (fun () -> owner.ReadOrChange ignore)
+                        "ordinary late calls see the sealed lane"
+
+                    Expect.throwsT<ChannelClosedException>
+                        (fun () -> owner.DuringSettlement(fun () -> owner.ReadOrChange ignore))
+                        "settlement context survives disposal and sees the sealed lane"
+                }
+
             testCaseTask "shutdown seals admission before a blocked cancellation callback and after disposal"
             <| fun () ->
                 task {
@@ -361,6 +536,50 @@ let tests =
                     rejected ()
                 }
 
+            testCaseTask "interrupt leaves cancellation callbacks outside scheduling and drains them before release"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let ready, callbackEntered, finishModel = signal (), signal (), signal ()
+                    use releaseCallback = new ManualResetEventSlim()
+
+                    f.model.ReplyAsync(fun _ token ->
+                        task {
+                            // Leave the registration with the operation so its worker can settle first.
+                            token.Register(fun () ->
+                                callbackEntered.SetResult()
+                                releaseCallback.Wait(within) |> ignore)
+                            |> ignore
+
+                            ready.SetResult()
+                            do! finishModel.Task
+                            token.ThrowIfCancellationRequested()
+                            return turn "unreachable" []
+                        })
+
+                    send f session.id "start"
+                    do! ready.Task.WaitAsync within
+
+                    try
+                        let interrupt = Task.Run(fun () -> f.host.Interrupt session.id)
+                        do! callbackEntered.Task.WaitAsync within
+                        do! interrupt.WaitAsync within
+                        finishModel.SetResult()
+
+                        let! settled = f.host.WhenStepsIdle within
+                        Expect.isTrue settled "the interrupted step settled while the callback was held"
+
+                        let! idle = f.host.WhenIdle TimeSpan.Zero
+                        Expect.isFalse idle "the host retains the worker while cancellation owns the token"
+                    finally
+                        finishModel.TrySetResult() |> ignore
+                        releaseCallback.Set()
+
+                    let! idle = f.host.WhenIdle within
+                    Expect.isTrue idle "releasing the callback releases the worker"
+                }
+
             testCaseTask "a timed-out disposal leaves one shutdown completion for the host's owner"
             <| fun () ->
                 task {
@@ -408,6 +627,12 @@ let tests =
                                         Expect.isTrue
                                             (obj.ReferenceEquals(completion, host.ShutdownAsync()))
                                             "one completion"
+
+                                        let asyncDispose = (host :> IAsyncDisposable).DisposeAsync().AsTask()
+
+                                        Expect.isTrue
+                                            (Object.ReferenceEquals(completion, asyncDispose))
+                                            "async callers join the same shutdown"
 
                                         (host :> IDisposable).Dispose()
                                     })

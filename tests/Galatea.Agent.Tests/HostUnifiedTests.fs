@@ -241,7 +241,8 @@ let unifiedHostTests =
                     "first turn reports to the parent"
 
                 Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Active "open writer remains active"
-                Expect.isOk (f.host.Rewind(parent.id, None)) "abandon spawn"
+                let! rewound = f.host.Rewind(parent.id, None)
+                Expect.isOk rewound "abandon spawn"
                 do! settle f
                 Expect.isTrue (f.store.Session child.id).Value.closed "rewind closes the abandoned child"
                 f.host.Close parent.id
@@ -427,7 +428,8 @@ let unifiedHostTests =
                         do! eventually (fun () -> not (f.host.IsStepping s.id)) "parent step ended"
 
                         if rewind then
-                            Expect.isOk (f.host.Rewind(s.id, None)) "rewind while background writer runs"
+                            let! rewound = f.host.Rewind(s.id, None)
+                            Expect.isOk rewound "rewind while background writer runs"
                         else
                             f.host.Close s.id
 

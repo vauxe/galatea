@@ -12,12 +12,6 @@ open ChatGptOAuth
 module internal ChatGptCredentials =
     open ResultWorkflow
 
-    let private fail message = raise (ProviderErrors.local message)
-
-    let private ensure condition message =
-        if not condition then
-            fail message
-
     let defaultAuthPath = AgentDirectory.defaultChatGptAuthPath
 
     let canonicalPath path =
@@ -29,68 +23,60 @@ module internal ChatGptCredentials =
                 |> Result.map (fun parent -> Path.Combine(parent, file))
             | _ -> Error "ChatGPT registration must name a file.")
 
-    let private mode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
     let private plainFile (path: string) =
-        ensure
+        check
             (File.GetAttributes path &&& FileAttributes.ReparsePoint = enum 0)
-            "ChatGPT credential paths must not be symbolic links."
+            (localError "ChatGPT credential paths must not be symbolic links.")
 
     let private directory (path: string) =
         let parent = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
 
         SafeFs.ensurePrivateDirectory SafeFs.syncDirectory parent
 
-        ensure
+        check
             (File.GetUnixFileMode parent
              &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite)
                 =
                 enum 0)
-            "Store ChatGPT credentials in a directory writable only by its owner."
-
-    let private openFile path fileMode share =
-        new FileStream(
-            path,
-            FileStreamOptions(
-                Mode = fileMode,
-                Access = FileAccess.ReadWrite,
-                Share = share,
-                UnixCreateMode = Nullable mode
-            )
-        )
+            (localError "Store ChatGPT credentials in a directory writable only by its owner.")
 
     let readText path =
         let regularFileError =
-            "ChatGPT credentials must be a regular file owned by the current user."
+            localError "ChatGPT credentials must be a regular file owned by the current user."
 
-        use input =
+        result {
+            let! input =
+                try
+                    Ok(BoundedIO.openDirectFile path)
+                with :? NotSupportedException ->
+                    Error regularFileError
+
+            use input = input
+            do! check (HostFilePath.isOwnedRegularFile input) regularFileError
+
+            let otherAccess =
+                UnixFileMode.GroupRead
+                ||| UnixFileMode.GroupWrite
+                ||| UnixFileMode.GroupExecute
+                ||| UnixFileMode.OtherRead
+                ||| UnixFileMode.OtherWrite
+                ||| UnixFileMode.OtherExecute
+
+            do!
+                check
+                    (File.GetUnixFileMode input.SafeFileHandle &&& otherAccess = enum 0)
+                    (localError "ChatGPT credential file must be private (chmod 600).")
+
             try
-                BoundedIO.openDirectFile path
-            with :? NotSupportedException ->
-                fail regularFileError
-
-        ensure (HostFilePath.isOwnedRegularFile input) regularFileError
-
-        let otherAccess =
-            UnixFileMode.GroupRead
-            ||| UnixFileMode.GroupWrite
-            ||| UnixFileMode.GroupExecute
-            ||| UnixFileMode.OtherRead
-            ||| UnixFileMode.OtherWrite
-            ||| UnixFileMode.OtherExecute
-
-        ensure
-            (File.GetUnixFileMode input.SafeFileHandle &&& otherAccess = enum 0)
-            "ChatGPT credential file must be private (chmod 600)."
-
-        try
-            let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
-            let bom = Text.Encoding.UTF8.Preamble
-            let offset = if bytes.AsSpan().StartsWith bom then bom.Length else 0
-            Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
-        with
-        | :? Text.DecoderFallbackException -> fail "ChatGPT credential file must be valid UTF-8."
-        | :? InvalidDataException -> fail "ChatGPT credential file exceeds size limit."
+                let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
+                let bom = Text.Encoding.UTF8.Preamble
+                let offset = if bytes.AsSpan().StartsWith bom then bom.Length else 0
+                return Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
+            with
+            | :? Text.DecoderFallbackException ->
+                return! Error(localError "ChatGPT credential file must be valid UTF-8.")
+            | :? InvalidDataException -> return! Error(localError "ChatGPT credential file exceeds size limit.")
+        }
 
     let private parse raw =
         result {
@@ -146,11 +132,13 @@ module internal ChatGptCredentials =
     let tryRead (path: string) =
         try
             File.GetAttributes path |> ignore
-            readText path |> parse |> Result.map Some |> Result.mapError localError
+
+            readText path
+            |> Result.bind (parse >> Result.mapError localError)
+            |> Result.map Some
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> Ok None
-        | ProviderErrors.Failure(error, code) -> Error(error, code)
         | :? IOException
         | :? InvalidDataException
         | :? Text.DecoderFallbackException
@@ -216,15 +204,15 @@ module internal ChatGptCredentials =
         | LocalState.Invalid -> "ChatGPT credential file is invalid or inaccessible.", Some "galatea auth login", false
         | LocalState.Ready -> "ChatGPT credentials are ready locally.", None, true
 
-    let read path = tryRead path |> orRaise
-
     let writeText path value =
-        directory path
+        result {
+            do! directory path
 
-        if File.Exists path then
-            plainFile path
+            if File.Exists path then
+                do! plainFile path
 
-        SafeFs.writePrivate path (Utf8.encode value)
+            SafeFs.writePrivate path (Utf8.encode value)
+        }
 
     let write path (registration: Registration) =
         let tokens = registration.tokens
@@ -256,61 +244,61 @@ module internal ChatGptCredentials =
             w.WriteEndObject())
         |> writeText path
 
-    // FileStream reports the native flock EWOULDBLOCK errno as the IOException HResult on Unix.
-    let private lockContention = if OperatingSystem.IsMacOS() then 35 else 11
+    let private lockStream (handle: Microsoft.Win32.SafeHandles.SafeFileHandle) =
+        try
+            new FileStream(handle, FileAccess.Read)
+        with _ ->
+            handle.Dispose()
+            reraise ()
 
     let tryAcquire path (cancellation: CancellationToken) =
         task {
             let lockPath = path + ".lock"
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromSeconds 30.0)
-            let mutable acquired = None
+
+            let unavailable () =
+                localError "ChatGPT credential storage could not be locked."
 
             try
-                directory path
+                match directory path with
+                | Error error -> return Error error
+                | Ok() ->
+                    let! acquired =
+                        Galatea.UnixFileStatus.acquireLockAsync lockPath (TimeSpan.FromMilliseconds 50.) deadline.Token
 
-                while acquired.IsNone do
-                    deadline.Token.ThrowIfCancellationRequested()
-
-                    if File.Exists lockPath then
-                        plainFile lockPath
-
-                    try
-                        acquired <- Some(openFile lockPath FileMode.OpenOrCreate FileShare.None)
-                    with :? IOException as error when error.HResult = lockContention ->
-                        do! Task.Delay(50, deadline.Token)
-
-                return Ok acquired.Value
+                    return acquired |> Result.map lockStream |> Result.mapError (fun _ -> unavailable ())
             with
             | :? IOException
-            | :? UnauthorizedAccessException ->
-                return Error(localError "ChatGPT credential storage could not be locked.")
+            | :? UnauthorizedAccessException -> return Error(unavailable ())
             | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                 return Error(localError "ChatGPT authentication is busy. Retry after login or refresh completes.")
-        }
-
-    let acquire path cancellation =
-        task {
-            let! outcome = tryAcquire path cancellation
-            return orRaise outcome
         }
 
     let hostId cancellation =
         task {
             let path = Path.Combine(AgentDirectory.defaultPath (), "chatgpt", "host-id")
-            use! _held = acquire path cancellation
 
-            if File.Exists path then
-                let value = readText path
+            match! tryAcquire path cancellation with
+            | Error error -> return Error error
+            | Ok held ->
+                use _held = held
 
-                ensure
-                    (value.StartsWith("urn:uuid:", StringComparison.Ordinal)
-                     && fst (Guid.TryParse(value.Substring 9)))
-                    "Invalid ChatGPT host identifier."
+                return
+                    result {
+                        if File.Exists path then
+                            let! value = readText path
 
-                return value
-            else
-                let value = "urn:uuid:" + Guid.NewGuid().ToString()
-                writeText path value
-                return value
+                            do!
+                                check
+                                    (value.StartsWith("urn:uuid:", StringComparison.Ordinal)
+                                     && fst (Guid.TryParse(value.AsSpan(9))))
+                                    (localError "Invalid ChatGPT host identifier.")
+
+                            return value
+                        else
+                            let value = "urn:uuid:" + Guid.NewGuid().ToString()
+                            do! writeText path value
+                            return value
+                    }
         }

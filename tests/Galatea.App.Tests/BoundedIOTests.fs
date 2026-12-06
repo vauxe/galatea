@@ -11,6 +11,27 @@ let tests =
     testList
         "bounded file input/unit"
         [
+            testCaseTask "seek metadata failures surface through the asynchronous read"
+            <| fun () ->
+                task {
+                    use stream =
+                        { new MemoryStream() with
+                            override _.Length = raise (IOException "Length unavailable.")
+                        }
+
+                    let reading =
+                        BoundedIO.readStream 32L (fun () -> IOException "Too long.") CancellationToken.None stream
+
+                    do!
+                        Galatea.TestSupport.throwsTask<IOException>
+                            (fun () ->
+                                task {
+                                    let! _ = reading
+                                    ()
+                                })
+                            "the returned task carries the metadata failure"
+                }
+
             testCase "file reads retain strict UTF-8 and exact byte limits"
             <| fun () ->
                 let path =
@@ -90,17 +111,18 @@ let tests =
                         UnauthorizedAccessException "access"
                         DecoderFallbackException "utf8"
                     ] do
-                    match BoundedIO.tryFile (fun () -> raise failure) with
+                    match BoundedIO.tryFile (fun () -> (raise failure: unit)) with
                     | Error found -> Expect.isTrue (obj.ReferenceEquals(found, failure)) "retain the original failure"
                     | Ok _ -> failtest "Expected a file refusal"
 
                 Expect.throwsT<InvalidOperationException>
-                    (fun () -> BoundedIO.tryFile (fun () -> invalidOp "bug") |> ignore)
+                    (fun () -> BoundedIO.tryFile (fun () -> (invalidOp "bug": unit)) |> ignore)
                     "bugs escape"
 
                 Expect.throwsT<OperationCanceledException>
                     (fun () ->
-                        BoundedIO.tryFile (fun () -> raise (OperationCanceledException(CancellationToken(true))))
+                        BoundedIO.tryFile (fun () ->
+                            (raise (OperationCanceledException(CancellationToken(true))): unit))
                         |> ignore)
                     "cancellation escapes"
         ]

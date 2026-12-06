@@ -4,6 +4,8 @@ open System
 open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
+open System.Threading
+open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
 
 /// Linux statx and Darwin stat64 expose the same file type and identity on both host platforms.
@@ -58,8 +60,14 @@ module internal UnixFileStatus =
         val mutable birth: DarwinTimestamp
         val mutable size: int64
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private statx(
+        int directory,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string path,
+        int flags,
+        uint32 mask,
+        LinuxStatus& status
+    )
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private fstat(int descriptor, DarwinStatus& status)
@@ -67,11 +75,21 @@ module internal UnixFileStatus =
     [<DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)>]
     extern int private fstat64(int descriptor, DarwinStatus& status)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private fstatat(int parent, string name, DarwinStatus& status, int flags)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private fstatat(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        DarwinStatus& status,
+        int flags
+    )
 
-    [<DllImport("libc", EntryPoint = "fstatat$INODE64", SetLastError = true)>]
-    extern int private fstatat64(int parent, string name, DarwinStatus& status, int flags)
+    [<DllImport("libc", EntryPoint = "fstatat$INODE64", ExactSpelling = true, SetLastError = true)>]
+    extern int private fstatat64(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        DarwinStatus& status,
+        int flags
+    )
 
     type FileStatus =
         {
@@ -182,14 +200,14 @@ module internal UnixFileStatus =
         | Some(kind, _, _) -> kind
         | None -> raise (IOException "Cannot inspect the open file.")
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int openat(int parent, string name, int flags)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int openat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
 
     [<DllImport("libc", SetLastError = true)>]
-    extern int private flock(int descriptor, int operation)
+    extern int private flock(SafeFileHandle descriptor, int operation)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int mkdir(string path, uint32 mode)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int mkdir([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, uint32 mode)
 
     let createPrivateDirectory path =
         if mkdir (path, 0o700u) <> 0 then
@@ -237,7 +255,20 @@ module internal UnixFileStatus =
         else
             raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
 
-    let descriptor (handle: SafeFileHandle) = int (handle.DangerousGetHandle())
+    let withDescriptor (handle: SafeFileHandle) action =
+        let mutable added = false
+
+        try
+            handle.DangerousAddRef(&added)
+            action (int (handle.DangerousGetHandle()))
+        finally
+            if added then
+                handle.DangerousRelease()
+
+    let statusHandle handle =
+        withDescriptor handle (fun fd -> statusAt fd "")
+
+    let handleType handle = withDescriptor handle descriptorType
 
     let tryOpenAt parent name relative =
         let fd = openat (parent, name, (openFlags ()).readOnly true)
@@ -272,7 +303,7 @@ module internal UnixFileStatus =
             failIo "open directory" (Marshal.GetLastPInvokeError())
 
         use handle = new SafeFileHandle(nativeint fd, true)
-        action (descriptor handle)
+        withDescriptor handle action
 
     let syncDirectory directory = withSyncDirectory directory sync
 
@@ -280,53 +311,121 @@ module internal UnixFileStatus =
         | Shared = 1 // LOCK_SH
         | Exclusive = 2 // LOCK_EX
 
-    let private lockHandle name (mode: StoreLockMode) (handle: SafeFileHandle) =
+    [<RequireQualifiedAccess; NoEquality; NoComparison>]
+    type FileLockError =
+        | Busy of IOException
+        | SymbolicLink of IOException
+        | Directory of IOException
+        | Failed of IOException
+
+    let lockException =
+        function
+        | FileLockError.Busy error
+        | FileLockError.SymbolicLink error
+        | FileLockError.Directory error
+        | FileLockError.Failed error -> error
+
+    let private openError name (code: int) =
+        let failure = IOException($"Cannot open {name}.", Win32Exception code)
+        let symbolicLink = if OperatingSystem.IsMacOS() then 62 else 40
+
+        if code = symbolicLink then
+            FileLockError.SymbolicLink failure
+        else
+            FileLockError.Failed failure
+
+    let private lockHandle name (mode: StoreLockMode) (handle: SafeFileHandle) validate =
+        let mutable transferred = false
+
         try
-            let fd = descriptor handle
+            try
+                let kind = handleType handle
 
-            if descriptorType fd <> 0x8000 then
-                raise (IOException $"Expected a regular {name} file.")
+                if kind <> 0x8000 then
+                    let failure = IOException $"Expected a regular {name} file."
 
-            if flock (fd, int mode ||| 4 (* LOCK_NB *) ) <> 0 then
-                raise (IOException($"Cannot acquire {name}.", Win32Exception(Marshal.GetLastPInvokeError())))
+                    Error(
+                        if kind = 0x4000 then
+                            FileLockError.Directory failure
+                        else
+                            FileLockError.Failed failure
+                    )
+                elif flock (handle, int mode ||| 4 (* LOCK_NB *) ) <> 0 then
+                    let errno = Marshal.GetLastPInvokeError()
+                    let wouldBlock = if OperatingSystem.IsMacOS() then 35 else 11
+                    let failure = IOException($"Cannot acquire {name}.", Win32Exception errno)
 
-            handle
-        with _ ->
-            handle.Dispose()
-            reraise ()
+                    Error(
+                        if errno = wouldBlock then
+                            FileLockError.Busy failure
+                        else
+                            FileLockError.Failed failure
+                    )
+                elif not (validate handle) then
+                    Error(FileLockError.Failed(IOException $"The {name} file changed while opening it."))
+                else
+                    transferred <- true
+                    Ok handle
+            with :? IOException as failure ->
+                Error(FileLockError.Failed failure)
+        finally
+            if not transferred then
+                handle.Dispose()
 
     let tryLock parent path mode =
         tryOpenAt parent path path
-        |> Option.map (lockHandle (Path.GetFileName path) mode)
+        |> Option.map (fun handle ->
+            lockHandle (Path.GetFileName path) mode handle (fun _ -> true)
+            |> Result.defaultWith (lockException >> raise))
 
     // The runtime shim supplies open(2)'s variadic mode argument on both Darwin and Linux.
     [<DllImport("System.Native", SetLastError = true)>]
     extern nativeint private SystemNative_Open(string path, int flags, int mode)
 
     let matchesEntry handle path =
-        inspect (descriptor handle) "" = entry path
+        withDescriptor handle (fun fd -> inspect fd "" = entry path)
 
-    let openLock path mode createNew =
-        let name = Path.GetFileName(path: string)
+    let private claimLock (path: string) mode createNew =
+        let name = Path.GetFileName path
+        let validate handle = matchesEntry handle path
         // PAL_O_RDONLY | PAL_O_CLOEXEC | PAL_O_CREAT | PAL_O_EXCL | PAL_O_NOFOLLOW
         let fd = SystemNative_Open(path, 0x10 ||| 0x20 ||| 0x40 ||| 0x200, 0o600)
 
-        let handle =
-            if fd <> -1n then
-                lockHandle name mode (new SafeFileHandle(fd, true))
-            else
-                match Marshal.GetLastPInvokeError() with
-                | 17 when not createNew ->
-                    tryLock -1 path mode
-                    |> Option.defaultWith (fun () ->
-                        raise (IOException $"The {name} file disappeared while opening it."))
-                | error -> raise (IOException($"Cannot open {name}.", Win32Exception error))
+        if fd <> -1n then
+            lockHandle name mode (new SafeFileHandle(fd, true)) validate
+        else
+            match Marshal.GetLastPInvokeError() with
+            | 17 when not createNew ->
+                let existing = openat (cwd (), path, (openFlags ()).readOnly true)
 
-        try
-            if not (matchesEntry handle path) then
-                raise (IOException $"The {name} file changed while opening it.")
+                if existing >= 0 then
+                    lockHandle name mode (new SafeFileHandle(nativeint existing, true)) validate
+                else
+                    match Marshal.GetLastPInvokeError() with
+                    | 2 -> Error(FileLockError.Failed(IOException $"The {name} file disappeared while opening it."))
+                    | errno -> Error(openError name errno)
+            | errno -> Error(openError name errno)
 
-            handle
-        with _ ->
-            handle.Dispose()
-            reraise ()
+    let tryAcquireLock path =
+        claimLock path StoreLockMode.Exclusive false
+
+    let acquireLockAsync path (retryDelay: TimeSpan) (cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+            let mutable result = tryAcquireLock path
+
+            let isBusy =
+                function
+                | Error(FileLockError.Busy _) -> true
+                | _ -> false
+
+            while isBusy result do
+                do! Task.Delay(retryDelay, cancellation)
+                cancellation.ThrowIfCancellationRequested()
+                result <- tryAcquireLock path
+
+            return result
+        }
+
+    let openLock path mode createNew =
+        claimLock path mode createNew |> Result.defaultWith (lockException >> raise)

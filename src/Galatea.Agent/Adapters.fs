@@ -22,6 +22,7 @@ type ProviderError =
         retryAfter: TimeSpan option
     }
 
+[<NoEquality; NoComparison>]
 type ModelAdapter =
     {
         /// Streams one model request. The callback receives (isReasoning, text) deltas.
@@ -38,6 +39,7 @@ type ToolScope =
         sessionDirectory: string
     }
 
+[<NoEquality; NoComparison>]
 type ToolContext =
     {
         isChild: bool
@@ -50,7 +52,7 @@ type ToolContext =
         sessionDirectory: string
         /// The resolved path from the permission decision, when the host admitted a path target.
         reviewedPath: string option
-        worktreeReads: unit -> Result<string option * string list, string>
+        worktreeReads: CancellationToken -> Task<Result<string option * string list, string>>
         /// Publishes adapter state while the Session and issuing turn are active.
         commitObservation: (unit -> unit) -> unit
         /// Requests a pause after this turn if every tool call returns successfully.
@@ -98,6 +100,7 @@ module ToolResult =
             return ofOutcome outcome
         }
 
+[<NoEquality; NoComparison>]
 type ToolAdapter =
     {
         spec: ToolSpec
@@ -150,6 +153,7 @@ type SessionCapabilities =
         allowUnsandboxed: bool
     }
 
+[<NoEquality; NoComparison>]
 type ToolSnapshot =
     {
         adapters: ToolAdapter list
@@ -199,9 +203,11 @@ type SpawnRequest =
         tools: Set<string> option
     }
 
+[<NoEquality; NoComparison>]
 type HostConfig =
     {
         model: Settings -> ModelAdapter
+        providerName: Settings -> string option
         retainedResult: ToolCall -> string option
         retentionHeading: string
         toolSnapshot: unit -> ToolSnapshot
@@ -212,15 +218,15 @@ type HostConfig =
         /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
         applyWorktree: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
         readableWakeTrees: (Session -> WorktreeRecord list -> CancellationToken -> Task<Set<string>>) option
-        canReadWorktree: Session -> WorktreeRecord -> bool
-        discardWorktree: WorktreeRef -> Result<unit, string>
+        canReadWorktree: Session -> WorktreeRecord -> CancellationToken -> Task<bool>
+        discardWorktree: WorktreeRef -> Task<Result<unit, string>>
         /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
         sealWorktree: WorktreeRef -> CancellationToken -> Task<Result<WorktreeSeal, string>>
         /// Remove the physical worktree. A retry can follow an interrupted removal. The host owns the audit row.
         reclaimWorktree: WorktreeRef -> CancellationToken -> Task<Result<unit, string>>
         instructions: Session -> Set<string> -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
-        permissionScope: Session -> Scope -> Result<Scope, string>
+        permissionScope: Session -> Scope -> CancellationToken -> Task<Result<Scope, string>>
         allowUnsandboxed: unit -> bool
         rules: unit -> Rules
         classifier: Classifier option
@@ -247,14 +253,19 @@ module HostConfig =
         match config.readableWakeTrees with
         | Some probe -> probe reader trees ct
         | None ->
-            let allowed = config.canReadWorktree reader
+            task {
+                let allowed = config.canReadWorktree reader
+                let mutable readable = Set.empty
 
-            trees
-            |> List.choose (fun tree ->
-                ct.ThrowIfCancellationRequested()
-                if allowed tree then Some tree.id else None)
-            |> Set.ofList
-            |> Task.FromResult
+                for tree in trees do
+                    ct.ThrowIfCancellationRequested()
+                    let! granted = allowed tree ct
+
+                    if granted then
+                        readable <- Set.add tree.id readable
+
+                return readable
+            }
 
     let worktreeReader (store: Store) sameRepository (reader: Session) =
         let descendants = lazy (store.Descendants reader.id |> List.map _.id |> Set.ofList)
@@ -266,27 +277,25 @@ module HostConfig =
                  |> Option.map (fun group -> group.members |> List.map _.sessionId |> Set.ofList)
                  |> Option.defaultValue Set.empty)
 
-        let repo = lazy (sameRepository reader)
-
-        fun (tree: WorktreeRecord) ->
+        fun (tree: WorktreeRecord) ct ->
             match tree.ownerSession with
-            | None -> false
-            | Some owner when owner = reader.id -> true
+            | None -> Task.FromResult false
+            | Some owner when owner = reader.id -> Task.FromResult true
             | Some _ when
                 reader.settings.workspace = Workspace.None
                 || Workspace.isBlindReview reader.settings.workspace
                 ->
-                false
-            | Some owner ->
-                descendants.Value.Contains owner
-                || (peers.Value.Contains owner && repo.Value tree)
-
+                Task.FromResult false
+            | Some owner when descendants.Value.Contains owner -> Task.FromResult true
+            | Some owner when peers.Value.Contains owner -> sameRepository tree ct
+            | Some _ -> Task.FromResult false
 
     let defaults (store: Store) model tools =
         let snapshot = ToolSnapshot.defaults tools
 
         {
             model = model
+            providerName = fun settings -> settings.providerProfile
             retainedResult = fun _ -> None
             retentionHeading = "Pinned tool results:"
             toolSnapshot = fun () -> snapshot
@@ -303,13 +312,13 @@ module HostConfig =
             acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
             applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
             readableWakeTrees = None
-            canReadWorktree = worktreeReader store (fun _ _ -> true)
-            discardWorktree = fun _ -> Ok()
+            canReadWorktree = worktreeReader store (fun _ _ -> Task.FromResult true)
+            discardWorktree = fun _ -> Task.FromResult(Ok())
             sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
             reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
             instructions = fun _ _ -> ""
             stop = fun _ _ _ -> Task.FromResult(Ok())
-            permissionScope = fun _ -> Ok
+            permissionScope = fun _ scope _ -> Task.FromResult(Ok scope)
             resolveBindModel =
                 fun s request ->
                     Ok

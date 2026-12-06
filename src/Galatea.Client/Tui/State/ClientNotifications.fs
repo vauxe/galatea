@@ -519,7 +519,8 @@ module internal ClientNotifications =
 
                 let next =
                     { next with
-                        coveredPanels = next.coveredPanels |> List.filter (fst >> matches >> not)
+                        panelStack =
+                            PanelStack.create next.panel (next.coveredPanels |> List.filter (fst >> matches >> not))
                     }
                     |> PanelRouter.evictClosed
 

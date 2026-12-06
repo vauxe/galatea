@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Globalization
 open Galatea.App.Common
 open Galatea.Avatar
 open Galatea.Protocol
@@ -123,7 +124,7 @@ module internal SettingsActions =
         },
         [ ClientEffect.SavePreferences(id, updated) ]
 
-    let private saveConfigPreferences updated state =
+    let private saveConfigPreferences updated (state: ClientSnapshot) =
         savePreferences (PreferenceSaveOrigin.Config(state.panel |> Option.map _.scope)) updated state
 
     let actEditStagePreferences edit (state: ClientSnapshot) =
@@ -360,7 +361,7 @@ module internal SettingsActions =
     let submitBudget (value: string) state =
         let value = if String.IsNullOrWhiteSpace value then "0" else value
 
-        match Int64.TryParse value with
+        match Int64.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
         | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
 
@@ -474,8 +475,8 @@ module internal SettingsActions =
     let private themeChoices state =
         let customs =
             state.customThemes.Values
-            |> Seq.sortBy (fun theme -> theme.Name, theme.Id)
-            |> Seq.map (fun theme -> ClientTheme.Custom theme.Id)
+            |> Seq.sortBy (fun theme -> theme.name, theme.id)
+            |> Seq.map (fun theme -> ClientTheme.Custom theme.id)
             |> List.ofSeq
 
         ClientTheme.ordered @ customs |> List.map SettingChoice.Theme
@@ -623,7 +624,7 @@ module internal SettingsActions =
         | _ -> state, []
 
     let private saveBackdropDim value (state: ClientSnapshot) =
-        let closeEditor state =
+        let closeEditor (state: ClientSnapshot) =
             if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.BackdropDim) then
                 closePanel state
             else
@@ -657,8 +658,14 @@ module internal SettingsActions =
 
     let submitBackdropDim (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelPage.BackdropDim _ } as panel ->
-            match Int32.TryParse(ClientEditors.pageText panel.Value FormField.BackdropDim "") with
+        | Some({ state = PanelPage.BackdropDim _ } as panel) ->
+            match
+                Int32.TryParse(
+                    ClientEditors.pageText panel FormField.BackdropDim "",
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture
+                )
+            with
             | true, value when ClientPreferences.validBackdropDim value -> saveBackdropDim value state
             | _ ->
                 PanelRouter.update

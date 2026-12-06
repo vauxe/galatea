@@ -8,7 +8,7 @@ module internal HubActions =
     let private notice text =
         PanelRouter.notify (PanelNotice.Attention text)
 
-    let private send make state =
+    let private send make (state: ClientSnapshot) =
         if state.connected then
             let id, next = ClientRequests.requestId state
             sendRequest RequestContext.Default (make id) next

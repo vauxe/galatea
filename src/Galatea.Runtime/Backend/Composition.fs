@@ -18,6 +18,7 @@ type internal ModelThinking =
     | Suppressed
 
 /// The model and tools a backend runs with, and the owner of their live resources.
+[<NoEquality; NoComparison>]
 type internal Services =
     {
         model: ModelThinking -> Settings -> ModelAdapter
@@ -84,16 +85,19 @@ module internal Composition =
                     )
         }
 
-    let internal cachedScopeKey loadKey =
-        let gate = obj ()
-        let mutable key = None
+    let internal cachedScopeKey (loadKey: unit -> Result<byte array, string>) =
+        let mutable key: byte array | null = null
 
         fun () ->
-            lock gate (fun () ->
-                if key.IsNone then
-                    key <- loadKey () |> Result.toOption
-
-                key)
+            match Volatile.Read(&key) with
+            | NonNull cached -> Some cached
+            | Null ->
+                match loadKey () with
+                | Ok loaded ->
+                    match Interlocked.CompareExchange(&key, loaded, null) with
+                    | NonNull cached -> Some cached
+                    | Null -> Some loaded
+                | Error _ -> None
 
     let services: ServiceFactory =
         fun directory settings cancellation ->

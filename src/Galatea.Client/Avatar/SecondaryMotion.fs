@@ -8,6 +8,9 @@ open Galatea.App.Common
 
 /// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
+    open ResultWorkflow
+
+    [<NoComparison>]
     type Spring =
         {
             Bone: int
@@ -19,6 +22,7 @@ module SecondaryMotion =
             MaxAngle: float32
         }
 
+    [<NoComparison>]
     type Collider =
         {
             Bone: int
@@ -27,6 +31,7 @@ module SecondaryMotion =
             Radius: float32
         }
 
+    [<NoComparison>]
     type Profile =
         {
             Springs: Spring array
@@ -52,82 +57,88 @@ module SecondaryMotion =
     let private finite (v: Vector3) =
         Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
 
-    let private validateLimits maxSprings maxColliders allowChains (bones: Bone array) height (profile: Profile) =
-        if not (Single.IsFinite height) || height <= 0.f then
-            invalidArg "motion" "Secondary motion requires positive finite model height."
+    let private tryValidateLimits maxSprings maxColliders allowChains (bones: Bone array) height (profile: Profile) =
+        result {
+            if not (Single.IsFinite height) || height <= 0.f then
+                return! Error "Secondary motion requires positive finite model height."
 
-        if profile.Springs.Length > maxSprings || profile.Colliders.Length > maxColliders then
-            invalidArg "motion" ($"Secondary motion permits at most {maxSprings} springs and {maxColliders} capsules.")
+            if profile.Springs.Length > maxSprings || profile.Colliders.Length > maxColliders then
+                return! Error($"Secondary motion permits at most {maxSprings} springs and {maxColliders} capsules.")
 
-        let seen = HashSet<int>()
+            let seen = HashSet<int>()
 
-        let bone i =
-            if i < 0 || i >= bones.Length then
-                invalidArg "motion" "Invalid secondary-motion bone."
+            let bone i =
+                check (i >= 0 && i < bones.Length) "Invalid secondary-motion bone."
 
-        let maxAngleLimit = if allowChains then 1.55f else 1.2f
+            let maxAngleLimit = if allowChains then 1.55f else 1.2f
 
-        for s in profile.Springs do
-            bone s.Bone
+            for s in profile.Springs do
+                do! bone s.Bone
 
-            if not (seen.Add s.Bone) || (not allowChains && bones[s.Bone].RotationSource >= 0) then
-                invalidArg "motion" "Spring bones must be unique and cannot inherit another bone's rotation."
+                if not (seen.Add s.Bone) || (not allowChains && bones[s.Bone].RotationSource >= 0) then
+                    return! Error "Spring bones must be unique and cannot inherit another bone's rotation."
 
-            if
-                not (finite s.Tip && finite s.Gravity)
-                || s.Tip.Length() < height * 0.0001f
-                || s.Tip.Length() > height
-                || s.Gravity.Length() > height * 20.f
-                || not (Single.IsFinite s.Stiffness && s.Stiffness >= 0.f && s.Stiffness <= 400.f)
-                || not (Single.IsFinite s.Damping && s.Damping >= 0.f && s.Damping <= 50.f)
-                || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= height * 0.2f)
-                || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= maxAngleLimit)
-            then
-                invalidArg "motion" "Invalid spring length, force, radius, damping, or angular limit."
+                if
+                    not (finite s.Tip && finite s.Gravity)
+                    || s.Tip.Length() < height * 0.0001f
+                    || s.Tip.Length() > height
+                    || s.Gravity.Length() > height * 20.f
+                    || not (Single.IsFinite s.Stiffness && s.Stiffness >= 0.f && s.Stiffness <= 400.f)
+                    || not (Single.IsFinite s.Damping && s.Damping >= 0.f && s.Damping <= 50.f)
+                    || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= height * 0.2f)
+                    || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= maxAngleLimit)
+                then
+                    return! Error "Invalid spring length, force, radius, damping, or angular limit."
 
-        for c in profile.Colliders do
-            bone c.Bone
+            for c in profile.Colliders do
+                do! bone c.Bone
 
-            if
-                not (finite c.Start && finite c.End)
-                || c.Start.Length() > height
-                || c.End.Length() > height
-                || not (Single.IsFinite c.Radius && c.Radius > 0.f && c.Radius <= height * 0.5f)
-            then
-                invalidArg "motion" "Invalid secondary-motion capsule."
+                if
+                    not (finite c.Start && finite c.End)
+                    || c.Start.Length() > height
+                    || c.End.Length() > height
+                    || not (Single.IsFinite c.Radius && c.Radius > 0.f && c.Radius <= height * 0.5f)
+                then
+                    return! Error "Invalid secondary-motion capsule."
 
-            let mutable parent = c.Bone
-            let mutable depth = 0
+                let mutable parent = c.Bone
+                let mutable depth = 0
 
-            while parent <> -1 do
-                bone parent
-                depth <- depth + 1
+                while parent <> -1 do
+                    do! bone parent
+                    depth <- depth + 1
 
-                if depth > bones.Length then
-                    invalidArg "motion" "Invalid collision bone hierarchy."
+                    if depth > bones.Length then
+                        return! Error "Invalid collision bone hierarchy."
 
-                if seen.Contains parent then
-                    invalidArg "motion" "Collision capsules must attach to non-simulated bones."
+                    if seen.Contains parent then
+                        return! Error "Collision capsules must attach to non-simulated bones."
 
-                parent <- bones[parent].Parent
+                    parent <- bones[parent].Parent
 
-        profile
+            return profile
+        }
+
+    let private validateLimits maxSprings maxColliders allowChains bones height profile =
+        tryValidateLimits maxSprings maxColliders allowChains bones height profile
+        |> Result.defaultWith (invalidArg "motion")
 
     let validate (model: Model) (profile: Profile) =
         validateLimits 64 32 false model.Bones model.Height profile
 
     /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
-    let fromModel (model: Model) : Profile =
+    let private tryFromModel (model: Model) =
         if
             model.RigidBodies.Length = 0
             || not (Single.IsFinite model.Height)
             || model.Height <= 0.f
         then
-            {
-                Springs = [||]
-                Colliders = [||]
-                ExplicitJson = false
-            }
+            Ok
+                {
+                    Springs = [||]
+                    Colliders = [||]
+                    ExplicitJson = false
+                }
         else
             let h = model.Height
 
@@ -417,7 +428,7 @@ module SecondaryMotion =
                 |> Seq.truncate 96
                 |> Seq.toArray
 
-            validateLimits
+            tryValidateLimits
                 256
                 96
                 true
@@ -429,129 +440,169 @@ module SecondaryMotion =
                     ExplicitJson = false
                 }
 
+    let fromModel model =
+        tryFromModel model |> Result.defaultWith (invalidArg "motion")
+
     let private readProfile (model: Model) path =
-        if path = "authored" then
-            fromModel model
-        else
-            let root =
-                BoundedIO.readUtf8File (128 * 1024) "Motion profile" path
-                |> StrictJson.parseObject "Motion profile"
-                |> Result.defaultWith (invalidArg "motion")
+        result {
+            let! json =
+                BoundedIO.tryReadUtf8File (128 * 1024) "Motion profile" path
+                |> Result.mapError _.Message
+
+            let! root = StrictJson.parseObject "Motion profile" json
 
             let fields allowed (element: JsonElement) =
-                if element.ValueKind <> JsonValueKind.Object then
-                    invalidArg "motion" "Motion entries must be objects."
+                result {
+                    do! check (element.ValueKind = JsonValueKind.Object) "Motion entries must be objects."
 
-                for p in element.EnumerateObject() do
-                    if not (List.contains p.Name allowed) then
-                        invalidArg "motion" ("Unknown motion field: " + p.Name)
-
-            let required name (element: JsonElement) =
-                match element.TryGetProperty(name: string) with
-                | true, value -> value
-                | false, _ -> invalidArg "motion" ("Missing motion field: " + name)
-
-            fields [ "modelSha256"; "springs"; "colliders" ] root
-
-            let digest =
-                required "modelSha256" root |> StrictJson.text |> Option.defaultValue ""
-
-            if
-                digest.Length <> 64
-                || not (digest |> Seq.forall Uri.IsHexDigit)
-                || model.SourceSha256 <> Some(digest.ToUpperInvariant())
-            then
-                invalidArg "motion" "The motion profile targets different PMX bytes."
-
-            let binding (e: JsonElement) =
-                let i =
-                    required "bone" e
-                    |> StrictJson.tryInt32
-                    |> Option.defaultWith (fun () -> invalidArg "motion" "Motion bone requires an integer.")
-
-                if
-                    i < 0
-                    || i >= model.Bones.Length
-                    || StrictJson.text (required "name" e) <> Some model.Bones[i].Name
-                then
-                    invalidArg "motion" "The indexed motion bone does not match the model."
-
-                i
-
-            let scalar name value =
-                StrictJson.trySingle value
-                |> Option.defaultWith (fun () -> invalidArg "motion" ("Expected a number for " + name + "."))
-
-            let vector name (e: JsonElement) =
-                let value = required name e
-
-                if value.ValueKind <> JsonValueKind.Array || value.GetArrayLength() <> 3 then
-                    invalidArg "motion" "Motion vectors require three components."
-
-                let parts = value.EnumerateArray() |> Seq.map (scalar name) |> Seq.toArray
-                Vector3(parts[0], parts[1], parts[2])
-
-            let number name (e: JsonElement) = required name e |> scalar name
-
-            let array name maximum =
-                let a = required name root
-
-                if a.ValueKind <> JsonValueKind.Array || a.GetArrayLength() > maximum then
-                    invalidArg "motion" "Invalid motion array or entry limit."
-
-                a.EnumerateArray() |> Seq.toArray
-
-            let springs =
-                array "springs" 64
-                |> Array.map (fun e ->
-                    fields
-                        [
-                            "bone"
-                            "name"
-                            "tip"
-                            "stiffness"
-                            "damping"
-                            "gravity"
-                            "radius"
-                            "maxAngle"
-                        ]
-                        e
-
-                    {
-                        Bone = binding e
-                        Tip = vector "tip" e
-                        Stiffness = number "stiffness" e
-                        Damping = number "damping" e
-                        Gravity = vector "gravity" e
-                        Radius = number "radius" e
-                        MaxAngle = number "maxAngle" e
-                    })
-
-            let colliders =
-                array "colliders" 32
-                |> Array.map (fun e ->
-                    fields [ "bone"; "name"; "start"; "end"; "radius" ] e
-
-                    {
-                        Bone = binding e
-                        Start = vector "start" e
-                        End = vector "end" e
-                        Radius = number "radius" e
-                    })
-
-            validate
-                model
-                {
-                    Springs = springs
-                    Colliders = colliders
-                    ExplicitJson = true
+                    for field in element.EnumerateObject() do
+                        do! check (List.contains field.Name allowed) ("Unknown motion field: " + field.Name)
                 }
 
+            let required (name: string) (element: JsonElement) =
+                match element.TryGetProperty name with
+                | true, value -> Ok value
+                | false, _ -> Error("Missing motion field: " + name)
+
+            do! fields [ "modelSha256"; "springs"; "colliders" ] root
+            let! digest = required "modelSha256" root
+            let digest = StrictJson.text digest |> Option.defaultValue ""
+
+            do!
+                check
+                    (digest.Length = 64
+                     && Seq.forall Uri.IsHexDigit digest
+                     && model.SourceSha256 = Some(digest.ToUpperInvariant()))
+                    "The motion profile targets different PMX bytes."
+
+            let binding entry =
+                result {
+                    let! bone = required "bone" entry
+                    let! index = StrictJson.tryInt32 bone |> ofOption "Motion bone requires an integer."
+                    let! name = required "name" entry
+
+                    do!
+                        check
+                            (index >= 0
+                             && index < model.Bones.Length
+                             && StrictJson.text name = Some model.Bones[index].Name)
+                            "The indexed motion bone does not match the model."
+
+                    return index
+                }
+
+            let scalar name value =
+                StrictJson.trySingle value |> ofOption ("Expected a number for " + name + ".")
+
+            let vector name entry =
+                result {
+                    let! value = required name entry
+
+                    do!
+                        check
+                            (value.ValueKind = JsonValueKind.Array && value.GetArrayLength() = 3)
+                            "Motion vectors require three components."
+
+                    let! x = scalar name value[0]
+                    let! y = scalar name value[1]
+                    let! z = scalar name value[2]
+                    return Vector3(x, y, z)
+                }
+
+            let number name entry =
+                required name entry |> Result.bind (scalar name)
+
+            let entries name maximum read =
+                result {
+                    let! values = required name root
+
+                    do!
+                        check
+                            (values.ValueKind = JsonValueKind.Array && values.GetArrayLength() <= maximum)
+                            "Invalid motion array or entry limit."
+
+                    let! entries = values.EnumerateArray() |> List.ofSeq |> traverse read
+                    return List.toArray entries
+                }
+
+            let spring entry =
+                result {
+                    do!
+                        fields
+                            [
+                                "bone"
+                                "name"
+                                "tip"
+                                "stiffness"
+                                "damping"
+                                "gravity"
+                                "radius"
+                                "maxAngle"
+                            ]
+                            entry
+
+                    let! bone = binding entry
+                    let! tip = vector "tip" entry
+                    let! stiffness = number "stiffness" entry
+                    let! damping = number "damping" entry
+                    let! gravity = vector "gravity" entry
+                    let! radius = number "radius" entry
+                    let! maxAngle = number "maxAngle" entry
+
+                    return
+                        {
+                            Bone = bone
+                            Tip = tip
+                            Stiffness = stiffness
+                            Damping = damping
+                            Gravity = gravity
+                            Radius = radius
+                            MaxAngle = maxAngle
+                        }
+                }
+
+            let collider entry =
+                result {
+                    do! fields [ "bone"; "name"; "start"; "end"; "radius" ] entry
+                    let! bone = binding entry
+                    let! start = vector "start" entry
+                    let! finish = vector "end" entry
+                    let! radius = number "radius" entry
+
+                    return
+                        {
+                            Bone = bone
+                            Start = start
+                            End = finish
+                            Radius = radius
+                        }
+                }
+
+            let! springs = entries "springs" 64 spring
+            let! colliders = entries "colliders" 32 collider
+
+            return!
+                tryValidateLimits
+                    64
+                    32
+                    false
+                    model.Bones
+                    model.Height
+                    {
+                        Springs = springs
+                        Colliders = colliders
+                        ExplicitJson = true
+                    }
+        }
+
     let tryLoad model path =
-        try
-            Ok(readProfile model path)
-        with :? ArgumentException as failure ->
-            Error failure.Message
+        if path = "authored" then
+            tryFromModel model
+        else
+            try
+                readProfile model path
+            with :? ArgumentException as failure ->
+                Error failure.Message
 
     let load model path =
         tryLoad model path |> Result.defaultWith (invalidArg "motion")

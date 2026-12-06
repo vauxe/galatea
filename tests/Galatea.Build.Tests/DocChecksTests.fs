@@ -7,6 +7,15 @@ let tests =
     testList
         "unit.doc checks"
         [
+            testCase "empty headings and link destinations are tolerated" (fun () ->
+                let docs =
+                    [
+                        "README.md", "#\n\n## Title\n\n[empty]() [ref][empty] [ok](#title)\n\n[empty]: <>"
+                    ]
+
+                let result = checkFiles docs ((=) "README.md")
+                Expect.isEmpty result.Failures "empty heading and destinations do not cause a failure"
+                Expect.equal result.LinksChecked 1 "only the non-empty destination is checked")
             testCase "percent-encoded local filenames resolve after decoding" (fun () ->
                 let docs = [ "README.md", "[Guide](docs/a%20b.md)"; "docs/a b.md", "# Guide" ]
                 let existing = set [ "README.md"; "docs/a b.md" ]

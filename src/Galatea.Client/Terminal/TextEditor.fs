@@ -23,6 +23,7 @@ type private EditorHistory =
         Anchor: int option
     }
 
+[<NoComparison>]
 type private EditorSnapshot =
     {
         Text: string

@@ -1,10 +1,10 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Buffers
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.RegularExpressions
 open Galatea.App
 open Galatea.App.Common
 
@@ -14,6 +14,10 @@ module internal AgentInstructions =
     let private maximumFileBytes = 65_536
     let private maximumWorkspaceBytes = 65_536
     let private separator = "\n\n"
+
+    let private slugCharacters =
+        SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".AsSpan())
+
     let maximumMemoryLines = 200
     let maximumMemoryBytes = 16_384
 
@@ -24,7 +28,14 @@ module internal AgentInstructions =
             |> Path.TrimEndingDirectorySeparator
 
         let segment = Path.GetFileName canonical
-        let slug = Regex.Replace(segment, "[^a-zA-Z0-9_-]", "-").Trim '-'
+
+        let slug =
+            if segment.AsSpan().ContainsAnyExcept(slugCharacters) then
+                String.map (fun c -> if slugCharacters.Contains c then c else '-') segment
+            else
+                segment
+
+        let slug = slug.Trim '-'
 
         let slug =
             if slug.Length = 0 then
@@ -32,8 +43,7 @@ module internal AgentInstructions =
             else
                 slug.Substring(0, min 32 slug.Length)
 
-        let hash =
-            SHA256.HashData(Encoding.UTF8.GetBytes canonical) |> Convert.ToHexStringLower
+        let hash = SHA256.HashData(Utf8.encode canonical) |> Convert.ToHexStringLower
 
         Path.Combine(dataDirectory, "memory", slug + "-" + hash.Substring(0, 12))
 
@@ -99,29 +109,39 @@ module internal AgentInstructions =
     let private readInstruction label path =
         readFile label path (fun file ->
             let bytes = BoundedIO.readDirectFile maximumFileBytes label file
-            UTF8Encoding(false, true).GetString bytes)
+            Utf8.decode bytes)
 
     let private readMemory path =
         use input = BoundedIO.openDirectFile path
         let bytes = Array.zeroCreate<byte> maximumMemoryBytes
         let count = input.ReadAtLeast(Span bytes, maximumMemoryBytes, false)
         let moreBytes = input.Length > int64 count
-        let decoder = UTF8Encoding(false, true).GetDecoder()
+        let decoder = Utf8.decoder ()
         let chars = Array.zeroCreate<char> count
         let length = decoder.GetChars(bytes, 0, count, chars, 0, not moreBytes)
-        let content = String(chars, 0, length)
+        let content = ReadOnlySpan(chars, 0, length)
+        let mutable lineEnd = 0
+        let mutable lines = 0
 
-        let lineEnd =
-            Regex.Matches(content, "\r\n|\r|\n")
-            |> Seq.tryItem (maximumMemoryLines - 1)
-            |> Option.map (fun newline -> newline.Index + newline.Length)
-            |> Option.defaultValue content.Length
+        while lineEnd < length && lines < maximumMemoryLines do
+            let next = content.Slice(lineEnd).IndexOfAny('\r', '\n')
 
-        if moreBytes || lineEnd < content.Length then
-            content.Substring(0, lineEnd)
-            + "\n[Project memory truncated at 200 lines / 16 KiB.]"
+            if next < 0 then
+                lineEnd <- length
+            else
+                lineEnd <- lineEnd + next + 1
+
+                if lineEnd < length && content[lineEnd - 1] = '\r' && content[lineEnd] = '\n' then
+                    lineEnd <- lineEnd + 1
+
+                lines <- lines + 1
+
+        let text = String(content.Slice(0, lineEnd))
+
+        if moreBytes || lineEnd < length then
+            text + "\n[Project memory truncated at 200 lines / 16 KiB.]"
         else
-            content
+            text
 
     let private projectMemory directory working path =
         match resolveMemoryDirectory directory working with
@@ -160,7 +180,7 @@ module internal AgentInstructions =
                 let pointer =
                     $"Workspace instructions (%s{relative}) omitted to fit the workspace budget.%s{hint}"
 
-                let extra = Encoding.UTF8.GetByteCount full - Encoding.UTF8.GetByteCount pointer
+                let extra = Utf8.byteCount full - Utf8.byteCount pointer
 
                 if extra <= 0 then
                     full, None
@@ -168,10 +188,9 @@ module internal AgentInstructions =
                     pointer, Some(extra, full))
 
     let private renderWorkspace entries =
-        let separatorBytes = Encoding.UTF8.GetByteCount separator
+        let separatorBytes = Utf8.byteCount separator
 
-        let cost (text: string) =
-            Encoding.UTF8.GetByteCount text + separatorBytes
+        let cost (text: string) = Utf8.byteCount text + separatorBytes
         // Charge a separator per entry and credit the absent trailing separator once.
         let capacity = maximumWorkspaceBytes + separatorBytes
         let reserved = entries |> List.sumBy (fst >> cost)

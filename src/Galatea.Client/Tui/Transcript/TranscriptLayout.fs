@@ -191,7 +191,7 @@ module internal TranscriptLayout =
                     width
 
             if style = Rule then
-                let cells = decoration (String.replicate (max 1 vocalMeasure) "─")
+                let cells = decoration (String('─', (max 1 vocalMeasure)))
                 rendered.Add((row entry cells false false Rule -1 -1).WithPrefix indent)
             elif horizontal then
                 let item =
@@ -302,7 +302,7 @@ module internal TranscriptLayout =
             match entry.kind with
             | Tool
             | Reasoning -> detailRail widthOfIndent
-            | AssistantMessage -> decoration (String.replicate widthOfIndent " ")
+            | AssistantMessage -> decoration (String(' ', widthOfIndent))
             | _ -> [||]
 
         let width = max 1 (width - bodyIndent width entry.kind)
@@ -397,7 +397,7 @@ module internal TranscriptLayout =
                 labelCells
 
         let centerWidth = centerCells |> Array.sumBy _.width
-        let ruleChar = "─"
+        let ruleChar = '─'
 
         let fullCells =
             if width >= centerWidth + 6 && labelWidth > 0 then
@@ -416,9 +416,9 @@ module internal TranscriptLayout =
 
                 Array.concat
                     [
-                        makeRule (String.replicate leftLen ruleChar + " ")
+                        makeRule (String(ruleChar, leftLen) + " ")
                         centerCells
-                        makeRule (" " + String.replicate rightLen ruleChar)
+                        makeRule (" " + String(ruleChar, rightLen))
                     ]
             else
                 centerCells
@@ -427,7 +427,7 @@ module internal TranscriptLayout =
 
     let presentRows width (entry: TranscriptEntry) (body: TranscriptRow list) =
         let indent = bodyIndent width entry.kind
-        let continuation = decoration (String.replicate indent " ")
+        let continuation = decoration (String(' ', indent))
 
         let withIndent first cont rows =
             rows
@@ -472,7 +472,7 @@ module internal TranscriptLayout =
             let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
 
             let divider =
-                row entry (decoration (String.replicate width "─")) true false UserDivider -1 -1
+                row entry (decoration (String('─', width))) true false UserDivider -1 -1
 
             let beam =
                 if indent = 0 then

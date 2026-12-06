@@ -6,6 +6,7 @@ open System.Text.Json
 open Galatea.Terminal
 open Galatea.Protocol
 
+[<NoEquality; NoComparison>]
 type internal PanelContent =
     {
         body: Element list
@@ -51,12 +52,14 @@ module internal PanelContent =
 
     let build = Builder()
 
+[<NoEquality; NoComparison>]
 type internal PreparedClientView =
     {
         element: Element
         readers: Map<ReaderKey, TranscriptState>
     }
 
+[<NoEquality; NoComparison>]
 type internal PanelRenderFrame =
     {
         state: ClientSnapshot

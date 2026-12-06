@@ -44,7 +44,13 @@ module internal WorkerProcess =
         }
 
     let observe (work: Task) =
-        work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
+        work.ContinueWith(
+            (fun (finished: Task) -> finished.Exception |> ignore),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted
+            ||| TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
         |> ignore
 
     let private readControl stream limit token =
@@ -124,16 +130,24 @@ module internal WorkerProcess =
                                 |> fun work -> work.GetAwaiter().GetResult()
 
                                 while requests.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult() do
-                                    let request = requests.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
+                                    let mutable request = Unchecked.defaultof<byte array>
 
-                                    let state, columns, rows, cellPixelWidth, cellPixelHeight, scrims =
-                                        WorkerProtocol.decodeRequest request
+                                    if requests.Reader.TryRead(&request) then
+                                        let state, columns, rows, cellPixelWidth, cellPixelHeight, scrims =
+                                            WorkerProtocol.decodeRequest request
 
-                                    use frame =
-                                        renderer.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims)
+                                        use frame =
+                                            renderer.Render(
+                                                state,
+                                                columns,
+                                                rows,
+                                                cellPixelWidth,
+                                                cellPixelHeight,
+                                                scrims
+                                            )
 
-                                    WorkerProtocol.writeFrame pipe frame CancellationToken.None
-                                    |> fun work -> work.GetAwaiter().GetResult()
+                                        WorkerProtocol.writeFrame pipe frame CancellationToken.None
+                                        |> fun work -> work.GetAwaiter().GetResult()
                             // boundary: GPU render loop thread boundary reports failure over the pipe before disposing renderer.
                             with error ->
                                 status <- 2
@@ -430,13 +444,14 @@ module internal WorkerProcess =
 
 /// One render worker owns Render; the UI owns camera updates and presentation.
 type internal IAvatarRenderer =
-    abstract Close: CancellationToken -> unit
+    abstract CloseAsync: CancellationToken -> Task
     abstract Description: string
     abstract IsSoftware: bool
     abstract ModelHeight: float32
     abstract Render: FrameRequest * CancellationToken -> Task<CellFrame>
     abstract Pan: int * int * int * int * SceneState -> SceneState
 
+[<NoComparison>]
 type private WorkerConnection =
     | Dormant
     | Starting of Task<(NamedPipeServerStream * Process) option>
@@ -449,20 +464,19 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     let launch = defaultArg launch WorkerProcess.startInfo
 
-    let lifecycle = obj ()
+    let lifecycle = Lock()
 
     [<VolatileField>]
     let mutable metadata: WorkerCamera option = None
 
     let mutable connectionState = Dormant
-    let mutable cleanup: Task option = None
-    let mutable disposed = false
+    let mutable cleanup: Lazy<Task> option = None
     let mutable rendering = false
 
     let requireOpen () =
-        ObjectDisposedException.ThrowIf(disposed || cleanup.IsSome, "WorkerRenderer")
+        ObjectDisposedException.ThrowIf(cleanup.IsSome, "WorkerRenderer")
 
-    let closeLocked force (grace: CancellationToken) =
+    let closeLocked force (grace: CancellationToken option) =
         match cleanup with
         | Some work -> work
         | None ->
@@ -470,53 +484,61 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
             let graceful = not force && not rendering && metadata.IsSome
 
             let work =
-                Task.Run(
-                    Func<Task>(fun () ->
-                        task {
-                            let! resources =
-                                match state with
-                                | Dormant -> Task.FromResult None
-                                | Starting started -> started
-                                | Started(pipe, child) -> Task.FromResult(Some(pipe, child))
+                lazy
+                    (task {
+                        let! resources =
+                            match state with
+                            | Dormant -> Task.FromResult None
+                            | Starting started -> started
+                            | Started(pipe, child) -> Task.FromResult(Some(pipe, child))
 
-                            match resources with
-                            | None -> ()
-                            | Some(connection, workerProcess) ->
-                                use connection = connection
-                                use workerProcess = workerProcess
+                        match resources with
+                        | None -> ()
+                        | Some(connection, workerProcess) ->
+                            use connection = connection
+                            use workerProcess = workerProcess
 
-                                if graceful && not grace.IsCancellationRequested then
-                                    let mutable stopped = false
+                            if graceful then
+                                use timeout =
+                                    match grace with
+                                    | Some token -> CancellationTokenSource.CreateLinkedTokenSource token
+                                    | None -> new CancellationTokenSource()
 
-                                    try
-                                        do! WorkerProtocol.write connection WorkerProtocol.stop [||] grace
-                                        do! workerProcess.WaitForExitAsync(grace)
-                                        stopped <- true
-                                    // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
-                                    with _ ->
-                                        ()
-
-                                    if stopped && workerProcess.ExitCode <> 0 then
-                                        raise (
-                                            IOException(
-                                                $"Avatar worker cleanup failed (exit {workerProcess.ExitCode})."
-                                            )
-                                        )
+                                timeout.CancelAfter deadlines.Shutdown
+                                let mutable stopped = false
 
                                 try
-                                    if not workerProcess.HasExited then
-                                        workerProcess.Kill true
-                                with :? InvalidOperationException when workerProcess.HasExited ->
-                                    ()
+                                    do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
+                                    do! workerProcess.WaitForExitAsync(timeout.Token)
+                                    stopped <- true
+                                // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
+                                with
+                                | :? OperationCanceledException
+                                | :? IOException
+                                | :? ObjectDisposedException -> ()
 
-                                use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
-                                do! workerProcess.WaitForExitAsync(exitDeadline.Token)
-                        })
-                )
+                                if stopped && workerProcess.ExitCode <> 0 then
+                                    raise (
+                                        IOException($"Avatar worker cleanup failed (exit {workerProcess.ExitCode}).")
+                                    )
+
+                            try
+                                if not workerProcess.HasExited then
+                                    workerProcess.Kill true
+                            with :? InvalidOperationException when workerProcess.HasExited ->
+                                ()
+
+                            use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
+                            do! workerProcess.WaitForExitAsync(exitDeadline.Token)
+                    }
+                    :> Task)
 
             cleanup <- Some work
-            WorkerProcess.observe work
             work
+
+    let close force grace =
+        let work = Galatea.Sync.withLock lifecycle (fun () -> closeLocked force grace)
+        work.Value
 
     let receive (connection: Stream) expected limit token =
         task {
@@ -547,7 +569,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
             let started =
                 TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            lock lifecycle (fun () ->
+            Galatea.Sync.withLock lifecycle (fun () ->
                 requireOpen ()
                 token.ThrowIfCancellationRequested()
                 connectionState <- Starting started.Task)
@@ -583,7 +605,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                     child.StandardError.BaseStream.CopyToAsync(Stream.Null) |> WorkerProcess.observe
 
-                    lock lifecycle (fun () ->
+                    Galatea.Sync.withLock lifecycle (fun () ->
                         requireOpen ()
                         connectionState <- Started(pipe, child))
 
@@ -611,7 +633,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                 let camera = WorkerProtocol.decodeCamera body
 
-                lock lifecycle (fun () ->
+                Galatea.Sync.withLock lifecycle (fun () ->
                     requireOpen ()
                     metadata <- Some camera)
             with :? OperationCanceledException when not token.IsCancellationRequested ->
@@ -632,7 +654,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     member _.Render(request: FrameRequest, token: CancellationToken) =
         task {
-            lock lifecycle (fun () ->
+            Galatea.Sync.withLock lifecycle (fun () ->
                 requireOpen ()
 
                 if rendering then
@@ -648,7 +670,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                         do! start token
 
                     let connection =
-                        lock lifecycle (fun () ->
+                        Galatea.Sync.withLock lifecycle (fun () ->
                             requireOpen ()
 
                             match connectionState with
@@ -684,25 +706,14 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     with :? OperationCanceledException when not token.IsCancellationRequested ->
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->
-                    lock lifecycle (fun () -> closeLocked true CancellationToken.None |> ignore)
+                    close true None |> WorkerProcess.observe
                     ExceptionDispatchInfo.Throw error
                     return raise error
             finally
-                lock lifecycle (fun () -> rendering <- false)
+                Galatea.Sync.withLock lifecycle (fun () -> rendering <- false)
         }
 
-    member private _.Close(grace) =
-        let work =
-            lock lifecycle (fun () ->
-                if disposed then
-                    None
-                else
-                    disposed <- true
-                    Some(closeLocked false grace))
-
-        work
-        |> Option.iter (fun task ->
-            task.WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.).GetAwaiter().GetResult())
+    member _.CloseAsync() = close false None
 
     interface IAvatarRenderer with
         member this.Description = this.Description
@@ -710,9 +721,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         member this.ModelHeight = this.ModelHeight
         member this.Render(request, token) = this.Render(request, token)
         member this.Pan(width, height, dx, dy, state) = this.Pan(width, height, dx, dy, state)
-        member this.Close(grace) = this.Close(grace)
+        member _.CloseAsync(grace) = close false (Some grace)
 
-    interface IDisposable with
-        member this.Dispose() =
-            use grace = new CancellationTokenSource(deadlines.Shutdown)
-            this.Close(grace.Token)
+    interface IAsyncDisposable with
+        member this.DisposeAsync() = ValueTask(this.CloseAsync())

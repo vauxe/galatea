@@ -1654,7 +1654,8 @@ let private existingTests =
 
                     Expect.isTrue
                         (cells
-                         |> Array.exists (fun cell -> cell.text = "s" && cell.emphasis.HasFlag InlineStyle.Strong))
+                         |> Array.exists (fun cell ->
+                             cell.text = "s" && (cell.emphasis &&& InlineStyle.Strong = InlineStyle.Strong)))
                         "valid strong text is styled"
 
                     Expect.isFalse
@@ -1682,7 +1683,11 @@ let private existingTests =
                         "matching double backticks enclose literal Markdown"
 
                     let code = view.Rows[0].cells |> Array.take 9
-                    Expect.all code (fun cell -> cell.emphasis.HasFlag InlineStyle.Code) "content carries code styling"
+
+                    Expect.all
+                        code
+                        (fun cell -> (cell.emphasis &&& InlineStyle.Code = InlineStyle.Code))
+                        "content carries code styling"
                 testCase "a different fence marker cannot close a code block"
                 <| fun _ ->
                     let mutable view =
@@ -1703,12 +1708,12 @@ let private existingTests =
 
                     Expect.isTrue
                         (code.Rows[1].cells
-                         |> Array.exists (fun cell -> cell.text = "l" && cell.token = Keyword))
+                         |> Array.exists (fun cell -> cell.text = "l" && cell.token = TokenKind.Keyword))
                         "language keyword receives its lexical role"
 
                     Expect.isTrue
                         (code.Rows[1].cells
-                         |> Array.exists (fun cell -> cell.text = "x" && cell.token = Literal))
+                         |> Array.exists (fun cell -> cell.text = "x" && cell.token = TokenKind.Literal))
                         "string content receives its lexical role"
 
                     let diffText = "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new"
@@ -1718,8 +1723,13 @@ let private existingTests =
 
                     Expect.equal diff.Rows[3].text "-old" "removed sign remains visible"
                     Expect.equal diff.Rows[4].text "+new" "added sign remains visible"
-                    Expect.all diff.Rows[3].cells (fun cell -> cell.token = Removed) "removed line has its token"
-                    Expect.all diff.Rows[4].cells (fun cell -> cell.token = Added) "added line has its token"
+
+                    Expect.all
+                        diff.Rows[3].cells
+                        (fun cell -> cell.token = TokenKind.Removed)
+                        "removed line has its token"
+
+                    Expect.all diff.Rows[4].cells (fun cell -> cell.token = TokenKind.Added) "added line has its token"
 
                     let selected =
                         select
@@ -2200,13 +2210,13 @@ let private existingTests =
 
                     let math =
                         rows[1].cells
-                        |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math)
+                        |> Array.filter (fun cell -> (cell.emphasis &&& InlineStyle.Math = InlineStyle.Math))
 
                     Expect.equal (math |> Array.map _.text) [| "x"; "₂" |] "math appears inside a split header"
 
                     Expect.isTrue
                         (rows[4].cells
-                         |> Array.exists (fun cell -> cell.emphasis.HasFlag InlineStyle.Strong))
+                         |> Array.exists (fun cell -> (cell.emphasis &&& InlineStyle.Strong = InlineStyle.Strong)))
                         "continuation keeps Markdown"
 
                     let firstSeparator = rows[0].cells |> Array.find (fun cell -> cell.text = "│")
@@ -2343,7 +2353,8 @@ let private existingTests =
 
                     Expect.isTrue
                         (inlineView.Rows[0].cells
-                         |> Array.forall (fun cell -> not (cell.emphasis.HasFlag InlineStyle.Emphasis)))
+                         |> Array.forall (fun cell ->
+                             not ((cell.emphasis &&& InlineStyle.Emphasis = InlineStyle.Emphasis))))
                         "Markdown underscores cannot italicize intervening prose"
 
                     let a, subscript = inlineView.Rows[0].cells[0], inlineView.Rows[0].cells[1]
@@ -2443,7 +2454,8 @@ let private existingTests =
                              |> Array.forall (fun row ->
                                  row.style <> TranscriptStyle.Math
                                  && (row.cells
-                                     |> Array.forall (fun cell -> not (cell.emphasis.HasFlag InlineStyle.Math)))))
+                                     |> Array.forall (fun cell ->
+                                         not ((cell.emphasis &&& InlineStyle.Math = InlineStyle.Math))))))
                             source
 
                     let ordinary = (state 80 8 [ entry "code" "```latex\n$x$\n```" ]).Rows
@@ -2471,7 +2483,8 @@ let private existingTests =
 
                         let actual =
                             row.cells
-                            |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math && cell.copyText <> "")
+                            |> Array.filter (fun cell ->
+                                (cell.emphasis &&& InlineStyle.Math = InlineStyle.Math) && cell.copyText <> "")
                             |> Array.map _.copyText
 
                         Expect.equal actual formulas source
@@ -2497,7 +2510,8 @@ let private existingTests =
                     Expect.equal image.text "![alt][ref$1$]" "reference image metadata stays literal"
 
                     Expect.isFalse
-                        (image.cells |> Array.exists (fun cell -> cell.emphasis.HasFlag InlineStyle.Math))
+                        (image.cells
+                         |> Array.exists (fun cell -> (cell.emphasis &&& InlineStyle.Math = InlineStyle.Math)))
                         "reference image metadata has no math styling"
 
                     for titleLine in [ "$$"; "\\[ x" ] do
@@ -2509,7 +2523,7 @@ let private existingTests =
 
                             let after = Array.last rows
                             Expect.equal after.text "After" source
-                            Expect.isTrue (after.cells[0].emphasis.HasFlag InlineStyle.Strong) source
+                            Expect.isTrue ((after.cells[0].emphasis &&& InlineStyle.Strong = InlineStyle.Strong)) source
                 testCase "display math handles trailing prose and inline closing lines while streaming"
                 <| fun () ->
                     let rows (view: TranscriptState) =
@@ -2553,7 +2567,7 @@ let private existingTests =
 
                         let following = Array.last final.Rows
                         Expect.equal following.text next source
-                        Expect.isTrue (following.cells[0].emphasis.HasFlag InlineStyle.Strong) source
+                        Expect.isTrue ((following.cells[0].emphasis &&& InlineStyle.Strong = InlineStyle.Strong)) source
 
                         let mutable incremental = state 27 20 [ stream prefix ]
 
@@ -2626,7 +2640,7 @@ let private existingTests =
 
                     let cells =
                         view.Rows[0].cells
-                        |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math)
+                        |> Array.filter (fun cell -> (cell.emphasis &&& InlineStyle.Math = InlineStyle.Math))
 
                     Expect.equal
                         (cells |> Array.map _.text)
@@ -2718,7 +2732,8 @@ let private existingTests =
 
                     Expect.isTrue
                         (view.Rows[0].cells
-                         |> Array.exists (fun cell -> cell.text = "A" && cell.emphasis.HasFlag InlineStyle.Strong))
+                         |> Array.exists (fun cell ->
+                             cell.text = "A" && (cell.emphasis &&& InlineStyle.Strong = InlineStyle.Strong)))
                         "emphasis inside a cell uses the inline AST"
 
                     view <- select view (position "table" 0) (position "table" source.Length)

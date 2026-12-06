@@ -23,7 +23,7 @@ module internal GroupEditorActions =
                 GroupField.Group GroupHeaderField.TargetDirectory, (ClientState.conversation state).workdir
             ]
 
-        PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit(GroupEditorModel.seed fields editor))) state, []
+        PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit(GroupEditorModel.seed fields editor))) state
 
     let private currentMembers (editor: GroupEditorModel) =
         match editor.mode with
@@ -59,7 +59,7 @@ module internal GroupEditorActions =
             && archived = group.archived
             && additions.IsEmpty
             && editor.members.IsEmpty
-            && editor.coordinatorChange.IsNone
+            && editor.coordinatorChange = Change.Keep
             ->
             PanelRouter.notify (PanelNotice.Info "No changes to save.") state
         | GroupEditorMode.Manage group ->
@@ -70,13 +70,14 @@ module internal GroupEditorActions =
                 {
                     title = changed group.title title
                     archived = changed group.archived archived
-                    clear_coordinator = editor.coordinatorChange = Some None
+                    clear_coordinator = editor.coordinatorChange = Change.Clear
                     additions = additions
                     members =
                         [
                             yield! Map.values editor.members
-                            for sid in editor.coordinatorChange |> Option.flatten |> Option.toList do
-                                yield GroupMemberEdit.SetCoordinator sid
+                            match editor.coordinatorChange with
+                            | Change.Set sid -> yield GroupMemberEdit.SetCoordinator sid
+                            | _ -> ()
                         ]
                 }
 
@@ -260,15 +261,15 @@ module internal GroupEditorActions =
             []
         | GroupAction.ToggleCoordinator id, GroupEditorMode.Manage group ->
             let current =
-                defaultArg
-                    editor.coordinatorChange
+                Change.apply
                     (group.members |> List.tryFind _.is_coordinator |> Option.map _.session_id)
+                    editor.coordinatorChange
 
-            let selected = if current = Some id then None else Some id
+            let selected = if current = Some id then Change.Clear else Change.Set id
 
             update
                 { editor with
-                    coordinatorChange = Some selected
+                    coordinatorChange = selected
                 }
                 state,
             []
@@ -286,8 +287,8 @@ module internal GroupEditorActions =
                     { editor with
                         members = Map.change id change editor.members
                         coordinatorChange =
-                            if action = GroupAction.RemoveMember id && editor.coordinatorChange = Some(Some id) then
-                                None
+                            if action = GroupAction.RemoveMember id && editor.coordinatorChange = Change.Set id then
+                                Change.Keep
                             else
                                 editor.coordinatorChange
                     }
@@ -299,9 +300,8 @@ module internal GroupEditorActions =
     let act action (state: ClientSnapshot) =
         match action, state.panel with
         | GroupAction.ListPresets, Some { state = PanelPage.Hub _ } ->
-            let next, _ = seed state
-            presetRequest GroupPresetRequest.List next
-        | GroupAction.CreateGroup, Some { state = PanelPage.Hub _ } -> seed state
+            presetRequest GroupPresetRequest.List (seed state)
+        | GroupAction.CreateGroup, Some { state = PanelPage.Hub _ } -> seed state, []
         | GroupAction.Open cid, Some { state = PanelPage.Hub _ } when
             state.groupDirectory.TryFind cid |> Option.bind _.summary |> Option.isSome
             ->

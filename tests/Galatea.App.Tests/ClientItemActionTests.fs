@@ -82,7 +82,7 @@ let private withItemMenu source selected contextText code check =
         let mutable state =
             { initial with
                 conversations = initial.conversations.Add("draft", conversation)
-                panel = Some panel
+                panelStack = PanelStack.show (panel, [])
             }
 
         let gate = obj ()
@@ -140,7 +140,8 @@ let private withItemMenu source selected contextText code check =
 
 let private activateAction (presentation: TestPresentation) cancellation index =
     task {
-        do! focusActions presentation (itemScope.key "actions") cancellation
+        let scope = itemScope
+        do! focusActions presentation (scope.key "actions") cancellation
 
         for _ in 1..index do
             presentation.Push "\u001b[B"
@@ -170,12 +171,10 @@ let tests =
                                     ({ item "input:display" ItemKind.User "original prompt" None with
                                         record = Some(RecordId.create "retained-input")
                                      }
-                                     |> ClientItem.metadata (
-                                         Some
-                                             { ItemMetadata.empty with
-                                                 starts_turn = Some true
-                                             }
-                                     ))
+                                     |> fun item ->
+                                         { item with
+                                             body = ClientItemBody.User(Some true)
+                                         })
 
                                 do!
                                     withItemMenu

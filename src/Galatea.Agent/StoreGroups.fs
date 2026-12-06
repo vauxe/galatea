@@ -502,7 +502,7 @@ module internal GroupStore =
         member internal store.ClaimGroupWake(candidate: WakeCandidate, readable: Set<string>, now) =
             let sid = candidate.reader.id
 
-            store.WriteTransaction(fun tx ->
+            store.Write(fun tx ->
                 match wakeCandidate tx sid with
                 | Some actual when
                     actual.wake = candidate.wake
@@ -572,9 +572,8 @@ module internal GroupStore =
                         (("@first", box first) :: args)
                     |> ignore
 
-                    Ok(Some({ wake with attachedSeq = Some through }, stored))
-                | _ -> Ok None)
-            |> Result.defaultWith invalidOp
+                    Some({ wake with attachedSeq = Some through }, stored)
+                | _ -> None)
 
         member internal store.GroupWakeHandle(receipt) =
             store.ReadTransaction(fun tx ->
@@ -599,7 +598,7 @@ module internal GroupStore =
         member internal store.AppendGroupReply(session, receipt, posted, turn, now) =
             let text = Part.text turn.parts
 
-            store.WriteTransaction(fun tx ->
+            store.Write(fun tx ->
                 let current = StoreSessions.sessionIn tx session |> Option.get
 
                 let assistant =
@@ -610,18 +609,13 @@ module internal GroupStore =
                     attachedWake tx receipt
                     |> Option.bind (fun wake -> completeTurn tx wake posted assistant.message.id text now)
 
-                Ok(assistant, post))
-            |> Result.defaultWith invalidOp
+                assistant, post)
 
         member internal store.CancelGroupWake(receipt, now) =
-            store.WriteTransaction(fun tx ->
-                attachedWake tx receipt
-                |> Option.bind (fun wake -> cancel tx wake false now)
-                |> Ok)
-            |> Result.defaultWith invalidOp
+            store.Write(fun tx -> attachedWake tx receipt |> Option.bind (fun wake -> cancel tx wake false now))
 
         member internal store.RecoverGroupWakes(now) =
-            store.WriteTransaction(fun tx ->
+            store.Write(fun tx ->
                 for w in wakes tx "attached_seq IS NOT NULL" [] do
                     cancel tx w true now |> ignore
 
@@ -631,7 +625,4 @@ module internal GroupStore =
                                   WHERE m.session_id=w.session_id AND m.group_id=w.group_id AND m.muted=0 AND g.archived=0 AND s.closed=0)"""
                     []
                     now
-                |> ignore
-
-                Ok())
-            |> Result.defaultWith invalidOp
+                |> ignore)

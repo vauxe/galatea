@@ -765,7 +765,7 @@ module ClientTransition =
         | ClientEvent.ReconnectFailed reason ->
             finish (fun state ->
                 { state with
-                    reconnecting = false
+                    connection = ConnectionState.Disconnected
                     feedback =
                         ClientFeedback.report
                             FeedbackOwner.Connection

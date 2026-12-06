@@ -44,7 +44,7 @@ module internal ClientConversations =
             capabilities = None
         }
 
-    let private current target state =
+    let current target state =
         state.conversations.TryFind target
         |> Option.defaultWith (fun () -> fresh state.workdir)
 

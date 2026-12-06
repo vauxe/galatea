@@ -9,10 +9,19 @@ open Galatea.Protocol
 open PanelWidgets
 
 module internal ItemPanel =
+    let private webLink =
+        Regex(
+            @"https?://[^\s<>()]+",
+            RegexOptions.IgnoreCase
+            ||| RegexOptions.CultureInvariant
+            ||| RegexOptions.NonBacktracking,
+            TimeSpan.FromMilliseconds 50.
+        )
+
     type private Button = string -> string -> ItemMsg -> Element
     type private Reader = ReaderSlot -> string -> string -> PanelContent
 
-    let metadataText (metadata: ItemMetadata) =
+    let metadataText (startsTurn: bool option) (awaitingApproval: bool) (shell: ShellMetadata option) =
         JsonCodec.writeString JsonCodec.indented (fun w ->
             let range (first: int, last: int) =
                 w.WriteStartObject()
@@ -23,14 +32,14 @@ module internal ItemPanel =
             w.WriteStartObject()
             w.WritePropertyName "starts_turn"
 
-            match metadata.starts_turn with
+            match startsTurn with
             | Some value -> w.WriteBooleanValue value
             | None -> w.WriteNullValue()
 
-            w.WriteBoolean("awaiting_approval", metadata.awaiting_approval)
+            w.WriteBoolean("awaiting_approval", awaitingApproval)
             w.WritePropertyName "shell"
 
-            match metadata.shell with
+            match shell with
             | None -> w.WriteNullValue()
             | Some shell ->
                 w.WriteStartObject()
@@ -119,9 +128,8 @@ module internal ItemPanel =
                                    item.state.key)
                             "Availability: "
                             + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
-                            match item.metadata with
-                            | Some metadata -> "Metadata:\n" + metadataText metadata
-                            | None -> ()
+                            if item.startsTurn.IsSome || item.awaitingApproval || item.shell.IsSome then
+                                "Metadata:\n" + metadataText item.startsTurn item.awaitingApproval item.shell
                             for index, part in List.indexed item.parts do
                                 "Part "
                                 + string<int>(index + 1)
@@ -379,7 +387,7 @@ module internal ItemPanel =
         }
 
     let private itemLinks (selectedText: string) =
-        Regex.Matches(selectedText, @"https?://[^\s<>()]+", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds 50.)
+        webLink.Matches selectedText
         |> Seq.cast<Match>
         |> Seq.map (fun matched -> matched.Value.TrimEnd('.', ',', ';', ':', '!', '?', '"', '\''))
         |> Seq.filter (fun value ->

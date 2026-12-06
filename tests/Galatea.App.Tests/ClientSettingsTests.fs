@@ -704,7 +704,7 @@ let private tryRenderedList (state: ClientSnapshot) dispatch =
         else
             PanelList.ConfigCollection.terminalKey
 
-    match UiLayout.tryFind (fun node -> node.Element.Key = state.panel.Value.keyScope.key key) layout with
+    match UiLayout.tryFind (fun node -> node.Element.Key = state.panel.Value.ControlKey key) layout with
     | Some { Element = { Node = ListBox spec } } -> Some spec
     | _ -> None
 
@@ -800,21 +800,21 @@ let private unitTests =
 
                 Expect.equal
                     state.focusOrigin.key
-                    (Some(state.panel.Value.keyScope.key "scroll"))
+                    (Some(state.panel.Value.ControlKey "scroll"))
                     "Status owns a reading target"
 
                 let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) initial
 
                 Expect.equal
                     config.focusOrigin.key
-                    (Some(config.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                    (Some(config.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                     "Config opens on its list"
 
                 let context, _ = act (ClientAction.OpenPanel PanelKind.Context) initial
 
                 Expect.equal
                     context.focusOrigin.key
-                    (Some(context.panel.Value.keyScope.key "scroll"))
+                    (Some(context.panel.Value.ControlKey "scroll"))
                     "Context owns a reading target"
 
                 let model, _ = act ClientAction.OpenModelSettings initial
@@ -822,7 +822,7 @@ let private unitTests =
 
                 Expect.equal
                     model.focusOrigin.key
-                    (Some(model.panel.Value.keyScope.key (PanelList.Models.terminalKey)))
+                    (Some(model.panel.Value.ControlKey(PanelList.Models.terminalKey)))
                     "Model focuses the list"
 
             testCase "Config filters across groups and matches descriptions"
@@ -1400,7 +1400,7 @@ let private unitTests =
             <| fun () ->
                 let origin = configuration None |> filter "Avatar display"
 
-                let scrollKey = origin.panel.Value.keyScope.key "scroll"
+                let scrollKey = origin.panel.Value.ControlKey "scroll"
 
                 let terminal = origin.interaction.terminal
 
@@ -1434,7 +1434,7 @@ let private unitTests =
 
                 Expect.equal
                     cancelled.focusOrigin.key
-                    (Some(cancelled.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                    (Some(cancelled.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                     "original list focused"
 
                 let confirmed, effects =
@@ -1516,7 +1516,7 @@ let private unitTests =
 
                 Expect.equal
                     editing.focusOrigin.key
-                    (Some(editing.panel.Value.keyScope.key (PanelKeys.entry PanelKind.BackdropDim dim)))
+                    (Some(editing.panel.Value.ControlKey(PanelKeys.entry PanelKind.BackdropDim dim)))
                     "focus numeric editor"
 
                 Expect.equal (ClientState.pageText dim "" editing) "60" "starts at the current value"
@@ -1677,7 +1677,7 @@ let private unitTests =
 
                     Expect.equal
                         returned.focusOrigin.key
-                        (Some(returned.panel.Value.keyScope.key (settingsList.terminalKey)))
+                        (Some(returned.panel.Value.ControlKey(settingsList.terminalKey)))
                         "focus returns to the settings list"
 
                     Expect.equal
@@ -1786,7 +1786,7 @@ let private unitTests =
 
                 Expect.equal
                     opened.focusOrigin.key
-                    (Some(opened.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                    (Some(opened.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                     "Avatar focuses Model in Config"
 
                 let reconnected, effects = ClientTransition.update 0L ClientEvent.Reconnected opened
@@ -2248,7 +2248,7 @@ let private unitTests =
 
                 Expect.equal
                     opened.focusOrigin.key
-                    (Some(opened.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                    (Some(opened.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                     "Avatar focuses its setting in Config"
 
                 let pick field value =
@@ -2500,7 +2500,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         filtered.focusOrigin.key
-                        (Some(filtered.panel.Value.keyScope.key (filter)))
+                        (Some(filtered.panel.Value.ControlKey(filter)))
                         "slash enters the filter"
 
                     let covered, _ = routeFocused "Alt+P" filtered
@@ -2510,7 +2510,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         returned.focusOrigin.key
-                        (Some(returned.panel.Value.keyScope.key (filter)))
+                        (Some(returned.panel.Value.ControlKey(filter)))
                         "filter regains focus"
 
                     let typed, _ = typeFocused "el" returned
@@ -2532,7 +2532,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         returned.focusOrigin.key
-                        (Some(returned.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
+                        (Some(returned.panel.Value.ControlKey(PanelList.SettingsFields.terminalKey)))
                         "the subpage returns to the current tab's list"
                 testCase "scrolled Config clicks resolve the exact visible row and action"
                 <| fun () ->
@@ -2610,7 +2610,8 @@ module private PanelInteraction =
                                 "Instructions", indexOf "Instructions", list.Bounds.X + 2, [ select instructions.key ]
                             ] do
                             let y = list.Bounds.Y + index - offset
-                            Expect.isTrue (list.Clip.Contains(column, y)) "the click falls inside the visible list"
+                            let clip = list.Clip
+                            Expect.isTrue (clip.Contains(column, y)) "the click falls inside the visible list"
                             Expect.stringContains (screen.Split('\n')[y]) label "the clicked row is on screen"
                             actions.Clear()
                             Expect.equal (clickAt column y tree state) list.Element.Key "the Config list owns the hit"

@@ -94,17 +94,20 @@ module internal BuiltInThemes =
     let private seed light : VsCodeTheme.ThemeData =
         let palette rows =
             rows
-            |> List.map (fun (key, dark, pale) -> key, VsCodeTheme.hex (if light then pale else dark))
+            |> List.map (fun (key, dark, pale) ->
+                key,
+                (VsCodeTheme.tryHex (if light then pale else dark)
+                 |> Result.defaultWith invalidOp))
             |> Map.ofList
 
         {
-            IsLight = light
-            Name = None
-            Colors = palette colors
-            Scopes = palette scopes
-            GlobalForeground = None
-            GlobalBackground = None
-            SemanticTokens = Map.empty
+            isLight = light
+            name = None
+            colors = palette colors
+            scopes = palette scopes
+            globalForeground = None
+            globalBackground = None
+            semanticTokens = Map.empty
         }
 
     let dark = seed false

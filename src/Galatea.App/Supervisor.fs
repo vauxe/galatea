@@ -56,9 +56,21 @@ module internal Supervisor =
     let private launch directory =
         let info = HelperProcess.startInfo [ "host"; "--background" ]
         info.Environment["GALATEA_HOME"] <- directory
-        let child = Process.Start info |> Option.ofObj |> Option.get
-        child.StandardInput.Close()
-        child
+
+        let child =
+            try
+                Process.Start info
+                |> Option.ofObj
+                |> Option.defaultWith (fun () -> raise (IOException "Could not start the background host."))
+            with :? Win32Exception as failure ->
+                raise (IOException("Could not start the background host: " + failure.Message, failure))
+
+        try
+            child.StandardInput.Close()
+            child
+        with _ ->
+            child.Dispose()
+            reraise ()
 
     let private logTail directory =
         try
@@ -85,7 +97,12 @@ module internal Supervisor =
 
             let start () =
                 let hostChild = launch directory
-                child <- Some(hostChild, hostChild.StandardError.ReadToEndAsync token)
+
+                try
+                    child <- Some(hostChild, hostChild.StandardError.ReadToEndAsync token)
+                with _ ->
+                    release hostChild
+                    reraise ()
 
             let startIfUnclaimed () =
                 match BackendDiscovery.claimSupervisor directory with
@@ -95,42 +112,58 @@ module internal Supervisor =
                 | Error detail when detail = BackendDiscovery.supervisorBusy -> ()
                 | Error detail -> outcome <- Some(Error detail)
 
+            use _child =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        ValueTask(
+                            task {
+                                match child with
+                                | Some(hostChild, errors) ->
+                                    let stopping = deadline.CancelAsync()
+
+                                    try
+                                        do! (errors :> Task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+                                        do! stopping
+                                    finally
+                                        release hostChild
+                                | None -> ()
+                            }
+                        )
+                }
+
             try
-                try
-                    while outcome.IsNone do
-                        token.ThrowIfCancellationRequested()
+                while outcome.IsNone do
+                    token.ThrowIfCancellationRequested()
 
-                        match! attach token with
-                        | Error detail -> outcome <- Some(Error detail)
-                        | Ok(Some connection) -> outcome <- Some(Ok connection)
-                        | Ok None ->
-                            match child with
-                            | None -> startIfUnclaimed ()
-                            | Some(hostChild, errors) when hostChild.HasExited ->
-                                let! diagnostic = errors
-                                let diagnostic = diagnostic.Trim()
-                                let exitCode = hostChild.ExitCode
-                                child <- None
-                                release hostChild
+                    match! attach token with
+                    | Error detail -> outcome <- Some(Error detail)
+                    | Ok(Some connection) -> outcome <- Some(Ok connection)
+                    | Ok None ->
+                        match child with
+                        | None -> startIfUnclaimed ()
+                        | Some(hostChild, errors) when hostChild.HasExited ->
+                            let! diagnostic = errors
+                            let diagnostic = diagnostic.Trim()
+                            let exitCode = hostChild.ExitCode
+                            child <- None
+                            release hostChild
 
-                                if exitCode = 0 || diagnostic = "galatea: " + BackendDiscovery.supervisorBusy then
-                                    startIfUnclaimed ()
-                                else
-                                    let detail =
-                                        if diagnostic <> "" then
-                                            diagnostic
-                                        else
-                                            logTail directory |> Option.defaultValue $"it exited with code %d{exitCode}"
+                            if exitCode = 0 || diagnostic = "galatea: " + BackendDiscovery.supervisorBusy then
+                                startIfUnclaimed ()
+                            else
+                                let detail =
+                                    if diagnostic <> "" then
+                                        diagnostic
+                                    else
+                                        logTail directory |> Option.defaultValue $"it exited with code %d{exitCode}"
 
-                                    outcome <- Some(Error("The background host did not start: " + detail))
-                            | Some _ -> ()
+                                outcome <- Some(Error("The background host did not start: " + detail))
+                        | Some _ -> ()
 
-                            if outcome.IsNone then
-                                do! Task.Delay(100, token)
+                        if outcome.IsNone then
+                            do! Task.Delay(100, token)
 
-                    return outcome.Value
-                with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                    return Error $"The background host did not start within {startupLimit.TotalSeconds:F0} seconds."
-            finally
-                child |> Option.iter (fst >> release)
+                return outcome.Value
+            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                return Error $"The background host did not start within {startupLimit.TotalSeconds:F0} seconds."
         }

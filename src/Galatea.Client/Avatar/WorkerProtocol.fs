@@ -4,14 +4,15 @@ open System
 open System.Buffers
 open System.Buffers.Binary
 open System.Buffers.Text
-open System.Collections.Concurrent
 open System.IO
 open System.Numerics
+open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 open Galatea.Terminal
 
+[<NoComparison>]
 type internal WorkerCamera =
     {
         Description: string
@@ -43,28 +44,30 @@ module internal WorkerProtocol =
     let private pngSignature =
         [| 0x89uy; 0x50uy; 0x4euy; 0x47uy; 0x0duy; 0x0auy; 0x1auy; 0x0auy |]
 
-    let private glyphValidity = ConcurrentDictionary<int, bool>()
-
-    let private validGlyph =
-        Func<int, bool>(fun codepoint ->
+    let private glyphValidity =
+        AvatarGlyphCache(fun codepoint ->
             if codepoint < 0x20 || (codepoint >= 0x7f && codepoint <= 0x9f) then
                 false
             else
                 let text = Char.ConvertFromUtf32 codepoint
                 TextWidth.cluster text 0 text.Length = 1)
 
+    [<Struct; InlineArray(9)>]
+    type private PngPrefixBuffer =
+        val mutable First: byte
+
     let private validKittyPng (payload: ReadOnlySpan<byte>) =
         if payload.Length < 12 || not (Base64.IsValid payload) then
             false
         else
-            let decoded = Array.zeroCreate<byte> 9
+            let mutable storage = PngPrefixBuffer()
+            let decoded = MemoryMarshal.CreateSpan(&storage.First, 9)
 
-            let status, _, written =
-                Base64.DecodeFromUtf8(payload.Slice(0, 12), decoded.AsSpan())
+            let status, _, written = Base64.DecodeFromUtf8(payload.Slice(0, 12), decoded)
 
             status = OperationStatus.Done
             && written >= pngSignature.Length
-            && ReadOnlySpan<byte>(decoded).StartsWith(pngSignature)
+            && (Span<byte>.op_Implicit(decoded)).StartsWith(pngSignature)
 
     let write (stream: Stream) kind (body: byte array) (token: CancellationToken) =
         task {
@@ -83,22 +86,27 @@ module internal WorkerProtocol =
     /// The decoder may use the rented body only until it returns.
     let read (stream: Stream) limit (token: CancellationToken) (decode: byte -> ReadOnlyMemory<byte> -> 'T) =
         task {
-            let header = Array.zeroCreate<byte> 5
-            do! stream.ReadExactlyAsync(header.AsMemory(), token)
-
-            let length =
-                BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(header, 1, 4))
-
-            if length < 0 || length > limit then
-                raise (InvalidDataException "Avatar worker message exceeds its size limit.")
-
-            let body = ArrayPool<byte>.Shared.Rent length
+            let pool = ArrayPool<byte>.Shared
+            let header = pool.Rent 5
 
             try
-                do! stream.ReadExactlyAsync(body.AsMemory(0, length), token)
-                return decode header[0] (ReadOnlyMemory(body, 0, length))
+                do! stream.ReadExactlyAsync(header.AsMemory(0, 5), token)
+
+                let length =
+                    BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(header, 1, 4))
+
+                if length < 0 || length > limit then
+                    raise (InvalidDataException "Avatar worker message exceeds its size limit.")
+
+                let body = pool.Rent length
+
+                try
+                    do! stream.ReadExactlyAsync(body.AsMemory(0, length), token)
+                    return decode header[0] (ReadOnlyMemory(body, 0, length))
+                finally
+                    pool.Return body
             finally
-                ArrayPool<byte>.Shared.Return body
+                pool.Return header
         }
 
     let private encode action =
@@ -180,14 +188,22 @@ module internal WorkerProtocol =
             Expression.Troubled
         |]
 
-    let private renderModes =
-        [|
-            (AvatarRenderMode.Cell CellDisplay.Chars)
-            (AvatarRenderMode.Cell CellDisplay.Braille)
-            AvatarRenderMode.Graphics
-            AvatarRenderMode.Sixel
-            AvatarRenderMode.Cell CellDisplay.Pixel
-        |]
+    let private renderModeCode =
+        function
+        | AvatarRenderMode.Cell CellDisplay.Chars -> 0
+        | AvatarRenderMode.Cell CellDisplay.Braille -> 1
+        | AvatarRenderMode.Graphics -> 2
+        | AvatarRenderMode.Sixel -> 3
+        | AvatarRenderMode.Cell CellDisplay.Pixel -> 4
+
+    let private decodeRenderMode =
+        function
+        | 0 -> AvatarRenderMode.Cell CellDisplay.Chars
+        | 1 -> AvatarRenderMode.Cell CellDisplay.Braille
+        | 2 -> AvatarRenderMode.Graphics
+        | 3 -> AvatarRenderMode.Sixel
+        | 4 -> AvatarRenderMode.Cell CellDisplay.Pixel
+        | _ -> raise (InvalidDataException "Invalid avatar scene choice.")
 
     let validDimensions columns rows =
         columns >= 1
@@ -291,7 +307,7 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(52, 8), state.SpeakingUntil)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(60, 4), state.Gaze.X)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(64, 4), state.Gaze.Y)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), Array.findIndex ((=) state.Mode) renderModes)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), renderModeCode state.Mode)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(72, 4), request.Columns)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Rows)
         span[80] <- byte request.CellPixelWidth
@@ -342,7 +358,7 @@ module internal WorkerProtocol =
         let expression = cursor.Choice expressions
         let speakingUntil = cursor.Double()
         let gaze = Vector2(cursor.Single(), cursor.Single())
-        let mode = cursor.Choice renderModes
+        let mode = decodeRenderMode (cursor.Int32())
         let columns = cursor.Int32()
         let rows = cursor.Int32()
         let cellPixelWidth = int (cursor.Byte())
@@ -575,10 +591,7 @@ module internal WorkerProtocol =
             for offset in 0..5 .. cellBytes / 4 - 1 do
                 let codepoint = int buffer[offset]
 
-                if
-                    not (Rune.IsValid codepoint)
-                    || not (glyphValidity.GetOrAdd(codepoint, validGlyph))
-                then
+                if not (Rune.IsValid codepoint) || not (glyphValidity.Get codepoint) then
                     raise (InvalidDataException "Invalid single-cell glyph in avatar frame.")
 
             if graphics.IsSome then

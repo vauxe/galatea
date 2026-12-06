@@ -110,7 +110,10 @@ module internal Profiles =
     let private encoding = UTF8Encoding(false, true)
 
     let private frontmatter =
-        Regex("\\A---[ \\t]*\\r?\\n(?<yaml>[\\s\\S]*?)^---[ \\t]*(?:\\r?\\n|\\z)", RegexOptions.Multiline)
+        Regex(
+            "\\A---[ \\t]*\\r?\\n(?<yaml>[\\s\\S]*?)^---[ \\t]*(?:\\r?\\n|\\z)",
+            RegexOptions.Multiline ||| RegexOptions.CultureInvariant
+        )
 
     let private fields =
         set

@@ -30,16 +30,15 @@ module internal BackupFiles =
     let private failure relative (code: int) =
         IOException($"Cannot copy '%s{relative}' as a regular file or directory: %s{(Win32Exception code).Message}")
 
-    let private tryOpen parent name relative optional =
-        match tryOpenAt parent name relative with
-        | None when not optional -> raise (failure relative 2)
-        | handle -> handle
+    let private openRequired parent name relative =
+        tryOpenAt parent name relative
+        |> Option.defaultWith (fun () -> raise (failure relative 2))
 
     let private unsupported relative =
         IOException $"Cannot copy '%s{relative}': expected a regular file or directory."
 
     let private eachName parent relative action =
-        use handle = (tryOpen parent "." relative false).Value
+        use handle = openRequired parent "." relative
 
         let openDirectory =
             if
@@ -50,7 +49,7 @@ module internal BackupFiles =
             else
                 fdopendir
 
-        let dir = openDirectory (descriptor handle)
+        let dir = withDescriptor handle openDirectory
 
         if dir = 0n then
             raise (failure relative (Marshal.GetLastPInvokeError()))
@@ -106,56 +105,61 @@ module internal BackupFiles =
 
             eachName parent relative (fun name ->
                 let child = Path.Combine(relative, name)
-                use handle = (tryOpen parent name child false).Value
-                let next = descriptor handle
+                use handle = openRequired parent name child
                 let path = Path.Combine(destination, name)
 
-                match Galatea.UnixFileStatus.descriptorType next with
+                match handleType handle with
                 | 0x8000 -> writeFile handle path true
-                | 0x4000 -> copyDirectory next child path
+                | 0x4000 -> withDescriptor handle (fun next -> copyDirectory next child path)
                 | _ -> raise (unsupported child))
 
         for name in [ "galatea.sqlite"; "galatea.sqlite-wal"; "galatea.sqlite-journal" ] do
-            match tryOpen fd name name (name <> "galatea.sqlite") with
+            let opened =
+                if name = "galatea.sqlite" then
+                    Some(openRequired fd name name)
+                else
+                    tryOpenAt fd name name
+
+            match opened with
             | Some handle ->
                 use file = handle
 
-                if Galatea.UnixFileStatus.descriptorType (descriptor file) <> 0x8000 then
+                if handleType file <> 0x8000 then
                     raise (unsupported name)
 
                 writeFile file (Path.Combine(snapshot, name)) false
             | None -> ()
 
-        match tryOpen fd "sessions" "sessions" true with
+        match tryOpenAt fd "sessions" "sessions" with
         | Some handle ->
             use directory = handle
-            let sessions = descriptor directory
 
-            if Galatea.UnixFileStatus.descriptorType sessions <> 0x4000 then
+            if handleType directory <> 0x4000 then
                 raise (unsupported "sessions")
 
-            copyDirectory sessions "sessions" (Path.Combine(snapshot, "sessions"))
+            withDescriptor directory (fun sessions ->
+                copyDirectory sessions "sessions" (Path.Combine(snapshot, "sessions")))
         | None -> ()
 
     let withLockedSource source action =
         // An absolute pathname ignores openat's directory argument on both platforms.
         let source = Path.TrimEndingDirectorySeparator(Path.GetFullPath source)
-        use root = (tryOpen -1 source "." false).Value
-        let fd = descriptor root
+        use root = openRequired -1 source "."
 
-        if Galatea.UnixFileStatus.descriptorType fd <> 0x4000 then
+        if handleType root <> 0x4000 then
             raise (unsupported ".")
 
-        use sourceLock = tryLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
+        withDescriptor root (fun fd ->
+            use sourceLock = tryLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
 
-        let copyTo snapshot =
-            copy fd snapshot
+            let copyTo snapshot =
+                copy fd snapshot
 
-            // A lockless archive can be read on read-only media. A Host must create its lock before writing.
-            if isNull sourceLock then
-                use appeared = tryOpenAt fd "store.lock" "store.lock" |> Option.toObj
+                // A lockless archive can be read on read-only media. A Host must create its lock before writing.
+                if isNull sourceLock then
+                    use appeared = tryOpenAt fd "store.lock" "store.lock" |> Option.toObj
 
-                if not (isNull appeared) then
-                    raise (IOException "The source store opened while it was being copied.")
+                    if not (isNull appeared) then
+                        raise (IOException "The source store opened while it was being copied.")
 
-        action copyTo
+            action copyTo)

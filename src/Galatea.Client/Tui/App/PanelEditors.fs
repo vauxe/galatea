@@ -77,7 +77,7 @@ module ClientPanelUpdate =
                         focusIntent =
                             FocusIntent.Return(
                                 {
-                                    key = Some(panel.keyScope.key (PanelKeys.entry panel.name FormField.CustomModel))
+                                    key = Some(panel.ControlKey(PanelKeys.entry panel.name FormField.CustomModel))
                                     region = FocusRegion.Panel
                                 },
                                 false

@@ -34,10 +34,10 @@ type internal PanelListRow<'item> =
 
 module internal PanelWidgets =
     let entryKey (panel: ClientPanel) field =
-        panel.keyScope.key (PanelKeys.entry panel.name field)
+        panel.ControlKey(PanelKeys.entry panel.name field)
 
     let buttonKey (panel: ClientPanel) control =
-        panel.keyScope.key (PanelKeys.button panel.name control)
+        panel.ControlKey(PanelKeys.button panel.name control)
 
     let safeDisplay = DisplayText.sanitize true (Some '�')
 
@@ -134,14 +134,14 @@ module internal PanelWidgets =
 
     let renderActions (frame: PanelRenderFrame) controls =
         { PanelContent.empty with
-            footer = [ buttons controls |> Ui.key (frame.panel.keyScope.key "actions") ]
+            footer = [ buttons controls |> Ui.key (frame.panel.ControlKey "actions") ]
         }
 
     let renderFilterRule (frame: PanelRenderFrame) field hint rule =
         let control =
             ClientChrome.hintControl
                 frame.palette
-                (frame.panel.keyScope.key (frame.panel.name.key + ":filter-hint"))
+                (frame.panel.ControlKey(frame.panel.name.key + ":filter-hint"))
                 hint
                 (fun () -> renderDispatch frame (ClientAction.FocusPanelFilter field))
 
@@ -546,7 +546,16 @@ module internal PanelWidgets =
 
     let renderRule (frame: PanelRenderFrame) = rule frame.palette frame.width
 
-    let renderFilterHeading (frame: PanelRenderFrame) title summary counts field hint submit slot =
+    let renderFilterHeading
+        (frame: PanelRenderFrame)
+        title
+        summary
+        (counts: (int * int) option)
+        field
+        hint
+        submit
+        slot
+        =
         let editor = ClientEditors.pageEditor frame.panel field ""
 
         let count =
@@ -842,5 +851,5 @@ module internal PanelWidgets =
 
     let reader state (panel: ClientPanel) palette width height dismiss dispatch source slot title content =
         let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)
-        let displayKey = panel.keyScope.key (readerKey slot)
+        let displayKey = panel.ControlKey(readerKey slot)
         renderReader state key displayKey palette width height dismiss (dispatch slot) source title content

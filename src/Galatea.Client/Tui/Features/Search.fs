@@ -5,6 +5,9 @@ open System.Text.RegularExpressions
 open Galatea.Terminal
 
 module internal Search =
+    let private whitespace =
+        Regex(@"\s+", RegexOptions.CultureInvariant ||| RegexOptions.NonBacktracking)
+
     let view (context: PanelRenderContext<SearchMsg>) loading dismiss copy (local: SearchState) =
         let dispatch = context.dispatch
         let submit () = dispatch (SearchMsg.Submit None)
@@ -53,12 +56,12 @@ module internal Search =
         let cursor = SearchState.moreCursor loading local
 
         let ranges = ResizeArray<_>()
-        let query = Regex.Replace(local.query.Text, @"\s+", " ").Trim()
+        let query = whitespace.Replace(local.query.Text, " ").Trim()
 
         let results =
             entries
             |> List.mapi (fun row result ->
-                let excerpt = Regex.Replace(result.text, @"\s+", " ").Trim()
+                let excerpt = whitespace.Replace(result.text, " ").Trim()
 
                 let label =
                     if excerpt = "" then

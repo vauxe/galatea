@@ -178,7 +178,7 @@ module Sandbox =
         | Branch of code: uint16 * value: uint32 * yes: string * no: string
 
     let private assembleFilter instructions =
-        let labels = Collections.Generic.Dictionary<string, int>()
+        let labels = Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
         let mutable position = 0
 
         for instruction in instructions do

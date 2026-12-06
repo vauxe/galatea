@@ -4,6 +4,7 @@
     <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="../../src/Galatea.Client/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
     <Compile Include="../../src/Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../../src/Shared/HostPaths.fs" Link="HostPaths.fs" />

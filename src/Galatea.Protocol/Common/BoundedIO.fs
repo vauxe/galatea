@@ -1,6 +1,7 @@
 namespace Galatea.App.Common
 
 open System
+open System.Buffers
 open System.ComponentModel
 open System.IO
 open System.Text
@@ -38,33 +39,38 @@ module internal BoundedIO =
         | :? UnauthorizedAccessException
         | :? DecoderFallbackException as failure -> Error failure
 
-    let private readChunks maximum (buffer: 'T[]) (read: Memory<'T> -> ValueTask<int>) append =
+    let private readChunks maximum bufferSize (read: Memory<'T> -> ValueTask<int>) append =
         task {
-            let mutable total = 0L
-            let mutable reading = true
-            let mutable exceeded = false
+            let pool = ArrayPool<'T>.Shared
+            let buffer = pool.Rent bufferSize
 
-            while reading && not exceeded do
-                let! count = read (buffer.AsMemory())
+            try
+                let mutable total = 0L
+                let mutable reading = true
+                let mutable exceeded = false
 
-                if count = 0 then
-                    reading <- false
-                elif int64 count > maximum - total then
-                    exceeded <- true
-                else
-                    append buffer count
-                    total <- total + int64 count
+                while reading && not exceeded do
+                    let! count = read (buffer.AsMemory(0, bufferSize))
 
-            return exceeded
+                    if count = 0 then
+                        reading <- false
+                    elif int64 count > maximum - total then
+                        exceeded <- true
+                    else
+                        append buffer count
+                        total <- total + int64 count
+
+                return exceeded
+            finally
+                pool.Return(buffer, clearArray = true)
         }
 
-    let readStreamUsing maximum overflow read finish =
+    let private readStreamSized (capacity: int) maximum overflow read finish =
         task {
-            use output = new MemoryStream()
+            use output = new MemoryStream(capacity)
 
             let! exceeded =
-                readChunks maximum (Array.zeroCreate<byte> 8192) read (fun buffer count ->
-                    output.Write(buffer, 0, count))
+                readChunks maximum 8192 read (fun buffer count -> output.Write(buffer, 0, count))
 
             if exceeded then
                 raise (overflow ())
@@ -72,8 +78,25 @@ module internal BoundedIO =
             return finish output
         }
 
+    let readStreamUsing maximum overflow read finish =
+        readStreamSized 0 maximum overflow read finish
+
     let readStreamWith maximum overflow cancellation (stream: Stream) finish =
-        readStreamUsing maximum overflow (fun (buffer: Memory<byte>) -> stream.ReadAsync(buffer, cancellation)) finish
+        task {
+            let capacity =
+                if stream.CanSeek then
+                    let length = stream.Length - stream.Position
+
+                    if length > 0L && length <= maximum && length <= int64 Array.MaxLength then
+                        int length
+                    else
+                        0
+                else
+                    0
+
+            return!
+                readStreamSized capacity maximum overflow (fun buffer -> stream.ReadAsync(buffer, cancellation)) finish
+        }
 
     let readStream maximum overflow cancellation stream =
         readStreamWith maximum overflow cancellation stream _.ToArray()
@@ -86,7 +109,7 @@ module internal BoundedIO =
             let! exceeded =
                 readChunks
                     (int64 maximum)
-                    (Array.zeroCreate<char> 4096)
+                    4096
                     (fun buffer -> reader.ReadAsync(buffer, cancellation))
                     (fun buffer count -> output.Append(buffer, 0, count) |> ignore)
 
@@ -121,27 +144,56 @@ module internal BoundedIO =
     let readOpenFileWithPrefix (maxBytes: int) label (prefix: byte array) (input: FileStream) =
         validateLimit maxBytes
 
-        if prefix.Length > maxBytes || input.Length > int64 maxBytes then
+        let length = input.Length
+
+        if prefix.Length > maxBytes || length > int64 maxBytes then
             raise (tooLarge label maxBytes)
 
-        use value = new MemoryStream(min 8192 maxBytes)
-        let buffer = Array.zeroCreate<byte>(min 8192 maxBytes)
-        value.Write(prefix)
-        let mutable total = prefix.Length
-        let mutable reading = true
+        let remaining = max 0L (length - input.Position)
 
-        while reading do
-            let count = input.Read(buffer, 0, buffer.Length)
+        if remaining > int64 (maxBytes - prefix.Length) then
+            raise (tooLarge label maxBytes)
 
-            if count = 0 then
-                reading <- false
-            elif count > maxBytes - total then
-                raise (tooLarge label maxBytes)
+        let value = GC.AllocateUninitializedArray<byte>(prefix.Length + int remaining)
+        prefix.CopyTo(value, 0)
+
+        let count =
+            input.ReadAtLeast(value.AsSpan(prefix.Length), int remaining, throwOnEndOfStream = false)
+
+        let total = prefix.Length + count
+
+        let extra = input.ReadByte()
+
+        if extra < 0 then
+            if total = value.Length then
+                value
             else
-                value.Write(buffer, 0, count)
-                total <- total + count
+                value.AsSpan(0, total).ToArray()
+        elif total = maxBytes then
+            raise (tooLarge label maxBytes)
+        else
+            // The file grew after measuring its length. Keep the same bound on the additional bytes.
+            let initial = total + min 8192 (maxBytes - total)
+            use output = new MemoryStream(initial)
+            output.Write(value, 0, total)
+            output.WriteByte(byte extra)
 
-        value.ToArray()
+            let pool = ArrayPool<byte>.Shared
+            let buffer = pool.Rent 8192
+
+            try
+                let mutable count = input.Read(buffer, 0, 8192)
+
+                while count <> 0 do
+                    if int64 count > int64 maxBytes - output.Length then
+                        raise (tooLarge label maxBytes)
+
+                    output.Write(buffer, 0, count)
+                    count <- input.Read(buffer, 0, 8192)
+
+                output.ToArray()
+            finally
+                pool.Return(buffer, clearArray = true)
 
     let readOpenFile maxBytes label input =
         readOpenFileWithPrefix maxBytes label Array.empty input

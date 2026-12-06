@@ -1,6 +1,7 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Buffers
 open System.IO
 open System.Text
 open Galatea.Agent
@@ -78,15 +79,14 @@ module internal BackendContent =
         | AttachmentPlan.Image content
         | AttachmentPlan.Text(content, _) -> content
 
+    let private invalidFileNameChars =
+        SearchValues.Create(Path.GetInvalidFileNameChars().AsSpan())
+
     /// A stored file name that keeps the attachment's name readable.
     let fileName (unique: string) (name: string) =
         let cleaned =
             name
-            |> String.map (fun c ->
-                if Array.contains c (Path.GetInvalidFileNameChars()) then
-                    '_'
-                else
-                    c)
+            |> String.map (fun c -> if invalidFileNameChars.Contains c then '_' else c)
             |> _.TrimStart('.')
 
         Path.Combine(

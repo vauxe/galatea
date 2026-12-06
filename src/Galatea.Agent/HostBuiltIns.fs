@@ -2,11 +2,13 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type internal HostBuiltInsPorts =
     {
         store: Store
@@ -95,15 +97,17 @@ module internal HostBuiltIns =
                 | Workspace.Worktree(wt, _) -> return Ok(Workspace.Worktree(wt, WorkspaceAccess.ReadOnly), None)
                 | other -> return Ok(Workspace.readOnlyDirectory (Workspace.directory other), None)
             | SpawnWorkspace.ReadOnlyWorktree id ->
-                return
-                    match ports.store.ReviewMount(current.id, id) with
-                    | Some reviewed when
-                        reviewed.workspace = current.settings.workspace
-                        && ports.config.canReadWorktree current reviewed.tree
-                        ->
-                        Workspace.reviewMount "The requested worktree is unavailable." (Some reviewed.tree)
-                        |> Result.map (fun workspace -> workspace, Some reviewed)
-                    | _ -> Error "The requested worktree is unavailable."
+                match ports.store.ReviewMount(current.id, id) with
+                | Some reviewed when reviewed.workspace = current.settings.workspace ->
+                    let! allowed = ports.config.canReadWorktree current reviewed.tree cancellation
+
+                    if allowed then
+                        return
+                            Workspace.reviewMount "The requested worktree is unavailable." (Some reviewed.tree)
+                            |> Result.map (fun workspace -> workspace, Some reviewed)
+                    else
+                        return Error "The requested worktree is unavailable."
+                | _ -> return Error "The requested worktree is unavailable."
             | SpawnWorkspace.Worktree ->
                 match writableParent ports current, current.settings.directory with
                 | Ok(), Some path ->
@@ -254,18 +258,29 @@ module internal HostBuiltIns =
                     let discard () =
                         match Workspace.ownedWorktree workspace with
                         | Some wt -> ports.config.discardWorktree wt
-                        | None -> Ok()
+                        | None -> Task.FromResult(Ok())
 
-                    let started =
-                        try
-                            start ()
-                        with _ ->
-                            discard () |> Result.defaultWith (fun reason -> raise (IO.IOException reason))
-                            reraise ()
+                    let! started =
+                        task {
+                            try
+                                return start ()
+                            // boundary: Keep the original operation failure and attach the cleanup failure.
+                            with failure ->
+                                try
+                                    match! discard () with
+                                    | Ok() -> ()
+                                    | Error reason -> failure.Data["Worktree cleanup"] <- reason
+                                // boundary: Await cleanup before rethrowing the original launch failure.
+                                with cleanup ->
+                                    failure.Data["Worktree cleanup"] <- cleanup
+
+                                ExceptionDispatchInfo.Throw failure
+                                return Unchecked.defaultof<_>
+                        }
 
                     match started with
                     | Error reason ->
-                        match discard () with
+                        match! discard () with
                         | Ok() -> return failed reason
                         | Error cleanup -> return failed (reason + " " + cleanup)
                     | Ok child ->
@@ -413,7 +428,7 @@ module internal HostBuiltIns =
                             J.objectText
                                 [
                                     "model", J.text s.model
-                                    "provider", J.optional J.text s.providerProfile
+                                    "provider", J.optional J.text (ports.config.providerName s)
                                     "reasoning_effort", J.optional J.text s.effort
                                     "session_id", J.text sid
                                 ])

@@ -147,6 +147,55 @@ let tests =
                     else
                         skiptest "Linux process/shell required"
                 }
+            testCaseTask "a cancelled preview ends capture and stops the live command"
+            <| fun () ->
+                temporary (fun root ->
+                    task {
+                        use shell =
+                            new UserShell(
+                                "printf 'READY\\n'; sleep 30",
+                                root,
+                                fun _ -> Task.FromCanceled<unit>(CancellationToken(true))
+                            )
+
+                        let! result = shell.Run CancellationToken.None |> awaitResult
+                        Expect.isSome result.problem "the cancelled preview is reported"
+                        Expect.isTrue result.partial "the unfinished capture is marked partial"
+                        Expect.isFalse result.interrupted "the caller did not interrupt the command"
+                    })
+
+            testCaseTask "disposal stops a live run and refuses later launches"
+            <| fun () ->
+                temporary (fun root ->
+                    task {
+                        let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use shell =
+                            new UserShell(
+                                "printf 'READY\\n'; sleep 30",
+                                root,
+                                fun _ ->
+                                    ready.TrySetResult() |> ignore
+                                    Task.FromResult()
+                            )
+
+                        let running = shell.Run CancellationToken.None
+
+                        try
+                            do! ready.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                        finally
+                            (shell :> IDisposable).Dispose()
+
+                        let! stopped = awaitResult running
+                        Expect.isTrue stopped.interrupted "disposing the owner stops the live process"
+                        Expect.isNone stopped.problem "the active stop registration stayed usable"
+
+                        let! refused = shell.Run CancellationToken.None |> awaitResult
+                        Expect.isTrue refused.interrupted "a disposed owner refuses the run"
+                        Expect.isFalse refused.captured "no second process was started"
+                        Expect.isNone refused.problem "the source was not used after disposal"
+                    })
+
             testCaseTask "exit cleans descendants and capture consumer failure stops the command"
             <| fun () ->
                 task {
@@ -283,10 +332,7 @@ let tests =
 
                 Expect.equal view.items["shell:local"].text shell.text "local output stays readable"
 
-                Expect.equal
-                    view.items["shell:local"].metadata.Value.shell
-                    shell.metadata.Value.shell
-                    "output metadata stays attached"
+                Expect.equal view.items["shell:local"].shell shell.shell "output metadata stays attached"
 
                 Expect.equal view.items["shell:local"].state ItemState.Shared "admission confirms sharing"
         ]

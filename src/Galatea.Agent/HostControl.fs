@@ -2,9 +2,11 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type internal HostControlPorts =
     {
         config: HostConfig
@@ -26,12 +28,12 @@ type internal HostControlPorts =
         sealStopped: SessionId -> Task<Result<WorktreeRecord option, string>>
         stopClosed: SessionId -> unit
         waitForIdle: TimeSpan -> (unit -> Task array) -> Task<bool>
-        cancel: CancellationTokenSource -> unit
+        cancel: OperationCancellation -> unit
         stopTask: TaskId -> unit
         interruptSuspended: SessionId -> (unit -> unit) list option
         isOpen: SessionId -> bool
         onBranch: SessionId -> MessageId -> bool
-        prepareStopTask: TaskRecord -> bool -> (unit -> unit)
+        prepareStopTask: TaskRecord -> bool -> (unit -> Task)
         clearContext: SessionId -> unit
     }
 
@@ -40,7 +42,8 @@ type internal HostControl(ports: HostControlPorts) =
     let publish event = ports.config.publish event
 
     let deleting = HashSet<SessionId>()
-    let pendingDeletes = HashSet<Task>()
+    let rewinding = Dictionary<SessionId, Task>()
+    let pendingLifecycle = HashSet<Task>()
 
     let refreshBinding id (previous: Settings) (next: Settings) =
         if next <> previous then
@@ -392,8 +395,8 @@ type internal HostControl(ports: HostControlPorts) =
                 seals
         )
 
-    member _.PendingDeletes() =
-        ports.runtime.Run(fun () -> Seq.toArray pendingDeletes)
+    member _.PendingLifecycle() =
+        ports.runtime.Run(fun () -> Seq.toArray pendingLifecycle)
 
     member this.Delete
         (
@@ -413,36 +416,49 @@ type internal HostControl(ports: HostControlPorts) =
 
                     match target with
                     | None -> Error DeleteSessionError.NotFound
-                    | Some sessions when sessions |> List.exists (fun session -> deleting.Contains session.id) ->
-                        Error DeleteSessionError.Stopping
-                    | Some sessions when not force && List.exists ports.openOrActive sessions ->
-                        Error DeleteSessionError.ActiveSubtree
                     | Some sessions ->
-                        ports.worktrees.CheckDeleteBorrowers sessions
-                        |> Result.mapError DeleteSessionError.StorageFailure
-                        |> Result.map (fun () ->
-                            let ids =
-                                if force then
-                                    this.Close id |> ignore
-                                    // Closing can capture a child created after the initial subtree read.
-                                    id :: (ports.store.Descendants id |> List.map _.id)
-                                else
-                                    sessions |> List.map _.id
+                        let rewind =
+                            sessions
+                            |> List.tryPick (fun session ->
+                                match rewinding.TryGetValue session.id with
+                                | true, completion -> Some completion
+                                | _ -> None)
 
-                            for session in ids do
-                                deleting.Add session |> ignore
+                        match rewind with
+                        | Some completion -> Ok(Choice1Of2 completion)
+                        | None when sessions |> List.exists (fun session -> deleting.Contains session.id) ->
+                            Error DeleteSessionError.Stopping
+                        | None when not force && List.exists ports.openOrActive sessions ->
+                            Error DeleteSessionError.ActiveSubtree
+                        | None ->
+                            ports.worktrees.CheckDeleteBorrowers sessions
+                            |> Result.mapError DeleteSessionError.StorageFailure
+                            |> Result.map (fun () ->
+                                let ids =
+                                    if force then
+                                        this.Close id |> ignore
+                                        // Closing can capture a child created after the initial subtree read.
+                                        id :: (ports.store.Descendants id |> List.map _.id)
+                                    else
+                                        sessions |> List.map _.id
 
-                            let finished =
-                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                for session in ids do
+                                    deleting.Add session |> ignore
 
-                            ports.runtime.Run(fun () -> pendingDeletes.Add finished.Task |> ignore)
-                            ids, finished)
+                                let finished =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                ports.runtime.Run(fun () -> pendingLifecycle.Add finished.Task |> ignore)
+                                Choice2Of2(ids, finished))
             )
 
         task {
             match stopping with
             | Error refusal -> return Error refusal
-            | Ok(ids, finished) ->
+            | Ok(Choice1Of2 rewind) ->
+                do! rewind
+                return! this.Delete(id, force, ?finalizeDeletion = finalizeDeletion)
+            | Ok(Choice2Of2(ids, finished)) ->
                 let pending () = ports.runtime.PendingWorkSnapshot ids
 
                 try
@@ -487,7 +503,7 @@ type internal HostControl(ports: HostControlPorts) =
                                             DeleteSessionError.StorageFailure failure.Message))
                                     |> Result.bind (fun () ->
                                         finalize (fun () ->
-                                            let deleted = ports.store.DeleteRows(id, reclaimed = reclaimed)
+                                            let deleted = ports.store.DeleteRows(id, now (), reclaimed = reclaimed)
                                             ports.clearClosed deleted
                                             deleted))
 
@@ -499,66 +515,133 @@ type internal HostControl(ports: HostControlPorts) =
                             deleting.Remove session |> ignore
 
                         ports.runtime.Run(fun () ->
-                            pendingDeletes.Remove finished.Task |> ignore
+                            pendingLifecycle.Remove finished.Task |> ignore
                             finished.SetResult()))
         }
 
     member _.Rewind(id: SessionId, head: MessageId option, ?expectedHead: MessageId option) =
-        ports.runtime.AdmitLifecycle(fun () ->
-            ports.runtime.Run(fun () ->
-                ports.requireOpen id
-                |> Result.bind (fun session ->
-                    if ports.isStepping id || ports.runtime.HasSuspendedTurn id then
-                        Error "Stop the Session before rewinding it."
-                    elif expectedHead |> Option.exists ((<>) session.head) then
-                        Error "The active conversation changed. Open rewind again."
-                    else
-                        ports.store.RewindInputs(id, head)
-                        |> Result.map (fun (branch, detached) ->
-                            let kept = Set.ofList branch
+        let failures = ResizeArray<exn>()
 
-                            let abandonedChildren =
-                                ports.store.DirectChildren id
-                                |> List.filter (fun child ->
-                                    match child.lineage with
-                                    | SessionLineage.Child(_, turn) ->
-                                        not (kept.Contains turn)
-                                        || (ports.store.AgentInputs child.id
-                                            |> List.exists (fun (_, origin) ->
-                                                origin |> Option.exists (kept.Contains >> not)))
-                                    | SessionLineage.Root _ -> false)
+        let attempt action =
+            try
+                action ()
+            // boundary: After the rewind commits, each settlement must run before returning the first failure.
+            with failure ->
+                failures.Add failure
 
-                            let closed =
-                                abandonedChildren
-                                |> List.filter (fun child -> not child.closed)
-                                |> List.map _.id
+        let prepared =
+            ports.runtime.AdmitLifecycle(fun () ->
+                ports.runtime.Run(fun () ->
+                    ports.requireOpen id
+                    |> Result.bind (fun session ->
+                        let subtree = ports.subtree session
 
-                            let notices =
-                                ports.store.CloseSessions(
-                                    closed,
-                                    now (),
-                                    rewind = (id, head, detached, abandonedChildren |> List.map _.id)
-                                )
+                        if subtree |> List.exists (fun member_ -> rewinding.ContainsKey member_.id) then
+                            Error "The Session subtree has a rewind in progress."
+                        elif subtree |> List.exists (fun member_ -> deleting.Contains member_.id) then
+                            Error "The Session subtree has a deletion in progress."
+                        elif ports.isStepping id || ports.runtime.HasSuspendedTurn id then
+                            Error "Stop the Session before rewinding it."
+                        elif expectedHead |> Option.exists ((<>) session.head) then
+                            Error "The active conversation changed. Open rewind again."
+                        else
+                            ports.store.RewindInputs(id, head)
+                            |> Result.map (fun (branch, detached) ->
+                                let kept = Set.ofList branch
 
-                            closed |> List.iter (ports.sealStopped >> ignore)
-                            ports.clearContext id
-                            ports.runtime.Update(HostState.resetSessionMetrics id)
-                            ports.config.onSessionCleared id
-                            ports.clearClosed closed
+                                let abandonedChildren =
+                                    ports.store.DirectChildren id
+                                    |> List.filter (fun child ->
+                                        match child.lineage with
+                                        | SessionLineage.Child(_, turn) ->
+                                            not (kept.Contains turn)
+                                            || (ports.store.AgentInputs child.id
+                                                |> List.exists (fun (_, origin) ->
+                                                    origin |> Option.exists (kept.Contains >> not)))
+                                        | SessionLineage.Root _ -> false)
 
-                            let stops =
-                                ports.store.UnfinishedTasks id
-                                |> List.filter (fun task -> not (kept.Contains task.turn))
-                                |> List.map (fun task -> ports.prepareStopTask task false)
+                                let closed =
+                                    abandonedChildren
+                                    |> List.filter (fun child -> not child.closed)
+                                    |> List.map _.id
 
-                            closed, stops, notices, ports.store.GroupOf id)))
-            |> Result.map (fun (closed, stops, notices, group) ->
-                notices |> List.iter (Event.GroupMessage >> publish)
-                group |> Option.iter (fun id -> publish (Event.GroupUpdated(id, [])))
+                                let notices =
+                                    ports.store.CloseSessions(
+                                        closed,
+                                        now (),
+                                        rewind = (id, head, detached, abandonedChildren |> List.map _.id)
+                                    )
 
-                for stop in stops do
-                    stop ()
+                                let finished =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                closed |> List.iter ports.stopClosed
-                ports.store.TryMarkClean(id, Recovery.plan)
-                publish (Event.SessionChanged id)))
+                                for session in id :: closed do
+                                    rewinding.Add(session, finished.Task)
+
+                                pendingLifecycle.Add finished.Task |> ignore
+
+                                for session in closed do
+                                    attempt (fun () -> ports.sealStopped session |> ignore)
+
+                                attempt (fun () -> ports.clearContext id)
+                                attempt (fun () -> ports.runtime.Update(HostState.resetSessionMetrics id))
+                                attempt (fun () -> ports.config.onSessionCleared id)
+                                attempt (fun () -> ports.clearClosed closed)
+
+                                let stops = ResizeArray<unit -> Task>()
+
+                                let mutable unfinished = []
+                                attempt (fun () -> unfinished <- ports.store.UnfinishedTasks id)
+
+                                for task in unfinished do
+                                    if not (kept.Contains task.turn) then
+                                        attempt (fun () -> stops.Add(ports.prepareStopTask task false))
+
+                                let mutable group = None
+                                attempt (fun () -> group <- ports.store.GroupOf id)
+                                closed, stops, notices, group, finished))))
+
+        task {
+            match prepared with
+            | Error reason -> return Error reason
+            | Ok(closed, stops, notices, group, finished) ->
+                try
+                    for notice in notices do
+                        attempt (fun () -> publish (Event.GroupMessage notice))
+
+                    group
+                    |> Option.iter (fun id -> attempt (fun () -> publish (Event.GroupUpdated(id, []))))
+
+                    // Cancellation callbacks can call the host. The completion fences deletion without either host gate.
+                    for stop in stops do
+                        try
+                            do! stop ()
+                        // boundary: Collect cancellation failures and finish the remaining stops.
+                        with failure ->
+                            failures.Add failure
+
+                    ports.runtime.Close(fun () ->
+                        for session in closed do
+                            attempt (fun () -> ports.stopClosed session)
+
+                        attempt (fun () -> ports.store.TryMarkClean(id, Recovery.plan))
+                        attempt (fun () -> publish (Event.SessionChanged id)))
+
+                    if failures.Count > 0 then
+                        let primary = failures[0]
+
+                        if failures.Count > 1 then
+                            primary.Data["Rewind settlement"] <- AggregateException(Seq.skip 1 failures)
+
+                        ExceptionDispatchInfo.Throw primary
+
+                    return Ok()
+                finally
+                    ports.runtime.Close(fun () ->
+                        for session in id :: closed do
+                            rewinding.Remove session |> ignore
+
+                        ports.runtime.Run(fun () ->
+                            pendingLifecycle.Remove finished.Task |> ignore
+                            finished.SetResult()))
+        }

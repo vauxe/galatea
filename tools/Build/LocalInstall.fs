@@ -1,6 +1,7 @@
 module internal Galatea.Build.LocalInstall
 
 open System
+open System.Buffers.Binary
 open System.IO
 open System.Security.Cryptography
 open System.Text
@@ -18,9 +19,12 @@ let resolvePaths (profile: string) =
 let private fingerprint directory =
     use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
 
+    let length = Array.zeroCreate<byte> sizeof<int>
+
     let feed (value: string) =
         let bytes = Encoding.UTF8.GetBytes value
-        hash.AppendData(BitConverter.GetBytes bytes.Length)
+        BinaryPrimitives.WriteInt32LittleEndian(length.AsSpan(), bytes.Length)
+        hash.AppendData length
         hash.AppendData bytes
 
     let rec visit path =
@@ -51,7 +55,10 @@ let install root bin publish =
     Directory.CreateDirectory bin |> ignore
 
     use lease =
-        new FileStream(Path.Combine(root, "install.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+        Galatea.UnixFileStatus.openLock
+            (Path.Combine(root, "install.lock"))
+            Galatea.UnixFileStatus.StoreLockMode.Exclusive
+            false
 
     let suffix = Guid.NewGuid().ToString("N")
     let staging = Path.Combine(root, ".stage-" + suffix)

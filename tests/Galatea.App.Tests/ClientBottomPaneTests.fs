@@ -10,7 +10,7 @@ let private draft text =
     let state = ClientState.create "/project" "main"
 
     { state with
-        connected = true
+        connection = ConnectionState.Connected
         interaction =
             { state.interaction with
                 editors = Map.ofList [ (EditorKey.Message "main"), TextEditor text ]
@@ -183,7 +183,7 @@ let private existingTests =
                 <| fun _ ->
                     let state =
                         { draft "中文 draft" with
-                            connected = false
+                            connection = ConnectionState.Disconnected
                         }
 
                     let shown = footer 40 state

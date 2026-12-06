@@ -42,6 +42,7 @@ type TestColor =
     static member FromRgb(r, g, b) = { R = r; G = g; B = b }
 
 /// A screen cell with its drawn colors; a null color is the terminal default.
+[<NoComparison>]
 type TestCell =
     {
         Text: string
@@ -200,9 +201,11 @@ type TestFrame internal (timing: UiFrameTiming, layout: PresentedLayout, screen:
     member this.ClickPoint(key: string) =
         this.Element key
         |> Option.bind (fun node ->
+            let clip = node.Clip
+
             seq {
-                for y in node.Clip.Y .. node.Clip.Bottom - 1 do
-                    for x in node.Clip.X .. node.Clip.Right - 1 -> x, y
+                for y in clip.Y .. clip.Bottom - 1 do
+                    for x in clip.X .. clip.Right - 1 -> x, y
             }
             |> Seq.tryFind (fun (x, y) ->
                 UiLayout.pathAt x y layout.PointerRoot
@@ -739,7 +742,7 @@ let private completionTests =
             <| fun _ ->
                 let state =
                     { ClientState.create (Path.GetTempPath()) "main" with
-                        connected = false
+                        connection = ConnectionState.Disconnected
                     }
 
                 let slash, _ =
@@ -4155,9 +4158,10 @@ let tests =
                                                         let row =
                                                             node.Bounds.Y + index - view.ListIndexAt(key, spec, 0)
 
-                                                        let column = node.Clip.X
+                                                        let clip = node.Clip
+                                                        let column = clip.X
 
-                                                        if node.Clip.Contains(column, row) then
+                                                        if clip.Contains(column, row) then
                                                             Some(column + 1, row + 1)
                                                         else
                                                             None)

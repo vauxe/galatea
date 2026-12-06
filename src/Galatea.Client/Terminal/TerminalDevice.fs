@@ -4,13 +4,13 @@ open System
 open System.Collections.Concurrent
 open System.IO
 open System.Runtime.InteropServices
-open System.Text
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
 type internal WakePipe() =
     let descriptors = Array.zeroCreate<int> 2
-    let gate = obj ()
+    let gate = Lock()
     let mutable disposed = false
     let pulse = [| 1uy |]
     let drain = Array.zeroCreate<byte> 128
@@ -35,7 +35,7 @@ type internal WakePipe() =
     member _.WriteDescriptor = descriptors[1]
 
     member _.Wake() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if not disposed then
                 let mutable written = Libc.writeBytes (descriptors[1], pulse, 1un)
 
@@ -66,7 +66,7 @@ type internal WakePipe() =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 if not disposed then
                     disposed <- true
                     Libc.close descriptors[0] |> ignore
@@ -139,7 +139,14 @@ type internal TerminalReader(input: int) =
     do
         thread.IsBackground <- true
         thread.Name <- "terminal-input"
-        thread.Start()
+
+        try
+            thread.Start()
+        with _ ->
+            requests.Dispose()
+            stop.Dispose()
+            (wake :> IDisposable).Dispose()
+            reraise ()
 
     member _.Wake() = wake.Wake()
 
@@ -172,7 +179,7 @@ type UnixTerminalDevice() =
     let resized = Event<unit>()
     let original = Array.zeroCreate<byte> 256
     let mutable raw = false
-    let gate = obj ()
+    let gate = Lock()
     let mutable registration: PosixSignalRegistration option = None
     let mutable reader: TerminalReader option = None
     let mutable disposed = false
@@ -186,33 +193,47 @@ type UnixTerminalDevice() =
             raw <- false
             None
 
-    let onExit = EventHandler(fun _ _ -> lock gate (restore >> ignore))
+    let onExit = EventHandler(fun _ _ -> Galatea.Sync.withLock gate (restore >> ignore))
     do AppDomain.CurrentDomain.ProcessExit.AddHandler onExit
 
-    let mutable stopping = false
+    let mutable stopping: TaskCompletionSource<unit> option = None
 
-    let waitForStop () =
-        while stopping do
-            Monitor.Wait gate |> ignore
+    let rec afterStop action =
+        let admission =
+            Galatea.Sync.withLock gate (fun () ->
+                match stopping with
+                | Some pending -> Error pending.Task
+                | None -> Ok(action ()))
 
-    let stopDevice () =
-        let activeRegistration, activeReader, activeWriter =
-            lock gate (fun () ->
-                waitForStop ()
-                stopping <- true
-                let resources = registration, reader, writer
-                registration <- None
-                reader <- None
-                writer <- -1
-                resources)
+        match admission with
+        | Ok result -> result
+        | Error pending ->
+            pending.GetAwaiter().GetResult()
+            afterStop action
 
+    let beginStop () =
+        let finished =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        stopping <- Some finished
+        let resources = registration, reader, writer
+        registration <- None
+        reader <- None
+        writer <- -1
+        finished, resources
+
+    let finishStop
+        (
+            finished: TaskCompletionSource<unit>,
+            (activeRegistration: PosixSignalRegistration option, activeReader, activeWriter)
+        ) =
         try
             try
                 activeRegistration |> Option.iter _.Dispose()
             finally
                 activeReader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
         finally
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 try
                     if activeWriter >= 0 then
                         Libc.close activeWriter |> ignore
@@ -221,8 +242,10 @@ type UnixTerminalDevice() =
                     | Some error -> raise (IOException $"Cannot restore terminal settings (errno %d{error}).")
                     | None -> ()
                 finally
-                    stopping <- false
-                    Monitor.PulseAll gate)
+                    stopping <- None
+                    finished.SetResult())
+
+    let stopDevice () = afterStop beginStop |> finishStop
 
     let writeOutput (output: TerminalOutput, cancellation: CancellationToken) =
         if writer < 0 then
@@ -230,38 +253,30 @@ type UnixTerminalDevice() =
 
         if output.Length > 0 then
             output.WithUtf8(fun rented byteLen ->
-                let pinned = GCHandle.Alloc(rented, GCHandleType.Pinned)
-                let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
+                let mutable descriptor = PollDescriptor(Descriptor = writer, Events = 4s)
                 let mutable offset = 0
 
-                try
-                    while offset < byteLen do
-                        cancellation.ThrowIfCancellationRequested()
+                while offset < byteLen do
+                    cancellation.ThrowIfCancellationRequested()
 
-                        let written =
-                            Libc.write (
-                                writer,
-                                pinned.AddrOfPinnedObject() + nativeint offset,
-                                unativeint (min 32768 (byteLen - offset))
-                            )
+                    let written =
+                        Libc.write (writer, &rented[offset], unativeint (min 32768 (byteLen - offset)))
 
-                        if written > 0n then
-                            offset <- offset + int written
+                    if written > 0n then
+                        offset <- offset + int written
+                    else
+                        let error = Marshal.GetLastPInvokeError()
+
+                        if written < 0n && error = 4 then
+                            ()
+                        elif written < 0n && (error = 11 || error = 35) then
+                            descriptor.Returned <- 0s
+                            let ready = Libc.pollOne (&descriptor, 25)
+
+                            if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
+                                raise (IOException "Cannot wait for terminal output.")
                         else
-                            let error = Marshal.GetLastPInvokeError()
-
-                            if written < 0n && error = 4 then
-                                ()
-                            elif written < 0n && (error = 11 || error = 35) then
-                                descriptors[0].Returned <- 0s
-                                let ready = Libc.poll (descriptors, 25)
-
-                                if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
-                                    raise (IOException "Cannot wait for terminal output.")
-                            else
-                                raise (IOException $"Cannot write to the terminal (errno %d{error}).")
-                finally
-                    pinned.Free())
+                            raise (IOException $"Cannot write to the terminal (errno %d{error})."))
 
     interface ITerminalOutputDevice with
         member _.WriteOutput(output, cancellation) = writeOutput (output, cancellation)
@@ -283,64 +298,80 @@ type UnixTerminalDevice() =
                 struct (80, 24)
 
         member _.Start() =
-            lock gate (fun () ->
-                waitForStop ()
-                ObjectDisposedException.ThrowIf(disposed, "UnixTerminalDevice")
+            let rollback =
+                afterStop (fun () ->
+                    ObjectDisposedException.ThrowIf(disposed, "UnixTerminalDevice")
 
-                if not raw then
-                    if Libc.tcgetattr (input, original) <> 0 then
-                        raise (IOException "Cannot read terminal settings.")
+                    try
+                        if not raw then
+                            if Libc.tcgetattr (input, original) <> 0 then
+                                raise (IOException "Cannot read terminal settings.")
 
-                    let settings = Array.copy original
-                    Libc.cfmakeraw settings
+                            let settings = Array.copy original
+                            Libc.cfmakeraw settings
 
-                    if Libc.tcsetattr (input, 0, settings) <> 0 then
-                        raise (IOException "Cannot enter raw terminal mode.")
+                            if Libc.tcsetattr (input, 0, settings) <> 0 then
+                                raise (IOException "Cannot enter raw terminal mode.")
 
-                    raw <- true
+                            raw <- true
 
-                if writer < 0 then
-                    let path = Array.zeroCreate<byte> 1024
+                        if writer < 0 then
+                            let path = Array.zeroCreate<byte> 1024
 
-                    if Libc.ttyname_r (output, path, unativeint path.Length) <> 0 then
-                        raise (IOException "Cannot resolve the output terminal.")
+                            if Libc.ttyname_r (output, path, unativeint path.Length) <> 0 then
+                                raise (IOException "Cannot resolve the output terminal.")
 
-                    let length = Array.IndexOf(path, 0uy)
-                    // A separate open description avoids changing stdout flags
-                    // shared with the parent shell. O_WRONLY | O_NONBLOCK |
-                    // O_NOCTTY | O_CLOEXEC use the host's constants.
-                    let flags =
-                        if OperatingSystem.IsMacOS() then
-                            0x1 ||| 0x4 ||| 0x20000 ||| 0x1000000
-                        else
-                            0x1 ||| 0x800 ||| 0x100 ||| 0x80000
+                            // A separate open description avoids changing stdout flags
+                            // shared with the parent shell. O_WRONLY | O_NONBLOCK |
+                            // O_NOCTTY | O_CLOEXEC use the host's constants.
+                            let flags =
+                                if OperatingSystem.IsMacOS() then
+                                    0x1 ||| 0x4 ||| 0x20000 ||| 0x1000000
+                                else
+                                    0x1 ||| 0x800 ||| 0x100 ||| 0x80000
 
-                    writer <- Libc.``open`` (Encoding.UTF8.GetString(path, 0, length), flags)
+                            writer <- Libc.openBytes (path, flags)
 
-                    if writer < 0 then
-                        raise (IOException "Cannot open cancellable terminal output.")
+                            if writer < 0 then
+                                raise (IOException "Cannot open cancellable terminal output.")
 
-                if reader.IsNone then
-                    reader <- Some(new TerminalReader(input))
+                        if reader.IsNone then
+                            reader <- Some(new TerminalReader(input))
 
-                if registration.IsNone then
-                    let active = reader.Value
+                        if registration.IsNone then
+                            let active = reader.Value
 
-                    registration <-
-                        Some(
-                            PosixSignalRegistration.Create(
-                                PosixSignal.SIGWINCH,
-                                fun context ->
-                                    context.Cancel <- true
-                                    active.Wake()
-                                    resized.Trigger()
-                            )
-                        ))
+                            registration <-
+                                Some(
+                                    PosixSignalRegistration.Create(
+                                        PosixSignal.SIGWINCH,
+                                        fun context ->
+                                            context.Cancel <- true
+                                            active.Wake()
+                                            resized.Trigger()
+                                    )
+                                )
+
+                        None
+                    // boundary: Claim partially started resources before another start can enter.
+                    with error ->
+                        Some(ExceptionDispatchInfo.Capture error, beginStop ()))
+
+            match rollback with
+            | Some(failure, resources) ->
+                try
+                    finishStop resources
+                // boundary: Keep the start failure if rolling back the terminal fails too.
+                with rollbackFailure ->
+                    raise (AggregateException(failure.SourceException, rollbackFailure))
+
+                failure.Throw()
+            | None -> ()
 
         member _.Stop() = stopDevice ()
 
         member _.Read(cancellation) =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 match reader with
                 | Some active -> active.Read cancellation
                 | None -> invalidOp "Terminal input is not started.")
@@ -353,9 +384,12 @@ type UnixTerminalDevice() =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () -> disposed <- true)
-            stopDevice ()
-            AppDomain.CurrentDomain.ProcessExit.RemoveHandler onExit
+            Galatea.Sync.withLock gate (fun () -> disposed <- true)
+
+            try
+                stopDevice ()
+            finally
+                AppDomain.CurrentDomain.ProcessExit.RemoveHandler onExit
 
 module TerminalDevice =
     /// The terminal of this process, or an error when it has none.

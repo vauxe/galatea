@@ -14,6 +14,7 @@ type internal UiSignal =
     | Attention = 8
     | Clipboard = 16
 
+[<NoEquality; NoComparison>]
 type internal UiMessage =
     | Input of InputEvent list
     | Run of (unit -> unit)
@@ -29,6 +30,7 @@ type internal UiDelivery(message: UiMessage, release: unit -> unit) =
             if Interlocked.Exchange(&released, 1) = 0 then
                 release ()
 
+[<NoComparison>]
 type private ClipboardRequest =
     {
         Receipt: TaskCompletionSource<Result<unit, string>>
@@ -41,7 +43,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     let batchLimit = defaultArg inputBatches 32
     let byteLimit = defaultArg inputBytes (1024 * 1024)
     let actionLimit = defaultArg postedActions 256
-    let gate = obj ()
+    let gate = Lock()
     let mutable batches = 0
     let mutable bytes = 0L
     let mutable actions = 0
@@ -82,13 +84,15 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     // a reader whose cancellation callback has not run on this source yet.
     let waitForChange (pending: Task) (cancellation: CancellationToken) pulse =
         task {
-            use _registration = cancellation.Register(fun () -> lock gate pulse)
+            use _registration =
+                cancellation.Register(fun () -> Galatea.Sync.withLock gate pulse)
+
             do! pending
             cancellation.ThrowIfCancellationRequested()
         }
 
     let release input weight =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if input then
                 batches <- batches - 1
                 bytes <- bytes - weight
@@ -143,7 +147,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 cancellation.ThrowIfCancellationRequested()
 
                 let wait =
-                    lock gate (fun () ->
+                    Galatea.Sync.withLock gate (fun () ->
                         ObjectDisposedException.ThrowIf(closed, "UiMailbox")
 
                         if batches < batchLimit && (batches = 0 || bytes + size <= int64 byteLimit) then
@@ -161,7 +165,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     member _.FinishInputAsync(cancellation) = sendInput None cancellation
 
     member _.TryPost(action) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if closed || actions >= actionLimit then
                 false
             else
@@ -177,7 +181,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 cancellation.ThrowIfCancellationRequested()
 
                 let pending =
-                    lock gate (fun () ->
+                    Galatea.Sync.withLock gate (fun () ->
                         if closed then
                             result <- Some false
                             Task.CompletedTask
@@ -195,7 +199,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
         }
 
     member _.Signal(signal) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if not closed then
                 let combined = signals ||| signal
 
@@ -204,7 +208,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                     wake ())
 
     member _.NotifyAttention(control) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             if not closed then
                 attention <- Some control
 
@@ -213,73 +217,80 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                     wake ())
 
     member _.WriteClipboardAsync(control, cancellation: CancellationToken) =
-        lock gate (fun () ->
-            if cancellation.IsCancellationRequested then
-                Task.FromResult(Error "Terminal copy cancelled.")
-            elif closed then
-                Task.FromResult(Error "Terminal is closed.")
-            elif clipboard.IsSome then
-                Task.FromResult(Error "Terminal clipboard is busy.")
-            else
-                let request =
-                    {
-                        Receipt = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
-                        Cancellation = cancellation
-                        Pending = Some control
-                    }
+        let admission =
+            Galatea.Sync.withLock gate (fun () ->
+                if cancellation.IsCancellationRequested then
+                    Error "Terminal copy cancelled."
+                elif closed then
+                    Error "Terminal is closed."
+                elif clipboard.IsSome then
+                    Error "Terminal clipboard is busy."
+                else
+                    let request =
+                        {
+                            Receipt = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            Cancellation = cancellation
+                            Pending = Some control
+                        }
 
-                clipboard <- Some request
-                signals <- signals ||| UiSignal.Clipboard
-                wake ()
+                    clipboard <- Some request
+                    signals <- signals ||| UiSignal.Clipboard
+                    wake ()
+                    Ok request)
 
-                task {
-                    use _registration =
-                        cancellation.Register(fun () ->
-                            lock gate (fun () ->
-                                if request.Pending.IsSome then
-                                    settleClipboard request (Error "Terminal copy cancelled.")))
+        match admission with
+        | Error reason -> Task.FromResult(Error reason)
+        | Ok request ->
+            task {
+                // TakeClipboard checks the token even if the loop takes the slot before registration.
+                use _registration =
+                    cancellation.Register(fun () ->
+                        Galatea.Sync.withLock gate (fun () ->
+                            if request.Pending.IsSome then
+                                settleClipboard request (Error "Terminal copy cancelled.")))
 
-                    return! request.Receipt.Task
-                })
+                return! request.Receipt.Task
+            }
 
     member _.TakeClipboard() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             match clipboard with
             | Some({ Pending = Some _ } as request) when request.Cancellation.IsCancellationRequested ->
                 settleClipboard request (Error "Terminal copy cancelled.")
                 None
             | Some({ Pending = Some control } as request) ->
                 request.Pending <- None
-                Some(control, fun result -> lock gate (fun () -> settleClipboard request result))
+                Some(control, fun result -> Galatea.Sync.withLock gate (fun () -> settleClipboard request result))
             | _ -> None)
 
-    member _.CloseClipboard() = lock gate closeClipboard
+    member _.CloseClipboard() =
+        Galatea.Sync.withLock gate closeClipboard
 
-    member _.HasAttention = lock gate (fun () -> attention.IsSome)
+    member _.HasAttention = Galatea.Sync.withLock gate (fun () -> attention.IsSome)
 
     member _.TakeAttention() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let current = attention
             attention <- None
             current)
 
     member _.TakeSignals() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             let result = signals
             signals <- UiSignal.None
             result)
 
     member _.TryTake() =
-        lock gate (fun () -> if queue.Count > 0 then Some(queue.Dequeue()) else None)
+        Galatea.Sync.withLock gate (fun () -> if queue.Count > 0 then Some(queue.Dequeue()) else None)
 
     member _.DrainTo(buffer: Collections.Generic.Queue<UiDelivery>) =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             while queue.Count > 0 do
                 buffer.Enqueue(queue.Dequeue()))
 
     member _.WaitAsync(cancellation: CancellationToken) =
         let pending =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 ObjectDisposedException.ThrowIf(closed, "UiMailbox")
 
                 if queue.Count > 0 || signals <> UiSignal.None then
@@ -291,7 +302,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 closed <- true
                 closeClipboard ()
 

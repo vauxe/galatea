@@ -65,7 +65,8 @@ module internal CompanionValidation =
 
                     if
                         info.LinkTarget <> null
-                        || (info.Exists && info.Attributes.HasFlag FileAttributes.ReparsePoint)
+                        || (info.Exists
+                            && info.Attributes &&& FileAttributes.ReparsePoint <> enum<FileAttributes> 0)
                     then
                         Error "Symbolic links and reparse points are not allowed."
                     else
@@ -90,14 +91,12 @@ module internal CompanionValidation =
         else
             let full = Path.GetFullPath(Path.Combine(root, value))
 
+            let prefix = root.AsSpan().TrimEnd(Path.DirectorySeparatorChar)
+
             if
-                not (
-                    full.StartsWith(
-                        root.TrimEnd(Path.DirectorySeparatorChar)
-                        + Path.DirectorySeparatorChar.ToString(),
-                        StringComparison.Ordinal
-                    )
-                )
+                full.Length <= prefix.Length
+                || full[prefix.Length] <> Path.DirectorySeparatorChar
+                || not (full.AsSpan().StartsWith(prefix, StringComparison.Ordinal))
             then
                 Error "Pack path escapes its directory."
             else
@@ -108,13 +107,14 @@ module internal CompanionValidation =
 
         if
             info.LinkTarget <> null
-            || (info.Exists && info.Attributes.HasFlag FileAttributes.ReparsePoint)
+            || (info.Exists
+                && info.Attributes &&& FileAttributes.ReparsePoint <> enum<FileAttributes> 0)
         then
             Error "Symbolic links and reparse points are not allowed."
         elif
             not info.Exists
-            || info.Attributes.HasFlag FileAttributes.Directory
-            || info.Attributes.HasFlag FileAttributes.Device
+            || info.Attributes &&& FileAttributes.Directory <> enum<FileAttributes> 0
+            || info.Attributes &&& FileAttributes.Device <> enum<FileAttributes> 0
         then
             Error("Missing regular file: " + path)
         elif info.Length <= 0L || info.Length > limit then
@@ -160,28 +160,6 @@ module internal CompanionValidation =
 module CompanionOptions =
     open ResultWorkflow
 
-    type OptionsJson =
-        {
-            mode: string option
-            display: string option
-            color: string option
-            emotes: bool option
-        }
-
-    let private optionsFile: JsonCodec.Codec<OptionsJson> =
-        JsonCodec.record (fun mode display color emotes ->
-            {
-                mode = mode
-                display = display
-                color = color
-                emotes = emotes
-            })
-        |> JsonCodec.opt "mode" JsonCodec.string _.mode
-        |> JsonCodec.opt "display" JsonCodec.string _.display
-        |> JsonCodec.opt "color" JsonCodec.string _.color
-        |> JsonCodec.opt "emotes" JsonCodec.bool _.emotes
-        |> JsonCodec.objectCodec
-
     let defaults =
         {
             Mode = CompanionMode.Auto
@@ -202,52 +180,45 @@ module CompanionOptions =
         | CompanionMode.Character id -> parseMode id |> Result.map (fun mode -> { options with Mode = mode })
         | _ -> Ok options
 
+    let private modeKey =
+        function
+        | CompanionMode.Auto -> "auto"
+        | CompanionMode.Off -> "off"
+        | CompanionMode.Character id -> id
+
+    let private parseDisplay (value: string) =
+        match value.ToLowerInvariant() with
+        | "auto"
+        | "kitty"
+        | "sixel" -> Ok CellDisplay.Chars
+        | key ->
+            CellDisplay.Ordered
+            |> List.tryFind (fun display -> display.Key = key)
+            |> ofOption ("Unknown companion display: " + key)
+
+    let private optionsFile =
+        let mode = JsonCodec.string |> JsonCodec.tryMap parseMode modeKey
+        let display = JsonCodec.string |> JsonCodec.tryMap parseDisplay _.Key
+        let color = JsonCodec.string |> JsonCodec.tryMap StageColor.Parse _.Key
+
+        JsonCodec.record (fun mode display color emotes ->
+            {
+                Mode = defaultArg mode defaults.Mode
+                Display = defaultArg display defaults.Display
+                Color = color
+                Emotes = defaultArg emotes defaults.Emotes
+            })
+        |> JsonCodec.opt "mode" mode (fun options -> Some options.Mode)
+        |> JsonCodec.opt "display" display (fun options -> Some options.Display)
+        |> JsonCodec.optDefault "color" defaults.Color color _.Color
+        |> JsonCodec.opt "emotes" JsonCodec.bool (fun options -> Some options.Emotes)
+        |> JsonCodec.objectCodec
+
     let tryParse (element: JsonElement) =
-        result {
-            let! dto = JsonCodec.decode optionsFile element |> Result.mapError string
-            let! mode = parseMode (defaultArg dto.mode "auto")
-
-            let! display =
-                match (defaultArg dto.display defaults.Display.Key).ToLowerInvariant() with
-                | "auto"
-                | "kitty"
-                | "sixel" -> Ok CellDisplay.Chars
-                | key ->
-                    CellDisplay.Ordered
-                    |> List.tryFind (fun display -> display.Key = key)
-                    |> ofOption ("Unknown companion display: " + key)
-
-            let! color = StageColor.Parse(defaultArg dto.color defaults.Color.Key)
-
-            return
-                {
-                    Mode = mode
-                    Display = display
-                    Color = color
-                    Emotes = defaultArg dto.emotes true
-                }
-        }
+        JsonCodec.decode optionsFile element |> Result.mapError string
 
     let toJson options =
-        let mode =
-            match options.Mode with
-            | CompanionMode.Auto -> "auto"
-            | CompanionMode.Off -> "off"
-            | CompanionMode.Character id -> id
-
-        let dto: OptionsJson =
-            {
-                mode = Some mode
-                display = Some options.Display.Key
-                color =
-                    if options.Color = defaults.Color then
-                        None
-                    else
-                        Some options.Color.Key
-                emotes = Some options.Emotes
-            }
-
-        JsonCodec.writeElement (fun w -> JsonCodec.encode optionsFile w dto)
+        JsonCodec.writeElement (fun w -> JsonCodec.encode optionsFile w options)
 
 type FaceRect =
     {
@@ -301,102 +272,33 @@ type CompanionPack =
 
 module CompanionPack =
     open ResultWorkflow
-    type CanvasJson = { width: int; height: int }
 
-    type FaceJson =
-        {
-            x: int
-            y: int
-            width: int
-            height: int
-            rotation_deg: float32
-        }
-
-    type PackJson =
-        {
-            schema_version: int
-            id: string
-            display_name: string
-            author: string
-            license: string
-            license_file: string
-            model_match: string list
-            canvas: CanvasJson
-            face_rect: FaceJson
-            poses: Map<string, string>
-            faces: Map<string, Map<string, string>> option
-            overlays: Map<string, string> option
-        }
-
-    let private canvasFile: JsonCodec.Codec<CanvasJson> =
-        JsonCodec.record (fun width height -> { width = width; height = height })
-        |> JsonCodec.req "width" JsonCodec.int (fun (value: CanvasJson) -> value.width)
-        |> JsonCodec.req "height" JsonCodec.int _.height
+    let private canvasFile =
+        JsonCodec.record (fun width height -> { Width = width; Height = height })
+        |> JsonCodec.req "width" JsonCodec.int (fun (value: CanvasSize) -> value.Width)
+        |> JsonCodec.req "height" JsonCodec.int _.Height
         |> JsonCodec.objectCodec
 
-    let private faceFile: JsonCodec.Codec<FaceJson> =
-        JsonCodec.record (fun x y width height rotation_deg ->
+    let private faceFile =
+        JsonCodec.record (fun x y width height rotation ->
             {
-                x = x
-                y = y
-                width = width
-                height = height
-                rotation_deg = rotation_deg
+                X = x
+                Y = y
+                Width = width
+                Height = height
+                RotationDeg = rotation
             })
-        |> JsonCodec.req "x" JsonCodec.int _.x
-        |> JsonCodec.req "y" JsonCodec.int _.y
-        |> JsonCodec.req "width" JsonCodec.int _.width
-        |> JsonCodec.req "height" JsonCodec.int _.height
-        |> JsonCodec.req "rotation_deg" JsonCodec.single _.rotation_deg
+        |> JsonCodec.req "x" JsonCodec.int _.X
+        |> JsonCodec.req "y" JsonCodec.int _.Y
+        |> JsonCodec.req "width" JsonCodec.int _.Width
+        |> JsonCodec.req "height" JsonCodec.int _.Height
+        |> JsonCodec.req "rotation_deg" JsonCodec.single _.RotationDeg
         |> JsonCodec.objectCodec
 
-    let private packFile: JsonCodec.Codec<PackJson> =
-        JsonCodec.record
-            (fun
-                schema_version
-                id
-                display_name
-                author
-                license
-                license_file
-                model_match
-                canvas
-                face_rect
-                poses
-                faces
-                overlays ->
-                {
-                    schema_version = schema_version
-                    id = id
-                    display_name = display_name
-                    author = author
-                    license = license
-                    license_file = license_file
-                    model_match = model_match
-                    canvas = canvas
-                    face_rect = face_rect
-                    poses = poses
-                    faces = faces
-                    overlays = overlays
-                })
-        |> JsonCodec.req "schema_version" JsonCodec.int _.schema_version
-        |> JsonCodec.req "id" JsonCodec.string _.id
-        |> JsonCodec.req "display_name" JsonCodec.string _.display_name
-        |> JsonCodec.req "author" JsonCodec.string _.author
-        |> JsonCodec.req "license" JsonCodec.string _.license
-        |> JsonCodec.req "license_file" JsonCodec.string _.license_file
-        |> JsonCodec.req "model_match" (JsonCodec.list JsonCodec.string) _.model_match
-        |> JsonCodec.req "canvas" canvasFile _.canvas
-        |> JsonCodec.req "face_rect" faceFile _.face_rect
-        |> JsonCodec.req "poses" (JsonCodec.map JsonCodec.string) _.poses
-        |> JsonCodec.opt "faces" (JsonCodec.map (JsonCodec.map JsonCodec.string)) _.faces
-        |> JsonCodec.opt "overlays" (JsonCodec.map JsonCodec.string) _.overlays
-        |> JsonCodec.objectCodec
-
-    let private poseBounds (canvas: CanvasJson) (head: RectF) (bitmap: RgbaBitmap) =
+    let private poseBounds (canvas: CanvasSize) (head: RectF) (bitmap: RgbaBitmap) =
         let pixels = bitmap.Pixels.AsSpan()
-        let sx = float32 canvas.width / float32 bitmap.Width
-        let sy = float32 canvas.height / float32 bitmap.Height
+        let sx = float32 canvas.Width / float32 bitmap.Width
+        let sy = float32 canvas.Height / float32 bitmap.Height
         let mutable body = RectF.Empty
         let headLeft = float head.Left * float bitmap.Width
         let headRight = float head.Right * float bitmap.Width
@@ -407,7 +309,7 @@ module CompanionPack =
             let mutable left, right = bitmap.Width, -1
             let row = y * bitmap.RowBytes
             let top = float32 y * sy
-            let headY = float y * float canvas.height
+            let headY = float y * float canvas.Height
             let canRaiseHead = headY < headBottom && headY < headTop * float bitmap.Height
 
             for x = 0 to bitmap.Width - 1 do
@@ -417,8 +319,8 @@ module CompanionPack =
 
                     if
                         canRaiseHead
-                        && float x * float canvas.width < headRight
-                        && float (x + 1) * float canvas.width > headLeft
+                        && float x * float canvas.Width < headRight
+                        && float (x + 1) * float canvas.Width > headLeft
                     then
                         headTop <- headY / float bitmap.Height
 
@@ -450,6 +352,203 @@ module CompanionPack =
         else
             Ok directory
 
+    let private buildPack
+        (cancellation: CancellationToken)
+        root
+        (revision: IncrementalHash)
+        version
+        id
+        displayName
+        author
+        licenseName
+        licenseFile
+        modelMatch
+        (c: CanvasSize)
+        (f: FaceRect)
+        poseFiles
+        (faceFiles: Map<string, Map<string, string>> option)
+        overlayFiles
+        =
+        result {
+            do! check (version = 1) "Unsupported companion schema_version."
+            do! check (CompanionValidation.validId id) "Invalid companion ID."
+
+            do!
+                check
+                    (not (String.IsNullOrWhiteSpace displayName)
+                     && not (String.IsNullOrWhiteSpace author)
+                     && not (String.IsNullOrWhiteSpace licenseName))
+                    "Pack attribution must be non-empty."
+
+            do!
+                check
+                    (c.Width > 0 && c.Height > 0 && c.Width <= 2048 && c.Height <= 2048)
+                    "Invalid canvas dimensions (maximum 2048)."
+
+            do!
+                check
+                    (f.X >= 0
+                     && f.Y >= 0
+                     && f.Width > 0
+                     && f.Height > 0
+                     && f.Width <= c.Width - f.X
+                     && f.Height <= c.Height - f.Y
+                     && Single.IsFinite f.RotationDeg)
+                    "face_rect must fit inside canvas."
+
+            let file limit relative =
+                CompanionValidation.relativePath root relative
+                |> Result.bind (CompanionValidation.regularFile limit)
+
+            let! license = file (8L * 1024L * 1024L) licenseFile
+
+            let poseKey value =
+                PoseSlot.tryParse value |> ofOption ("Unknown pose: " + value)
+
+            let canvas = RectF.Create(float32 c.Width, float32 c.Height)
+
+            let face = RectF.Create(float32 f.X, float32 f.Y, float32 f.Width, float32 f.Height)
+
+            let rotated = face.RotatedBounds f.RotationDeg
+            let margin = rotated.Width * 0.1f
+
+            let head =
+                RectF.Intersect(
+                    canvas,
+                    RectF(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
+                )
+
+            let mutable remainingPixels = 128L * 1024L * 1024L
+
+            let images =
+                System.Collections.Generic.Dictionary<string, (RectF * float32) option>(StringComparer.Ordinal)
+
+            let png isPose (relative: string) =
+                result {
+                    cancellation.ThrowIfCancellationRequested()
+
+                    do!
+                        check
+                            (String.Equals(Path.GetExtension relative, ".png", StringComparison.OrdinalIgnoreCase))
+                            "Pack images must be PNG files."
+
+                    let! candidate = CompanionValidation.relativePath root relative
+
+                    match images.TryGetValue candidate with
+                    | true, bounds -> return candidate, bounds
+                    | false, _ ->
+                        let! path = CompanionValidation.regularFile (8L * 1024L * 1024L) candidate
+                        let imageBytes = File.ReadAllBytes path
+                        let! bitmap, area = CompanionValidation.decodePngWithin remainingPixels imageBytes
+                        remainingPixels <- remainingPixels - area
+                        let bounds = if isPose then Some(poseBounds c head bitmap) else None
+                        images.Add(path, bounds)
+                        revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
+                        revision.AppendData(SHA256.HashData imageBytes)
+                        return path, bounds
+                }
+
+            let mutable headTop = head.Top
+            let mutable natural = canvas
+
+            let! poses =
+                poseFiles
+                |> Map.toList
+                |> traverse (fun (key, value) ->
+                    result {
+                        let! slot = poseKey key
+                        let! path, bounds = png true value
+
+                        match bounds with
+                        | Some(body, top) ->
+                            headTop <- min headTop top
+
+                            if slot = PoseSlot.Natural && not body.IsEmpty then
+                                natural <- body
+                        | None -> invalidOp "Pose bounds must be computed before overlays."
+
+                        return slot, path
+                    })
+
+            let poses = Map.ofList poses
+            do! check (poses.ContainsKey PoseSlot.Natural) "Pack requires a natural pose."
+
+            let! faces =
+                defaultArg faceFiles Map.empty
+                |> Map.toList
+                |> traverse (fun (key, variants) ->
+                    result {
+                        let! slot = poseKey key
+
+                        let! paths =
+                            variants
+                            |> Map.toList
+                            |> traverse (fun (face, value) ->
+                                result {
+                                    do!
+                                        check
+                                            (face.Length > 0
+                                             && face.Length <= 64
+                                             && face
+                                                |> Seq.forall (fun c ->
+                                                    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_'))
+                                            "Invalid face key."
+
+                                    let! path, _ = png false value
+                                    return face, path
+                                })
+
+                        return slot, Map.ofList paths
+                    })
+
+            let! overlays =
+                defaultArg overlayFiles Map.empty
+                |> Map.toList
+                |> traverse (fun (key, value) ->
+                    result {
+                        let! overlay = EmoteOverlay.tryParse key |> ofOption ("Unknown overlay: " + key)
+                        let! path, _ = png false value
+                        return overlay, path
+                    })
+
+            return
+                {
+                    Id = id
+                    DisplayName = displayName
+                    Author = author
+                    License = licenseName
+                    ModelMatch = modelMatch
+                    Assets =
+                        {
+                            LicensePath = license
+                            RootDirectory = root
+                            Revision = Convert.ToHexString(revision.GetHashAndReset())
+                            Canvas = c
+                            FaceRect = f
+                            NaturalBounds = natural
+                            HeadBounds = RectF(head.Left, headTop, head.Right, head.Bottom)
+                            Poses = poses
+                            Faces = Map.ofList faces
+                            Overlays = Map.ofList overlays
+                        }
+                }
+        }
+
+    let private packFile cancellation root revision =
+        JsonCodec.record (buildPack cancellation root revision)
+        |> JsonCodec.inputReq "schema_version" JsonCodec.int
+        |> JsonCodec.inputReq "id" JsonCodec.string
+        |> JsonCodec.inputReq "display_name" JsonCodec.string
+        |> JsonCodec.inputReq "author" JsonCodec.string
+        |> JsonCodec.inputReq "license" JsonCodec.string
+        |> JsonCodec.inputReq "license_file" JsonCodec.string
+        |> JsonCodec.inputReq "model_match" (JsonCodec.list JsonCodec.string)
+        |> JsonCodec.inputReq "canvas" canvasFile
+        |> JsonCodec.inputReq "face_rect" faceFile
+        |> JsonCodec.inputReq "poses" (JsonCodec.map JsonCodec.string)
+        |> JsonCodec.inputOpt "faces" (JsonCodec.map (JsonCodec.map JsonCodec.string))
+        |> JsonCodec.inputOpt "overlays" (JsonCodec.map JsonCodec.string)
+
     let load (cancellation: CancellationToken) packDirectory : Result<CompanionPack, string> =
         try
             result {
@@ -474,181 +573,13 @@ module CompanionPack =
                 use revision = IncrementalHash.CreateHash HashAlgorithmName.SHA256
                 revision.AppendData(SHA256.HashData(ReadOnlySpan<byte>(bytes, 0, count)))
 
-                let! dto =
-                    JsonCodec.decodeBytes 65536 packFile (ReadOnlyMemory(bytes, 0, count))
+                return!
+                    JsonCodec.decodeObjectBytes
+                        65536
+                        (packFile cancellation root revision)
+                        (ReadOnlyMemory(bytes, 0, count))
                     |> Result.mapError string
-
-                do! check (dto.schema_version = 1) "Unsupported companion schema_version."
-                do! check (CompanionValidation.validId dto.id) "Invalid companion ID."
-
-                do!
-                    check
-                        (not (String.IsNullOrWhiteSpace dto.display_name)
-                         && not (String.IsNullOrWhiteSpace dto.author)
-                         && not (String.IsNullOrWhiteSpace dto.license))
-                        "Pack attribution must be non-empty."
-
-                let c, f = dto.canvas, dto.face_rect
-
-                do!
-                    check
-                        (c.width > 0 && c.height > 0 && c.width <= 2048 && c.height <= 2048)
-                        "Invalid canvas dimensions (maximum 2048)."
-
-                do!
-                    check
-                        (f.x >= 0
-                         && f.y >= 0
-                         && f.width > 0
-                         && f.height > 0
-                         && f.width <= c.width - f.x
-                         && f.height <= c.height - f.y
-                         && Single.IsFinite f.rotation_deg)
-                        "face_rect must fit inside canvas."
-
-                let file limit relative =
-                    CompanionValidation.relativePath root relative
-                    |> Result.bind (CompanionValidation.regularFile limit)
-
-                let! license = file (8L * 1024L * 1024L) dto.license_file
-
-                let poseKey value =
-                    PoseSlot.tryParse value |> ofOption ("Unknown pose: " + value)
-
-                let canvas = RectF.Create(float32 c.width, float32 c.height)
-
-                let face = RectF.Create(float32 f.x, float32 f.y, float32 f.width, float32 f.height)
-
-                let rotated = face.RotatedBounds f.rotation_deg
-                let margin = rotated.Width * 0.1f
-
-                let head =
-                    RectF.Intersect(
-                        canvas,
-                        RectF(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
-                    )
-
-                let mutable remainingPixels = 128L * 1024L * 1024L
-
-                let images =
-                    System.Collections.Generic.Dictionary<string, (RectF * float32) option>(StringComparer.Ordinal)
-
-                let png isPose (relative: string) =
-                    result {
-                        cancellation.ThrowIfCancellationRequested()
-
-                        do!
-                            check
-                                (String.Equals(Path.GetExtension relative, ".png", StringComparison.OrdinalIgnoreCase))
-                                "Pack images must be PNG files."
-
-                        let! candidate = CompanionValidation.relativePath root relative
-
-                        match images.TryGetValue candidate with
-                        | true, bounds -> return candidate, bounds
-                        | false, _ ->
-                            let! path = CompanionValidation.regularFile (8L * 1024L * 1024L) candidate
-                            let imageBytes = File.ReadAllBytes path
-                            let! bitmap, area = CompanionValidation.decodePngWithin remainingPixels imageBytes
-                            remainingPixels <- remainingPixels - area
-                            let bounds = if isPose then Some(poseBounds c head bitmap) else None
-                            images.Add(path, bounds)
-                            revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
-                            revision.AppendData(SHA256.HashData imageBytes)
-                            return path, bounds
-                    }
-
-                let mutable headTop = head.Top
-                let mutable natural = canvas
-
-                let! poses =
-                    dto.poses
-                    |> Map.toList
-                    |> traverse (fun (key, value) ->
-                        result {
-                            let! slot = poseKey key
-                            let! path, bounds = png true value
-
-                            match bounds with
-                            | Some(body, top) ->
-                                headTop <- min headTop top
-
-                                if slot = PoseSlot.Natural && not body.IsEmpty then
-                                    natural <- body
-                            | None -> invalidOp "Pose bounds must be computed before overlays."
-
-                            return slot, path
-                        })
-
-                let poses = Map.ofList poses
-                do! check (poses.ContainsKey PoseSlot.Natural) "Pack requires a natural pose."
-
-                let! faces =
-                    defaultArg dto.faces Map.empty
-                    |> Map.toList
-                    |> traverse (fun (key, variants) ->
-                        result {
-                            let! slot = poseKey key
-
-                            let! paths =
-                                variants
-                                |> Map.toList
-                                |> traverse (fun (face, value) ->
-                                    result {
-                                        do!
-                                            check
-                                                (face.Length > 0
-                                                 && face.Length <= 64
-                                                 && face
-                                                    |> Seq.forall (fun c ->
-                                                        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_'))
-                                                "Invalid face key."
-
-                                        let! path, _ = png false value
-                                        return face, path
-                                    })
-
-                            return slot, Map.ofList paths
-                        })
-
-                let! overlays =
-                    defaultArg dto.overlays Map.empty
-                    |> Map.toList
-                    |> traverse (fun (key, value) ->
-                        result {
-                            let! overlay = EmoteOverlay.tryParse key |> ofOption ("Unknown overlay: " + key)
-                            let! path, _ = png false value
-                            return overlay, path
-                        })
-
-                return
-                    {
-                        Id = dto.id
-                        DisplayName = dto.display_name
-                        Author = dto.author
-                        License = dto.license
-                        ModelMatch = dto.model_match
-                        Assets =
-                            {
-                                LicensePath = license
-                                RootDirectory = root
-                                Revision = Convert.ToHexString(revision.GetHashAndReset())
-                                Canvas = { Width = c.width; Height = c.height }
-                                FaceRect =
-                                    {
-                                        X = f.x
-                                        Y = f.y
-                                        Width = f.width
-                                        Height = f.height
-                                        RotationDeg = f.rotation_deg
-                                    }
-                                NaturalBounds = natural
-                                HeadBounds = RectF(head.Left, headTop, head.Right, head.Bottom)
-                                Poses = poses
-                                Faces = Map.ofList faces
-                                Overlays = Map.ofList overlays
-                            }
-                    }
+                    |> Result.bind id
             }
         with
         | :? InvalidDataException as error -> Error error.Message
@@ -705,6 +636,7 @@ module CompanionCatalog =
     let resolve mode activeModel activeProvider defaultCharacterId (packs: CompanionPack list) =
         resolveWith _.Id _.ModelMatch mode activeModel activeProvider defaultCharacterId packs
 
+[<NoComparison>]
 type PackReleaseSpec =
     {
         Id: string

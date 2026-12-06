@@ -12,7 +12,9 @@ module internal PanelRouter =
             if obj.ReferenceEquals(mapped, panel) then
                 state
             else
-                { state with panel = Some mapped }
+                { state with
+                    panelStack = PanelStack.show (mapped, state.coveredPanels)
+                }
         | None -> state
 
     let notify notice state =
@@ -36,7 +38,7 @@ module internal PanelRouter =
         | PanelKind.Close -> Some PanelPage.Close
         | PanelKind.Leave -> Some PanelPage.Leave
         | PanelKind.Context -> Some(PanelPage.Context None)
-        | PanelKind.Call -> Some(PanelPage.Call { callId = "" })
+        | PanelKind.Call -> Some(PanelPage.Call { reference = CallRef.Call "" })
         | PanelKind.Item -> Some(PanelPage.Item(ItemPanelState.init ItemMode.Actions ItemInspectionState.empty))
         | PanelKind.Diagnostics ->
             Some(PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics ItemInspectionState.empty))
@@ -106,7 +108,7 @@ module internal PanelRouter =
             let view, remaining = scopedView panel state.interaction.terminal.View
 
             { setView remaining state with
-                panel = None
+                panelStack = PanelStack.create None state.coveredPanels
                 pending =
                     match panel.requestId with
                     | Some id -> state.pending |> Map.change id (Option.map retire)
@@ -133,7 +135,7 @@ module internal PanelRouter =
                 state
 
         { next with
-            panel = Some { panel with view = UiViewState.Empty }
+            panelStack = PanelStack.show ({ panel with view = UiViewState.Empty }, state.coveredPanels)
             interaction =
                 { next.interaction with
                     focusIntent = FocusIntent.PanelOpened panel.name
@@ -159,7 +161,7 @@ module internal PanelRouter =
                 |> Option.defaultValue state.focusOrigin
 
             { next with
-                coveredPanels = (panel, focus) :: state.coveredPanels
+                panelStack = PanelStack.create None ((panel, focus) :: state.coveredPanels)
             }
 
     let pages (state: ClientSnapshot) =
@@ -221,7 +223,12 @@ module internal PanelRouter =
 
         match state.coveredPanels with
         | (panel, focus) :: rest ->
-            let next = activate panel { next with coveredPanels = rest }
+            let next =
+                activate
+                    panel
+                    { next with
+                        panelStack = PanelStack.create None rest
+                    }
 
             { next with
                 interaction =
@@ -247,7 +254,7 @@ module internal PanelRouter =
             }
             |> evictClosed
 
-    let showConversation state =
+    let showConversation (state: ClientSnapshot) =
         let state =
             [
                 yield! Option.toList state.panel
@@ -258,7 +265,7 @@ module internal PanelRouter =
         let next, _ = deactivate state
 
         { next with
-            coveredPanels = []
+            panelStack = PanelStack.empty
             interaction =
                 { next.interaction with
                     focusIntent =
@@ -333,7 +340,9 @@ module internal PanelRouter =
         if obj.ReferenceEquals(covered, state.coveredPanels) then
             next
         else
-            { next with coveredPanels = covered }
+            { next with
+                panelStack = PanelStack.create next.panel covered
+            }
 
     let mapConfiguration transform state =
         map
@@ -360,7 +369,7 @@ module internal PanelRouter =
                 | [] -> []
 
             { state with
-                coveredPanels = above @ below
+                panelStack = PanelStack.create state.panel (above @ below)
             }
             |> evictClosed
         | None -> state
@@ -435,8 +444,7 @@ module internal PanelRouter =
 
         let next =
             { state with
-                panel = active |> Option.map fst
-                coveredPanels = covered
+                panelStack = PanelStack.create (Option.map fst active) covered
             }
 
         active |> Option.fold (fun state (_, outcome) -> applyFocus outcome state) next
@@ -516,7 +524,7 @@ module internal PanelRouter =
 
             let next =
                 { state with
-                    panel = Some { panel with state = page }
+                    panelStack = PanelStack.show ({ panel with state = page }, state.coveredPanels)
                 }
 
             let next =
@@ -529,7 +537,10 @@ module internal PanelRouter =
                                context = RequestContext.PrepareRewind _
                            } as request) ->
                         { next with
-                            panel = next.panel |> Option.map (ClientPanel.withRequest None)
+                            panelStack =
+                                PanelStack.create
+                                    (next.panel |> Option.map (ClientPanel.withRequest None))
+                                    next.coveredPanels
                             pending = next.pending.Add(id, { request with current = false })
                         }
                     | _ -> next
@@ -580,8 +591,7 @@ module internal PanelRouter =
         let next =
             { state with
                 sessions = state.sessions.recordParents status.sessions
-                panel = active |> Option.map fst
-                coveredPanels = covered
+                panelStack = PanelStack.create (Option.map fst active) covered
             }
 
         active

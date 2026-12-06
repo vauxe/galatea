@@ -33,21 +33,17 @@ type internal ClipboardHelperAttempt =
 module ClientClipboard =
     /// The UI loop submits writes in order, while clipboard I/O runs off the loop.
     let internal orderedWrites (write: string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>) =
-        let mutable last = Task.CompletedTask
+        let gate = new SemaphoreSlim(1, 1)
 
         fun text token ->
-            let next =
-                last
-                    .ContinueWith(
-                        (fun (_: Task) -> write text token),
-                        token,
-                        TaskContinuationOptions.None,
-                        TaskScheduler.Default
-                    )
-                    .Unwrap()
+            task {
+                do! gate.WaitAsync(token: CancellationToken)
 
-            last <- next
-            next
+                try
+                    return! Task.Run<Result<ClipboardDelivery, string>>((fun () -> write text token), token)
+                finally
+                    gate.Release() |> ignore
+            }
 
     let private powerShellArguments =
         [
@@ -320,7 +316,7 @@ module ClientClipboard =
         if
             not (Path.IsPathFullyQualified path)
             || path.StartsWith("//", StringComparison.Ordinal)
-            || path.IndexOfAny([| '\r'; '\n'; '\000' |]) >= 0
+            || path.AsSpan().IndexOfAny('\r', '\n', '\000') >= 0
         then
             Ok None
         else

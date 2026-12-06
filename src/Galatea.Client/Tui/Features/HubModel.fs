@@ -44,6 +44,7 @@ type HubPage =
             next = cursor
         }
 
+[<NoComparison>]
 type HubModel =
     {
         filter: TextEditor

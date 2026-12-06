@@ -52,12 +52,14 @@ module internal SettingsPanel =
         | _ -> ""
 
     [<RequireQualifiedAccess>]
+    [<NoEquality; NoComparison>]
     type private RowMode =
         | Choice of PanelTone
         | Subpage of openView: (unit -> unit)
         | Unavailable of openView: (unit -> unit)
         | ReadOnly
 
+    [<NoEquality; NoComparison>]
     type private SettingRow =
         {
             field: FormField
@@ -445,7 +447,7 @@ module internal SettingsPanel =
                  |> Ui.fixedHeight 1
              else
                  renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } label ""))
-            |> Ui.key (frame.panel.keyScope.key "settings:heading")
+            |> Ui.key (frame.panel.ControlKey "settings:heading")
         else
             let titleWidth = TextWidth.measure title
             let desiredInput = TextWidth.measure editor.Text + 3
@@ -568,7 +570,7 @@ module internal SettingsPanel =
                                     match rows[index], spec.ValueColumns[index] with
                                     | PanelListRow.Item({ mode = RowMode.Choice _ } as row), Some(start, _) ->
                                         let item = spec.Items[index]
-                                        let left = 2 + TextWidth.measure (item.Substring(0, start))
+                                        let left = 2 + TextWidth.measureSpan (item.AsSpan(0, start))
                                         let right = 1 + TextWidth.measure item
 
                                         if args.LocalColumn = left then

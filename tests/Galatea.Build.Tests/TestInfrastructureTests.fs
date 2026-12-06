@@ -272,7 +272,7 @@ let tests =
                                     ]
 
                                 let bound = TestSuites.maxParallelism Environment.ProcessorCount
-                                let stateLock = obj ()
+                                let stateLock = Lock()
                                 let active = Array.zeroCreate<int> kinds.Length
                                 let peaks = Array.zeroCreate<int> kinds.Length
                                 let finished = Array.zeroCreate<int> kinds.Length
@@ -288,7 +288,7 @@ let tests =
                                     let projectIndex =
                                         projects |> List.findIndex (fun suite -> suite.Assembly = project)
 
-                                    lock stateLock (fun () ->
+                                    Galatea.Sync.withLock stateLock (fun () ->
                                         for previous in 0 .. kindIndex - 1 do
                                             Expect.equal
                                                 finished[previous]
@@ -310,9 +310,9 @@ let tests =
                                         )
 
                                         File.WriteAllText(log, $"{project}:{kind}:stdout\n{project}:{kind}:stderr\n")
-                                        if projectIndex % 3 = 1 then 7 else 0
+                                        Task.FromResult(if projectIndex % 3 = 1 then 7 else 0)
                                     finally
-                                        lock stateLock (fun () ->
+                                        Galatea.Sync.withLock stateLock (fun () ->
                                             active[kindIndex] <- active[kindIndex] - 1
                                             finished[kindIndex] <- finished[kindIndex] + 1)
 
@@ -502,24 +502,23 @@ let tests =
 
                                 let! pid =
                                     task {
-                                        try
-                                            let! line =
-                                                owner.child.StandardOutput
-                                                    .ReadLineAsync()
-                                                    .WaitAsync(TimeSpan.FromSeconds 5.)
+                                        use _cleanup =
+                                            { new IAsyncDisposable with
+                                                member _.DisposeAsync() = ValueTask(owner.Close())
+                                            }
 
-                                            let pid = Int32.Parse(nonNull line)
+                                        let! line =
+                                            owner.Child.StandardOutput
+                                                .ReadLineAsync()
+                                                .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                            let! exited =
-                                                TestWait.Until(
-                                                    (fun () -> owner.child.HasExited),
-                                                    TimeSpan.FromSeconds 5.
-                                                )
+                                        let pid = Int32.Parse(nonNull line)
 
-                                            Expect.isTrue exited "shell leader has exited before cleanup"
-                                            return pid
-                                        finally
-                                            owner.close ()
+                                        let! exited =
+                                            TestWait.Until((fun () -> owner.Child.HasExited), TimeSpan.FromSeconds 5.)
+
+                                        Expect.isTrue exited "shell leader has exited before cleanup"
+                                        return pid
                                     }
 
                                 let stopped () =

@@ -74,7 +74,11 @@ let private existingTests =
                         (set first |> act (ClientAction.TypeComposerText "x")).notice
                         "typing clears the previous toast"
 
-                    let offline = { set first with connected = false }
+                    let offline =
+                        { set first with
+                            connection = ConnectionState.Disconnected
+                        }
+
                     let draft = Galatea.Terminal.TextEditor "unsent"
 
                     let submitting =
@@ -154,25 +158,25 @@ let private existingTests =
 
                     let ready =
                         { ready with
-                            panel =
-                                Some
+                            panelStack =
+                                PanelStack.show (
                                     { ClientPanel.create
                                           (PanelId 0L)
                                           ready.selected
                                           (PanelPage.Status StatusPanelState.init) with
                                         notice = Some(PanelNotice.Info "existing panel note")
-                                    }
-                            coveredPanels =
-                                [
-                                    ClientPanel.create
-                                        (PanelId 1L)
-                                        ready.selected
-                                        ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)),
-                                    {
-                                        key = None
-                                        region = FocusRegion.Panel
-                                    }
-                                ]
+                                    },
+                                    [
+                                        ClientPanel.create
+                                            (PanelId 1L)
+                                            ready.selected
+                                            ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)),
+                                        {
+                                            key = None
+                                            region = FocusRegion.Panel
+                                        }
+                                    ]
+                                )
                         }
 
                     let receive session text state =

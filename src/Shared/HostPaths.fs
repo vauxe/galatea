@@ -11,11 +11,12 @@ module internal HostPaths =
             StringComparison.Ordinal
 
     let private withinSpelling (directory: string) (path: string) =
-        let directory = (Path.GetFullPath directory).TrimEnd(Path.DirectorySeparatorChar)
-        let path = (Path.GetFullPath path).TrimEnd(Path.DirectorySeparatorChar)
+        let separator = Path.DirectorySeparatorChar
+        let directory = (Path.GetFullPath directory).AsSpan().TrimEnd(separator)
+        let path = (Path.GetFullPath path).AsSpan().TrimEnd(separator)
 
-        String.Equals(path, directory, StringComparison.Ordinal)
-        || path.StartsWith(directory + Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+        path.StartsWith(directory, StringComparison.Ordinal)
+        && (path.Length = directory.Length || path[directory.Length] = separator)
 
     // Case aliases require identity evidence at each differently spelled component.
     // Equal missing components can extend an existing common ancestor.

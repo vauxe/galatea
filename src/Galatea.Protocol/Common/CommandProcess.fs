@@ -6,6 +6,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
+open Galatea
 
 /// An owned, non-interactive command with separate captured output channels.
 type ICommandProcess =
@@ -83,7 +84,7 @@ module internal ManagedProcess =
 type CommandProcess =
     static member internal StartPrepared(info: ProcessStartInfo, grouped: bool, failureMessage: string) =
         let child = new Process(StartInfo = info)
-        let lifecycle = obj ()
+        let lifecycle = Lock()
         let lifetime = new CancellationTokenSource()
         let mutable disposed = false
 
@@ -117,7 +118,7 @@ type CommandProcess =
                     member _.WaitForExitAsync(cancellation) =
                         task {
                             use linked =
-                                lock lifecycle (fun () ->
+                                Sync.withLock lifecycle (fun () ->
                                     if disposed then
                                         raise (
                                             OperationCanceledException(
@@ -129,7 +130,7 @@ type CommandProcess =
                                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime.Token))
 
                             let waiting =
-                                lock lifecycle (fun () ->
+                                Sync.withLock lifecycle (fun () ->
                                     if disposed then
                                         Task.FromCanceled(CancellationToken(true))
                                     else
@@ -138,7 +139,7 @@ type CommandProcess =
                             do! waiting
 
                             return
-                                lock lifecycle (fun () ->
+                                Sync.withLock lifecycle (fun () ->
                                     if disposed then
                                         raise (
                                             OperationCanceledException(
@@ -154,20 +155,27 @@ type CommandProcess =
                         }
 
                     member _.Stop() =
-                        lock lifecycle (fun () ->
+                        Sync.withLock lifecycle (fun () ->
                             if not disposed then
                                 stop ())
 
                     member _.Dispose() =
-                        lock lifecycle (fun () ->
-                            if not disposed then
-                                disposed <- true
+                        let claimed =
+                            Sync.withLock lifecycle (fun () ->
+                                if disposed then
+                                    false
+                                else
+                                    disposed <- true
+                                    true)
 
+                        if claimed then
+                            try
+                                lifetime.Cancel()
+                            finally
                                 try
-                                    lifetime.Cancel()
                                     stop ()
                                 finally
-                                    release ())
+                                    release ()
                 }
 
             owned, child.StandardInput.BaseStream

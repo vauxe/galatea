@@ -136,7 +136,13 @@ let tests =
             testCase "Profiles show loading, offline refusals and attention styling"
             <| fun () ->
                 let source = initial ()
-                let offline = { source with connected = false } |> openPanel PanelKind.Profiles
+
+                let offline =
+                    { source with
+                        connection = ConnectionState.Disconnected
+                    }
+                    |> openPanel PanelKind.Profiles
+
                 let screen, tree = frame 100 32 ignore offline
                 Expect.stringContains screen "Reconnect to load profiles." "offline notice"
                 Expect.isFalse (screen.Contains "No profiles saved yet.") "unknown list is not empty"
@@ -213,7 +219,7 @@ let tests =
 
                 let offline =
                     { ClientState.create "/project" "draft" with
-                        connected = false
+                        connection = ConnectionState.Disconnected
                     }
                     |> openPanel PanelKind.Hub
 
@@ -222,7 +228,12 @@ let tests =
             testCase "Offline Tools explains read-only rows and refresh refusal"
             <| fun () ->
                 let catalog = tools ()
-                let offline = { catalog with connected = false }
+
+                let offline =
+                    { catalog with
+                        connection = ConnectionState.Disconnected
+                    }
+
                 let refreshed = offline |> apply ClientAction.SearchCapabilities
                 let screen, _ = frame 110 40 ignore refreshed
 
@@ -276,7 +287,7 @@ let tests =
                 let field = FormField.Detail(ConfigFieldId.Profile ProfileField.SystemPrompt)
 
                 let fieldKey =
-                    profiles.panel.Value.keyScope.key (PanelKeys.entry PanelKind.ProfileDetail field)
+                    profiles.panel.Value.ControlKey(PanelKeys.entry PanelKind.ProfileDetail field)
 
                 let action = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 action.Add profiles
@@ -620,12 +631,12 @@ let tests =
             <| fun () ->
                 let first = initial () |> openPanel PanelKind.Status
                 let parent = first.panel.Value
-                let parentKey = parent.keyScope.key "scroll"
+                let parentKey = parent.ControlKey "scroll"
 
                 let first = first |> withScroll "conversation" 3 |> withScroll parentKey 7
                 let second = PanelRouter.openPanel (PanelPage.Status StatusPanelState.init) first
                 let child = second.panel.Value
-                let childKey = child.keyScope.key "scroll"
+                let childKey = child.ControlKey "scroll"
 
                 Expect.equal (PanelKeyScope.tryOwner parentKey) (Some parent.scope) "parent key has its owner"
                 Expect.equal (PanelKeyScope.tryOwner childKey) (Some child.scope) "child key has its owner"
@@ -635,7 +646,8 @@ let tests =
                 let parentReader = ReaderKey.Panel(parent.scope, parent.owner, parent.name, None)
                 let childReader = ReaderKey.Panel(child.scope, child.owner, child.name, None)
 
-                let orphan = ({ id = PanelId 999L }: PanelKeyScope).key "scroll"
+                let orphanScope: PanelKeyScope = { id = PanelId 999L }
+                let orphan = orphanScope.key "scroll"
                 let second = second |> withScroll childKey 11 |> withScroll orphan 17
 
                 let second =
@@ -845,7 +857,7 @@ let tests =
                     panelMessage (PanelMsg.Status(StatusMsg.Select(StatusList.Sessions, "worker:a"))) partial
 
                 let selected = apply select partial
-                let scroll = selected.panel.Value.keyScope.key "scroll"
+                let scroll = selected.panel.Value.ControlKey "scroll"
 
                 let scrolling =
                     selected
@@ -1081,7 +1093,7 @@ let tests =
 
                 let call =
                     context
-                    |> apply (ClientAction.VisitSession("root", SessionDestination.Call "call-1"))
+                    |> apply (ClientAction.VisitSession("root", SessionDestination.Call(CallRef.Call "call-1")))
 
                 Expect.equal call.focusOrigin.key (Some(panelKey "reader-call" call)) "Call opens on its reader"
                 let _, tree = frame 80 24 ignore call

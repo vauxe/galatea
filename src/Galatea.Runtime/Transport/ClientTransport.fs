@@ -10,6 +10,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Protocol
 
+[<NoEquality; NoComparison>]
 type internal ClientHandlers =
     {
         request: Request -> CancellationToken -> Task<ServerFrame>
@@ -51,7 +52,7 @@ module internal ClientHandlers =
         }
 
 type internal SideQuestionRequests() =
-    let gate = obj ()
+    let gate = Lock()
     let active = ResizeArray<Task>()
     let mutable closed = false
 
@@ -60,7 +61,7 @@ type internal SideQuestionRequests() =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
         let admitted =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 active.RemoveAll(_.IsCompleted) |> ignore
 
                 if closed || active.Count >= 8 then
@@ -87,7 +88,7 @@ type internal SideQuestionRequests() =
         admitted
 
     member _.Complete() =
-        lock gate (fun () ->
+        Galatea.Sync.withLock gate (fun () ->
             closed <- true
             Task.WhenAll(active.ToArray()))
 
@@ -128,6 +129,7 @@ module internal NotificationRouting =
         | ServerFrame.Event(HostEvent.GroupDeleted _) -> true
         | _ -> false
 
+[<NoComparison>]
 type internal NotificationLine =
     {
         bytes: ReadOnlyMemory<byte>
@@ -167,47 +169,50 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
     let queue =
         Channel.CreateUnbounded<NotificationLine>(UnboundedChannelOptions(SingleReader = true))
 
-    let gate = obj ()
+    let gate = Lock()
     let stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
     let mutable queued = 0L
     let mutable ended = false
-    let mutable cleanup: Task option = None
 
     let endQueue () =
         ended <- true
         queue.Writer.TryComplete() |> ignore
 
-    let disconnect background =
-        let pending, first =
-            lock gate (fun () ->
-                match cleanup with
-                | Some pending -> pending, false
-                | None ->
-                    endQueue ()
+    let observeFault (pending: Task) =
+        pending.ContinueWith(
+            (fun (failed: Task) -> failed.Exception |> ignore),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted
+            ||| TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore
 
-                    let pending =
-                        new Task(fun () ->
-                            try
-                                stop.Cancel()
-                            finally
-                                close ())
+    let disconnect =
+        lazy
+            (Galatea.Sync.withLock gate endQueue
 
-                    cleanup <- Some pending
-                    pending, true)
+             let stopped =
+                 Task.Run(
+                     Func<Task>(fun () ->
+                         task {
+                             try
+                                 do! stop.CancelAsync()
+                             finally
+                                 close ()
+                         })
+                 )
 
-        if first then
-            if background then
-                pending.Start(TaskScheduler.Default)
-            else
-                pending.RunSynchronously(TaskScheduler.Default)
+             // Publication only signals disconnect. The connection owner also joins its result.
+             observeFault stopped
 
-        pending
+             stopped)
 
     let enqueue (line: NotificationLine) =
         let bytes = int64 line.bytes.Length
 
         let overflow =
-            lock gate (fun () ->
+            Galatea.Sync.withLock gate (fun () ->
                 if ended then
                     false
                 elif bytes > maximumBytes - queued then
@@ -219,10 +224,12 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
                     false)
 
         if overflow then
-            disconnect true |> ignore
+            disconnect.Value |> ignore
 
     let pump =
         task {
+            let mutable pending = Task.CompletedTask
+
             try
                 let mutable reading = true
 
@@ -232,69 +239,72 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
                     if not available then
                         reading <- false
                     else
-                        let mutable item = Unchecked.defaultof<NotificationLine>
-
                         let mutable count = 0
                         let mutable bytes = 0L
                         let timeout = TimeSpan.FromSeconds 10.
 
-                        while count < 32 && queue.Reader.TryRead(&item) do
-                            let write = output.WriteAsync(item.bytes, stop.Token)
+                        while count < 32 do
+                            match queue.Reader.TryRead() with
+                            | true, item ->
+                                let write = output.WriteAsync(item.bytes, stop.Token)
 
-                            do! write.AsTask().WaitAsync(timeout, stop.Token)
+                                if write.IsCompletedSuccessfully then
+                                    write.GetAwaiter().GetResult()
+                                else
+                                    pending <- write.AsTask()
+                                    do! pending.WaitAsync(timeout, stop.Token)
 
-                            count <- count + 1
-                            bytes <- bytes + int64 item.bytes.Length
+                                count <- count + 1
+                                bytes <- bytes + int64 item.bytes.Length
+                            | false, _ -> count <- 32
 
-                        do! output.FlushAsync(stop.Token).WaitAsync(timeout, stop.Token)
-                        lock gate (fun () -> queued <- queued - bytes)
+                        pending <- output.FlushAsync(stop.Token)
+                        do! pending.WaitAsync(timeout, stop.Token)
+                        Galatea.Sync.withLock gate (fun () -> queued <- queued - bytes)
             with
-            | :? OperationCanceledException -> ()
+            | :? OperationCanceledException -> observeFault pending
             | :? IOException
             | :? System.Net.Sockets.SocketException
             | :? ObjectDisposedException
-            | :? TimeoutException -> disconnect true |> ignore
+            | :? TimeoutException ->
+                observeFault pending
+                disconnect.Value |> ignore
         }
+
+    let join () = Task.WhenAll(disconnect.Value, pump)
+
+    let dispose =
+        lazy
+            (task {
+                try
+                    do! join ()
+                finally
+                    stop.Dispose()
+            }
+            :> Task)
 
     member _.Cancellation = stop.Token
 
     /// Publication ends admission immediately. The connection owner joins teardown.
     member _.Post(line: NotificationLine) = enqueue line
 
-
-    member _.Disconnect() = disconnect true |> ignore
+    member _.Disconnect() = disconnect.Value |> ignore
 
     member _.Complete() =
         task {
-            lock gate (fun () ->
-                ended <- true
-                queue.Writer.TryComplete() |> ignore)
+            Galatea.Sync.withLock gate endQueue
 
             try
                 do! pump.WaitAsync(TimeSpan.FromSeconds 10.)
             with :? TimeoutException ->
-                do! disconnect true
-                do! pump
+                do! join ()
         }
 
     interface IDisposable with
-        member _.Dispose() =
-            try
-                (disconnect false).GetAwaiter().GetResult()
-            finally
-                stop.Dispose()
+        member _.Dispose() = dispose.Value.GetAwaiter().GetResult()
 
     interface IAsyncDisposable with
-        member _.DisposeAsync() =
-            ValueTask(
-                task {
-                    try
-                        do! disconnect true
-                        do! pump
-                    finally
-                        stop.Dispose()
-                }
-            )
+        member _.DisposeAsync() = ValueTask(dispose.Value)
 
 module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L

@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type private PreparedFocus =
     {
         Root: Arranged option
@@ -80,11 +81,11 @@ type UiApp
             Interaction = UiInteractionState.Empty
         }
 
-    // Loop callbacks are synchronous but may run on different threads after an await.
-    let callbackScope = obj ()
+    // Only the thread executing a synchronous loop callback can read live interaction.
+    let callbackScope = Lock()
 
     let onLoop callback arg =
-        lock callbackScope (fun () ->
+        Galatea.Sync.withLock callbackScope (fun () ->
             let result = callback arg
             let state = interaction ()
 
@@ -94,13 +95,13 @@ type UiApp
             result)
 
     let currentInteraction () =
-        if Monitor.IsEntered callbackScope then
+        if callbackScope.IsHeldByCurrentThread then
             interaction ()
         else
             prepared.Interaction
 
     let currentFocus () =
-        if Monitor.IsEntered callbackScope then
+        if callbackScope.IsHeldByCurrentThread then
             { prepared with
                 Interaction = interaction ()
             }
@@ -138,11 +139,11 @@ type UiApp
 
     let environment = TerminalCapabilities.environment device environment
 
-    let lifecycleGate = obj ()
+    let lifecycleGate = Lock()
     let mutable currentRun: UiRun option = None
 
     let acquireRun (cancellation: CancellationToken) =
-        lock lifecycleGate (fun () ->
+        Galatea.Sync.withLock lifecycleGate (fun () ->
             if currentRun.IsSome then
                 invalidOp "The terminal already has a starting, running, or stopping run."
 
@@ -153,18 +154,20 @@ type UiApp
             currentRun <- Some run
             run)
 
-    let requestStop (run: UiRun) =
-        lock lifecycleGate (fun () ->
-            match currentRun with
-            | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
-                run.Inbox.CloseClipboard()
-                run.Phase <- UiRunPhase.Stopping
-                // The token changes synchronously; callbacks execute outside this lock.
-                run.CancellationCompletion <- run.Cancellation.CancelAsync()
-            | _ -> ())
+    let requestStopLocked (run: UiRun) =
+        match currentRun with
+        | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
+            run.Inbox.CloseClipboard()
+            run.Phase <- UiRunPhase.Stopping
+            // The token changes synchronously; callbacks execute outside this lock.
+            run.CancellationCompletion <- run.Cancellation.CancelAsync()
+        | _ -> ()
+
+    let requestStop run =
+        Galatea.Sync.withLock lifecycleGate (fun () -> requestStopLocked run)
 
     let activateRun (run: UiRun) =
-        lock lifecycleGate (fun () ->
+        Galatea.Sync.withLock lifecycleGate (fun () ->
             run.Cancellation.Token.ThrowIfCancellationRequested()
             run.Phase <- UiRunPhase.Running(obj ()))
 
@@ -175,7 +178,7 @@ type UiApp
             try
                 do! run.CancellationCompletion
             finally
-                lock lifecycleGate (fun () ->
+                Galatea.Sync.withLock lifecycleGate (fun () ->
                     try
                         (run.Inbox :> IDisposable).Dispose()
                         run.Cancellation.Dispose()
@@ -620,7 +623,8 @@ type UiApp
 
     /// Capture the current terminal occupancy before dispatching clipboard work to a worker.
     member internal _.ClipboardWriter =
-        let occupancy = lock lifecycleGate (fun () -> currentRun |> Option.map _.Phase)
+        let occupancy =
+            Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.map _.Phase)
 
         fun text (cancellation: CancellationToken) ->
             match occupancy with
@@ -631,7 +635,7 @@ type UiApp
                     match TerminalCapabilities.clipboardControl environment text with
                     | Error reason -> Task.FromResult(Error reason)
                     | Ok control ->
-                        lock lifecycleGate (fun () ->
+                        Galatea.Sync.withLock lifecycleGate (fun () ->
                             match currentRun with
                             | Some run when run.Phase = phase -> run.Inbox.WriteClipboardAsync(control, cancellation)
                             | _ -> Task.FromResult(Error "Terminal is not available for copying."))
@@ -639,7 +643,7 @@ type UiApp
 
     member this.NotifyAttention(applicationId: string, message: string, forceBell: bool) =
         let inbox =
-            lock lifecycleGate (fun () ->
+            Galatea.Sync.withLock lifecycleGate (fun () ->
                 match currentRun with
                 | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
                 | _ -> None)
@@ -689,14 +693,14 @@ type UiApp
 
     /// Request a frame from any thread.
     member _.Invalidate() =
-        lock lifecycleGate (fun () ->
+        Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
             | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.Signal UiSignal.Invalidate
             | _ -> ())
 
     /// Admit work until the run stops; return false when stopped, stopping, or full.
     member _.TryPost(action: unit -> unit) =
-        lock lifecycleGate (fun () ->
+        Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
             | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost(onLoop action)
             | _ -> false)
@@ -704,7 +708,7 @@ type UiApp
     /// Await admission from an external producer without blocking the UI loop.
     member _.PostAsync(action: unit -> unit, cancellation: CancellationToken) =
         let mailbox =
-            lock lifecycleGate (fun () ->
+            Galatea.Sync.withLock lifecycleGate (fun () ->
                 match currentRun with
                 | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
                 | _ -> None)
@@ -720,7 +724,7 @@ type UiApp
 
     /// Cancel I/O and end the loop without waiting for input queue capacity.
     member _.Stop() =
-        lock lifecycleGate (fun () -> currentRun |> Option.iter requestStop)
+        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.iter requestStopLocked)
 
     member _.Capabilities =
         modes.Capabilities |> Option.defaultValue TerminalCapabilities.Unknown
@@ -781,11 +785,12 @@ type UiApp
     member _.FocusNext() = move 1
 
     /// True while the event loop owns the live terminal.
-    member _.Running = lock lifecycleGate (fun () -> currentRun |> Option.exists _.Running)
+    member _.Running =
+        Galatea.Sync.withLock lifecycleGate (fun () -> currentRun |> Option.exists _.Running)
 
     /// Runs external work after terminal cleanup and returns its result to the loop.
     member internal _.Suspend(work: CancellationToken -> Task<unit -> unit>) =
-        lock lifecycleGate (fun () ->
+        Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
             | Some run when run.Running ->
                 run.Suspension <-

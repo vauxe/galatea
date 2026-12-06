@@ -84,13 +84,15 @@ let observationTests =
                             do! rendering.Task.WaitAsync within
 
                             let invalidate =
-                                Task.Run(fun () ->
+                                task {
                                     Expect.equal f.host.CachedObservationCount 0 "the cold rebuild is still in flight"
 
                                     if close then
                                         f.host.Close s.id
                                     else
-                                        Expect.isOk (f.host.Rewind(s.id, Some head)) "rewind can clear the same head")
+                                        let! rewound = f.host.Rewind(s.id, Some head)
+                                        Expect.isOk rewound "rewind can clear the same head"
+                                }
 
                             do! invalidate.WaitAsync within
                         finally
@@ -183,95 +185,115 @@ let observationTests =
                 expectObservation f s.id "the incremental result matches the full path"
                 |> ignore
 
-            testCase "batch attachment, isolated receipts, summaries and disconnected branches match the full path"
+            testCaseTask "batch attachment, isolated receipts, summaries and disconnected branches match the full path"
             <| fun () ->
-                use f = fixture id
-                let s = createdIn f (settings PermissionMode.Ask)
-                let now = DateTimeOffset.UtcNow
+                task {
+                    use f = fixture id
+                    let s = createdIn f (settings PermissionMode.Ask)
+                    let now = DateTimeOffset.UtcNow
 
-                let input text =
-                    MessageBody.Input(Source.User, [ Part.Text text ])
+                    let input text =
+                        MessageBody.Input(Source.User, [ Part.Text text ])
 
-                let first = f.store.Append(s.id, input "original", now).message
+                    let first = f.store.Append(s.id, input "original", now).message
 
-                let oldTip =
-                    f.store.Append(s.id, MessageBody.Notice "the original branch", now).message
+                    let oldTip =
+                        f.store.Append(s.id, MessageBody.Notice "the original branch", now).message
 
-                let baseline = expectObservation f s.id "cold start"
+                    let baseline = expectObservation f s.id "cold start"
 
-                for text in [ "ordinary 1"; "ordinary 2" ] do
-                    f.store.Queue(s.id, input text, now) |> Result.defaultWith failtest |> ignore
+                    for text in [ "ordinary 1"; "ordinary 2" ] do
+                        f.store.Queue(s.id, input text, now) |> Result.defaultWith failtest |> ignore
 
-                let withQueue = expectObservation f s.id "two ordinary queued inputs"
-                Expect.isGreaterThan withQueue baseline "queued=1 contributes context"
-                Expect.hasLength (f.store.AttachQueued s.id) 2 "ordinary attachment is a batch"
-                Expect.equal (expectObservation f s.id "ordinary batch attached") withQueue "inputs count once"
+                    let withQueue = expectObservation f s.id "two ordinary queued inputs"
+                    Expect.isGreaterThan withQueue baseline "queued=1 contributes context"
+                    Expect.hasLength (f.store.AttachQueued s.id) 2 "ordinary attachment is a batch"
+                    Expect.equal (expectObservation f s.id "ordinary batch attached") withQueue "inputs count once"
 
-                let attached =
-                    f.store.Append(
-                        s.id,
-                        MessageBody.Input(Source.Peer(PeerOrigin.Group(GroupId "group")), [ Part.Text "group input" ]),
-                        now
-                    )
+                    let attached =
+                        f.store.Append(
+                            s.id,
+                            MessageBody.Input(
+                                Source.Peer(PeerOrigin.Group(GroupId "group")),
+                                [ Part.Text "group input" ]
+                            ),
+                            now
+                        )
 
-                let withGroup = expectObservation f s.id "group receipt attached"
-                Expect.equal withGroup (withQueue + Context.messageTokens attached.message) "group input counts once"
+                    let withGroup = expectObservation f s.id "group receipt attached"
 
-                f.store.AppendSummary(s.id, Some attached.message.id, "condensed", [ attached.message ], now)
-                |> ignore
+                    Expect.equal
+                        withGroup
+                        (withQueue + Context.messageTokens attached.message)
+                        "group input counts once"
 
-                let compacted =
-                    expectObservation f s.id "summary and trailing copy replace the cached prefix"
+                    f.store.AppendSummary(s.id, Some attached.message.id, "condensed", [ attached.message ], now)
+                    |> ignore
 
-                Expect.isLessThan compacted withGroup "Summary stops the token walk even after the cached head"
+                    let compacted =
+                        expectObservation f s.id "summary and trailing copy replace the cached prefix"
 
-                Expect.isOk (f.host.Rewind(s.id, Some first.id)) "rewind to the earlier input"
-                expectObservation f s.id "rewind clears the cached prefix" |> ignore
-                f.store.Append(s.id, input "branch input", now) |> ignore
-                expectObservation f s.id "append on the new branch" |> ignore
-                f.store.MoveHead(s.id, Some oldTip.id)
+                    Expect.isLessThan compacted withGroup "Summary stops the token walk even after the cached head"
 
-                Expect.equal
-                    (expectObservation f s.id "head changes to a disconnected branch")
-                    baseline
-                    "the abandoned suffix contributes no cost"
+                    let! rewound = f.host.Rewind(s.id, Some first.id)
+                    Expect.isOk rewound "rewind to the earlier input"
+                    expectObservation f s.id "rewind clears the cached prefix" |> ignore
+                    f.store.Append(s.id, input "branch input", now) |> ignore
+                    expectObservation f s.id "append on the new branch" |> ignore
+                    f.store.MoveHead(s.id, Some oldTip.id)
 
-            testCase "observations retain a child preview through appends and rewinds"
+                    Expect.equal
+                        (expectObservation f s.id "head changes to a disconnected branch")
+                        baseline
+                        "the abandoned suffix contributes no cost"
+                }
+
+            testCaseTask "observations retain a child preview through appends and rewinds"
             <| fun () ->
-                use f = fixture id
-                let root = createdIn f (settings PermissionMode.Ask)
-                let now = DateTimeOffset.UtcNow
-                let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
+                task {
+                    use f = fixture id
+                    let root = createdIn f (settings PermissionMode.Ask)
+                    let now = DateTimeOffset.UtcNow
+                    let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
 
-                let child =
-                    f.store.SeedAgentChild(root.settings, root.id, origin, "original request", now, SpawnContext.Fresh)
-                    |> Result.defaultWith failtest
+                    let child =
+                        f.store.SeedAgentChild(
+                            root.settings,
+                            root.id,
+                            origin,
+                            "original request",
+                            now,
+                            SpawnContext.Fresh
+                        )
+                        |> Result.defaultWith failtest
 
-                let prompt = f.store.AttachQueued child.id |> List.exactlyOne
-                let expected = Some [ Part.Text "original request" ]
+                    let prompt = f.store.AttachQueued child.id |> List.exactlyOne
+                    let expected = Some [ Part.Text "original request" ]
 
-                Expect.equal
-                    (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
-                    expected
-                    "a cold observation finds the original delegation"
+                    Expect.equal
+                        (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
+                        expected
+                        "a cold observation finds the original delegation"
 
-                f.store.QueueFromAgent(child.id, origin, root.id, "follow-up request", now)
-                |> ignore
+                    f.store.QueueFromAgent(child.id, origin, root.id, "follow-up request", now)
+                    |> ignore
 
-                f.store.AttachQueued child.id |> ignore
-                let fullSummary = (f.store.ObserveActive child.id).Value |> fst
+                    f.store.AttachQueued child.id |> ignore
+                    let fullSummary = (f.store.ObserveActive child.id).Value |> fst
 
-                Expect.equal
-                    (f.host.ObserveSession(child.id).Value.summary)
-                    fullSummary
-                    "follow-up input retains the original delegation"
+                    Expect.equal
+                        (f.host.ObserveSession(child.id).Value.summary)
+                        fullSummary
+                        "follow-up input retains the original delegation"
 
-                Expect.isOk (f.host.Rewind(child.id, Some prompt.message.id)) "rewind the child"
+                    let! rewound = f.host.Rewind(child.id, Some prompt.message.id)
+                    Expect.isOk rewound "rewind the child"
 
-                Expect.equal
-                    (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
-                    expected
-                    "a disconnected observation finds the child preview again"
+                    Expect.equal
+                        (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
+                        expected
+                        "a disconnected observation finds the child preview again"
+                }
 
             testCaseTask "observations preserve prepared, live and frozen instruction lengths and provider anchors"
             <| fun () ->

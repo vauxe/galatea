@@ -1,9 +1,11 @@
 namespace Galatea.Terminal
 
 open System
+open System.Buffers
 open System.Collections.Generic
 
 /// A laid-out element with its screen bounds.
+[<NoEquality; NoComparison>]
 type Arranged =
     {
         Element: Element
@@ -157,6 +159,11 @@ type UiInteractionState =
         }
 
 module internal UiLayout =
+    let private openingPunctuation = SearchValues.Create("（［｛「『【〈《〔｟“‘([{".AsSpan())
+
+    let private closingPunctuation =
+        SearchValues.Create("，。、；：？！）］｝」』】〉》〕｠”’)]},.;:!?".AsSpan())
+
     let buttonText label = "[" + label + "]"
 
     let lineWidth (line: Span list) =
@@ -211,10 +218,10 @@ module internal UiLayout =
         let source, clusters = styledClusters line
 
         let isOpening start =
-            "（［｛「『【〈《〔｟“‘([{".Contains source[start]
+            openingPunctuation.Contains source[start]
 
         let isClosing start =
-            "，。、；：？！）］｝」』】〉》〕｠”’)]},.;:!?".Contains source[start]
+            closingPunctuation.Contains source[start]
 
         let finish () =
             let spans = List<Span>()

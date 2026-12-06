@@ -3,6 +3,7 @@ module Galatea.App.ClientPathPickerTests
 open System
 open System.IO
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
@@ -443,7 +444,7 @@ let private existingTests =
                     let focused =
                         ClientTransition.commitTerminal
                             { atRoot.interaction.terminal with
-                                FocusedKey = atRoot.panel.Value.keyScope.key filter
+                                FocusedKey = atRoot.panel.Value.ControlKey filter
                                 FocusedRegion = FocusRegion.Panel.key
                             }
                             atRoot
@@ -452,7 +453,7 @@ let private existingTests =
 
                     Expect.equal
                         next.focusOrigin.key
-                        (Some(next.panel.Value.keyScope.key (PathPicker.listKey.terminalKey)))
+                        (Some(next.panel.Value.ControlKey(PathPicker.listKey.terminalKey)))
                         "focus returns to the tree"
 
                     let busy, _ = browse PathPickerAction.Home emptyState
@@ -1052,7 +1053,7 @@ module private PanelInteraction =
 
                     Expect.equal
                         filtered.focusOrigin.key
-                        (Some(filtered.panel.Value.keyScope.key (main PanelKind.PathPicker)))
+                        (Some(filtered.panel.Value.ControlKey(main PanelKind.PathPicker)))
                         "returns to tree"
 
                     let _, effects =
@@ -1071,5 +1072,27 @@ module private PanelInteraction =
             ]
 
 
+let private staleWorker =
+    testCaseTask "stale work leaves the path picker worker idle"
+    <| fun () ->
+        task {
+            use stop = new CancellationTokenSource()
+
+            let worker =
+                PathPickerWorker(
+                    (fun _ _ -> failtest "A stale read reached the filesystem."),
+                    (fun _ -> failtest "A stale read published a result."),
+                    stop.Token
+                )
+
+            worker.Reconcile(None, Some "current")
+            worker.Search("stale", directory, "query", 0)
+            let completion = worker.Completion
+            let stayedIdle = completion.IsCompletedSuccessfully
+            stop.Cancel()
+            do! completion.WaitAsync(TimeSpan.FromSeconds 3.)
+            Expect.isTrue stayedIdle "rejecting stale work does not start the worker"
+        }
+
 let tests =
-    testList "Settings path picker" (existingTests @ [ PanelInteraction.tests ])
+    testList "Settings path picker" (existingTests @ [ PanelInteraction.tests; testList "unit" [ staleWorker ] ])

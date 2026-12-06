@@ -8,93 +8,100 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 module VsCodeTheme =
-    type Swatch = { Color: Color; Alpha: float }
+    type Swatch = { color: Color; alpha: float }
 
-    let hex (value: string) =
-        let invalid () =
-            raise (FormatException("Invalid hexadecimal theme color."))
+    let internal tryHex (value: string) =
+        let error = "Invalid hexadecimal theme color."
 
-        if String.IsNullOrEmpty value || value[0] <> '#' then
-            invalid ()
+        let digit position =
+            match value[position] with
+            | c when c >= '0' && c <= '9' -> Ok(int c - int '0')
+            | c when c >= 'a' && c <= 'f' -> Ok(int c - int 'a' + 10)
+            | c when c >= 'A' && c <= 'F' -> Ok(int c - int 'A' + 10)
+            | _ -> Error error
 
         let channel index =
-            let digit position =
-                match value[position] with
-                | c when c >= '0' && c <= '9' -> int c - int '0'
-                | c when c >= 'a' && c <= 'f' -> int c - int 'a' + 10
-                | c when c >= 'A' && c <= 'F' -> int c - int 'A' + 10
-                | _ -> invalid ()
-
-            if value.Length <= 5 then
-                byte (17 * digit (1 + index))
-            else
-                byte (16 * digit (1 + index * 2) + digit (2 + index * 2))
-
-        match value.Length with
-        | 4
-        | 5
-        | 7
-        | 9 ->
-            {
-                Color = Rgb(channel 0, channel 1, channel 2)
-                Alpha =
-                    if value.Length = 5 || value.Length = 9 then
-                        float (channel 3) / 255.
-                    else
-                        1.
+            result {
+                if value.Length <= 5 then
+                    let! nibble = digit (1 + index)
+                    return byte (17 * nibble)
+                else
+                    let! high = digit (1 + index * 2)
+                    let! low = digit (2 + index * 2)
+                    return byte (16 * high + low)
             }
-        | _ -> invalid ()
+
+        result {
+            do! check (not (String.IsNullOrEmpty value) && value[0] = '#') error
+            do! check (value.Length = 4 || value.Length = 5 || value.Length = 7 || value.Length = 9) error
+            let! red = channel 0
+            let! green = channel 1
+            let! blue = channel 2
+
+            let! alpha =
+                if value.Length = 5 || value.Length = 9 then
+                    channel 3
+                else
+                    Ok 255uy
+
+            return
+                {
+                    color = Rgb(red, green, blue)
+                    alpha = float alpha / 255.
+                }
+        }
+
+    let hex value =
+        tryHex value
+        |> Result.defaultWith (fun reason -> raise (FormatException reason))
 
     let composite background swatch =
-        ColorPalette.blend background swatch.Color swatch.Alpha
+        ColorPalette.blend background swatch.color swatch.alpha
 
     type ThemeData =
         {
-            IsLight: bool
-            Name: string option
-            Colors: Map<string, Swatch>
-            Scopes: Map<string, Swatch>
-            GlobalForeground: Swatch option
-            GlobalBackground: Swatch option
-            SemanticTokens: Map<string, Swatch>
+            isLight: bool
+            name: string option
+            colors: Map<string, Swatch>
+            scopes: Map<string, Swatch>
+            globalForeground: Swatch option
+            globalBackground: Swatch option
+            semanticTokens: Map<string, Swatch>
         }
 
     type CustomTheme =
         {
-            Id: string
-            Name: string
-            IsLight: bool
-            FileName: string
-            Data: ThemeData
+            id: string
+            name: string
+            isLight: bool
+            fileName: string
+            data: ThemeData
         }
 
     let private empty =
         {
-            IsLight = false
-            Name = None
-            Colors = Map.empty
-            Scopes = Map.empty
-            GlobalForeground = None
-            GlobalBackground = None
-            SemanticTokens = Map.empty
+            isLight = false
+            name = None
+            colors = Map.empty
+            scopes = Map.empty
+            globalForeground = None
+            globalBackground = None
+            semanticTokens = Map.empty
         }
 
     let private property (name: string) (element: JsonElement) =
-        match element.ValueKind with
-        | JsonValueKind.Object ->
-            match StrictJson.uniqueProperty name element with
-            | Ok value -> ValueOption.toOption value
-            | Error reason -> raise (FormatException reason)
-        | _ -> None
+        if element.ValueKind = JsonValueKind.Object then
+            StrictJson.uniqueProperty name element |> Result.map ValueOption.toOption
+        else
+            Ok None
 
     let private stringValue (element: JsonElement) =
         if element.ValueKind = JsonValueKind.String then
-            match StrictJson.text element with
-            | Some text when String.IsNullOrWhiteSpace text -> None
-            | Some text -> Some text
-            | None -> raise (FormatException "Invalid Unicode in theme JSON.")
+            StrictJson.text element
+            |> ofOption "Invalid Unicode in theme JSON."
+            |> Result.map (Some >> Option.filter (String.IsNullOrWhiteSpace >> not))
         else
-            None
+            Ok None
 
     let private singleLine (text: string) =
         text
@@ -103,112 +110,126 @@ module VsCodeTheme =
         |> String
         |> _.Trim()
 
-    let private foreground rule =
-        property "foreground" rule |> Option.bind stringValue
+    let private textProperty name element =
+        property name element
+        |> Result.bind (traverseOption stringValue)
+        |> Result.map Option.flatten
 
     let private overlay key read root initial =
-        match property key root with
-        | None -> initial
-        | Some fields when fields.ValueKind = JsonValueKind.Object ->
-            (initial, fields.EnumerateObject())
-            ||> Seq.fold (fun colors field ->
-                if not (StrictJson.validPropertyName field) then
-                    raise (FormatException "Invalid Unicode in theme key.")
+        result {
+            let! fields = property key root
 
-                match read field.Value with
-                | None -> colors
-                | Some value -> Map.add field.Name (hex value) colors)
-        | _ -> raise (FormatException(key + " must be an object."))
+            match fields with
+            | None -> return initial
+            | Some fields ->
+                do! check (fields.ValueKind = JsonValueKind.Object) (key + " must be an object.")
+                let mutable colors = initial
+
+                for field in fields.EnumerateObject() do
+                    do! check (StrictJson.validPropertyName field) "Invalid Unicode in theme key."
+                    let! value = read field.Value
+
+                    match value with
+                    | None -> ()
+                    | Some value ->
+                        let! swatch = tryHex value
+                        colors <- Map.add field.Name swatch colors
+
+                return colors
+        }
 
     // Keep declared polarity separate until the final child has overridden the canvas.
     let private readLayer (parent, kind, hasTokens) (root: JsonElement) =
-        if root.ValueKind <> JsonValueKind.Object then
-            raise (FormatException("Expected a theme object."))
+        result {
+            do! check (root.ValueKind = JsonValueKind.Object) "Expected a theme object."
+            let! colors = overlay "colors" stringValue root parent.colors
 
-        let colors = overlay "colors" stringValue root parent.Colors
+            let! semantic =
+                overlay
+                    "semanticTokenColors"
+                    (fun field ->
+                        result {
+                            match! stringValue field with
+                            | Some _ as value -> return value
+                            | None -> return! textProperty "foreground" field
+                        })
+                    root
+                    parent.semanticTokens
 
-        let semantic =
-            overlay
-                "semanticTokenColors"
-                (fun field -> stringValue field |> Option.orElseWith (fun () -> foreground field))
-                root
-                parent.SemanticTokens
+            let! tokens = property "tokenColors" root
+            let mutable scopes = parent.scopes
+            let mutable globalFg = parent.globalForeground
+            let mutable globalBg = parent.globalBackground
 
-        let tokens = property "tokenColors" root
-        let mutable scopes = parent.Scopes
-        let mutable globalFg = parent.GlobalForeground
-        let mutable globalBg = parent.GlobalBackground
+            for rules in Option.toList tokens do
+                do! check (rules.ValueKind = JsonValueKind.Array) "tokenColors must be an array."
 
-        match tokens with
-        | Some rules when rules.ValueKind = JsonValueKind.Array ->
-            for rule in rules.EnumerateArray() do
-                match property "settings" rule with
-                | None -> ()
-                | Some settings ->
-                    let fg = foreground settings |> Option.map hex
+                for rule in rules.EnumerateArray() do
+                    let! settings = property "settings" rule
 
-                    match property "scope" rule with
-                    | None ->
-                        globalFg <- Option.orElse globalFg fg
+                    for settings in Option.toList settings do
+                        let! foreground = textProperty "foreground" settings
+                        let! fg = traverseOption tryHex foreground
 
-                        globalBg <-
-                            property "background" settings
-                            |> Option.bind stringValue
-                            |> Option.map hex
-                            |> Option.orElse globalBg
-                    | Some scope ->
-                        match fg with
-                        | None -> ()
-                        | Some swatch ->
-                            let selectors =
-                                if scope.ValueKind = JsonValueKind.Array then
-                                    scope.EnumerateArray() :> seq<_>
-                                else
-                                    Seq.singleton scope
+                        match! property "scope" rule with
+                        | None ->
+                            let! background = textProperty "background" settings
+                            let! bg = traverseOption tryHex background
+                            globalFg <- Option.orElse globalFg fg
+                            globalBg <- Option.orElse globalBg bg
+                        | Some scope ->
+                            for swatch in Option.toList fg do
+                                let selectors =
+                                    if scope.ValueKind = JsonValueKind.Array then
+                                        scope.EnumerateArray() :> seq<_>
+                                    else
+                                        Seq.singleton scope
 
-                            for text in Seq.choose stringValue selectors do
-                                for selector in
-                                    text.Split(
-                                        ',',
-                                        StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
-                                    ) do
-                                    scopes <- scopes.Add(selector, swatch)
-        | Some _ -> raise (FormatException("tokenColors must be an array."))
-        | None -> ()
+                                for selector in selectors do
+                                    let! text = stringValue selector
 
-        let kind =
-            match property "type" root with
-            | None -> kind
-            | Some value ->
-                match stringValue value with
-                | Some("dark" | "hcDark" | "hc-black") -> Some false
-                | Some("light" | "hcLight" | "hc-light") -> Some true
-                | _ -> raise (FormatException("Invalid theme type."))
+                                    for text in Option.toList text do
+                                        for key in
+                                            text.Split(
+                                                ',',
+                                                StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
+                                            ) do
+                                            scopes <- scopes.Add(key, swatch)
 
-        let name =
-            property "name" root
-            |> Option.bind stringValue
-            |> Option.map singleLine
-            |> Option.filter ((<>) "")
+            let! kind =
+                result {
+                    match! property "type" root with
+                    | None -> return kind
+                    | Some value ->
+                        match! stringValue value with
+                        | Some("dark" | "hcDark" | "hc-black") -> return Some false
+                        | Some("light" | "hcLight" | "hc-light") -> return Some true
+                        | _ -> return! Error "Invalid theme type."
+                }
 
-        { parent with
-            Name = Option.orElse parent.Name name
-            Colors = colors
-            Scopes = scopes
-            SemanticTokens = semantic
-            GlobalForeground = globalFg
-            GlobalBackground = globalBg
-        },
-        kind,
-        hasTokens || tokens.IsSome
+            let! name = textProperty "name" root
+            let name = name |> Option.map singleLine |> Option.filter ((<>) "")
+
+            return
+                { parent with
+                    name = Option.orElse parent.name name
+                    colors = colors
+                    scopes = scopes
+                    semanticTokens = semantic
+                    globalForeground = globalFg
+                    globalBackground = globalBg
+                },
+                kind,
+                hasTokens || tokens.IsSome
+        }
 
     let private finish (data, kind, hasTokens) =
         if
             not (
                 hasTokens
-                || not data.SemanticTokens.IsEmpty
-                || data.Colors.ContainsKey "editor.background"
-                || data.Colors.ContainsKey "editor.foreground"
+                || not data.semanticTokens.IsEmpty
+                || data.colors.ContainsKey "editor.background"
+                || data.colors.ContainsKey "editor.foreground"
             )
         then
             Error "Missing editor.background, editor.foreground, tokenColors or semanticTokenColors."
@@ -216,13 +237,13 @@ module VsCodeTheme =
             let light =
                 kind
                 |> Option.defaultWith (fun () ->
-                    data.Colors.TryFind "editor.background"
-                    |> Option.orElse data.GlobalBackground
+                    data.colors.TryFind "editor.background"
+                    |> Option.orElse data.globalBackground
                     |> Option.exists (fun bg ->
-                        ColorPalette.contrast (Rgb(0uy, 0uy, 0uy)) bg.Color >
-                            ColorPalette.contrast (Rgb(255uy, 255uy, 255uy)) bg.Color))
+                        ColorPalette.contrast (Rgb(0uy, 0uy, 0uy)) bg.color >
+                            ColorPalette.contrast (Rgb(255uy, 255uy, 255uy)) bg.color))
 
-            Ok { data with IsLight = light }
+            Ok { data with isLight = light }
 
     let private jsonOptions =
         JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
@@ -233,7 +254,6 @@ module VsCodeTheme =
         with
         | :? JsonException as ex -> Error $"Invalid JSON at line {ex.LineNumber}."
         | :? ArgumentException
-        | :? FormatException
         | :? InvalidDataException
         | :? IOException
         | :? UnauthorizedAccessException
@@ -242,10 +262,10 @@ module VsCodeTheme =
     let parse (json: string) =
         attempt (fun () ->
             use doc = JsonDocument.Parse(json, jsonOptions)
-            readLayer (empty, None, false) doc.RootElement |> finish)
+            readLayer (empty, None, false) doc.RootElement |> Result.bind finish)
 
     let rec tryToken data (scope: string) =
-        match data.Scopes.TryFind scope with
+        match data.scopes.TryFind scope with
         | Some value -> Some value
         | None ->
             let dot = scope.LastIndexOf '.'
@@ -261,32 +281,35 @@ module VsCodeTheme =
 
     let private isLink (info: FileSystemInfo) =
         not (isNull info.LinkTarget)
-        || (info.Exists && info.Attributes.HasFlag FileAttributes.ReparsePoint)
+        || (info.Exists
+            && info.Attributes &&& FileAttributes.ReparsePoint <> enum<FileAttributes> 0)
 
     let private rootDirectory path =
         DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath path))
 
     let private includeName node =
-        match property "include" node with
-        | None -> Ok None
-        | Some value ->
-            match stringValue value with
-            | None -> Error "Theme include must be a filename."
-            | Some relative ->
-                let name =
-                    if relative.StartsWith("./", StringComparison.Ordinal) then
-                        relative.Substring(2)
-                    else
-                        relative
+        result {
+            match! property "include" node with
+            | None -> return None
+            | Some value ->
+                match! stringValue value with
+                | None -> return! Error "Theme include must be a filename."
+                | Some relative ->
+                    let name =
+                        if relative.StartsWith("./", StringComparison.Ordinal) then
+                            relative.Substring(2)
+                        else
+                            relative
 
-                if
-                    Path.IsPathRooted name
-                    || name.IndexOfAny([| '/'; '\\'; ':' |]) >= 0
-                    || not (name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                then
-                    Error "Theme include must name a JSON file in the same directory."
-                else
-                    Ok(Some name)
+                    if
+                        Path.IsPathRooted name
+                        || name.IndexOfAny([| '/'; '\\'; ':' |]) >= 0
+                        || not (name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    then
+                        return! Error "Theme include must name a JSON file in the same directory."
+                    else
+                        return Some name
+        }
 
     let loadFile (themesRoot: string) (filePath: string) =
         attempt (fun () ->
@@ -324,7 +347,7 @@ module VsCodeTheme =
                         | Some name -> load (depth + 1) (Set.add path visited) (Path.Combine(root.FullName, name))
                         | None -> Ok(empty, None, false)
 
-                    return readLayer parent doc.RootElement
+                    return! readLayer parent doc.RootElement
                 }
 
             load 0 Set.empty filePath |> Result.bind finish)
@@ -378,11 +401,11 @@ module VsCodeTheme =
 
                                 found.Add
                                     {
-                                        Id = id
-                                        Name = defaultArg data.Name id
-                                        IsLight = data.IsLight
-                                        FileName = file
-                                        Data = data
+                                        id = id
+                                        name = defaultArg data.name id
+                                        isLight = data.isLight
+                                        fileName = file
+                                        data = data
                                     }
                             | Error problem -> diagnostics.Add(singleLine file + ": " + problem)
 
@@ -392,7 +415,7 @@ module VsCodeTheme =
                 | Error reason -> [], [ reason ]
 
     let catalog (themes: CustomTheme list) =
-        themes |> Seq.map (fun theme -> theme.Id, theme) |> Map.ofSeq
+        themes |> Seq.map (fun theme -> theme.id, theme) |> Map.ofSeq
 
     let parseArgument themes (raw: string) =
         match ClientTheme.parse (raw.Trim().ToLowerInvariant()) with

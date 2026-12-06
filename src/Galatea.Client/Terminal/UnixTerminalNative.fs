@@ -58,13 +58,16 @@ module internal Libc =
     extern nativeint read(int descriptor, byte[] buffer, unativeint count)
 
     [<DllImport("libc", SetLastError = true)>]
-    extern nativeint write(int descriptor, nativeint buffer, unativeint count)
+    extern nativeint write(int descriptor, byte& buffer, unativeint count)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int ttyname_r(int descriptor, byte[] buffer, unativeint count)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int ``open``(string path, int flags)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int ``open``([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int flags)
+
+    [<DllImport("libc", EntryPoint = "open", ExactSpelling = true, SetLastError = true)>]
+    extern int openBytes(byte[] path, int flags)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int close(int descriptor)
@@ -111,3 +114,15 @@ module internal Libc =
 
     [<DllImport("libc", SetLastError = true)>]
     extern int isatty(int descriptor)
+
+    [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+    extern int private pollOneLinux(PollDescriptor& descriptor, unativeint count, int timeout)
+
+    [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+    extern int private pollOneDarwin(PollDescriptor& descriptor, uint32 count, int timeout)
+
+    let pollOne (descriptor: byref<PollDescriptor>, timeout) =
+        if OperatingSystem.IsMacOS() then
+            pollOneDarwin (&descriptor, 1u, timeout)
+        else
+            pollOneLinux (&descriptor, 1un, timeout)

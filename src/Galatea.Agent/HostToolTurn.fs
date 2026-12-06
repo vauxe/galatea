@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type internal HostToolTurnPorts =
     {
         store: Store
@@ -137,10 +138,10 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                     else
                         None)
 
-            match admitted with
-            | None -> return CallReply.Answered(TaskReply.Finished Outcome.Cancelled)
-            | Some(record, _) when inlineTodo.IsSome -> return CallReply.Inline(record.id, inlineTodo.Value)
-            | Some(record, completed) ->
+            match admitted, inlineTodo with
+            | None, _ -> return CallReply.Answered(TaskReply.Finished Outcome.Cancelled)
+            | Some(record, _), Some outcome -> return CallReply.Inline(record.id, outcome)
+            | Some(record, completed), None ->
                 match initial with
                 | TaskState.Done outcome ->
                     publish (Event.TaskChanged record)
@@ -173,7 +174,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         }
 
 
-    let appendReplies session replies (notice: string option) (requested: int ref) =
+    let appendReplies session replies (notice: string option) (requested: YieldSignal) =
         let replies =
             replies
             |> List.map (fun (call, reply) ->
@@ -199,7 +200,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                  | CallReply.Inline(_, outcome) -> TaskReply.Finished outcome
                  | CallReply.Waiting _ -> invalidOp "A waiting call requires a suspended turn."))
 
-        let requested = notice.IsNone && Volatile.Read(&requested.contents) <> 0
+        let requested = notice.IsNone && requested.IsRequested
 
         let groupYield =
             match runtime.FindGroupTurn session with
@@ -240,16 +241,14 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
 
         messages, List.map fst completed, yielded
 
-    let requestYield (requested: int ref) () =
-        Interlocked.Exchange(&requested.contents, 1) |> ignore
-
     let attachTools adapters id (turn: AssistantTurn) (assistant: StoredMessage) (cancellation: CancellationToken) =
         let origin = assistant.message.id
         let indexed = List.indexed turn.calls
         let replies = Array.create indexed.Length None
         let admitted = Array.create indexed.Length None
+        let admissionErrors = Array.create indexed.Length None
         let mutable committed = false
-        let yieldRequested = ref 0
+        let yieldRequested = YieldSignal()
 
         let settle failure =
             runtime.Close(fun () ->
@@ -302,7 +301,6 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
             messages |> List.iter (Event.MessageAppended >> publish)
 
         let mutable waitingMutation = false
-        let mutable admissionError: (int * exn) option = None
 
         let answer (stopAdmission: CancellationTokenSource) current finalBatchStart (index, (call: ToolCall, tool)) =
             task {
@@ -322,7 +320,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                 finalBatchStart
                                 (ordered && waitingMutation)
                                 (fun id -> admitted[index] <- Some id)
-                                (requestYield yieldRequested)
+                                yieldRequested.Request
                                 stopAdmission.Token
 
                         replies[index] <- Some reply
@@ -332,10 +330,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                         | _ -> ()
                 // boundary: Keep successful sibling replies when another tool fails admission.
                 with failure ->
-                    lock replies (fun () ->
-                        if admissionError |> Option.forall (fun (first, _) -> index < first) then
-                            admissionError <- Some(index, failure))
-
+                    admissionErrors[index] <- Some failure
                     stopAdmission.Cancel()
             }
 
@@ -389,36 +384,30 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
 
                         // Controls can stop a running leaf or start children. Admit them even when every
                         // leaf waiter is occupied, then refill each waiter from the original batch.
-                        use remaining = (suffix |> Seq.filter isLeaf).GetEnumerator()
-
-                        let take () =
-                            lock remaining (fun () ->
-                                if remaining.MoveNext() then
-                                    Some remaining.Current
-                                else
-                                    None)
+                        let remaining = suffix |> Seq.filter isLeaf |> Seq.toArray
+                        let mutable next = -1
 
                         let drain (first: Task<unit>) =
                             task {
                                 do! first
-                                let mutable item = take ()
+                                let mutable index = Interlocked.Increment(&next)
 
-                                while item.IsSome do
-                                    do! answer item.Value
-                                    item <- take ()
+                                while index < remaining.Length do
+                                    do! answer remaining[index]
+                                    index <- Interlocked.Increment(&next)
                             }
 
                         do!
                             started
                             |> Seq.map (fun (leaf, first) ->
-                                (if leaf && not suffix.IsEmpty then drain first else first) :> Task)
+                                (if leaf && remaining.Length > 0 then drain first else first) :> Task)
                             |> Task.WhenAll
                     else
                         for item in batch do
                             do! answer item
 
-                    match admissionError with
-                    | Some(_, error) -> Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
+                    match batch |> List.tryPick (fun (index, _) -> admissionErrors[index]) with
+                    | Some error -> Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
                     | None -> ()
 
                 let messages, changed, yielded =
@@ -526,7 +515,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                 TaskDelivery.Suspended
                                 adapter
                                 target
-                                (requestYield turn.yieldRequested)
+                                turn.yieldRequested.Request
                             |> ignore
 
                             false, [], []

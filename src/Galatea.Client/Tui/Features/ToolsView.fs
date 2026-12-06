@@ -44,7 +44,7 @@ module internal ToolsView =
         Ui.vertical [ mutedNote frame (source + note); Ui.wrapped (safeDisplay item.description) ]
         |> Ui.scroll
         |> Ui.focusable
-        |> Ui.key (frame.panel.keyScope.key (PanelKeys.scroll frame.panel.name ("tool:" + item.name)))
+        |> Ui.key (frame.panel.ControlKey(PanelKeys.scroll frame.panel.name ("tool:" + item.name)))
         |> Ui.bind TerminalKeys.configureNavigation
         |> Ui.fixedHeight height
 
@@ -192,7 +192,7 @@ module internal ToolsView =
                 yield
                     status notice
                     |> Ui.focusable
-                    |> Ui.key (frame.panel.keyScope.key key.terminalKey)
+                    |> Ui.key (frame.panel.ControlKey key.terminalKey)
                     |> Ui.bind (fun bindings ->
                         TerminalKeys.configureControl bindings
                         configureList bindings)

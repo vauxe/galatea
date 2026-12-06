@@ -29,6 +29,7 @@ module internal TransportFailure =
             Some(Fault.create ProviderErrorKind.Unavailable ("Provider transport failed: " + error.Message))
         | _ -> None
 
+[<NoComparison>]
 type internal ProviderBody = { json: JsonObject; hasImages: bool }
 
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.

@@ -220,14 +220,11 @@ module internal ClientSettings =
     let private claimConfig directory =
         let path = Path.Combine(directory, "config.lock")
 
-        try
-            Ok(Galatea.UnixFileStatus.openLock path Galatea.UnixFileStatus.StoreLockMode.Exclusive false)
-        with :? IOException as failure when
-            (match failure.InnerException with
-             | :? System.ComponentModel.Win32Exception as error ->
-                 error.NativeErrorCode = 11 || error.NativeErrorCode = 35
-             | _ -> false) ->
+        match Galatea.UnixFileStatus.tryAcquireLock path with
+        | Ok handle -> Ok handle
+        | Error(Galatea.UnixFileStatus.FileLockError.Busy _) ->
             Error(SettingsWriteError.Refused "Another configuration writer holds config.lock. Retry the update.")
+        | Error failure -> raise (Galatea.UnixFileStatus.lockException failure)
 
     let initial directory =
         use source = AgentDirectory.openDefaultConfig ()
@@ -261,8 +258,8 @@ module internal ClientSettings =
                 |> Option.map (fun _ -> DiscoveryIdentity.ChatGpt(registration.clientId, registration.subject)))
 
     type State(directory: string, startup: HostConfiguration, readConfig) =
-        let configFile = obj ()
-        let gate = obj ()
+        let configFile = Lock()
+        let gate = Lock()
         let path = Config.configurationPath directory
         let mutable current = startup
         let mutable loadedMcp = startup.mcp
@@ -278,12 +275,12 @@ module internal ClientSettings =
             let find () =
                 catalogs |> List.tryFind (fun (owner, _, _) -> owner = definition)
 
-            match lock gate find with
+            match Galatea.Sync.withLock gate find with
             | None -> None
             | Some _ ->
                 let identity = currentIdentity definition.auth
 
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     find ()
                     |> Option.bind (fun (_, savedIdentity, windows) ->
                         if Some savedIdentity = identity then
@@ -305,10 +302,10 @@ module internal ClientSettings =
 
         let read () =
             // Keep disk observations and commits in file order while leaving catalog and credential reads independent.
-            lock configFile (fun () ->
+            Galatea.Sync.withLock configFile (fun () ->
                 readConfig directory
                 |> Result.map (fun (configuration, version) ->
-                    lock gate (fun () ->
+                    Galatea.Sync.withLock gate (fun () ->
                         publish version configuration
                         current, version, revision, loadedMcp)))
 
@@ -338,7 +335,7 @@ module internal ClientSettings =
                     |> Result.mapError SettingsWriteError.Refused
 
                 let commit publishFile =
-                    lock configFile (fun () ->
+                    Galatea.Sync.withLock configFile (fun () ->
                         result {
                             use! _claim = claimConfig directory
 
@@ -348,7 +345,7 @@ module internal ClientSettings =
                             let versionMatches = Config.version latest = previous
 
                             return!
-                                lock gate (fun () ->
+                                Galatea.Sync.withLock gate (fun () ->
                                     if not versionMatches || revision <> expected then
                                         Error SettingsWriteError.Conflict
                                     else
@@ -374,7 +371,7 @@ module internal ClientSettings =
         member _.LookupWindow = lookup
 
         member _.BeginModelDiscovery(definition) =
-            let revision = lock gate (fun () -> generation)
+            let revision = Galatea.Sync.withLock gate (fun () -> generation)
 
             fun identity (models: AvailableModel list) ->
                 let windows =
@@ -384,7 +381,7 @@ module internal ClientSettings =
 
                 let observed = currentIdentity definition.auth
 
-                lock gate (fun () ->
+                Galatea.Sync.withLock gate (fun () ->
                     if revision = generation && observed = Some identity then
                         let others = catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
                         catalogs <- (definition, identity, windows) :: List.truncate 31 others)
@@ -394,7 +391,7 @@ module internal ClientSettings =
         member _.Current = Volatile.Read(&current)
 
         member _.MarkMcpLoaded(mounts) =
-            lock gate (fun () -> loadedMcp <- mounts)
+            Galatea.Sync.withLock gate (fun () -> loadedMcp <- mounts)
 
         member _.Reload() =
             read () |> Result.map (fun (saved, _, _, _) -> saved)

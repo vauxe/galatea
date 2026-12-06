@@ -5,7 +5,7 @@ open System.Threading
 open System.Threading.Tasks
 
 /// Owns Session scheduling, live resources, and publication boundaries over the persistent store.
-type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpan) as this =
+type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpan, ?deferStart: bool) as this =
     let startedAt = config.clock ()
 
     do
@@ -16,8 +16,15 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
     let runtime =
         HostRuntime(fun id failure -> config.publish (Event.SessionFault(id, failure.Message)))
 
-    let shutdown = new CancellationTokenSource()
-    let taskRunner = new HostTaskRunner(store, config, shutdown.Token, runtime.Owner)
+    let shutdown, taskRunner =
+        let shutdown = new CancellationTokenSource()
+
+        try
+            shutdown, new HostTaskRunner(store, config, shutdown.Token, runtime.Owner)
+        with _ ->
+            shutdown.Dispose()
+            runtime.Complete()
+            reraise ()
 
     let worktrees = HostWorktrees(store, config, runtime.Owner)
     let catalog = ToolCatalog(config, worktrees.CanWrite)
@@ -51,12 +58,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
     let belongsTo id (current: Session) =
         current.id = id || current.parent = Some id
 
-    let cancel (token: CancellationTokenSource) =
-        try
-            token.Cancel()
-        // A completed operation can release its token before cancellation.
-        with :? ObjectDisposedException ->
-            ()
+    let cancel (operation: OperationCancellation) = operation.Cancel() |> ignore
 
     let context = HostContext(store, config, runtime, catalog)
 
@@ -81,12 +83,14 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         store.Task id |> Option.iter (Event.TaskChanged >> publish)
 
     let loopEntry =
-        TaskCompletionSource<SessionId -> CancellationTokenSource -> bool -> StoredMessage option -> Task>(
+        TaskCompletionSource<SessionId -> OperationCancellation -> bool -> StoredMessage option -> Task>(
             TaskCreationOptions.RunContinuationsAsynchronously
         )
 
     let scheduleLoop id progressed input =
-        let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
+        let token =
+            OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource shutdown.Token)
+
         runtime.AddStepToken(id, token)
 
         // Publishing can call back into the host. Wait for the event without holding the host gate.
@@ -99,11 +103,12 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             id,
             Task.Run(
                 Func<Task>(fun () ->
-                    task {
-                        do! previousPublication
-                        let! run = loopEntry.Task
-                        do! run id token progressed input
-                    })
+                    token.Run(fun () ->
+                        task {
+                            do! previousPublication
+                            let! run = loopEntry.Task
+                            do! run id token progressed input
+                        }))
             )
         )
 
@@ -157,10 +162,12 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             if onBranch task.session task.turn then
                 deliver task.session (MessageBody.Input(Source.Task task.id, Loop.describeOutcome task outcome)))
 
-    let prepareStopTask (task: TaskRecord) notify =
+    let prepareStop (task: TaskRecord) notify =
+        let noChange () = Task.CompletedTask
+
         match task.state, taskRunner.TryGet task.id with
-        | TaskState.Done _, _ -> ignore
-        | _, (true, (token, _)) -> fun () -> cancel token
+        | TaskState.Done _, _ -> noChange
+        | _, (true, (operation, _)) -> operation.Cancel
         | (TaskState.Pending | TaskState.Approved | TaskState.WaitingForPermission _ | TaskState.WaitingForAnswer), _ ->
             store.SetTaskState(task.id, TaskState.Done Outcome.Cancelled, now ()) |> ignore
 
@@ -171,7 +178,13 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                     wake task.session
                 elif notify && task.name <> BuiltInTool.Todo then
                     report task Outcome.Cancelled
-        | TaskState.Running, _ -> ignore
+
+                Task.CompletedTask
+        | TaskState.Running, _ -> noChange
+
+    let prepareStopTask record notify =
+        let stop = prepareStop record notify
+        fun () -> stop () |> ignore
 
     let interruptSuspended id =
         runtime.Close(fun () ->
@@ -539,7 +552,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             Some turn
         | _ -> None
 
-    let publishStepRelease id (token: CancellationTokenSource) afterRelease settle =
+    let publishStepRelease id afterRelease settle =
         runtime.Owner.DuringSettlement(fun () ->
             let published =
                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -567,11 +580,9 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             finally
                 runtime.Run(fun () ->
                     runtime.RemoveStepPublication id |> ignore
-                    published.SetResult())
+                    published.SetResult()))
 
-                token.Dispose())
-
-    let finishStep id (token: CancellationTokenSource) progressed retryGroup =
+    let finishStep id (token: OperationCancellation) progressed retryGroup =
         let mutable settled = None
 
         let announce () =
@@ -586,7 +597,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                             if ready <> id && not (runtime.HasSuspendedTurn ready) then
                                 wake ready))
 
-        publishStepRelease id token announce (fun release ->
+        publishStepRelease id announce (fun release ->
             let suspended = runtime.HasSuspendedTurn id
 
             match runtime.FindGroupTurn id with
@@ -639,7 +650,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             elif not shutdown.IsCancellationRequested && isOpen id then
                 store.TryMarkClean(id, Recovery.plan))
 
-    let runLoop id (token: CancellationTokenSource) previouslyProgressed input =
+    let runLoop id (token: OperationCancellation) previouslyProgressed input =
         task {
             let mutable retryGroup = true
             let mutable progressed = previouslyProgressed || Option.isSome input
@@ -885,7 +896,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                 interruptSuspended = interruptSuspended
                 isOpen = isOpen
                 onBranch = onBranch
-                prepareStopTask = prepareStopTask
+                prepareStopTask = prepareStop
                 clearContext = context.ClearContext
             }
         )
@@ -903,7 +914,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                 isStepping = isStepping
                 isOpen = isOpen
                 track = fun id running -> runtime.Track(id, running)
-                publishStepRelease = fun id token settle -> publishStepRelease id token ignore (fun _ -> settle ())
+                publishStepRelease = fun id settle -> publishStepRelease id ignore (fun _ -> settle ())
                 budgetSpent = budgetSpent
                 captureRequest = context.CaptureRequest
                 finishStep = fun id token progressed -> finishStep id token progressed true
@@ -935,41 +946,82 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             if runtime.Stopped then
                 [||]
             else
-                Array.concat [ runtime.PendingWorkSnapshot(); worktrees.Pending(); control.PendingDeletes() ])
+                Array.concat
+                    [
+                        runtime.PendingWorkSnapshot()
+                        worktrees.Pending()
+                        control.PendingLifecycle()
+                    ])
 
     let shutdownCompleted =
         lazy
-            (task {
-                let cancellationError =
+            (let completed =
+                task {
                     try
                         runtime.Close(fun () -> runtime.Run ignore)
-                        shutdown.Cancel()
-                        None
-                    with :? AggregateException as failure ->
-                        Some(Runtime.ExceptionServices.ExceptionDispatchInfo.Capture failure)
 
-                try
-                    let! _ = HostRuntime.WaitForIdle(None, pendingWork)
+                        let! cancellationError =
+                            task {
+                                try
+                                    do! shutdown.CancelAsync()
+                                    return None
+                                with :? AggregateException as failure ->
+                                    return Some(Runtime.ExceptionServices.ExceptionDispatchInfo.Capture failure)
+                            }
 
-                    runtime.Run(fun () ->
-                        for turn in runtime.SuspendedTurnValues() do
-                            turn.settled.TrySetResult() |> ignore
+                        let! _ = HostRuntime.WaitForIdle(None, pendingWork)
 
-                        runtime.ClearSuspendedTurns()
-                        runtime.Complete())
-                finally
-                    shutdown.Dispose()
-                    (taskRunner :> IDisposable).Dispose()
+                        runtime.Run(fun () ->
+                            for turn in runtime.SuspendedTurnValues() do
+                                turn.settled.TrySetResult() |> ignore
 
-                cancellationError |> Option.iter (fun failure -> failure.Throw())
-            }
-            :> Task)
+                            runtime.ClearSuspendedTurns()
+                            runtime.Complete())
+
+                        cancellationError |> Option.iter (fun failure -> failure.Throw())
+                    finally
+                        shutdown.Dispose()
+                        (taskRunner :> IDisposable).Dispose()
+                }
+                :> Task
+
+             // A synchronous disposer can reach its deadline before shutdown reports a fault.
+             completed.ContinueWith(
+                 (fun (failed: Task) -> failed.Exception |> ignore),
+                 CancellationToken.None,
+                 TaskContinuationOptions.OnlyOnFaulted
+                 ||| TaskContinuationOptions.ExecuteSynchronously,
+                 TaskScheduler.Default
+             )
+             |> ignore
+
+             completed)
+
+    let start () =
+        try
+            runtime.Run wakeReady
+            loopEntry.SetResult(fun id token progressed input -> runLoop id token progressed input :> Task)
+        with _ ->
+            loopEntry.TrySetCanceled() |> ignore
+            reraise ()
 
     do
-        loopEntry.SetResult(fun id token progressed input -> runLoop id token progressed input :> Task)
-        runtime.Run wakeReady
+        if not (defaultArg deferStart false) then
+            try
+                start ()
+            with failure ->
+                try
+                    runtime.TrySeal() |> ignore
+                    shutdownCompleted.Value.GetAwaiter().GetResult()
+                // boundary: Keep the constructor failure while recording any error from resource cleanup.
+                with cleanup ->
+                    failure.Data["Host shutdown"] <- cleanup
+
+                reraise ()
 
     new(store, config) = new Host(store, config, TimeSpan.FromSeconds 5.)
+
+    member internal _.Start() = start ()
 
     member internal _.Runtime = runtime
 
@@ -1359,18 +1411,20 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         runtime.TrySeal() |> ignore
         shutdownCompleted.Value
 
+    interface IAsyncDisposable with
+        member this.DisposeAsync() = ValueTask(this.ShutdownAsync())
+
     interface IDisposable with
-        member _.Dispose() =
-            if runtime.TrySeal() then
-                let completed = shutdownCompleted.Value
+        member this.Dispose() =
+            let completed = this.ShutdownAsync()
 
-                if completed.IsCompleted then
+            if completed.IsCompleted then
+                completed.GetAwaiter().GetResult()
+            elif shutdownDrainWait > TimeSpan.Zero then
+                use deadline = new CancellationTokenSource()
+                let expired = Task.Delay(shutdownDrainWait, deadline.Token)
+                let first = Task.WhenAny(completed, expired).GetAwaiter().GetResult()
+                deadline.Cancel()
+
+                if Object.ReferenceEquals(first, completed) then
                     completed.GetAwaiter().GetResult()
-                elif shutdownDrainWait > TimeSpan.Zero then
-                    use deadline = new CancellationTokenSource()
-                    let expired = Task.Delay(shutdownDrainWait, deadline.Token)
-                    let first = Task.WhenAny(completed, expired).GetAwaiter().GetResult()
-                    deadline.Cancel()
-
-                    if Object.ReferenceEquals(first, completed) then
-                        completed.GetAwaiter().GetResult()

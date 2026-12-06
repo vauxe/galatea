@@ -3,6 +3,7 @@ namespace Galatea.Terminal
 open System
 open System.Diagnostics
 
+[<NoComparison>]
 type internal PointerScope =
     {
         Surface: obj
@@ -10,6 +11,7 @@ type internal PointerScope =
         Modal: string option
     }
 
+[<NoEquality; NoComparison>]
 type internal PresentedLayout =
     {
         CompositionSequence: int64
@@ -21,6 +23,7 @@ type internal PresentedLayout =
         View: UiViewState
     }
 
+[<NoEquality; NoComparison>]
 type private ClickTarget =
     {
         Owner: Arranged
@@ -29,10 +32,12 @@ type private ClickTarget =
         Handler: MouseArgs -> unit
     }
 
+[<NoEquality; NoComparison>]
 type private ClickIdentity =
     | Control of ClickTarget
     | Word of anchor: struct (int * int) * endpoint: struct (int * int) * text: string
 
+[<NoComparison>]
 type private FrameRange =
     {
         Snapshot: CellSelection.Snapshot
@@ -41,6 +46,7 @@ type private FrameRange =
         Scope: PointerScope
     }
 
+[<NoEquality; NoComparison>]
 type private PointerPress =
     {
         Event: MouseEvent
@@ -51,6 +57,7 @@ type private PointerPress =
         Outside: (unit -> unit) option
     }
 
+[<NoEquality; NoComparison>]
 type private PointerGesture =
     | Pending of PointerPress * CellSelection.Snapshot option
     | OwnedDrag of PointerPress * DragSession * Arranged * moved: bool
@@ -280,8 +287,9 @@ type internal UiPointer
             | Some dismiss ->
                 lastClick <- None
 
-                if (outsideClick displayed.PointerRoot path).IsSome then
-                    dismiss ()
+                match outsideClick displayed.PointerRoot path with
+                | Some _ -> dismiss ()
+                | None -> ()
             | None ->
                 let click = press.Click |> Option.bind (resolve _.Click)
                 let double = press.DoubleClick |> Option.bind (resolve _.DoubleClick)
@@ -370,18 +378,18 @@ type internal UiPointer
                             })
             | (Drag | Move), Some(FrameDrag range) when sameButton Left ->
                 pointer <- Some(FrameDrag { range with Endpoint = point })
-            | Press, Some(OwnedDrag(press, drag, owner, _)) when
-                (event.Button = WheelUp || event.Button = WheelDown) && drag.Wheel.IsSome
-                ->
-                let current = prepare ()
+            | Press, Some(OwnedDrag(press, drag, owner, _)) when event.Button = WheelUp || event.Button = WheelDown ->
+                drag.Wheel
+                |> Option.iter (fun wheel ->
+                    let current = prepare ()
 
-                match activeOwner current owner with
-                | Some next when press.Scope = scopeOf current ->
-                    pointer <- Some(OwnedDrag(press, drag, next, true))
-                    lastClick <- None
-                    let delta = if event.Button = WheelUp then -3 else 3
-                    drag.Wheel.Value delta (mouseArgs event next 1)
-                | _ -> pointer <- None
+                    match activeOwner current owner with
+                    | Some next when press.Scope = scopeOf current ->
+                        pointer <- Some(OwnedDrag(press, drag, next, true))
+                        lastClick <- None
+                        let delta = if event.Button = WheelUp then -3 else 3
+                        wheel delta (mouseArgs event next 1)
+                    | _ -> pointer <- None)
             | Release, Some(OwnedDrag(press, drag, owner, changed)) when sameButton press.Event.Button ->
                 pointer <- None
                 let current = prepare ()
@@ -496,13 +504,13 @@ type internal UiPointer
                                 |> Option.bind (fun start -> start (mouseArgs event node 1))
                                 |> Option.map (fun session -> session, node)))
 
-                    match owned with
-                    | Some(session, owner) -> pointer <- Some(OwnedDrag(press, session, owner, false))
-                    | None when event.Button = Left ->
+                    match owned, outside with
+                    | Some(session, owner), _ -> pointer <- Some(OwnedDrag(press, session, owner, false))
+                    | None, _ when event.Button = Left ->
                         let snapshot = onCopyFrameText |> Option.bind (fun _ -> presentation.SnapshotText())
                         pointer <- Some(Pending(press, snapshot))
-                    | None when outside.IsSome -> pointer <- Some(Pending(press, None))
-                    | None ->
+                    | None, Some _ -> pointer <- Some(Pending(press, None))
+                    | None, None ->
                         press.Click
                         |> Option.iter (fun target -> target.Handler(mouseArgs event target.Owner 1))
             | _ -> ()

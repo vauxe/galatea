@@ -2,6 +2,7 @@ namespace Galatea.App.Backend
 
 open System
 open System.Buffers.Text
+open System.Globalization
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
@@ -26,6 +27,7 @@ type internal FieldText =
     | Parts of FieldText list
 
 /// Backend facts the projection reads.
+[<NoEquality; NoComparison>]
 type internal ProjectionContext =
     {
         instance: string
@@ -688,7 +690,11 @@ module internal BackendProjection =
                         | "queued" -> Some ConversationSegment.Queued
                         | _ -> None
 
-                    match Int64.TryParse watermark, Int64.TryParse after, segment with
+                    match
+                        Int64.TryParse(watermark, CultureInfo.InvariantCulture),
+                        Int64.TryParse(after, CultureInfo.InvariantCulture),
+                        segment
+                    with
                     | (true, watermark), (true, after), Some segment when
                         after >= 0L && watermark > after && (filter = "0" || filter[0] = '1')
                         ->

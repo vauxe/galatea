@@ -5,6 +5,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text
+open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Nodes
 open Expecto
@@ -136,6 +137,7 @@ let reflectionDisabledProbe () =
         ChatGptCredentials.writeText
             registered
             """{"issuer":"https://auth.openai.com","client_id":"issued-client","subject":"fixture"}"""
+        |> Result.defaultWith (fst >> _.message >> failtest)
 
         let state = ChatGptCredentials.localStatus DateTimeOffset.UtcNow registered
         Expect.equal state.state ChatGptCredentials.LocalState.SignedOut "registration without tokens"
@@ -159,6 +161,20 @@ let tests =
     testList
         "JsonCodec/unit"
         [
+            testCase "enumerations preserve raw values under custom JSON encoders" (fun () ->
+                let wire = "a+<b>"
+                let codec = C.enumeration [ true, wire ]
+
+                for encoder in [ JavaScriptEncoder.Default; JavaScriptEncoder.UnsafeRelaxedJsonEscaping ] do
+                    use output = new MemoryStream()
+                    use writer = new Utf8JsonWriter(output, JsonWriterOptions(Encoder = encoder))
+                    C.encode codec writer true
+                    writer.Flush()
+                    let json = Encoding.UTF8.GetString(output.ToArray())
+                    use document = JsonDocument.Parse json
+                    Expect.equal (document.RootElement.GetString()) wire "the raw wire value survives the encoder"
+                    Expect.equal (C.decodeText codec json) (Ok true) "the enum round-trips")
+
             testCaseTask "non-protocol readers work with STJ reflection disabled"
             <| fun () ->
                 task {
@@ -470,14 +486,8 @@ let tests =
                         Some(Galatea.Tui.ShellMetadata.Retained None)
                         Some(Galatea.Tui.ShellMetadata.Retained(Some(1, 2)))
                     ] do
-                    let value =
-                        { Galatea.Tui.ItemMetadata.empty with
-                            starts_turn = Some false
-                            shell = shell
-                        }
-
                     Expect.equal
-                        (Galatea.Tui.ItemPanel.metadataText value)
+                        (Galatea.Tui.ItemPanel.metadataText (Some false) false shell)
                         (let body =
                             match shell with
                             | None -> "null"

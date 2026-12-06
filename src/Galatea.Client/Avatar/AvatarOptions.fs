@@ -19,27 +19,8 @@ type AvatarOptions =
         Color: StageColor
     }
 
-type AvatarDto =
-    {
-        model: string
-        display: string option
-        color: string option
-    }
-
 module AvatarOptions =
     open ResultWorkflow
-
-    let private avatarFile: JsonCodec.Codec<AvatarDto> =
-        JsonCodec.record (fun model display color ->
-            {
-                model = model
-                display = display
-                color = color
-            })
-        |> JsonCodec.req "model" JsonCodec.string _.model
-        |> JsonCodec.opt "display" JsonCodec.string _.display
-        |> JsonCodec.opt "color" JsonCodec.string _.color
-        |> JsonCodec.objectCodec
 
     let private hasExtension extension (path: string) =
         String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase)
@@ -78,28 +59,31 @@ module AvatarOptions =
         |> List.tryFind (fun display -> displayKey display = key)
         |> ofOption "display: Use auto, chars, pixel, braille, kitty, or sixel."
 
+    let private avatarFile =
+        let display = JsonCodec.string |> JsonCodec.tryMap parseDisplay displayKey
+        let color = JsonCodec.string |> JsonCodec.tryMap StageColor.Parse _.Key
+
+        JsonCodec.record (fun model display color ->
+            {
+                Model = model
+                Display = display
+                Color = color
+            })
+        |> JsonCodec.req "model" JsonCodec.string _.Model
+        |> JsonCodec.optDefault "display" AvatarDisplay.Auto display _.Display
+        |> JsonCodec.optDefault "color" StageColor.Color color _.Color
+        |> JsonCodec.objectCodec
+
     /// Parses the `avatar` preference. Null means no avatar.
     let tryParse (value: JsonElement) =
         match value.ValueKind with
         | JsonValueKind.Undefined
         | JsonValueKind.Null -> Ok None
         | JsonValueKind.Object ->
-            result {
-                let! dto = JsonCodec.decode avatarFile value |> Result.mapError string
-                let! display = parseDisplay (defaultArg dto.display "auto")
-
-                let! color = StageColor.Parse(defaultArg dto.color StageColor.Color.Key)
-
-                let! valid =
-                    tryValidate
-                        {
-                            Model = dto.model
-                            Display = display
-                            Color = color
-                        }
-
-                return Some valid
-            }
+            JsonCodec.decode avatarFile value
+            |> Result.mapError string
+            |> Result.bind tryValidate
+            |> Result.map Some
         | _ -> Error "Avatar preferences must be an object or null."
 
     let parse (value: JsonElement) =
@@ -108,19 +92,4 @@ module AvatarOptions =
     let toJson options =
         match options with
         | None -> JsonElement.Parse "null"
-        | Some options ->
-            let dto: AvatarDto =
-                {
-                    model = options.Model
-                    display =
-                        match options.Display with
-                        | AvatarDisplay.Auto -> None
-                        | display -> Some(displayKey display)
-                    color =
-                        if options.Color = StageColor.Color then
-                            None
-                        else
-                            Some options.Color.Key
-                }
-
-            JsonCodec.writeElement (fun w -> JsonCodec.encode avatarFile w dto)
+        | Some options -> JsonCodec.writeElement (fun w -> JsonCodec.encode avatarFile w options)

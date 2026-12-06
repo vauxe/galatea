@@ -41,7 +41,13 @@ let private receive snapshot state =
 
 let private initialWith question =
     let state = ClientState.create (TestPaths.absolutePath "/project") "main"
-    receive (snapshot (Some question)) { state with connected = true } |> fst
+
+    receive
+        (snapshot (Some question))
+        { state with
+            connection = ConnectionState.Connected
+        }
+    |> fst
 
 let private initial () = initialWith question
 
@@ -150,7 +156,9 @@ let tests =
                         let draft, _ =
                             act
                                 (ClientAction.SetEditor(editorKey, TextEditor "unfinished message"))
-                                { baseState with connected = true }
+                                { baseState with
+                                    connection = ConnectionState.Connected
+                                }
 
                         let next, _ = receive (snapshot (Some question)) draft
                         Expect.isNone next.panel "incoming question does not steal a nonempty composer"

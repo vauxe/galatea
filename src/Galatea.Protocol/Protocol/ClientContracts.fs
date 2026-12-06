@@ -2,7 +2,7 @@ namespace Galatea.Protocol
 
 open System
 open System.Text
-open System.Text.RegularExpressions
+open System.Buffers
 open System.Text.Json
 open System.Text.Json.Serialization
 open Galatea.App.Common
@@ -10,12 +10,10 @@ open Galatea.App.Common.ResultWorkflow
 
 /// Checks shared by the client request decoders. Every error starts with its JSON path.
 module internal RequestChecks =
-    let private strictUtf8 = UTF8Encoding(false, true)
-
     /// The UTF-8 length of text, or None when the text holds an unpaired surrogate.
     let utf8Length (text: string) =
         try
-            Some(strictUtf8.GetByteCount text)
+            Some(Utf8.byteCount text)
         with :? EncoderFallbackException ->
             None
 
@@ -64,12 +62,17 @@ module internal RequestChecks =
 
     let profileNamePattern = @"^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])"
 
-    let private profileIdentifier =
-        Regex(profileNamePattern, RegexOptions.CultureInvariant)
+    let private profileCharacters =
+        SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-".AsSpan())
 
     let profileName path (value: string) =
         check
-            (profileIdentifier.IsMatch value && value <> "all")
+            (not (String.IsNullOrEmpty value)
+             && value.Length <= 64
+             && value[0] <> '_'
+             && value[0] <> '-'
+             && not (value.AsSpan().ContainsAnyExcept profileCharacters)
+             && value <> "all")
             (path + " must be a 1–64 character lowercase ASCII identifier and cannot be all.")
         |> Result.map (fun () -> value)
 
@@ -207,7 +210,11 @@ module HostStatusSnapshot =
     /// Preserve wire order and coalesce task chunks under their canonical Session.
     let merge (pages: HostStatusSnapshot seq) =
         let pages = Seq.toList pages
-        let latest = List.last pages
+
+        let latest =
+            pages
+            |> List.tryLast
+            |> Option.defaultWith (fun () -> invalidArg (nameof pages) "At least one host status page is required.")
 
         let sessions =
             pages

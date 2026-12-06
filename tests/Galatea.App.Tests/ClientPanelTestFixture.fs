@@ -19,7 +19,7 @@ let set field value =
 
 let initial () =
     { ClientState.create "/project" "root" with
-        connected = true
+        connection = ConnectionState.Connected
     }
     |> ClientTransition.update
         0L
@@ -33,7 +33,7 @@ let ready state =
 
 let main (kind: PanelKind) = kind.key + ":list"
 
-let panelKey local (state: ClientSnapshot) = state.panel.Value.keyScope.key local
+let panelKey local (state: ClientSnapshot) = state.panel.Value.ControlKey local
 
 let panelMessage message (state: ClientSnapshot) =
     ClientAction.PanelMessage(state.panel.Value.scope, message)
@@ -492,10 +492,8 @@ let rewind () =
                    ItemState.Included with
                 record = Some(RecordId.create "prompt")
              }
-             |> ClientItem.metadata (
-                 Some
-                     { ItemMetadata.empty with
-                         starts_turn = Some true
-                     }
-             ))
+             |> fun item ->
+                 { item with
+                     body = ClientItemBody.User(Some true)
+                 })
             { view with cursor = Some "older" })

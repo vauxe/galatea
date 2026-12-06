@@ -363,7 +363,7 @@ module internal StatusPanel =
 
                         session.session + ":" + task.task_id,
                         ("  " + task.name, plain (task.state.key + elapsed)),
-                        StatusMsg.VisitTask(session.session, "task/" + task.task_id)
+                        StatusMsg.VisitTask(session.session, task.task_id)
             ]
 
         [
@@ -488,7 +488,7 @@ module internal StatusPanel =
                     yield
                         blocked
                         |> List.map (fun call ->
-                            call.call, (call.target.name, emphasized call.call), StatusMsg.OpenCall call.call)
+                            call.call, (call.target.name, emphasized call.call), StatusMsg.OpenCall call.reference)
                         |> menu context local StatusList.BlockedCalls
             ]
 

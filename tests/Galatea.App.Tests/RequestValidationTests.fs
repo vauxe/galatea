@@ -78,7 +78,7 @@ let tests =
                             do raise failure
                             return ()
                         }
-                        |> ignore
+                        |> (ignore: Result<unit, string> -> unit)
                     with error ->
                         observed <- Some error
 
@@ -98,5 +98,9 @@ let tests =
                 Expect.sequenceEqual visited [ 1; 2 ] "later validations have no effects"
                 Expect.equal (traverseOption validate None) (Ok None) "no absent validation"
                 Expect.sequenceEqual visited [ 1; 2 ] "optional absence has no effects"
-                Expect.equal (traverse (fun value -> Ok(value * 10)) [ 1; 2; 3 ]) (Ok [ 10; 20; 30 ]) "order survives")
+
+                Expect.equal
+                    (traverse (fun value -> (Ok(value * 10): Result<int, string>)) [ 1; 2; 3 ])
+                    (Ok [ 10; 20; 30 ])
+                    "order survives")
         ]

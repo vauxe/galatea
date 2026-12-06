@@ -227,7 +227,11 @@ let tests =
                             "acceptance clears the captured draft"
 
                         let refused, effects =
-                            apply ClientAction.ComposerEnter { edited with connected = false }
+                            apply
+                                ClientAction.ComposerEnter
+                                { edited with
+                                    connection = ConnectionState.Disconnected
+                                }
 
                         Expect.isEmpty effects "disconnection refuses admission"
 

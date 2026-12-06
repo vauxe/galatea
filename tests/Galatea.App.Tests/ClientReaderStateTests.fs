@@ -7,6 +7,10 @@ open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
 
+let private retainedId (item: ClientItem) =
+    let id = item.record.Value
+    id.value
+
 let private toolItem id kind sequence state text =
     ({
         id = id
@@ -453,7 +457,13 @@ let private existingTests =
                                 before.conversations.Add(
                                     "other",
                                     { other with
-                                        gitBranchCache = Some(other.workdir, other.session, Some "topic")
+                                        gitBranchCache =
+                                            Some
+                                                {
+                                                    directory = other.workdir
+                                                    session = other.session
+                                                    branch = Some "topic"
+                                                }
                                     }
                                 )
                         }
@@ -724,17 +734,15 @@ let private existingTests =
                         ] do
                         let item =
                             (original
-                             |> ClientItem.metadata (
-                                 Some
-                                     { ItemMetadata.empty with
-                                         shell =
-                                             Some(
-                                                 ShellMetadata.Retained(
-                                                     Option.map2 (fun offset length -> offset, length) offset length
-                                                 )
+                             |> fun item ->
+                                 { item with
+                                     body =
+                                         ClientItemBody.CapturedShell(
+                                             ShellMetadata.Retained(
+                                                 Option.map2 (fun offset length -> offset, length) offset length
                                              )
-                                     }
-                             ))
+                                         )
+                                 })
 
                         let state =
                             { initial with
@@ -847,7 +855,7 @@ let private existingTests =
                         TestJson.element (
                             TestJson.objectValue
                                 [
-                                    "record", box (item.record.Value.value)
+                                    "record", box (retainedId item)
                                     "field", box (TestJson.objectValue [ "kind", box "text" ])
                                     "complete", box (true)
                                 ]
@@ -993,7 +1001,7 @@ let private existingTests =
                                      TestJson.element (
                                          TestJson.objectValue
                                              [
-                                                 "record", box (item.record.Value.value)
+                                                 "record", box (retainedId item)
                                                  "field", box (TestJson.objectValue [ "kind", box "text" ])
                                                  "range_start", box (start)
                                                  "range_end", box (finish)
@@ -1190,7 +1198,11 @@ let private existingTests =
 
                     current <-
                         { current with
-                            panel = Some(ClientPanel.create (PanelId 0L) current.selected PanelPage.Alerts)
+                            panelStack =
+                                PanelStack.show (
+                                    (ClientPanel.create (PanelId 0L) current.selected PanelPage.Alerts),
+                                    []
+                                )
                         }
 
                     let panels =
@@ -1857,7 +1869,7 @@ let private existingTests =
                              TestJson.element (
                                  TestJson.objectValue
                                      [
-                                         "record", box (item.record.Value.value)
+                                         "record", box (retainedId item)
                                          "field", box (TestJson.objectValue [ "kind", box "text" ])
                                          "range_start", box (0L)
                                          "range_end", box (4L)
@@ -1882,12 +1894,17 @@ let private existingTests =
                         ({ toolItem "call:tool" ItemKind.Tool 10L ItemState.Returned "preview" with
                             availability = Some ContentAvailability.Chunked
                          }
-                         |> ClientItem.metadata (
-                             Some
-                                 { ItemMetadata.empty with
-                                     shell = Some(ShellMetadata.Retained(Some(1, 2)))
+                         |> fun item ->
+                             match item.body with
+                             | ClientItemBody.Tool tool ->
+                                 { item with
+                                     body =
+                                         ClientItemBody.Tool
+                                             { tool with
+                                                 output = ToolOutput.Shell(ShellMetadata.Retained(Some(1, 2)))
+                                             }
                                  }
-                         ))
+                             | _ -> failtest "Expected a tool item")
 
                     let initial = ClientState.create "/project" "main"
 
@@ -1942,7 +1959,7 @@ let private existingTests =
                                      TestJson.element (
                                          TestJson.objectValue
                                              [
-                                                 "record", box (item.record.Value.value)
+                                                 "record", box (retainedId item)
                                                  "field", box (TestJson.objectValue [ "kind", box "text" ])
                                                  "range_start", box (0L)
                                                  "range_end", box (3L)
@@ -2028,7 +2045,7 @@ let private existingTests =
                         "the first read targets the old CallObservation"
 
                     let partial, effects =
-                        reply oldItem.record.Value.value oldId 0L 4L 9L false "old " readingOld
+                        reply (retainedId oldItem) oldId 0L 4L 9L false "old " readingOld
 
                     let oldContinuationId, _ = request effects
 
@@ -2070,7 +2087,7 @@ let private existingTests =
                         "new CallObservation starts at byte zero"
 
                     let afterOld, oldEffects =
-                        reply oldItem.record.Value.value oldContinuationId 4L 9L 9L true "exact" readingNew
+                        reply (retainedId oldItem) oldContinuationId 4L 9L 9L true "exact" readingNew
 
                     Expect.isEmpty oldEffects "stale CallObservation produces no copy"
                     Expect.equal afterOld.pendingCopy readingNew.pendingCopy "old response leaves the new copy pending"
@@ -2081,7 +2098,7 @@ let private existingTests =
                         "old text is ignored"
 
                     let completed, copyEffects =
-                        reply newItem.record.Value.value newId 0L 9L 9L true "new exact" afterOld
+                        reply (retainedId newItem) newId 0L 9L 9L true "new exact" afterOld
 
                     Expect.equal
                         copyEffects
@@ -2284,7 +2301,10 @@ module private Rewind =
             | _ -> None)
 
     let private initial () =
-        let connected = { ready () with connected = true }
+        let connected =
+            { ready () with
+                connection = ConnectionState.Connected
+            }
 
         let created, effects =
             ClientTransition.update 0L (ClientEvent.Act(ClientAction.LoadHistory(None, None))) connected
@@ -2351,7 +2371,7 @@ module private Rewind =
         Expect.equal buffer[column, row].Style.Foreground palette.Accent "the selected prompt is highlighted"
 
         Expect.isFalse
-            (buffer[column, row].Style.Attributes.HasFlag TextAttributes.Dim)
+            ((buffer[column, row].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
             "the selected prompt is not dimmed"
 
         Expect.isNone reader.Cursor "scrubbing leaves no text cursor"
@@ -2412,7 +2432,7 @@ module private Rewind =
                         Expect.equal buffer[x, y].Style.Foreground palette.Muted "later text uses the muted color"
 
                         Expect.isTrue
-                            (buffer[x, y].Style.Attributes.HasFlag TextAttributes.Dim)
+                            ((buffer[x, y].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
                             "later text is drawn dimmed"
 
                         state <- prepared

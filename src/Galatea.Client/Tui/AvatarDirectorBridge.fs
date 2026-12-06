@@ -251,13 +251,18 @@ module internal AvatarDirectorBridge =
             else
                 memory.turn
 
-        let completed =
-            continuing
-            && wasStepping
-            && not stepping
-            && not (snapshot.hasQuestion)
-            && not (session |> Option.exists (fun value -> value.state = SessionRunState.Waiting))
-            && (turn |> Option.exists (fun turn -> turn.answered && not turn.failed))
+        let completedTurn =
+            turn
+            |> Option.filter (fun turn ->
+                continuing
+                && wasStepping
+                && not stepping
+                && not snapshot.hasQuestion
+                && not (session |> Option.exists (fun value -> value.state = SessionRunState.Waiting))
+                && turn.answered
+                && not turn.failed)
+
+        let completed = completedTurn.IsSome
 
         let compact =
             if compactStarting then
@@ -272,15 +277,16 @@ module internal AvatarDirectorBridge =
 
         let compacted =
             continuing
-            && compact.IsSome
             && not failed
-            && (changed
-                |> List.exists (fun item ->
-                    item.kind = ItemKind.Summary
-                    && item.state = ItemState.Complete
-                    && (match item.recordPosition, compact.Value.afterPosition with
-                        | Some now, Some before -> now > before
-                        | _ -> true)))
+            && (compact
+                |> Option.exists (fun compact ->
+                    changed
+                    |> List.exists (fun item ->
+                        item.kind = ItemKind.Summary
+                        && item.state = ItemState.Complete
+                        && (match item.recordPosition, compact.afterPosition with
+                            | Some now, Some before -> now > before
+                            | _ -> true))))
 
         let compact =
             if
@@ -343,23 +349,22 @@ module internal AvatarDirectorBridge =
             completedTurns = memory.completedTurns + (if completed then 1 else 0)
             completedCompactions = memory.completedCompactions + (if compacted then 1 else 0)
             lastTurnDurationSeconds =
-                if completed then
+                match completedTurn with
+                | Some turn ->
                     float (
                         (if snapshot.transitionMs > 0L then
                              snapshot.transitionMs
                          else
                              nowMs)
-                        - turn.Value.startedMs
+                        - turn.startedMs
                     )
                     / 1000.
                     |> max 0.
-                else
-                    memory.lastTurnDurationSeconds
+                | None -> memory.lastTurnDurationSeconds
             lastTurnToolCount =
-                if completed then
-                    turn.Value.tools.Count
-                else
-                    memory.lastTurnToolCount
+                match completedTurn with
+                | Some turn -> turn.tools.Count
+                | None -> memory.lastTurnToolCount
             lastModelActivityMs = lastActivity
         }
 

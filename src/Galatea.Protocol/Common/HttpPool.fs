@@ -5,7 +5,9 @@ open System.Net
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
+open Galatea
 
+[<NoComparison>]
 type private ProxyEntry =
     {
         endpoint: string
@@ -15,7 +17,7 @@ type private ProxyEntry =
     }
 
 type internal HttpPool(makeDirect: unit -> HttpMessageHandler) =
-    let gate = obj ()
+    let gate = Lock()
 
     let direct =
         lazy (new HttpClient(makeDirect (), Timeout = Timeout.InfiniteTimeSpan))
@@ -54,7 +56,7 @@ type internal HttpPool(makeDirect: unit -> HttpMessageHandler) =
     member _.Use(route: (Uri * (ICredentials | null)) option, action: HttpClient -> Task<'T>) =
         task {
             let client, release =
-                lock gate (fun () ->
+                Sync.withLock gate (fun () ->
                     ObjectDisposedException.ThrowIf(disposed, "HttpPool")
 
                     match route with
@@ -62,7 +64,7 @@ type internal HttpPool(makeDirect: unit -> HttpMessageHandler) =
                     | Some(uri, credentials) ->
                         let lease entry =
                             entry.users <- entry.users + 1
-                            entry.client, (fun () -> lock gate (fun () -> entry.users <- entry.users - 1))
+                            entry.client, (fun () -> Sync.withLock gate (fun () -> entry.users <- entry.users - 1))
 
                         match
                             proxies
@@ -86,7 +88,7 @@ type internal HttpPool(makeDirect: unit -> HttpMessageHandler) =
 
                                 client,
                                 (fun () ->
-                                    lock gate (fun () ->
+                                    Sync.withLock gate (fun () ->
                                         if overflow.Remove client then
                                             client.Dispose()))
                             else
@@ -109,7 +111,7 @@ type internal HttpPool(makeDirect: unit -> HttpMessageHandler) =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
+            Sync.withLock gate (fun () ->
                 disposed <- true
 
                 if direct.IsValueCreated then

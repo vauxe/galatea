@@ -1020,8 +1020,8 @@ let private companionTests =
                                 ]
                             |> draw 80 24
 
-                        Expect.isTrue cells.Graphics.IsNone "cell output"
-                        Expect.isTrue shaded.Graphics.IsNone "frosted cell output"
+                        Expect.isTrue (ValueOption.isNone cells.Graphics) "cell output"
+                        Expect.isTrue (ValueOption.isNone shaded.Graphics) "frosted cell output"
 
                         Expect.notEqual
                             shaded[40, 12].Style.Foreground
@@ -1333,7 +1333,7 @@ let private cadenceTests =
                                     if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                         failtest "discovery was not released"
 
-                                [], [ string call ]),
+                                ([]: string list), [ string call ]),
                             (fun action ->
                                 task {
                                     actions.Enqueue action

@@ -172,6 +172,7 @@ type DirectorOutput =
     }
 
 
+[<NoComparison>]
 type PmxDirective =
     {
         Expression: Expression

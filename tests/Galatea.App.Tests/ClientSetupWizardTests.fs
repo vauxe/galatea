@@ -148,10 +148,12 @@ let private fixtureServices baseline : Services =
         save = fun _ _ _ -> Task.FromResult(Ok SettingsFixtures.defaults)
         saveCompanion =
             fun _ options ->
-                Ok
-                    { ClientPreferences.defaults with
-                        companion = options
-                    }
+                Task.FromResult(
+                    Ok
+                        { ClientPreferences.defaults with
+                            companion = options
+                        }
+                )
         sandboxHint = fun () -> None
     }
 
@@ -3042,6 +3044,7 @@ let private unitTests =
                             email = None
                             tokens = tokens
                         }
+                    |> Result.defaultWith (fst >> _.message >> failtest)
 
                     let snapshot = host.Get None |> Result.defaultWith failtest
                     Expect.isFalse snapshot.provider_readiness["team"].credential_present "unusable registration"
@@ -3415,10 +3418,10 @@ let private unitTests =
                                                 if sidecar = host then
                                                     Providers.ChatGptCredentials.readText host
                                                 else
-                                                    "test-host"
+                                                    Ok "test-host"
                                             )
                                     openBrowser =
-                                        fun _ -> failtest "Malformed registration should precede browser launch"
+                                        fun _ _ -> failtest "Malformed registration should precede browser launch"
                                     grant = fun _ _ -> failtest "Unexpected grant"
                                     signingKeys = fun _ -> failtest "Unexpected keys"
                                 }
@@ -3729,17 +3732,20 @@ let private unitTests =
                     let started =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    use release = new ManualResetEventSlim(false)
+                    let release =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let services =
                         { services with
                             saveCompanion =
                                 fun baseline options ->
-                                    if options = first then
-                                        started.SetResult()
-                                        release.Wait(timeout.Token)
+                                    task {
+                                        if options = first then
+                                            started.SetResult()
+                                            do! release.Task.WaitAsync(timeout.Token)
 
-                                    services.saveCompanion baseline options
+                                        return! services.saveCompanion baseline options
+                                    }
                         }
 
                     let tasks = ResizeArray<Task>()
@@ -3758,7 +3764,7 @@ let private unitTests =
                     worker.Run(Effect.SaveCompanion(Guid.NewGuid(), CompanionOptions.defaults, first))
                     do! started.Task.WaitAsync(timeout.Token)
                     worker.Run(Effect.SaveCompanion(Guid.NewGuid(), first, latest))
-                    release.Set()
+                    release.TrySetResult() |> ignore
                     do! Task.WhenAll(tasks).WaitAsync(timeout.Token)
 
                     let saved =
@@ -4284,7 +4290,9 @@ let private unitTests =
                         let style = buffer[x, y].Style
 
                         Expect.equal
-                            (style.Foreground, style.Background, style.Attributes.HasFlag TextAttributes.Dim)
+                            (style.Foreground,
+                             style.Background,
+                             (style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
                             (foreground, background, dim)
                             text
 
@@ -4485,7 +4493,7 @@ let private unitTests =
                     setup =
                         Some
                             { waiting.setup.Value with
-                                loading = None
+                                settings = LoadFailed "Unavailable"
                                 feedback = Some(Problem "Unavailable")
                             }
                 }
@@ -4746,7 +4754,9 @@ let private terminalTests =
                 use fixture = new CompanionPackFixture.PackFixture()
                 use peer = new ClientConnectionFixture()
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
-                use release = new ManualResetEventSlim(false)
+
+                let release =
+                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let started =
                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -4761,11 +4771,13 @@ let private terminalTests =
                         companionPacks = fun () -> [ { pack with Id = "grok" }; { pack with Id = "claude" } ], []
                         saveCompanion =
                             fun baseline options ->
-                                if options.Mode = CompanionMode.Character "claude" then
-                                    started.SetResult()
-                                    release.Wait(stop.Token)
+                                task {
+                                    if options.Mode = CompanionMode.Character "claude" then
+                                        started.SetResult()
+                                        do! release.Task.WaitAsync(stop.Token)
 
-                                local.saveCompanion baseline options
+                                    return! local.saveCompanion baseline options
+                                }
                     }
 
                 let owner =
@@ -4803,7 +4815,7 @@ let private terminalTests =
                                         ClientAction.StepSetting(FormField.Companion CompanionSettingField.Display, 1)
                                     )
 
-                                    release.Set()),
+                                    release.TrySetResult() |> ignore),
                                 stop.Token
                             )
 
@@ -4826,7 +4838,7 @@ let private terminalTests =
                 do!
                     Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
                         task {
-                            release.Set()
+                            release.TrySetResult() |> ignore
                             stop.Cancel()
                             do! running
                         })
@@ -5026,8 +5038,10 @@ let private terminalTests =
                             Ok "/keys/deepseek.key"
                 }
 
+            let device = TestTerminalDevice(120, 36)
+
             let! result =
-                interact 120 36 services preferences (fun device token ->
+                interactWith device ignore services preferences (fun device token ->
                     task {
                         do! waitFor device "Other / Custom" token
                         device.Push "\u001b[A\r"
@@ -5044,12 +5058,13 @@ let private terminalTests =
                         device.Push "X\r"
                         do! waitFor device "deepseek-flash" token
                         device.Push "\r"
-                        let! secret = captured.Task.WaitAsync token
-                        Expect.equal secret "aXb" "same editor and cursor after live resize"
-                        Expect.isFalse (device.Output.Contains secret) "secret is absent from all terminal output"
                     })
 
             Expect.isSome result "model saved after resizing"
+            Expect.isTrue captured.Task.IsCompletedSuccessfully "secret captured before wizard exit"
+            let secret = captured.Task.Result
+            Expect.equal secret "aXb" "same editor and cursor after live resize"
+            Expect.isFalse (device.Output.Contains secret) "secret is absent from all terminal output"
         }
         testCaseAsync "Saved provider and starter headers are skipped going down and up"
         <| async {
@@ -5790,7 +5805,12 @@ let private terminalTests =
 
             let signIn _ _ _ _ =
                 attempts <- attempts + 1
-                Task.FromCanceled<Providers.ChatGptOAuth.Registration>(CancellationToken(true))
+
+                Task.FromCanceled<
+                    Result<Providers.ChatGptOAuth.Registration, Galatea.Agent.ProviderError * string option>
+                 >(
+                    CancellationToken(true)
+                )
 
             let services =
                 { fixtureServices initial with
@@ -5953,7 +5973,7 @@ let private terminalTests =
                     saveCompanion =
                         fun _ options ->
                             savedOptions <- Some options
-                            Ok { preferences with companion = options }
+                            Task.FromResult(Ok { preferences with companion = options })
                 }
 
             let! result =

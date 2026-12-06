@@ -4,6 +4,7 @@ open Galatea.App.Common
 open System
 open System.Diagnostics
 open System.IO
+open System.Threading
 open System.Text.Json
 open Galatea.Terminal
 
@@ -23,6 +24,7 @@ type private FrameSample =
 /// Optional, bounded diagnostics. The UI thread owns selection and observation.
 type FrameMeasurements(path: string) =
     let samples = Array.zeroCreate<FrameSample> 4096
+    let mutable disposed = 0
     let mutable count = 0L
     let mutable selected = None
     let mutable lastSequence = 0L
@@ -87,71 +89,72 @@ type FrameMeasurements(path: string) =
 
     interface IDisposable with
         member _.Dispose() =
-            let retained = samples[.. int (min count (int64 samples.Length)) - 1]
+            if Interlocked.Exchange(&disposed, 1) = 0 then
+                let retained = samples[.. int (min count (int64 samples.Length)) - 1]
 
-            let metric (name: string) select (w: Utf8JsonWriter) =
-                let values =
-                    retained |> Array.map select |> Array.filter Double.IsFinite |> Array.sort
+                let metric (name: string) select (w: Utf8JsonWriter) =
+                    let values =
+                        retained |> Array.map select |> Array.filter Double.IsFinite |> Array.sort
 
-                let percentile fraction =
-                    if values.Length = 0 then
-                        0.
-                    else
-                        values[min (values.Length - 1) (int (float values.Length * fraction))]
-
-                w.WriteStartObject()
-                w.WriteNumber("maximumMs", percentile 1.)
-                w.WriteNumber("meanMs", if values.Length = 0 then 0. else Array.average values)
-                w.WriteNumber("medianMs", percentile 0.5)
-                w.WriteString("name", name)
-                w.WriteNumber("p95Ms", percentile 0.95)
-                w.WriteNumber("p99Ms", percentile 0.99)
-                w.WriteNumber("samples", values.Length)
-                w.WriteEndObject()
-
-            let observationSeconds = milliseconds (lastWrittenAt - firstWrittenAt) / 1000.
-
-            let json =
-                JsonCodec.writeString JsonCodec.indented (fun w ->
-                    w.WriteStartObject()
-                    w.WriteNumber("completedFrames", count)
-                    w.WriteStartArray "metrics"
-                    metric "frameAgeAtWrite" _.FrameAge w
-                    metric "completedSlotWait" _.SlotWait w
-                    metric "snapshotCapture" _.Capture w
-                    metric "renderReadback" _.Render w
-                    metric "uiComposition" _.Composition w
-                    metric "terminalWrite" _.Write w
-                    metric "newInputSnapshotToWrite" _.InputAge w
-                    metric "writtenFrameInterval" _.Interval w
-                    w.WriteEndArray()
-                    w.WriteNumber("observationSeconds", observationSeconds)
-
-                    w.WriteString(
-                        "samplePolicy",
-                        "Last 4096 observations; input age counts the first observed frame after each render-input publication, not physical input latency."
-                    )
-
-                    w.WriteString(
-                        "scope",
-                        "New GPU frames selected for nonempty terminal output; timestamps end at write completion, not terminal display."
-                    )
-
-                    w.WriteNumber(
-                        "writtenFramesPerSecond",
-                        if observationSeconds > 0. then
-                            float (count - 1L) / observationSeconds
-                        else
+                    let percentile fraction =
+                        if values.Length = 0 then
                             0.
-                    )
+                        else
+                            values[min (values.Length - 1) (int (float values.Length * fraction))]
 
-                    w.WriteEndObject())
+                    w.WriteStartObject()
+                    w.WriteNumber("maximumMs", percentile 1.)
+                    w.WriteNumber("meanMs", if values.Length = 0 then 0. else Array.average values)
+                    w.WriteNumber("medianMs", percentile 0.5)
+                    w.WriteString("name", name)
+                    w.WriteNumber("p95Ms", percentile 0.95)
+                    w.WriteNumber("p99Ms", percentile 0.99)
+                    w.WriteNumber("samples", values.Length)
+                    w.WriteEndObject()
 
-            try
-                File.WriteAllText(path, json)
-            with
-            | :? ArgumentException
-            | :? IOException
-            | :? NotSupportedException
-            | :? UnauthorizedAccessException
-            | :? Security.SecurityException -> ()
+                let observationSeconds = milliseconds (lastWrittenAt - firstWrittenAt) / 1000.
+
+                let json =
+                    JsonCodec.writeString JsonCodec.indented (fun w ->
+                        w.WriteStartObject()
+                        w.WriteNumber("completedFrames", count)
+                        w.WriteStartArray "metrics"
+                        metric "frameAgeAtWrite" _.FrameAge w
+                        metric "completedSlotWait" _.SlotWait w
+                        metric "snapshotCapture" _.Capture w
+                        metric "renderReadback" _.Render w
+                        metric "uiComposition" _.Composition w
+                        metric "terminalWrite" _.Write w
+                        metric "newInputSnapshotToWrite" _.InputAge w
+                        metric "writtenFrameInterval" _.Interval w
+                        w.WriteEndArray()
+                        w.WriteNumber("observationSeconds", observationSeconds)
+
+                        w.WriteString(
+                            "samplePolicy",
+                            "Last 4096 observations; input age counts the first observed frame after each render-input publication, not physical input latency."
+                        )
+
+                        w.WriteString(
+                            "scope",
+                            "New GPU frames selected for nonempty terminal output; timestamps end at write completion, not terminal display."
+                        )
+
+                        w.WriteNumber(
+                            "writtenFramesPerSecond",
+                            if observationSeconds > 0. then
+                                float (count - 1L) / observationSeconds
+                            else
+                                0.
+                        )
+
+                        w.WriteEndObject())
+
+                try
+                    File.WriteAllText(path, json)
+                with
+                | :? ArgumentException
+                | :? IOException
+                | :? NotSupportedException
+                | :? UnauthorizedAccessException
+                | :? Security.SecurityException -> ()

@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open type TokenKind
+
 open System
 open System.Globalization
 open Galatea.Terminal

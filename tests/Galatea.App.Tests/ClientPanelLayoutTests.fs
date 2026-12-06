@@ -127,7 +127,7 @@ let private existingTests =
                             stepping = true
                             tokens_charged = 147L
                             context =
-                                { root.context with
+                                {
                                     estimated_tokens = Some 300L
                                     window_tokens = 1000L
                                 }
@@ -246,7 +246,7 @@ let private existingTests =
                     Expect.stringContains screen "[Esc Back]" "covered panel indicates back"
 
                     Expect.equal
-                        (clickActions 110 (covered.panel.Value.keyScope.key "escape") covered)
+                        (clickActions 110 (covered.panel.Value.ControlKey "escape") covered)
                         [ ClientAction.Escape ]
                         "back uses Escape"
                 testCase "panel mouse shortcuts dispatch the same scoped actions as their keys"
@@ -380,10 +380,7 @@ let private existingTests =
                         let state = create ()
                         let listKey = slot.terminalKey
 
-                        Expect.equal
-                            state.focusOrigin.key
-                            (Some(state.panel.Value.keyScope.key (listKey)))
-                            "opens on list"
+                        Expect.equal state.focusOrigin.key (Some(state.panel.Value.ControlKey(listKey))) "opens on list"
 
                         let _, tree = frame 110 40 ignore state
                         let top = (find listKey tree).Bounds.Y
@@ -392,7 +389,7 @@ let private existingTests =
 
                         Expect.equal
                             filtering.focusOrigin.key
-                            (Some(filtering.panel.Value.keyScope.key (key)))
+                            (Some(filtering.panel.Value.ControlKey(key)))
                             "slash focuses top rule"
 
                         let _, tree = frame 110 40 ignore filtering
@@ -404,7 +401,7 @@ let private existingTests =
 
                         Expect.equal
                             cleared.focusOrigin.key
-                            (Some(cleared.panel.Value.keyScope.key (listKey)))
+                            (Some(cleared.panel.Value.ControlKey(listKey)))
                             "returns to list"
 
                         Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
@@ -413,7 +410,7 @@ let private existingTests =
 
                         Expect.equal
                             empty.focusOrigin.key
-                            (Some(empty.panel.Value.keyScope.key (listKey)))
+                            (Some(empty.panel.Value.ControlKey(listKey)))
                             "empty filter returns to list"
                 testCase "inline top-rule editors stay visible at 40x12"
                 <| fun () ->
@@ -444,7 +441,7 @@ let private existingTests =
                         Expect.equal
                             next.focusOrigin.key
                             (Some(
-                                next.panel.Value.keyScope.key (
+                                next.panel.Value.ControlKey(
                                     (if kind = PanelKind.Tools then
                                          PanelList.Capabilities
                                      else
@@ -539,7 +536,7 @@ let private existingTests =
                                     let scroll =
                                         match panel.state with
 
-                                        | _ -> panel.keyScope.key "scroll"
+                                        | _ -> panel.ControlKey "scroll"
 
                                     Expect.isTrue (find scroll tree).Element.Focusable "scroll fallback is explicit"
             ]
@@ -584,12 +581,12 @@ module private SheetGeometry =
                             "body measure is bounded in the actual layout"
 
                         Expect.equal
-                            (find (state.panel.Value.keyScope.key "heading") tree).Bounds.Y
+                            (find (state.panel.Value.ControlKey "heading") tree).Bounds.Y
                             baseline.Y
                             "one top rule"
 
                         Expect.equal
-                            (find (state.panel.Value.keyScope.key "keybar") tree).Bounds.Y
+                            (find (state.panel.Value.ControlKey "keybar") tree).Bounds.Y
                             (baseline.Bottom - 1)
                             "keybar is pinned"
 

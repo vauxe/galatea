@@ -78,12 +78,14 @@ type ExternalEditTarget =
     | Composer of EditorKey
     | Panel of scope: PanelId * field: FormField * origin: ActiveSurface
 
+[<NoComparison>]
 type GroupReturn =
     {
         groupId: string
         bookmark: TranscriptBookmark
     }
 
+[<NoComparison>]
 type GroupStream =
     {
         handle: string
@@ -91,6 +93,7 @@ type GroupStream =
         utf8Bytes: int64
     }
 
+[<NoComparison>]
 type GroupView =
     {
         order: GroupOrder
@@ -104,6 +107,7 @@ type GroupView =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type GroupDirectoryEntry =
     | Listed of GroupSummary * GroupView option
     | Viewed of GroupView
@@ -143,6 +147,7 @@ type GroupListRead =
         }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type PanelPage =
     | Hub of HubModel
     | GroupEditor of GroupDetail
@@ -270,6 +275,7 @@ type ListInput<'command> =
     | Invoke of 'command
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type PanelMsg =
     | SelectQuestionOption of string
     | Status of StatusMsg
@@ -303,6 +309,7 @@ type PanelNotice =
         | PanelNotice.Attention text -> text
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
+[<NoComparison>]
 type ClientPanel =
     {
         scope: PanelId
@@ -316,12 +323,16 @@ type ClientPanel =
     member this.name = this.state.kind
     member this.keyScope: PanelKeyScope = { id = this.scope }
 
+    member internal this.ControlKey local =
+        let scope = this.keyScope
+        scope.key local
+
     member this.requestId =
         match this.state with
         | PanelPage.Status status -> status.request
         | _ -> this.request
 
-    member this.listViewKey(list: PanelList) = this.keyScope.key list.terminalKey
+    member this.listViewKey(list: PanelList) = this.ControlKey list.terminalKey
 
 
     member this.settings =
@@ -513,6 +524,7 @@ module ClientPanel =
         { panel with state = page }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type PanelAction =
     | SetField of FormField * TextEditor
     | SetFieldText of FormField * string
@@ -647,6 +659,7 @@ type AttachmentRead =
         discard: bool
     }
 
+[<NoComparison>]
 type RecoveredDraft =
     {
         surface: ActiveSurface
@@ -656,6 +669,7 @@ type RecoveredDraft =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type SubmittedPrompt =
     | Text of text: string * attachments: PendingAttachment list
     | Editor of editor: TextEditor * clearedVersion: int64 option * attachments: PendingAttachment list
@@ -666,6 +680,7 @@ type SubmittedPrompt =
         | SubmittedPrompt.Editor(_, _, attachments) -> attachments
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type PromptDraft =
     | Submitted of surface: ActiveSurface * SubmittedPrompt
     | Recovered of RecoveredDraft
@@ -736,13 +751,28 @@ type Conversation =
 type HistoryRepair = { after: int64; cursor: string option }
 
 /// Focus and reading state are client values, independent of rendered controls.
+type GitBranchCache =
+    {
+        directory: string
+        session: string option
+        branch: string option
+    }
+
+type GitBranchRequest =
+    {
+        id: string
+        directory: string
+        session: string option
+    }
+
+[<NoComparison>]
 type ConversationState =
     {
         binding: Conversation
         previousPermissionMode: SessionPermissionMode option
         workdir: string
-        gitBranchCache: (string * string option * string option) option
-        gitBranchRequest: (string * string * string option) option
+        gitBranchCache: GitBranchCache option
+        gitBranchRequest: GitBranchRequest option
         items: Map<string, ClientItem>
         displayOrder: ImmutableList<string>
         unreadBodies: Set<string>
@@ -1006,6 +1036,7 @@ type FocusIntent =
     | OmniClosed
     | StageVisibility of hidden: bool
 
+[<NoComparison>]
 type SearchReturn =
     {
         target: string
@@ -1013,6 +1044,7 @@ type SearchReturn =
         expanded: Set<string>
     }
 
+[<NoComparison>]
 type FocusReturn =
     {
         surface: ClientFocus option
@@ -1041,6 +1073,7 @@ module FocusReturns =
     let setAvatarOverlay value (returns: FocusReturn) = { returns with avatarOverlay = value }
     let setSearch value (returns: FocusReturn) = { returns with search = value }
 
+[<NoComparison>]
 type ClipboardPending =
     {
         operation: string
@@ -1077,7 +1110,7 @@ type PreferencesPending =
 [<RequireQualifiedAccess>]
 type SessionDestination =
     | Panel of PanelKind
-    | Call of string
+    | Call of CallRef
 
 [<RequireQualifiedAccess>]
 type SpatialNavigation =
@@ -1088,6 +1121,7 @@ type SpatialNavigation =
     | Next
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ClientAction =
     | SearchSessions of cursor: string option
     | OpenBrowserSession of string
@@ -1226,6 +1260,7 @@ type ClientAction =
     /// Leave the background host; with `stop`, first stop the work of every running Session.
     | QuitAgent
 
+[<NoComparison>]
 type OmniPaletteState =
     {
         editor: TextEditor
@@ -1239,6 +1274,7 @@ module internal OmniPaletteState =
             selectedAction = None
         }
 
+[<NoComparison>]
 type PromptSearchState =
     {
         original: TextEditor
@@ -1260,6 +1296,7 @@ type ReferenceState =
     }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ComposerTray =
     | None
     | Slash of index: int
@@ -1267,6 +1304,7 @@ type ComposerTray =
     | Reference of ReferenceState
     | Shortcuts of selected: int
 
+[<NoComparison>]
 type TerminalInteractionState =
     {
         backtrackPrimed: bool
@@ -1359,6 +1397,7 @@ type DirectorConnection =
     | AwaitingRefresh of previous: SessionDetail option * staleCalls: Set<string>
 
 /// Activity derived once from an immutable conversation item map.
+[<NoComparison>]
 type DirectorItems =
     {
         entries: Map<string, ClientItem>
@@ -1413,6 +1452,7 @@ module DirectorItems =
                 changes = None
             }
 
+[<NoComparison>]
 type DirectorSignals =
     {
         session: string option
@@ -1446,6 +1486,7 @@ module DirectorSignals =
             lastModelActivityMs = None
         }
 
+[<NoComparison>]
 type RecordTextProgress =
     {
         nextOffset: int64
@@ -1453,6 +1494,43 @@ type RecordTextProgress =
         text: ClientText
     }
 
+[<RequireQualifiedAccess>]
+type ConnectionState =
+    | Connected
+    | Disconnected
+    | Reconnecting
+
+[<RequireQualifiedAccess; NoComparison>]
+type PanelStack =
+    private
+    | Empty
+    | Covered of (ClientPanel * ClientFocus) list
+    // Keep the existing option object when the visible panel survives a stack update.
+    | Visible of ClientPanel option * (ClientPanel * ClientFocus) list
+
+    member this.panel =
+        match this with
+        | PanelStack.Visible(panel, _) -> panel
+        | _ -> None
+
+    member this.covered =
+        match this with
+        | PanelStack.Visible(_, covered)
+        | PanelStack.Covered covered -> covered
+        | PanelStack.Empty -> []
+
+module PanelStack =
+    let empty = PanelStack.Empty
+
+    let create panel covered =
+        match panel, covered with
+        | Some _, _ -> PanelStack.Visible(panel, covered)
+        | None, [] -> PanelStack.Empty
+        | None, _ -> PanelStack.Covered covered
+
+    let show (panel, covered) = create (Some panel) covered
+
+[<NoComparison>]
 type ClientSnapshot =
     {
         active: ActiveSurface
@@ -1500,14 +1578,18 @@ type ClientSnapshot =
         setupAutoOpen: bool
         setupCompletedAt: int64 option
         starterDismissed: bool
-        panel: ClientPanel option
-        coveredPanels: (ClientPanel * ClientFocus) list
+        panelStack: PanelStack
         interaction: TerminalInteractionState
-        reconnecting: bool
-        connected: bool
+        connection: ConnectionState
         feedback: ClientFeedback
         attention: Set<string>
     }
+
+    member this.connected = this.connection = ConnectionState.Connected
+    member this.reconnecting = this.connection = ConnectionState.Reconnecting
+
+    member this.panel = this.panelStack.panel
+    member this.coveredPanels = this.panelStack.covered
 
     member private this.boundSessions = this.conversations.Values |> Seq.choose _.session
 
@@ -1525,8 +1607,7 @@ type ClientSnapshot =
 
     member this.retainSessions(previous: ClientSnapshot) =
         let samePages =
-            (obj.ReferenceEquals(this.panel, previous.panel)
-             && obj.ReferenceEquals(this.coveredPanels, previous.coveredPanels))
+            obj.ReferenceEquals(this.panelStack, previous.panelStack)
             || (let current = this.sessionPages
                 let prior = previous.sessionPages
 
@@ -1626,6 +1707,7 @@ type ClientSnapshot =
         }
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ClientEvent =
     | Act of ClientAction
     | Setup of SetupWizard.Msg
@@ -1658,6 +1740,7 @@ type ClientEvent =
     | PreferencesSaved of operation: string * result: Result<ClientPreferences, string>
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type ClientEffect =
     /// Lists local paths under a directory whose relative path contains the query.
     | SearchPaths of id: string * directory: string * query: string * delayMs: int

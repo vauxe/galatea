@@ -20,7 +20,14 @@ let private rowText width (row: TranscriptRow) =
     |> Seq.map (fun (_, cell) -> cell.text)
     |> String.concat ""
 
-let private makeSession state tokensCharged budgetLimit _balance estimatedTokens windowTokens : SessionDetail =
+let private makeSession
+    state
+    tokensCharged
+    budgetLimit
+    (_balance: int64 option)
+    estimatedTokens
+    windowTokens
+    : SessionDetail =
     {
         group_id = None
         session = "sess-01"
@@ -63,7 +70,7 @@ let private makeState (session: SessionDetail) (items: ClientItem list) =
     let itemMap = items |> List.map (fun item -> item.id, item) |> Map.ofList
 
     { baseState with
-        connected = true
+        connection = ConnectionState.Connected
         nowMs = 4000L
         turnTimings = Map.ofList [ session.session, { startedMs = 0L; stepStartedMs = 0L } ]
         sessions = SessionIndex.Empty.observe DetailSource.Read session
@@ -101,7 +108,9 @@ let private stubRenderer () =
             System.Threading.Tasks.Task.FromResult(new CellFrame(request.Columns, request.Rows))
 
         member _.Pan(_, _, _, _, state) = state
-        member _.Close _ = ()
+
+        member _.CloseAsync _ =
+            System.Threading.Tasks.Task.CompletedTask
     }
 
 let private stubFocusControl () =
@@ -329,7 +338,7 @@ let tests =
                                     for x in 2 .. 1 + tier.Length do
                                         let actual = buffer[x, y].Style
 
-                                        if row.Attributes.HasFlag TextAttributes.Reverse then
+                                        if (row.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse) then
                                             Expect.equal actual row "reverse selection"
                                         else
                                             Expect.equal actual.Background row.Background tier
@@ -586,7 +595,9 @@ let tests =
                                 let style = buffer[x, y].Style
 
                                 Expect.equal
-                                    (style.Foreground, style.Background, style.Attributes.HasFlag TextAttributes.Dim)
+                                    (style.Foreground,
+                                     style.Background,
+                                     (style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
                                     (foreground, background, dim)
                                     text
 
@@ -1045,7 +1056,11 @@ let tests =
                             let headerRail = displayed marker (AlertHeader kind) (glyph "▎")
                             let bodyRail = displayed marker (AlertBody kind) (glyph "▎")
                             Expect.equal header.Style.Foreground color marker
-                            Expect.isTrue (header.Style.Attributes.HasFlag TextAttributes.Bold) marker
+
+                            Expect.isTrue
+                                ((header.Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                                marker
+
                             Expect.equal (headerRail.Style.Foreground, bodyRail.Style.Foreground) (color, color) marker
                             Expect.equal body.Style.Foreground palette.Foreground marker
 
@@ -1120,7 +1135,10 @@ let tests =
                         let cursors =
                             [
                                 for x = 0 to bounds.Width - 1 do
-                                    if buffer[x, emptyY].Style.Attributes.HasFlag TextAttributes.Reverse then
+                                    if
+                                        (buffer[x, emptyY].Style.Attributes &&& TextAttributes.Reverse =
+                                            TextAttributes.Reverse)
+                                    then
                                         yield x
                             ]
 
@@ -1150,7 +1168,7 @@ let tests =
                         Expect.equal ghostedRail.Style.Foreground palette.Muted "ghosted alert rail"
 
                         Expect.isTrue
-                            (ghostedRail.Style.Attributes.HasFlag TextAttributes.Dim)
+                            ((ghostedRail.Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
                             "ghosted rail remains dimmed"
 
                         let fallback =
@@ -1329,7 +1347,7 @@ let tests =
                                 TerminalTheme.selectionStyle palette (TerminalTheme.foreground palette.Keyword)
 
                             Expect.isFalse
-                                (selectedKeyword.Attributes.HasFlag TextAttributes.Reverse)
+                                ((selectedKeyword.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
                                 (sprintf "%s selection uses translucent wash instead of reverse-video" label)
 
                         let buffer = CellBuffer(4, 1)
@@ -1355,7 +1373,7 @@ let tests =
                             "CellBuffer.Dim blends true-color backgrounds toward scrim tint"
 
                         Expect.isTrue
-                            (buffer[1, 0].Style.Attributes.HasFlag TextAttributes.Dim)
+                            ((buffer[1, 0].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
                             "CellBuffer.Dim marks Default/Indexed cells with TextAttributes.Dim"
 
                     testCase "horizon gauge, context badges, and token budgets"
@@ -1598,7 +1616,9 @@ let tests =
                             let style = TerminalTheme.reasoningEffortStyle palette tier
 
                             if tier = "xhigh" then
-                                Expect.isTrue (style.Attributes.HasFlag TextAttributes.Bold) "ANSI xhigh carries bold"
+                                Expect.isTrue
+                                    ((style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                                    "ANSI xhigh carries bold"
 
                             // Two margins, the one-cell model, and its three-cell separator.
                             for room, expected in

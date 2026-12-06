@@ -9,6 +9,7 @@ open System.Collections.Generic
 /// Bounded MMD Vocaloid Motion Data (.vmd) bone and Morph keyframe loader and 30 FPS Bezier evaluator.
 module Vmd =
     [<Struct>]
+    [<NoComparison>]
     type BoneKeyframe =
         {
             Frame: int
@@ -22,6 +23,7 @@ module Vmd =
     [<Struct>]
     type MorphKeyframe = { Frame: int; Weight: float32 }
 
+    [<NoComparison>]
     type BoneTrack = { Bone: int; Keys: BoneKeyframe array }
 
     type MorphTrack =
@@ -30,6 +32,7 @@ module Vmd =
             Keys: MorphKeyframe array
         }
 
+    [<NoComparison>]
     type Clip =
         {
             ModelName: string

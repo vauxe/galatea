@@ -40,8 +40,7 @@ module ClientPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
-    let private awaitingApproval (item: ClientItem) =
-        item.metadata |> Option.exists _.awaiting_approval
+    let private awaitingApproval (item: ClientItem) = item.awaitingApproval
 
     let private toolText expanded (item: ClientItem) (itemText: string) =
         let hasOutput = itemText <> "" && (expanded || item.arguments <> Some itemText)
@@ -129,7 +128,7 @@ module ClientPresentation =
                     TranscriptPresentation.label item.label item.state
         elif kind = TranscriptKind.Shell then
             let command, outcome, warnings =
-                match item.metadata |> Option.bind _.shell with
+                match item.shell with
                 | Some(ShellMetadata.Running command) -> Some command, None, []
                 | Some(ShellMetadata.Completed capture) -> Some capture.command, capture.outcome, capture.warnings
                 | _ -> None, None, []
@@ -192,7 +191,7 @@ module ClientPresentation =
             kind = kind
             summary =
                 (if expanded && kind = TranscriptKind.Tool then
-                     { label with
+                     {
                          parts =
                              label.parts
                              |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart)
@@ -414,7 +413,7 @@ module ClientPresentation =
         let lookupSummary id = projectedSummaries.Value.TryFind id
 
         let lookedUp =
-            System.Collections.Generic.Dictionary<string, TranscriptEntry option>()
+            System.Collections.Generic.Dictionary<string, TranscriptEntry option>(System.StringComparer.Ordinal)
 
         let lookup id =
             match lookedUp.TryGetValue id with
@@ -663,7 +662,7 @@ module ClientPresentation =
                                 state.panel
                                 |> Option.filter (fun active -> active.scope = scope)
                                 |> Option.bind (fun active ->
-                                    slot |> Option.map (PanelWidgets.readerKey >> active.keyScope.key))
+                                    slot |> Option.map (PanelWidgets.readerKey >> active.ControlKey))
                             | _ -> None
 
                     match canvas |> Option.bind bounds with

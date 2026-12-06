@@ -87,7 +87,7 @@ type SessionIndex =
             else
                 source
 
-        { this with
+        {
             instance = Some detail.instance
             detailedIds = this.detailedIds.Add detail.session
             entries =

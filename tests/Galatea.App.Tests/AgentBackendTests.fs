@@ -1463,7 +1463,7 @@ let private projectionTests =
                             SQLitePCL.delegate_progress (fun _ ->
                                 work <- work + 1
                                 0),
-                            null
+                            (null: objnull)
                         )
 
                         try
@@ -1486,7 +1486,7 @@ let private projectionTests =
                                 db,
                                 0,
                                 Unchecked.defaultof<SQLitePCL.delegate_progress>,
-                                null
+                                (null: objnull)
                             )
 
                     let first, _ = read None
@@ -1704,8 +1704,9 @@ let private projectionTests =
                         None
                         Presentation.empty
 
-                Expect.isFalse
-                    (Presentation.observes (Event.Delta(session.id, None, false, "x")))
+                Expect.equal
+                    (Presentation.sessionOf (Event.Delta(session.id, None, false, "x")))
+                    (ValueSome(struct (session.id, false)))
                     "deltas read no store state"
 
                 let second, state =
@@ -3798,6 +3799,128 @@ let private e2eTests =
                         | other -> failtestf "expected tools, got %O" other
                     })
 
+            testCaseTask "agent_manage bind_model exposes only the provider name from the frozen providerProfile"
+            <| fun () ->
+                Fixtures.withDirectory "agent-bind-provider" (fun directory ->
+                    task {
+                        AgentDirectory.initialize directory
+                        let workdir = Directory.CreateDirectory(Path.Combine(directory, "work")).FullName
+                        let keyPath = Path.Combine(directory, "private-key")
+                        let authPath = Path.Combine(directory, "private-auth")
+                        let endpoint = "https://fixture.invalid/v1"
+                        let environment = "PRIVATE_FIXTURE_KEY"
+
+                        let provider kind fields =
+                            TestJson.objectValue (("kind", box kind) :: fields) |> box
+
+                        let providers =
+                            TestJson.objectValue
+                                [
+                                    "file", provider "openai" [ "key_file", box keyPath; "base_url", box endpoint ]
+                                    "environment", provider "openai" [ "key_env", box environment ]
+                                    "subscription", provider "chatgpt" [ "auth_file", box authPath ]
+                                ]
+
+                        let config = TestJson.objectValue [ "providers", box providers ]
+
+                        File.WriteAllText(Path.Combine(directory, "config.json"), TestJson.text config)
+
+                        let rootId, childId =
+                            use store = Store.Open(Config.storeDirectory directory)
+
+                            let bound =
+                                { settings with
+                                    workspace = Workspace.Dir(workdir, WorkspaceAccess.ReadWrite)
+                                    mode = PermissionMode.Auto
+                                    tools = Set.singleton BuiltInTool.AgentManage
+                                }
+
+                            let create parent =
+                                store.CreateSession(bound, parent, None, at, ?origin = Fixtures.originFor store parent)
+                                |> Result.defaultWith failtest
+
+                            let root = create None
+                            let child = create (Some root.id)
+                            let text (SessionId id) = id
+                            text root.id, text child.id
+
+                        let model = FakeModel()
+                        let providers = [ "file"; "environment"; "subscription" ]
+
+                        let calls =
+                            providers
+                            |> List.map (fun name ->
+                                {
+                                    id = name
+                                    name = BuiltInTool.AgentManage
+                                    arguments =
+                                        TestJson.objectValue
+                                            [
+                                                "action", box "bind_model"
+                                                "session", box childId
+                                                "provider", box name
+                                                "model", box "bound-model"
+                                            ]
+                                        |> TestJson.text
+                                })
+
+                        model.Reply("bind the child", calls)
+                        model.Reply("done", [])
+
+                        do!
+                            backend directory model (fun client _ ->
+                                task {
+                                    let! _ = client.Subscribe(Some rootId)
+                                    let! accepted = client.Ask(toSession "bind-child" rootId "Bind the child.")
+                                    let _, _, position = acceptedOf accepted
+                                    let! _ = client.Idle(rootId, position + 1L)
+                                    Expect.hasLength model.Requests 2 "the model received the three tool results"
+
+                                    let results =
+                                        (List.last model.Requests).messages
+                                        |> List.choose (fun message ->
+                                            match message.body with
+                                            | MessageBody.Result(call, reply) -> Some(call, reply)
+                                            | _ -> None)
+
+                                    Expect.hasLength results providers.Length "all three bindings succeeded"
+
+                                    for provider, reply in results do
+                                        let json =
+                                            match reply with
+                                            | TaskReply.Finished(Outcome.Returned [ Part.Text json ]) -> json
+                                            | _ -> failtestf "Binding %s failed: %O" provider reply
+
+                                        use result = JsonDocument.Parse json
+                                        let fields = result.RootElement
+
+                                        Expect.equal
+                                            (fields.GetProperty("provider").GetString())
+                                            provider
+                                            "provider is the configured name"
+
+                                        Expect.sequenceEqual
+                                            (fields.EnumerateObject() |> Seq.map _.Name |> Seq.sort)
+                                            [ "model"; "provider"; "reasoning_effort"; "session_id" ]
+                                            "the tool reports only binding fields"
+
+                                        for hidden in
+                                            [
+                                                "key_file"
+                                                "key_env"
+                                                "auth_file"
+                                                "base_url"
+                                                keyPath
+                                                authPath
+                                                endpoint
+                                                environment
+                                            ] do
+                                            Expect.isFalse
+                                                (json.Contains(hidden, StringComparison.Ordinal))
+                                                "the model never sees the frozen provider configuration"
+                                })
+                    })
+
             testCaseTask "only Roots can select delegation tools through the client"
             <| fun () ->
                 Fixtures.withDirectory "delegation-catalog" (fun directory ->
@@ -4942,14 +5065,14 @@ let private traceStoreQueries onSql (store: Store) run =
                 Threading.Interlocked.Increment(&versions) |> ignore)
 
     for db in connections do
-        SQLitePCL.raw.sqlite3_trace (db, trace, null)
+        SQLitePCL.raw.sqlite3_trace (db, trace, (null: objnull))
 
     try
         let result = run ()
         result, (count, versions)
     finally
         for db in connections do
-            SQLitePCL.raw.sqlite3_trace (db, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null)
+            SQLitePCL.raw.sqlite3_trace (db, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, (null: objnull))
 
 let private countStoreQueries store run = traceStoreQueries ignore store run
 
@@ -5081,13 +5204,17 @@ let private summaryTests =
 
                     let opened, _ =
                         traceStoreQueries startupSql.Enqueue store (fun () ->
-                            AgentService.Open(
-                                directory,
-                                ClientSettings.State(directory, config),
-                                store,
-                                transport,
-                                services
-                            ))
+                            AgentService
+                                .Open(
+                                    directory,
+                                    ClientSettings.State(directory, config),
+                                    store,
+                                    transport,
+                                    services,
+                                    CancellationToken.None
+                                )
+                                .GetAwaiter()
+                                .GetResult())
 
                     use service = opened
 
@@ -5279,7 +5406,7 @@ let private summaryTests =
                             store.DeleteGroup(group, at) |> Result.defaultWith failtest
 
                             for id in worker.id :: others do
-                                store.DeleteRows id |> ignore
+                                store.DeleteRows(id, at) |> ignore
 
                     let thirty = checkPage 30
                     let threeHundred = checkPage 300
@@ -5313,7 +5440,7 @@ let private summaryTests =
                             SQLitePCL.delegate_progress (fun _ ->
                                 steps <- steps + 1
                                 0),
-                            null
+                            (null: objnull)
                         )
 
                         try
@@ -5334,7 +5461,7 @@ let private summaryTests =
                                 db,
                                 0,
                                 Unchecked.defaultof<SQLitePCL.delegate_progress>,
-                                null
+                                (null: objnull)
                             )
 
                     let early, earlyCost, _ = readTie "2:5000:tie-020"
@@ -5367,7 +5494,7 @@ let private summaryTests =
                         "idle streams retain index order"
 
                     for key in keys do
-                        store.DeleteRows(SessionId key) |> ignore
+                        store.DeleteRows(SessionId key, at) |> ignore
 
                     let unicode = [ "tie-𐀀"; "tie-"; "tie-z" ]
 
@@ -5394,7 +5521,7 @@ let private summaryTests =
                     Expect.equal (unicodePages None) sorted "seek follows UTF-16 ordinal order"
 
                     for key in unicode do
-                        store.DeleteRows(SessionId key) |> ignore
+                        store.DeleteRows(SessionId key, at) |> ignore
 
                     let observed =
                         store.CreateSession(settings, None, Some "observation", at)
@@ -5426,7 +5553,7 @@ let private summaryTests =
 
                     Expect.equal counts [ (0, 0); (1, 0); (1, 0) ] "one query for each nonempty batch"
 
-                    store.DeleteRows observed.id |> ignore
+                    store.DeleteRows(observed.id, at) |> ignore
 
                     let list query =
                         service.SessionPage query |> Result.defaultWith failtest
@@ -5465,7 +5592,7 @@ let private summaryTests =
                     |> ignore
 
                     Expect.equal (rest ()) tail "closing an earlier row preserves the cursor"
-                    store.DeleteRows seeded.Head.id |> ignore
+                    store.DeleteRows(seeded.Head.id, at) |> ignore
                     Expect.equal (rest ()) tail "deleting an earlier row preserves the cursor"
 
                     store.CreateSession(
@@ -5484,7 +5611,7 @@ let private summaryTests =
                         Expect.isError (service.SessionPage { query with cursor = Some bad }) ("reject " + bad)
 
                     for session in seeded do
-                        store.DeleteRows session.id |> ignore
+                        store.DeleteRows(session.id, at) |> ignore
 
                     let probe =
                         store.CreateSession(
@@ -5545,7 +5672,7 @@ let private summaryTests =
 
                         Expect.isNone page.cursor "unmatched rows do not count toward paging"
 
-                    store.DeleteRows probe.id |> ignore
+                    store.DeleteRows(probe.id, at) |> ignore
 
                     let rows =
                         (list
@@ -5685,13 +5812,14 @@ let private configTests =
                                 close = fun () -> Task.CompletedTask
                             }
 
-                        use service =
+                        use! service =
                             AgentService.Open(
                                 directory,
                                 ClientSettings.State(directory, config),
                                 store,
                                 transport,
-                                services
+                                services,
+                                CancellationToken.None
                             )
 
                         let current = service.Host.CreateSession settings |> Result.defaultWith failtest
@@ -6715,13 +6843,14 @@ let private asyncDeletionTests =
                                 close = fun () -> Task.CompletedTask
                             }
 
-                        use service =
+                        use! service =
                             AgentService.Open(
                                 directory,
                                 ClientSettings.State(directory, config),
                                 store,
                                 transport,
-                                services
+                                services,
+                                CancellationToken.None
                             )
 
                         let create () =
@@ -8358,8 +8487,15 @@ let private batchStorageTests =
                         close = fun () -> Task.CompletedTask
                     }
 
-                use service =
-                    AgentService.Open(directory, ClientSettings.State(directory, config), store, transport, services)
+                use! service =
+                    AgentService.Open(
+                        directory,
+                        ClientSettings.State(directory, config),
+                        store,
+                        transport,
+                        services,
+                        CancellationToken.None
+                    )
 
                 let send request =
                     ClientHandlers.respond (AgentRequests.handle service) request CancellationToken.None

@@ -1,11 +1,15 @@
 namespace Galatea.Agent
 
 open System
+open System.Buffers
 open System.IO
 open Microsoft.Data.Sqlite
 open StoreSql
 
 module internal StoreSessions =
+    let private invalidFileNameCharacters =
+        SearchValues.Create(ReadOnlySpan(Path.GetInvalidFileNameChars()))
+
     let sessionSettings parent (settings: Settings) =
         if Option.isSome parent then
             { settings with
@@ -117,12 +121,12 @@ module internal StoreSessions =
         transaction
         settings
         parent
-        title
+        (title: string option)
         now
         chosenId
-        selector
+        (selector: string option)
         origin
-        budget
+        (budget: int64 option)
         (autoClose: bool)
         activatedTools
         =
@@ -155,8 +159,8 @@ module internal StoreSessions =
             | Some(SessionId chosen) when
                 String.IsNullOrWhiteSpace chosen
                 || chosen.Length > 128
-                || chosen.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-                || chosen.StartsWith(".", StringComparison.Ordinal)
+                || chosen.AsSpan().ContainsAny invalidFileNameCharacters
+                || chosen[0] = '.'
                 ->
                 Error "A Session ID must be a plain file name."
             | Some(SessionId chosen) when (sessionIn transaction (SessionId chosen)).IsSome ->

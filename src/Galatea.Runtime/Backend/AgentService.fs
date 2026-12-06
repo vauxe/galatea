@@ -1,6 +1,7 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Globalization
 open System.IO
 open System.Runtime.ExceptionServices
 open System.Threading
@@ -14,6 +15,7 @@ open Galatea.App.Tools
 open Galatea.App.Providers
 open Galatea.App.Common.ResultWorkflow
 
+[<NoComparison>]
 type private ReservationAttempt =
     | Acquired of IDisposable
     | Wait of Task
@@ -27,16 +29,18 @@ type internal AgentService
         configuration: ClientSettings.State,
         store: Store,
         transport: SocketInput.SocketTransport,
-        services: Services
+        services: Services,
+        worktreeNotices: string list,
+        stopping: CancellationTokenSource,
+        createHost: HostConfig -> Host
     ) as this =
-    let ready =
-        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let model = services.model ModelThinking.Configured
     let instance = transport.Instance
-    let groupPublish = obj ()
-    let sessionPublish = obj ()
-    let profileGate = obj ()
+    // Group updates can publish member Sessions. Session updates leave their gate before publishing a Group.
+    let groupPublish = Lock()
+    let sessionPublish = Lock()
+    let profileGate = Lock()
 
     let mutable presentation = Presentation.empty
 
@@ -220,18 +224,24 @@ type internal AgentService
                 }
         }
 
-    let worktreeNotices = WorktreeHost.reconcileStartup directory store
+    let readableWorktrees (reader: Session) cancellation =
+        let common =
+            lazy
+                (match reader.settings.directory with
+                 | Some path -> WorktreeHost.gitCommonDir path cancellation
+                 | None -> Task.FromResult None)
 
-    let canReadWorktree reader =
-        let authorized =
+        let allowed =
             HostConfig.worktreeReader
                 store
-                (fun reader ->
-                    let common = reader.settings.directory |> Option.bind WorktreeHost.tryGitCommonDir
-                    fun tree -> common |> Option.exists (HostFilePath.samePath tree.repoRoot))
+                (fun tree _ ->
+                    task {
+                        let! repo = common.Value
+                        return repo |> Option.exists (HostFilePath.samePath tree.repoRoot)
+                    })
                 reader
 
-        fun tree -> authorized tree && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
+        fun tree -> allowed tree cancellation
 
     let hostConfig =
         let snapshot = currentTools ()
@@ -239,6 +249,7 @@ type internal AgentService
         let defaults = HostConfig.defaults store model snapshot.adapters
 
         { defaults with
+            providerName = modelProfile >> Option.map _.provider
             retainedResult = SkillTool.loadedName
             retentionHeading = "Latest loaded Skills:"
             instructions = fun session offered -> instructions session.settings offered
@@ -291,8 +302,13 @@ type internal AgentService
                                     None)
                             |> Set.ofList
                     })
-            canReadWorktree = canReadWorktree
-            discardWorktree = WorktreeHost.discardUnclaimed directory store
+            canReadWorktree =
+                fun reader tree ct ->
+                    task {
+                        let! allowed = readableWorktrees reader ct tree
+                        return allowed && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
+                    }
+            discardWorktree = WorktreeHost.discardUnclaimedAsync directory store
             acquireWorktree = WorktreeHost.acquireWorktree directory store defaults.maxActiveWorktrees
             applyWorktree = WorktreeHost.applyWorktree directory
             sealWorktree = WorktreeHost.sealWorktree directory
@@ -300,59 +316,94 @@ type internal AgentService
             stop = services.stop
             onSessionCleared = services.fileTracker.ClearSession
             permissionScope =
-                fun session scope ->
-                    result {
-                        let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
-                        let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
-                        let! home = HostFilePath.resolveRealPath scope.home
+                fun session scope ct ->
+                    task {
+                        let paths =
+                            result {
+                                let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
+                                let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
+                                let! home = HostFilePath.resolveRealPath scope.home
 
-                        let! protectedPaths =
-                            match workdir with
-                            | Some path -> Sandbox.protectedPaths directory path
-                            | None -> Ok [ directory ]
+                                let! protectedPaths =
+                                    match workdir with
+                                    | Some path -> Sandbox.protectedPaths directory path
+                                    | None -> Ok [ directory ]
 
-                        let readablePaths =
-                            workdir
-                            |> Option.bind (fun path ->
-                                AgentInstructions.resolveMemoryDirectory directory path |> Result.toOption)
-                            |> Option.toList
+                                let readablePaths =
+                                    workdir
+                                    |> Option.bind (fun path ->
+                                        AgentInstructions.resolveMemoryDirectory directory path |> Result.toOption)
+                                    |> Option.toList
 
-                        let! root = WorktreeHost.root directory
+                                let! root = WorktreeHost.root directory
 
-                        let canRead = canReadWorktree session
-
-                        let! trees =
-                            store.ListWorktrees()
-                            |> List.filter (fun tree ->
-                                (tree.state = WorktreeState.Active || tree.state = WorktreeState.Sealed)
-                                && (canRead tree
-                                    || session.settings.workspace =
-                                        Workspace.Worktree(tree.reference, WorkspaceAccess.ReadOnly))
-                                && HostFilePath.within root tree.path)
-                            |> traverse (fun tree -> WorktreeHost.ownedPath directory tree.reference)
-
-                        return
-                            {
-                                worktreeRoot = Some root
-                                directory = workdir
-                                sessionDirectory = sessionDirectory
-                                readablePaths = readablePaths @ trees
-                                home = home
-                                protectedPaths = protectedPaths
+                                return
+                                    {
+                                        worktreeRoot = Some root
+                                        directory = workdir
+                                        sessionDirectory = sessionDirectory
+                                        readablePaths = readablePaths
+                                        home = home
+                                        protectedPaths = protectedPaths
+                                    }
                             }
+
+                        match paths with
+                        | Error reason -> return Error reason
+                        | Ok scope ->
+                            let canRead = readableWorktrees session ct
+                            let readable = ResizeArray<string>()
+
+                            let isAvailable (tree: WorktreeRecord) =
+                                tree.state = WorktreeState.Active || tree.state = WorktreeState.Sealed
+
+                            let trees = store.ListWorktrees() |> List.filter isAvailable
+
+                            let mounted =
+                                result {
+                                    match session.settings.workspace with
+                                    | Workspace.Worktree(reference, WorkspaceAccess.ReadOnly) ->
+                                        do!
+                                            check
+                                                (trees |> List.exists (fun tree -> tree.reference = reference))
+                                                "The mounted worktree is unavailable."
+
+                                        let! path = WorktreeHost.ownedPath directory reference
+                                        return Some path
+                                    | _ -> return None
+                                }
+
+                            match mounted with
+                            | Error reason -> return Error reason
+                            | Ok ownPath ->
+                                ownPath |> Option.iter readable.Add
+
+                                for tree in trees do
+                                    ct.ThrowIfCancellationRequested()
+
+                                    if not (ownPath |> Option.exists (HostFilePath.samePath tree.path)) then
+                                        let! allowed = canRead tree
+
+                                        if allowed then
+                                            match WorktreeHost.ownedPath directory tree.reference with
+                                            | Ok path -> readable.Add path
+                                            | Error _ -> ()
+
+                                return
+                                    Ok
+                                        { scope with
+                                            readablePaths = scope.readablePaths @ List.ofSeq readable
+                                        }
                     }
             allowUnsandboxed = fun () -> configuration.Current.permissions.allowUnsandboxed
             rules = fun () -> configuration.Current.permissions.rules
             classifier = Some classify
             contextWindow = contextWindow
             reservedOutput = reservedOutput
-            publish =
-                fun event ->
-                    ready.Task.GetAwaiter().GetResult()
-                    this.OnEvent event
+            publish = this.OnEvent
         }
 
-    let agent = new Host(store, hostConfig)
+    let agent = createHost hostConfig
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
     let suggest adapters (session: Session, directory) name arguments =
@@ -500,13 +551,16 @@ type internal AgentService
         Listing.row snapshot state summary
 
     // Reserve all affected roots together, including both ends of a fork.
+    let reservationGate = Lock()
+
     let reservations =
         Collections.Generic.Dictionary<Choice<SessionId, GroupId>, bool * TaskCompletionSource<unit>>()
 
-    let stopping = new CancellationTokenSource()
+    let conflictingEdit = "A conflicting Session or Group edit is in progress."
 
-    let attempt keys group waitForWrites =
-        lock reservations (fun () ->
+    // A conflict handler runs under the reservation gate, using the current owners of all keys.
+    let attempt keys group acquired conflict =
+        Galatea.Sync.withLock reservationGate (fun () ->
             let conflicts =
                 keys
                 |> List.choose (fun key ->
@@ -525,28 +579,36 @@ type internal AgentService
                 let lease =
                     { new IDisposable with
                         member _.Dispose() =
-                            lock reservations (fun () ->
-                                for key in keys do
-                                    reservations.Remove key |> ignore
+                            Galatea.Sync.withLock reservationGate (fun () ->
+                                if not released.Task.IsCompleted then
+                                    for key in keys do
+                                        reservations.Remove key |> ignore
 
-                                released.SetResult())
+                                    released.SetResult())
                     }
 
-                Acquired lease
-            | _ when group || not waitForWrites || List.exists fst conflicts ->
-                Refused "A conflicting Session or Group edit is in progress."
-            | (_, released) :: _ -> Wait released.Task)
+                acquired lease
+            | first :: rest -> conflict first rest)
 
-    let reserve keys group waitForWrites (cancellation: CancellationToken) =
+    let tryReserve keys =
+        attempt keys false Ok (fun _ _ -> Error conflictingEdit)
+
+    let reserve keys group (cancellation: CancellationToken) =
         task {
-            let mutable lease = None
+            let mutable settled = ValueNone
 
-            while lease.IsNone do
+            while settled.IsNone do
                 cancellation.ThrowIfCancellationRequested()
 
-                match attempt keys group waitForWrites with
-                | Acquired acquired -> lease <- Some(Ok acquired)
-                | Refused reason -> lease <- Some(Error reason)
+                match
+                    attempt keys group Acquired (fun (isGroup, released) rest ->
+                        if group || isGroup || List.exists fst rest then
+                            Refused conflictingEdit
+                        else
+                            Wait released.Task)
+                with
+                | Acquired lease -> settled <- ValueSome(Ok lease)
+                | Refused reason -> settled <- ValueSome(Error reason)
                 | Wait release ->
                     use linked =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopping.Token)
@@ -554,7 +616,7 @@ type internal AgentService
                     do! release.WaitAsync(linked.Token)
                     linked.Token.ThrowIfCancellationRequested()
 
-            return lease.Value
+            return settled.Value
         }
 
     let roots ids =
@@ -566,31 +628,41 @@ type internal AgentService
     let settingsChanges = AsyncResourceGate(stopping.Token)
 
     let publishSession id =
-        lock sessionPublish (fun () ->
+        Galatea.Sync.withLock sessionPublish (fun () ->
             observeSession agent false id
             |> Option.iter (fun observed ->
                 Presentation.session (observationContext observed) observed presentation
                 |> publishPresentation))
 
     let close =
-        // Joining host workers can require work from the shared pool.
         lazy
-            Task.Factory.StartNew(
-                Action(fun () ->
-                    try
+            (task {
+                let failures = ResizeArray<exn>()
+
+                let join (work: unit -> Task) =
+                    task {
                         try
-                            let draining = requests.Close()
-                            stopping.Cancel()
-                            draining.GetAwaiter().GetResult()
-                            settingsChanges.Close().GetAwaiter().GetResult()
-                        finally
-                            agent.ShutdownAsync().GetAwaiter().GetResult()
-                    finally
-                        stopping.Dispose()),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default
-            )
+                            do! work ()
+                        // boundary: Join every owned resource even if a shutdown phase fails.
+                        with failure ->
+                            failures.Add failure
+                    }
+
+                try
+                    let draining = requests.Close()
+                    do! join stopping.CancelAsync
+                    do! join (fun () -> draining)
+                    do! join settingsChanges.Close
+                    do! join agent.ShutdownAsync
+
+                    match failures.Count with
+                    | 0 -> ()
+                    | 1 -> ExceptionDispatchInfo.Throw failures[0]
+                    | _ -> raise (AggregateException failures)
+                finally
+                    stopping.Dispose()
+            }
+            :> Task)
 
     member private _.OnEvent event =
         let publish event =
@@ -598,39 +670,39 @@ type internal AgentService
 
         match event with
         | Event.GroupUpdated(id, members) ->
-            lock groupPublish (fun () ->
+            Galatea.Sync.withLock groupPublish (fun () ->
                 members |> List.iter publishSession
                 groupSnapshot id |> Option.iter (HostEvent.GroupUpdated >> publish))
         | Event.GroupDeleted(GroupId id, members) ->
-            lock groupPublish (fun () ->
+            Galatea.Sync.withLock groupPublish (fun () ->
                 members |> List.iter publishSession
                 publish (HostEvent.GroupDeleted id))
         | Event.GroupMessage row ->
             let m = GroupProjection.wireMessage row
-            lock groupPublish (fun () -> publish (HostEvent.GroupMessage(m.group_id, m.session_id, m.handle, m)))
+
+            Galatea.Sync.withLock groupPublish (fun () ->
+                publish (HostEvent.GroupMessage(m.group_id, m.session_id, m.handle, m)))
         | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
-            lock groupPublish (fun () -> publish (HostEvent.GroupDelta(id, sid, handle, text)))
-        | _ ->
-            let id = Presentation.sessionOf event
+            Galatea.Sync.withLock groupPublish (fun () -> publish (HostEvent.GroupDelta(id, sid, handle, text)))
+        | event ->
+            match Presentation.sessionOf event with
+            | ValueNone -> ()
+            | ValueSome(struct (id, observe)) ->
+                let group =
+                    Galatea.Sync.withLock sessionPublish (fun () ->
+                        let observed = if observe then observeSession agent false id else None
 
-            let group =
-                lock sessionPublish (fun () ->
-                    let observed =
-                        if Presentation.observes event then
-                            observeSession agent false id
-                        else
-                            None
+                        let facts = observed |> Option.map observationContext |> Option.defaultValue context
 
-                    let facts = observed |> Option.map observationContext |> Option.defaultValue context
+                        Presentation.event facts (fileLength id) event observed presentation
+                        |> publishPresentation
 
-                    Presentation.event facts (fileLength id) event observed presentation
-                    |> publishPresentation
+                        facts.group)
 
-                    facts.group)
-
-            group
-            |> Option.iter (fun id ->
-                lock groupPublish (fun () -> groupSnapshot id |> Option.iter (HostEvent.GroupUpdated >> publish)))
+                group
+                |> Option.iter (fun id ->
+                    Galatea.Sync.withLock groupPublish (fun () ->
+                        groupSnapshot id |> Option.iter (HostEvent.GroupUpdated >> publish)))
 
     member _.Compact(id, focus) =
         result {
@@ -709,7 +781,7 @@ type internal AgentService
                     | Some value ->
                         match value.Split(':', 2) with
                         | [| at; id |] when id <> "" ->
-                            match Int64.TryParse at with
+                            match Int64.TryParse(at, CultureInfo.InvariantCulture) with
                             | true, timestamp -> Ok(Some(timestamp, id))
                             | _ -> Error "Invalid worktree cursor."
                         | _ -> Error "Invalid worktree cursor."
@@ -810,13 +882,13 @@ type internal AgentService
         }
 
     member _.GroupPresetRequest request =
-        lock profileGate (fun () -> GroupPresets.request directory agent store request)
+        Galatea.Sync.withLock profileGate (fun () -> GroupPresets.request directory agent store request)
 
     member _.GetProfile name =
-        lock profileGate (fun () -> Profiles.get directory name)
+        Galatea.Sync.withLock profileGate (fun () -> Profiles.get directory name)
 
     member _.ProfileRequest request =
-        lock profileGate (fun () ->
+        Galatea.Sync.withLock profileGate (fun () ->
             match request with
             | ProfileRequest.List -> Profiles.list directory |> Result.map ProfileReply.Listed
             | ProfileRequest.Get name -> Profiles.get directory name |> Result.map ProfileReply.Found
@@ -871,67 +943,41 @@ type internal AgentService
 
     member _.CloseSession id = agent.Close id
 
-    member _.ChangeSessions(ids, write, ?duringCheckout, ?cancellation) =
+    member _.ChangeSessionsAsync(ids, write, ?duringCheckout, ?cancellation) =
         task {
-            match! reserve (roots ids) false true (defaultArg cancellation CancellationToken.None) with
-            | Error reason -> return defaultArg duringCheckout Error reason
+            match! reserve (roots ids) false (defaultArg cancellation CancellationToken.None) with
+            | Error reason -> return! defaultArg duringCheckout (Error >> Task.FromResult) reason
             | Ok lease ->
                 use _lease = lease
-                return write ()
+                return! write ()
         }
 
+    member this.ChangeSessions(ids, write, ?duringCheckout, ?cancellation) =
+        this.ChangeSessionsAsync(
+            ids,
+            (write >> Task.FromResult),
+            ?duringCheckout = (duringCheckout |> Option.map (fun onBusy -> onBusy >> Task.FromResult)),
+            ?cancellation = cancellation
+        )
+
     member _.GroupRequest(id, command, prepareMember, cancellation: CancellationToken) =
-        task {
-            let request =
-                match command with
-                | GroupRequest.CreateFromPreset(name, workdir) -> GroupPresets.expand directory name workdir
-                | _ -> Ok command
+        let existing specs =
+            specs
+            |> List.choose (function
+                | GroupMemberSpec.ExistingSession(id, _, _) -> Some(SessionId id)
+                | _ -> None)
+            |> roots
 
-            match request with
-            | Error reason -> return Error reason
-            | Ok(GroupRequest.Subscribe target) ->
-                return
-                    lock groupPublish (fun () ->
-                        let snapshot =
-                            target
-                            |> traverseOption (GroupId >> groupSnapshot >> ofOption "Group is unavailable.")
+        let acquires =
+            List.exists (function
+                | GroupMemberSpec.InlineAgent spec -> spec.workspace = GroupWorkspace.Worktree
+                | _ -> false)
 
-                        transport.CaptureGroupSnapshot command
+        let discard = WorktreeHost.discardUnclaimedAsync directory store
 
-                        snapshot |> Result.map GroupReply.Subscribed)
-            | Ok request ->
-                let existing specs =
-                    specs
-                    |> List.choose (function
-                        | GroupMemberSpec.ExistingSession(id, _, _) -> Some(SessionId id)
-                        | _ -> None)
-                    |> roots
-
-                let keys =
-                    match request with
-                    | GroupRequest.Create(_, specs) -> existing specs
-                    | GroupRequest.Edit(id, edit) ->
-                        let group = GroupId id
-
-                        let members =
-                            agent.GetGroup group
-                            |> Option.map (fun row -> row.members |> List.map _.sessionId)
-                            |> Option.defaultValue []
-
-                        Choice2Of2 group :: (roots members @ existing edit.additions)
-                    | GroupRequest.Delete id -> [ Choice2Of2(GroupId id) ]
-                    | _ -> []
-
-                let acquires =
-                    match request with
-                    | GroupRequest.Create(_, specs) -> specs
-                    | GroupRequest.Edit(_, edit) -> edit.additions
-                    | _ -> []
-                    |> List.exists (function
-                        | GroupMemberSpec.InlineAgent spec -> spec.workspace = GroupWorkspace.Worktree
-                        | _ -> false)
-
-                match! reserve (List.distinct keys) acquires true cancellation with
+        let reserved keys group run =
+            task {
+                match! reserve (List.distinct keys) group cancellation with
                 | Error reason -> return Error reason
                 | Ok lease ->
                     use _lease = lease
@@ -939,15 +985,63 @@ type internal AgentService
                     use linked =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopping.Token)
 
-                    return!
-                        GroupCommands.request
-                            agent
-                            agent.AcquireWorktree
-                            (WorktreeHost.discardUnclaimedAsync directory store)
-                            prepareMember
-                            id
-                            request
-                            linked.Token
+                    return! run linked.Token
+            }
+
+        let create (title, specs) =
+            reserved
+                (existing specs)
+                (acquires specs)
+                (GroupCommands.create agent agent.AcquireWorktree discard prepareMember title specs)
+
+        let immediate action =
+            cancellation.ThrowIfCancellationRequested()
+            action ()
+
+        task {
+            match command with
+            | GroupRequest.CreateFromPreset(name, workdir) ->
+                match Galatea.Sync.withLock profileGate (fun () -> GroupPresets.expand directory name workdir) with
+                | Error reason -> return Error reason
+                | Ok roster -> return! create roster
+            | GroupRequest.Create(title, specs) -> return! create (title, specs)
+            | GroupRequest.Subscribe target ->
+                return
+                    Galatea.Sync.withLock groupPublish (fun () ->
+                        let snapshot =
+                            target
+                            |> traverseOption (GroupId >> groupSnapshot >> ofOption "Group is unavailable.")
+
+                        transport.CaptureGroupSnapshot command
+                        snapshot |> Result.map GroupReply.Subscribed)
+            | GroupRequest.Edit(id, edit) ->
+                let group = GroupId id
+
+                let members =
+                    agent.GetGroup group
+                    |> Option.map (fun row -> row.members |> List.map _.sessionId)
+                    |> Option.defaultValue []
+
+                return!
+                    reserved
+                        (Choice2Of2 group :: (roots members @ existing edit.additions))
+                        (acquires edit.additions)
+                        (GroupCommands.edit agent agent.AcquireWorktree discard prepareMember id edit)
+            | GroupRequest.Delete id ->
+                return!
+                    reserved [ Choice2Of2(GroupId id) ] false (fun _ ->
+                        agent.DeleteGroup(GroupId id)
+                        |> Result.map (fun () -> GroupReply.Deleted id)
+                        |> Task.FromResult)
+            | GroupRequest.List(query, cursor) -> return immediate (fun () -> Ok(GroupListing.page agent query cursor))
+            | GroupRequest.Post(group, content, dispatch) ->
+                return immediate (fun () -> GroupCommands.post agent id group content dispatch)
+            | GroupRequest.Continue group ->
+                return
+                    immediate (fun () ->
+                        agent.ContinueGroup(GroupId group)
+                        |> Result.map (fun () -> GroupReply.Continued group))
+            | GroupRequest.History(group, after) -> return immediate (fun () -> GroupCommands.history agent group after)
         }
 
     member _.SideQuestion(id, question, cancellation) =
@@ -956,15 +1050,14 @@ type internal AgentService
         match RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question with
         | Error reason -> Task.FromResult(Error reason)
         | Ok value ->
-            match attempt (roots [ session ]) false false with
-            | Acquired lease ->
+            match tryReserve (roots [ session ]) with
+            | Ok lease ->
                 use _lease = lease
 
                 match store.Session session with
                 | None -> Task.FromResult(Error "Session is unavailable.")
                 | Some _ -> agent.SideQuestion(session, value, cancellation)
-            | Refused reason -> Task.FromResult(Error reason)
-            | Wait _ -> invalidOp "Immediate reservations cannot wait."
+            | Error reason -> Task.FromResult(Error reason)
 
     member private this.PublishTools mounts retired snapshot replace =
         let next = buildCatalog snapshot
@@ -1097,7 +1190,7 @@ type internal AgentService
                     for group in groups do
                         this.OnEvent(Event.GroupUpdated(group, []))
 
-                    lock sessionPublish (fun () ->
+                    Galatea.Sync.withLock sessionPublish (fun () ->
                         publishPresentation (
                             deleted
                             |> List.map (
@@ -1109,7 +1202,7 @@ type internal AgentService
                     deleted)
 
             task {
-                match! reserve (roots ids) false true CancellationToken.None with
+                match! reserve (roots ids) false CancellationToken.None with
                 | Error _ -> return Error DeleteSessionError.Stopping
                 | Ok lease ->
                     use _lease = lease
@@ -1120,7 +1213,7 @@ type internal AgentService
             match this.Resolve target with
             | Error _ -> return Error DeleteSessionError.NotFound
             | Ok session ->
-                match! reserve (roots [ session.id ]) false true cancellation with
+                match! reserve (roots [ session.id ]) false cancellation with
                 | Error _ -> return Error DeleteSessionError.Stopping
                 | Ok lease ->
                     let deleting =
@@ -1176,13 +1269,13 @@ type internal AgentService
             Listing.row (observed.Snapshot(observationContext observed)) observed.state observed.summary)
 
     member _.ReadDetail id =
-        lock sessionPublish (fun () ->
+        Galatea.Sync.withLock sessionPublish (fun () ->
             observeSession agent true id
             |> Option.map (fun observed -> stamp (observed.Snapshot(observationContext observed))))
 
     member _.WithSessionDetail(id, register) =
         // Register on the socket owner before another Session event can overtake the baseline.
-        lock sessionPublish (fun () ->
+        Galatea.Sync.withLock sessionPublish (fun () ->
             observeSession agent false (SessionId id)
             |> Option.map (fun observed -> stamp (observed.Snapshot(observationContext observed)))
             |> register)
@@ -1417,12 +1510,49 @@ type internal AgentService
     member this.Resolve(text: string) =
         this.FindSession(SessionId text) |> ofOption "Session is unavailable."
 
-    member private _.Start() = ready.SetResult()
+    member private _.Start() = agent.Start()
 
-    static member Open(directory, configuration, store: Store, transport, services) =
-        let service = new AgentService(directory, configuration, store, transport, services)
-        service.Start()
-        service
+    static member Open(directory, configuration, store: Store, transport, services, cancellation) =
+        task {
+            let! notices = WorktreeHost.reconcileStartup directory store cancellation
+            cancellation.ThrowIfCancellationRequested()
+            let stopping = new CancellationTokenSource()
+            let mutable owner = None
+
+            let createHost config =
+                let host = new Host(store, config, TimeSpan.FromSeconds 5., deferStart = true)
+                owner <- Some host
+                host
+
+            try
+                let service =
+                    new AgentService(
+                        directory,
+                        configuration,
+                        store,
+                        transport,
+                        services,
+                        notices,
+                        stopping,
+                        createHost
+                    )
+
+                service.Start()
+                return service
+            // boundary: The caller cannot dispose a service whose construction or startup failed.
+            with failure ->
+                try
+                    match owner with
+                    | Some host -> do! host.ShutdownAsync()
+                    | None -> ()
+                // boundary: Preserve the startup failure and retain the cleanup failure for diagnostics.
+                with cleanup ->
+                    failure.Data["Host shutdown"] <- cleanup
+
+                stopping.Dispose()
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
+        }
 
     interface IDisposable with
         member _.Dispose() = close.Value.GetAwaiter().GetResult()

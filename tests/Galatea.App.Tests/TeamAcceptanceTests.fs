@@ -84,7 +84,7 @@ let private withTeamAsync respond body =
 
             let errors = ConcurrentQueue<exn>()
 
-            use service =
+            use! service =
                 AgentService.Open(
                     data,
                     configuration,
@@ -92,7 +92,8 @@ let private withTeamAsync respond body =
                     transport,
                     { ok composed with
                         model = fun _ _ -> adapter
-                    }
+                    },
+                    CancellationToken.None
                 )
 
             let settings =
@@ -832,7 +833,7 @@ let private creating =
                     File.WriteAllText(Path.Combine(dirty.path, "keep"), "before restart")
 
                 use store = Store.Open directory
-                let notices = WorktreeHost.reconcileStartup data store
+                let! notices = WorktreeHost.reconcileStartup data store CancellationToken.None
                 Expect.isSome (store.GetWorktree dirty.id) "dirty reservation remains"
 
                 Expect.equal
@@ -903,7 +904,7 @@ let private restored =
                 Backup.create (Config.storeDirectory data) archive |> ok
                 Backup.restore archive (Config.storeDirectory other) |> ok
                 use restored = Store.Open(Config.storeDirectory other)
-                let notices = WorktreeHost.reconcileStartup other restored
+                let! notices = WorktreeHost.reconcileStartup other restored CancellationToken.None
 
                 let admission =
                     HostWorktrees(restored, HostConfig.defaults restored (fun _ -> failtest "no model") [])
@@ -1090,8 +1091,11 @@ let private peerFiles =
 
                 let chat = create Workspace.None PermissionMode.Bypass
 
+                let peerDirectory =
+                    Directory.CreateDirectory(Path.Combine(repo, "peer-directory")).FullName
+
                 let peer =
-                    create (Workspace.Dir(repo, WorkspaceAccess.ReadWrite)) PermissionMode.Ask
+                    create (Workspace.Dir(peerDirectory, WorkspaceAccess.ReadWrite)) PermissionMode.Ask
 
                 let other =
                     create
@@ -1217,6 +1221,22 @@ let private peerFiles =
                 let approval = store.Tasks other.id |> List.find (fun t -> t.callId = "read-peer")
                 host.Answer(approval.id, false) |> ok
                 do! finish ()
+                Galatea.GitFixture.run peerDirectory [ "init"; "-q" ]
+                wake "peer" "read peer"
+
+                let pendingPeerRead () =
+                    store.Tasks peer.id
+                    |> List.tryFind (fun t ->
+                        match t.state with
+                        | TaskState.WaitingForPermission _ -> t.callId = "read-peer"
+                        | _ -> false)
+
+                do!
+                    eventually 8. "initializing a nested repository revokes inherited peer read authority" (fun () ->
+                        pendingPeerRead () |> Option.isSome)
+
+                host.Answer((pendingPeerRead () |> Option.get).id, false) |> ok
+                do! finish ()
                 host.Close source.id
             })
 
@@ -1305,6 +1325,94 @@ let private spawnRollback =
                 Expect.isEmpty (store.DirectChildren root.id) "child creation rolled back"
                 Expect.isEmpty (store.ListWorktrees()) "unclaimed registration removed"
                 Expect.isEmpty (Directory.EnumerateFileSystemEntries(WorktreeHost.root data |> ok)) "checkout removed"
+            })
+
+let private damagedPeer =
+    testCaseTask "a damaged peer checkout leaves healthy reads available and refuses its own borrower"
+    <| fun () ->
+        let mutable healthyFile = ""
+        let mutable borrowedFile = ""
+
+        let respond _ (request: ModelRequest) =
+            let read path =
+                [ call "inspect" "read" (TestJson.objectValue [ "path", box path ]) ]
+
+            match (List.last request.messages).body with
+            | MessageBody.Input(Source.Peer _, [ Part.Text text ]) when
+                text.EndsWith("read healthy peer", StringComparison.Ordinal)
+                ->
+                read healthyFile
+            | MessageBody.Input(Source.User, [ Part.Text "read replaced mount" ]) -> read borrowedFile
+            | _ -> []
+
+        withTeam respond (fun _ repo root store service send _ ->
+            task {
+                let token = CancellationToken.None
+                let! first = service.AcquireWorktree root.id repo token
+                let! second = service.AcquireWorktree root.id repo token
+                let healthy, damaged = ok first, ok second
+                healthyFile <- Path.Combine(healthy.path, "baseline")
+                borrowedFile <- Path.Combine(damaged.path, "baseline")
+
+                let create workspace =
+                    service.Host.CreateSession(
+                        { root.settings with
+                            workspace = workspace
+                        }
+                    )
+                    |> ok
+
+                let healthyOwner = create (Workspace.Worktree(healthy, WorkspaceAccess.ReadWrite))
+                let damagedOwner = create (Workspace.Worktree(damaged, WorkspaceAccess.ReadWrite))
+                let borrower = create (Workspace.Worktree(damaged, WorkspaceAccess.ReadOnly))
+                let group = GroupId "damaged-peer"
+
+                service.Host.CreateGroup(
+                    group,
+                    "Peers",
+                    [ "reader", root.id; "healthy", healthyOwner.id; "damaged", damagedOwner.id ]
+                    |> List.map (fun (handle, id) ->
+                        Galatea.Agent.GroupMemberEdit.Add(GroupMemberSession.Existing id, handle, false))
+                )
+                |> ok
+                |> ignore
+
+                let parked = damaged.path + "-parked"
+                Directory.Move(damaged.path, parked)
+
+                try
+                    Directory.CreateSymbolicLink(damaged.path, healthy.path) |> ignore
+
+                    service.Host.PostGroupMessage(
+                        group,
+                        "read healthy peer",
+                        Galatea.Agent.GroupDispatch.Handles([ "reader" ], Galatea.Agent.GroupOrder.Parallel)
+                    )
+                    |> ok
+                    |> ignore
+
+                    do! eventually 8. "the Group read finishes" (fun () -> not (service.Host.Busy()))
+
+                    let state id =
+                        (store.Tasks id |> List.find (fun row -> row.callId = "inspect")).state
+
+                    match state root.id with
+                    | TaskState.Done(Outcome.Returned parts) ->
+                        Expect.stringContains (Part.text parts) "shared" "the healthy worktree is readable"
+                    | other -> failtestf "Healthy peer read failed: %O" other
+
+                    do! send borrower.id "read replaced mount"
+
+                    match state borrower.id with
+                    | TaskState.Done(Outcome.Denied reason) ->
+                        Expect.stringContains
+                            reason
+                            "Invalid managed worktree location"
+                            "the original mount fails closed"
+                    | other -> failtestf "Expected the borrowed read to be denied, got %O" other
+                finally
+                    File.Delete damaged.path
+                    Directory.Move(parked, damaged.path)
             })
 
 let private groupRollback =
@@ -1509,7 +1617,8 @@ let private pruneMatrix =
                 service.CloseSession root.id
                 let! _ = request (Request.Worktree("explicit", WorktreeRequest.Reclaim foreign.id))
                 Expect.isTrue (File.Exists(Path.Combine(repo, "baseline"))) "foreign checkout untouched"
-                Expect.isEmpty (WorktreeHost.reconcileStartup data store) "reclaimed rows produce no startup notices"
+                let! notices = WorktreeHost.reconcileStartup data store CancellationToken.None
+                Expect.isEmpty notices "reclaimed rows produce no startup notices"
             })
 
 let private childReasoningEffort =
@@ -1780,7 +1889,7 @@ let private startupAndMissing =
                 for wt in [ dirty; incomplete ] do
                     File.WriteAllText(Path.Combine(wt.path, "keep"), "edited")
 
-                let notices = WorktreeHost.reconcileStartup data store
+                let! notices = WorktreeHost.reconcileStartup data store CancellationToken.None
 
                 Expect.contains
                     notices
@@ -2145,6 +2254,7 @@ for arg do
 done
 {{realGit}} "$@" || exit $?
 if [ -n "$mode" ] && [ -f "$bin/gate-$mode" ]; then
+    printf '%s\n' "$$" > "$bin/pid-$mode"
     touch "$bin/entered-$mode"
     while [ ! -f "$bin/release" ]; do sleep 0.02; done
 fi
@@ -2198,6 +2308,14 @@ fi
                                             ()
                                         })
                                     "cancellation after checkout verification reaches the caller"
+
+                            let pid = Int32.Parse(File.ReadAllText(Path.Combine(bin, "pid-inspect")))
+
+                            Expect.throwsT<ArgumentException>
+                                (fun () ->
+                                    use _git = System.Diagnostics.Process.GetProcessById pid
+                                    ())
+                                "the Git command has been reaped before cancellation is returned"
                         finally
                             inspectCancellation.Cancel()
                             File.Delete inspectGate
@@ -2383,6 +2501,7 @@ let tests =
                     restored
                     siblingWorktrees
                     peerFiles
+                    damagedPeer
                     removedRosterTool
                     spawnRollback
                     groupRollback

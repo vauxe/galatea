@@ -52,17 +52,30 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
     let incoming =
         Channel.CreateBounded<Result<ServerFrame, ClientReadError>>(BoundedChannelOptions(8, SingleWriter = true))
 
-    let connectionGate = obj ()
-    let mutable disconnected = false
-
     do incoming.Writer.TryWrite(Ok greeting) |> ignore
 
-    let disconnect () =
-        lock connectionGate (fun () ->
-            if not disconnected then
-                disconnected <- true
-                lifetime.Cancel()
-                stream.Dispose())
+    let disconnect =
+        lazy
+            (let pending =
+                task {
+                    try
+                        do! lifetime.CancelAsync()
+                    finally
+                        stream.Dispose()
+                }
+                :> Task
+
+             // The reader can disconnect before the owner calls Close.
+             pending.ContinueWith(
+                 (fun (failed: Task) -> failed.Exception |> ignore),
+                 CancellationToken.None,
+                 TaskContinuationOptions.OnlyOnFaulted
+                 ||| TaskContinuationOptions.ExecuteSynchronously,
+                 TaskScheduler.Default
+             )
+             |> ignore
+
+             pending)
 
     let receive =
         task {
@@ -83,16 +96,17 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 // boundary: The connection reader reports a stream or decode failure through the incoming channel.
                 | error -> incoming.Writer.TryComplete error |> ignore
             finally
-                disconnect ()
+                // The connection owner joins the shared disconnect operation.
+                disconnect.Value |> ignore
         }
 
     let close =
         lazy
             (task {
-                disconnect ()
-                do! writeGate.Close()
-                do! receive
-                lifetime.Dispose()
+                try
+                    do! Task.WhenAll(disconnect.Value, writeGate.Close(), receive)
+                finally
+                    lifetime.Dispose()
             }
             :> Task)
 
@@ -146,7 +160,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                                         return Ok()
                                     // boundary: A failed write may have left a partial frame on this connection.
                                     with error ->
-                                        disconnect ()
+                                        disconnect.Value |> ignore
                                         ExceptionDispatchInfo.Throw error
                                         return raise error
                                 }

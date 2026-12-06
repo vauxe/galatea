@@ -441,8 +441,7 @@ module ComposerTray =
                     composerTray = ComposerTray.None
                     slashDismissed = Some text
                 }
-        },
-        []
+        }
 
     let route act finish setEditor event (state: ClientSnapshot) =
         let referenceOpen = state.interaction.reference.IsSome
@@ -549,7 +548,7 @@ module ComposerTray =
                         let next, effects =
                             act (ClientAction.SetEditor(search.key, search.original.Replace prompt)) restored
 
-                        dismissSlash prompt next |> fst, effects
+                        dismissSlash prompt next, effects
                     | None -> state, []
                 | None -> state, []
             )

@@ -97,7 +97,10 @@ let tests =
                             terminal.Write(ReadOnlySpan [| value |])
 
                         Expect.equal (terminal.RowText 0) "  中X   " "applied as one"
-                        Expect.isTrue (terminal[4, 0].Style.Attributes.HasFlag TextAttributes.Bold) "bold X"
+
+                        Expect.isTrue
+                            ((terminal[4, 0].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                            "bold X"
 
                     testCase "clusters continued by a later print join the previous cell"
                     <| fun () ->

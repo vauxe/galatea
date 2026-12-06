@@ -6,6 +6,7 @@ open System.Buffers.Binary
 open System.Collections.Concurrent
 open System.IO
 open System.Net
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -184,82 +185,90 @@ let private events route tools =
         else
             frames
 
-type Server(afterTools: unit -> unit) =
+type Server(afterTools: unit -> Task<unit>) =
     let listener, endpoint = LoopbackHttp.listenHttp ()
     let cancel = new CancellationTokenSource()
     let requests = ConcurrentDictionary<string, int * JsonElement>()
 
     let serve (ctx: HttpListenerContext) =
-        use response = ctx.Response
+        task {
+            use response = ctx.Response
 
-        let send (text: string) =
-            response.OutputStream.Write(Encoding.UTF8.GetBytes text)
-            response.OutputStream.Flush()
+            let send (text: string) =
+                task {
+                    do! response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(text).AsMemory(), cancel.Token)
+                    do! response.OutputStream.FlushAsync(cancel.Token)
+                }
 
-        match ctx.Request.HttpMethod with
-        | "GET" ->
-            response.ContentType <- "application/json"
-            send """{"data":[{"id":"gpt-4o"}]}"""
-        | "POST" ->
-            require
-                (ctx.Request.ContentLength64 > 0L
-                 && ctx.Request.ContentLength64 <= 32L * 1024L * 1024L)
-                "Invalid provider request length"
+            match ctx.Request.HttpMethod with
+            | "GET" ->
+                response.ContentType <- "application/json"
+                do! send """{"data":[{"id":"gpt-4o"}]}"""
+            | "POST" ->
+                require
+                    (ctx.Request.ContentLength64 > 0L
+                     && ctx.Request.ContentLength64 <= 32L * 1024L * 1024L)
+                    "Invalid provider request length"
 
-            use doc =
-                JsonDocument
-                    .ParseAsync(ctx.Request.InputStream, cancellationToken = cancel.Token)
-                    .GetAwaiter()
-                    .GetResult()
+                use! doc =
+                    JsonDocument.ParseAsync(ctx.Request.InputStream, cancellationToken = cancel.Token)
 
-            let body = doc.RootElement
-            require ((field "stream" body).ValueKind = JsonValueKind.True) "Expected a streaming request"
-            let route = (ctx.Request.Url |> nonNull).AbsolutePath
+                let body = doc.RootElement
+                require ((field "stream" body).ValueKind = JsonValueKind.True) "Expected a streaming request"
+                let route = (ctx.Request.Url |> nonNull).AbsolutePath
 
-            let n, _ =
-                requests.AddOrUpdate(route, (1, body.Clone()), fun _ (n, _) -> n + 1, body.Clone())
+                let n, _ =
+                    requests.AddOrUpdate(route, (1, body.Clone()), fun _ (n, _) -> n + 1, body.Clone())
 
-            match n with
-            | 1 -> ()
-            | 2 -> afterTools ()
-            | _ -> invalidOp $"Unexpected POST #{n} for {route}"
+                match n with
+                | 1 -> ()
+                | 2 -> do! afterTools ()
+                | _ -> invalidOp $"Unexpected POST #{n} for {route}"
 
-            response.ContentType <- "text/event-stream"
-            response.SendChunked <- true
+                response.ContentType <- "text/event-stream"
+                response.SendChunked <- true
 
-            for frame in events route (n = 1) do
-                send ("data: " + frame + "\n\n")
-        | method -> invalidOp $"Unexpected HTTP method {method}"
+                for frame in events route (n = 1) do
+                    do! send ("data: " + frame + "\n\n")
+            | method -> invalidOp $"Unexpected HTTP method {method}"
+        }
 
     let serving =
-        Task.Run(fun () ->
+        task {
             try
                 while not cancel.IsCancellationRequested do
-                    let ctx =
-                        listener.GetContextAsync().WaitAsync(cancel.Token).GetAwaiter().GetResult()
-
-                    serve ctx
+                    let! ctx = listener.GetContextAsync().WaitAsync(cancel.Token)
+                    do! serve ctx
             with
             | :? OperationCanceledException
             | :? HttpListenerException
             | :? ObjectDisposedException
             | :? IOException when cancel.IsCancellationRequested -> ()
-            | _ ->
-                listener.Stop()
-                reraise ())
+            | error ->
+                // boundary: Stop the listener when the server can no longer process requests.
+                listener.Close()
+                ExceptionDispatchInfo.Throw error
+        }
+
+    let cleanup =
+        lazy
+            (task {
+                try
+                    cancel.Cancel()
+                    listener.Close()
+                    do! serving.WaitAsync(TimeSpan.FromSeconds 5.)
+                finally
+                    cancel.Dispose()
+            })
 
     member _.Url = endpoint + "v1"
     member _.Requests route = requests[route]
 
-    interface IDisposable with
-        member _.Dispose() =
-            cancel.Cancel()
+    interface IAsyncDisposable with
+        member _.DisposeAsync() = ValueTask(cleanup.Value)
 
-            try
-                listener.Abort()
-                serving.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-            finally
-                cancel.Dispose()
+    interface IDisposable with
+        member _.Dispose() = cleanup.Value.GetAwaiter().GetResult()
 
 let prepareImages golden work =
     for file in List.take 5 files do
@@ -304,86 +313,88 @@ let private images body =
     visit body |> Seq.toList
 
 let verify (server: Server) cli work =
-    for kind, route in routes do
-        let output: string =
-            cli
-                [
-                    "-p"
-                    "--permission-mode"
-                    "bypass"
-                    "--provider"
-                    kind
-                    "--model"
-                    "gpt-4o"
-                    "--output-format"
-                    "stream-json"
-                    "Exercise the release fixture"
-                ]
+    task {
+        for kind, route in routes do
+            let! (output: string) =
+                cli
+                    [
+                        "-p"
+                        "--permission-mode"
+                        "bypass"
+                        "--provider"
+                        kind
+                        "--model"
+                        "gpt-4o"
+                        "--output-format"
+                        "stream-json"
+                        "Exercise the release fixture"
+                    ]
 
-        use lines = new StringReader(output)
+            use lines = new StringReader(output)
 
-        let frames =
-            Seq.initInfinite (fun _ -> lines.ReadLine())
-            |> Seq.takeWhile (isNull >> not)
-            |> Seq.map (nonNull >> parse)
-            |> Seq.toArray
+            let frames =
+                Seq.initInfinite (fun _ -> lines.ReadLine())
+                |> Seq.takeWhile (isNull >> not)
+                |> Seq.map (nonNull >> parse)
+                |> Seq.toArray
 
-        let check condition message =
-            require condition $"{kind} ({frames.Length} NDJSON frames): {message}"
+            let check condition message =
+                require condition $"{kind} ({frames.Length} NDJSON frames): {message}"
 
-        check (not (Array.isEmpty frames)) "empty streamed turn"
-        check (Array.last frames |> hasText "event" "turn_finished") "expected turn_finished as the final event"
+            check (not (Array.isEmpty frames)) "empty streamed turn"
+            check (Array.last frames |> hasText "event" "turn_finished") "expected turn_finished as the final event"
 
-        let deltas =
-            frames
-            |> Array.filter (hasText "event" "session.delta")
-            |> Array.map (field "data" >> text "text")
-            |> String.concat ""
+            let deltas =
+                frames
+                |> Array.filter (hasText "event" "session.delta")
+                |> Array.map (field "data" >> text "text")
+                |> String.concat ""
 
-        check (deltas.Contains(reply, StringComparison.Ordinal)) "missing streamed reply"
+            check (deltas.Contains(reply, StringComparison.Ordinal)) "missing streamed reply"
 
-        let n, body = server.Requests route
-        let raw = body.GetRawText()
+            let n, body = server.Requests route
+            let raw = body.GetRawText()
 
-        check
-            (n = 2
-             && raw.Contains("MCP_REPLY_7351", StringComparison.Ordinal)
-             && raw.Contains("fts-golden", StringComparison.Ordinal))
-            "missing POST or tool results"
+            check
+                (n = 2
+                 && raw.Contains("MCP_REPLY_7351", StringComparison.Ordinal)
+                 && raw.Contains("fts-golden", StringComparison.Ordinal))
+                "missing POST or tool results"
 
-        let received = images body
-        check (received.Length = files.Length) $"received {received.Length} images"
+            let received = images body
+            check (received.Length = files.Length) $"received {received.Length} images"
 
-        let source file =
-            File.ReadAllBytes(Path.Combine(work, file))
+            let source file =
+                File.ReadAllBytes(Path.Combine(work, file))
 
-        for file in [ "four.png"; "four.jpg"; "four.webp"; "linear.png" ] do
-            check (List.contains (source file) received) $"changed {file}"
+            for file in [ "four.png"; "four.jpg"; "four.webp"; "linear.png" ] do
+                check (List.contains (source file) received) $"changed {file}"
 
-        let resized (b: byte[]) =
-            let uint32At offset =
-                BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan<byte>(b, offset, 4))
+            let resized (b: byte[]) =
+                let uint32At offset =
+                    BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan<byte>(b, offset, 4))
 
-            b.Length >= 24
-            && uint32At 0 = 0x89504e47u
-            && uint32At 16 = 2048u
-            && uint32At 20 = 28u
+                b.Length >= 24
+                && uint32At 0 = 0x89504e47u
+                && uint32At 16 = 2048u
+                && uint32At 20 = 28u
 
-        check (List.exists resized received) "missing resized GIF as PNG"
-        let original = source "four.jpg"
+            check (List.exists resized received) "missing resized GIF as PNG"
+            let original = source "four.jpg"
 
-        let rotated =
-            received
-            |> List.filter (fun b -> b[..1] = [| 0xffuy; 0xd8uy |] && b <> original)
-            |> List.exactlyOne
+            let rotated =
+                received
+                |> List.filter (fun b -> b[..1] = [| 0xffuy; 0xd8uy |] && b <> original)
+                |> List.exactlyOne
 
-        let frame =
-            MemoryExtensions.IndexOf(ReadOnlySpan<byte>(rotated), ReadOnlySpan<byte>([| 0xffuy; 0xc0uy |]))
+            let frame =
+                MemoryExtensions.IndexOf(ReadOnlySpan<byte>(rotated), ReadOnlySpan<byte>([| 0xffuy; 0xc0uy |]))
 
-        check
-            (frame >= 0
-             && BinaryPrimitives.ReadUInt16BigEndian(ReadOnlySpan<byte>(rotated, frame + 5, 2)) = 48us
-             && BinaryPrimitives.ReadUInt16BigEndian(ReadOnlySpan<byte>(rotated, frame + 7, 2)) = 32us)
-            "invalid EXIF rotation"
+            check
+                (frame >= 0
+                 && BinaryPrimitives.ReadUInt16BigEndian(ReadOnlySpan<byte>(rotated, frame + 5, 2)) = 48us
+                 && BinaryPrimitives.ReadUInt16BigEndian(ReadOnlySpan<byte>(rotated, frame + 7, 2)) = 32us)
+                "invalid EXIF rotation"
 
-        printfn "%s: %d HTTP POSTs, %d NDJSON frames, %d verified images" kind n frames.Length received.Length
+            printfn "%s: %d HTTP POSTs, %d NDJSON frames, %d verified images" kind n frames.Length received.Length
+    }

@@ -7,12 +7,17 @@ open Microsoft.Win32.SafeHandles
 
 module internal SafeFs =
     module private NativeFile =
-        [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
-        extern int openFile(string path, int flags)
+        [<DllImport("libc", EntryPoint = "open", ExactSpelling = true, SetLastError = true)>]
+        extern int openFile([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int flags)
 
 
-        [<DllImport("libc", SetLastError = true)>]
-        extern nativeint readlinkat(int dirfd, string pathname, byte[] buffer, unativeint size)
+        [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+        extern nativeint readlinkat(
+            int dirfd,
+            [<MarshalAs(UnmanagedType.LPUTF8Str)>] string pathname,
+            byte& buffer,
+            unativeint size
+        )
 
         [<DllImport("libc")>]
         extern int close(int fd)
@@ -21,15 +26,20 @@ module internal SafeFs =
     [<DllImport("System.Native", SetLastError = true)>]
     extern nativeint private SystemNative_OpenAt(nativeint parent, string path, int flags, int mode)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private mkdirat(int parent, string name, uint32 mode)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
 
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private renameat(int parent, string name, int targetParent, string target)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private renameat(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        int targetParent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string target
+    )
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private unlinkat(int parent, string name, int flags)
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private unlinkat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
 
     // Uses F_GETFL/F_SETFL and preserves the other descriptor status flags.
     [<DllImport("System.Native", SetLastError = true)>]
@@ -50,7 +60,7 @@ module internal SafeFs =
         let handle = new SafeFileHandle(nativeint fd, true)
 
         try
-            if Galatea.UnixFileStatus.descriptorType fd <> 0x8000 then
+            if Galatea.UnixFileStatus.handleType handle <> 0x8000 then
                 raise (NotSupportedException "bounded file input must be seekable")
 
             if SystemNative_FcntlSetIsNonBlocking(nativeint fd, 0) <> 0 then
@@ -96,10 +106,9 @@ module internal SafeFs =
                 if next < 0 then
                     let code = Marshal.GetLastPInvokeError()
                     // Linux returns ENOTDIR for O_DIRECTORY | O_NOFOLLOW on an intermediate symlink.
-                    if
-                        code = 20
-                        && NativeFile.readlinkat (parent, segment, Array.zeroCreate 1, 1un) >= 0n
-                    then
+                    let mutable firstByte = 0uy
+
+                    if code = 20 && NativeFile.readlinkat (parent, segment, &firstByte, 1un) >= 0n then
                         fail "open symbolic link" (loopError ())
 
                     fail "open directory" code
@@ -129,9 +138,14 @@ module internal SafeFs =
 
     let syncDirectory = Galatea.UnixFileStatus.syncDirectory
 
+    let private parentDirectory (path: string) =
+        match Path.GetDirectoryName path with
+        | NonNull parent when parent.Length > 0 -> parent
+        | _ -> raise (IOException $"Path has no parent directory: '{path}'.")
+
     let rec ensurePrivateDirectory syncParent (directory: string) =
         if not (Directory.Exists directory) then
-            let parent = Path.GetDirectoryName directory |> nonNull
+            let parent = parentDirectory directory
             ensurePrivateDirectory syncParent parent
             let created = Galatea.UnixFileStatus.mkdir (directory, 0o700u) = 0
 
@@ -159,7 +173,10 @@ module internal SafeFs =
 
         use handle = new SafeFileHandle(fd, true)
         use output = new FileStream(handle, FileAccess.Write)
-        let created = Galatea.UnixFileStatus.statusAt (int fd) "" |> Option.get
+
+        let created =
+            Galatea.UnixFileStatus.statusHandle handle
+            |> Option.defaultWith (fun () -> raise (IOException "Cannot inspect the prepared temporary file."))
 
         let stillOwned () =
             Galatea.UnixFileStatus.statusAt parent temporary
@@ -226,7 +243,7 @@ module internal SafeFs =
         replace parent name bytes finalMode commit |> fst
 
     let replaceFile (path: string) bytes mode commit =
-        withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->
+        withSyncDirectory (parentDirectory path) (fun parent ->
             let result, published = replace parent (Path.GetFileName path) bytes mode commit
 
             if published then
@@ -238,7 +255,7 @@ module internal SafeFs =
         replaceFile path bytes (enum 0o600) (fun publish -> publish ())
 
     let delete (path: string) =
-        withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->
+        withSyncDirectory (parentDirectory path) (fun parent ->
             if unlinkat (parent, Path.GetFileName path, 0) = 0 then
                 sync parent
             elif Marshal.GetLastPInvokeError() <> 2 then

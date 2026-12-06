@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open System
 open System.Runtime.ExceptionServices
 open System.Threading
 open StoreSql
@@ -61,7 +62,7 @@ module internal StoreFixture =
             let ids = id :: (store.Descendants id |> List.map _.id)
 
             match store.DeleteDirectories ids with
-            | Ok() -> store.DeleteRows id
+            | Ok() -> store.DeleteRows(id, DateTimeOffset.UnixEpoch)
             | Error failure ->
                 ExceptionDispatchInfo.Throw failure
                 raise failure

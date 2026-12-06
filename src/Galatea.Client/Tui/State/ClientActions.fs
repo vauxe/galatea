@@ -215,7 +215,7 @@ module internal ClientActions =
 
         openPanel PanelRouter.openPanel (PanelPage.Hub browser) state
 
-    let actOpenModelSettings state =
+    let actOpenModelSettings (state: ClientSnapshot) =
         let settings =
             state.panel
             |> Option.bind _.settings
@@ -231,7 +231,7 @@ module internal ClientActions =
         |> PanelRouter.update (PanelRouter.selectRow PanelMsg.Config (FormField.Avatar field).key),
         effects
 
-    let actBrowseTools state =
+    let actBrowseTools (state: ClientSnapshot) =
         match state.panel with
         | Some {
                    state = PanelPage.Settings _ | PanelPage.Context _
@@ -251,15 +251,15 @@ module internal ClientActions =
 
             PanelRouter.openPanel page state |> openPanel PanelRouter.openPanel page
 
-    let actOpenCall callId (state: ClientSnapshot) =
+    let actOpenCall callId (state: ClientSnapshot) : ClientSnapshot * ClientEffect list =
         match state.panel with
         | Some {
-                   state = PanelPage.Call { callId = selected }
+                   state = PanelPage.Call { reference = selected }
                } when selected = callId -> state, []
         | _ ->
             state
             |> clearPanelFeedback PanelKind.Call
-            |> PanelRouter.openPanel (PanelPage.Call { callId = callId })
+            |> PanelRouter.openPanel (PanelPage.Call { reference = callId })
             |> OmniPalette.clear,
             []
 
@@ -269,7 +269,7 @@ module internal ClientActions =
 
         let selected =
             { selected with
-                coveredPanels = covered.coveredPanels
+                panelStack = covered.panelStack
                 themePicker = covered.themePicker
                 interaction =
                     { selected.interaction with
@@ -752,7 +752,7 @@ module internal ClientActions =
 
                     let terminal =
                         { next.interaction.terminal with
-                            FocusedKey = panel.keyScope.key (PanelKeys.entry panel.name field)
+                            FocusedKey = panel.ControlKey(PanelKeys.entry panel.name field)
                             FocusedRegion = FocusRegion.Panel.key
                         }
 
@@ -911,7 +911,7 @@ module internal ClientActions =
         filter
         |> Option.filter (fun (field, _) ->
             ClientEditors.pageText panel field "" <> ""
-            || state.focusOrigin.key = Some(panel.keyScope.key (PanelKeys.entry panel.name field)))
+            || state.focusOrigin.key = Some(panel.ControlKey(PanelKeys.entry panel.name field)))
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with
@@ -1187,7 +1187,10 @@ module internal ClientActions =
         if state.connected || state.reconnecting then
             state, []
         else
-            { state with reconnecting = true }, [ ClientEffect.Reconnect ]
+            { state with
+                connection = ConnectionState.Reconnecting
+            },
+            [ ClientEffect.Reconnect ]
 
     let actPanelMessage route scope message state =
         let next, outcome = PanelRouter.updateMessage scope message state
@@ -1209,14 +1212,16 @@ module internal ClientActions =
             | HostIntent.CloseSession -> actSessionControl ControlRequest.Close next
             | HostIntent.Leave stop -> actLeave stop next
             | HostIntent.VisitStatus id -> actVisitSession id (SessionDestination.Panel PanelKind.Status) next
-            | HostIntent.VisitTask(id, call) -> actVisitSession id (SessionDestination.Call call) next
+            | HostIntent.VisitTask(id, task) -> actVisitSession id (SessionDestination.Call(CallRef.Task task)) next
             | HostIntent.OpenCall call -> actOpenCall call next
             | HostIntent.Copy text -> actCopy text next
             | HostIntent.Reconnect -> actReconnect next
             | HostIntent.ReadPanel(slot, action) ->
-                let panel = next.panel.Value
-                let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)
-                route [ ClientAction.Reader(key, action) ] next
+                match next.panel with
+                | Some panel ->
+                    let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)
+                    route [ ClientAction.Reader(key, action) ] next
+                | None -> next, []
             | HostIntent.Dismiss -> actEscape next
             | HostIntent.RefreshSessionMetadata -> actRefreshSelectedSessionMetadata next
             | HostIntent.CompactContext -> route [ ClientAction.CompactContext None ] next

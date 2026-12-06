@@ -7,6 +7,7 @@ open System.Globalization
 open Galatea.Terminal
 open Markdig.Syntax
 
+[<NoComparison>]
 type private SelectedSpan =
     {
         entryId: string
@@ -18,6 +19,7 @@ type private SelectedSpan =
         displayCopy: string option
     }
 
+[<NoComparison>]
 type private TranscriptSelection =
     {
         anchor: TranscriptPosition
@@ -40,6 +42,7 @@ type TranscriptScrollState =
         }
 
 /// A reading bookmark retains the same selection contract as a live view.
+[<NoComparison>]
 type TranscriptBookmark =
     private
         {
@@ -51,6 +54,7 @@ type TranscriptBookmark =
             keyboardSelecting: bool
         }
 
+[<NoComparison>]
 type private CachedTranscriptEntry =
     {
         entry: TranscriptEntry
@@ -66,6 +70,7 @@ type private TranscriptLayoutChange =
     | AllEntries
 
 /// Immutable reading snapshot. Layout rows and their cache are derived values.
+[<NoComparison>]
 type private TranscriptSnapshot =
     {
         entries: TranscriptEntry list
@@ -1548,7 +1553,7 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
                                     fence.Info
                                     |> Option.ofObj
                                     |> Option.bind CodeHighlight.language
-                                    |> Option.exists (fun language -> language.Family = CodeHighlight.Diff)
+                                    |> Option.exists (fun language -> language.family = CodeHighlight.Diff)
                                 | _ -> false
 
                             Some(TranscriptMarkdown.cleanCodeCopy diff (code.Lines.ToString()))

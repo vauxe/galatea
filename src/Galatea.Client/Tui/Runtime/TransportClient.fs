@@ -2,12 +2,14 @@ namespace Galatea.Tui
 
 open System
 open System.Diagnostics
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Protocol
 
 [<RequireQualifiedAccess>]
+[<NoComparison>]
 type SendOutcome =
     | Sent
     | Problem of ProtocolProblem
@@ -45,6 +47,9 @@ type OrderedConnectionSender<'connection>
 
     let queue = Channel.CreateBounded<Request> options
     let mutable aborted = 0
+    let stopGate = Lock()
+    let mutable finishing = false
+    let mutable stopping = Task.CompletedTask
 
     let report request outcome =
         if Volatile.Read(&aborted) = 0 then
@@ -85,31 +90,59 @@ type OrderedConnectionSender<'connection>
     let run () =
         task {
             try
-                let mutable reading = true
+                try
+                    let mutable reading = true
 
-                while reading do
-                    let! available = queue.Reader.WaitToReadAsync(cancellation).AsTask()
+                    while reading && not cancellation.IsCancellationRequested do
+                        let! available = queue.Reader.WaitToReadAsync(cancellation)
+                        reading <- available
 
-                    if available then
-                        let mutable request = Unchecked.defaultof<Request>
-
-                        while queue.Reader.TryRead(&request) && not cancellation.IsCancellationRequested do
-                            do! sendOne request
-                    else
-                        reading <- false
-            with :? OperationCanceledException ->
-                ()
+                        if available && not cancellation.IsCancellationRequested then
+                            match queue.Reader.TryRead() with
+                            | true, request -> do! sendOne request
+                            | _ -> ()
+                with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                    ()
+            finally
+                queue.Writer.TryComplete() |> ignore
         }
 
-    // The worker starts off the dispatcher even if an injected sender does synchronous work
-    // before returning its Task.
-    let worker = Task.Run(Func<Task>(fun () -> run () :> Task))
+    // Both the run and cancellation callbacks must finish before disposing the source.
+    let worker =
+        Task.Run(
+            Func<Task>(fun () ->
+                task {
+                    let! result =
+                        task {
+                            try
+                                do! run ()
+                                return Ok()
+                            // boundary: Join cancellation and dispose the source before rethrowing the worker fault.
+                            with error ->
+                                return Error(ExceptionDispatchInfo.Capture error)
+                        }
 
-    do
-        worker.ContinueWith(fun (_: Task) ->
-            queue.Writer.TryComplete() |> ignore
-            lifetimeSource.Dispose())
-        |> ignore
+                    let stop =
+                        Galatea.Sync.withLock stopGate (fun () ->
+                            finishing <- true
+                            stopping)
+
+                    try
+                        try
+                            do! stop
+                        // boundary: Preserve the primary worker fault if cancellation cleanup also throws.
+                        with stopError ->
+                            match result with
+                            | Ok() -> ExceptionDispatchInfo.Throw stopError
+                            | Error error -> error.SourceException.Data["Cancellation cleanup"] <- stopError
+                    finally
+                        lifetimeSource.Dispose()
+
+                    match result with
+                    | Ok() -> ()
+                    | Error error -> error.Throw()
+                })
+        )
 
     member _.TrySend(request: Request) =
         Volatile.Read(&aborted) = 0
@@ -128,10 +161,9 @@ type OrderedConnectionSender<'connection>
         if Interlocked.Exchange(&aborted, 1) = 0 then
             queue.Writer.TryComplete() |> ignore
 
-            try
-                lifetimeSource.Cancel()
-            with :? ObjectDisposedException ->
-                ()
+            Galatea.Sync.withLock stopGate (fun () ->
+                if not finishing then
+                    stopping <- lifetimeSource.CancelAsync())
 
     interface IDisposable with
         member this.Dispose() = this.Close()
@@ -145,12 +177,16 @@ type internal TransportClient
         post: ClientEvent -> unit,
         cancellation: CancellationToken
     ) =
-    let reconnect = new SemaphoreSlim(0, 1)
+    let reconnect =
+        Channel.CreateBounded<unit>(
+            BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
+        )
+
     let mutable connection = initialConnection
     let mutable generation = 0L
     let mutable sender: OrderedConnectionSender<IClientConnection> option = None
     let pending = ResizeArray<Task>()
-    let mutable abandoned: Task option = None
+    let abandoned = ResizeArray<Task>()
 
     let track (work: Task) =
         pending.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
@@ -253,7 +289,9 @@ type internal TransportClient
             finally
                 if Interlocked.CompareExchange(&transfer, 2, 0) = 0 then
                     // Close off-loop and join from Close after the receive loop has ended.
-                    abandoned <- Some(task { do! next.Close() })
+                    abandoned.RemoveAll(fun work -> work.IsCompletedSuccessfully) |> ignore
+
+                    abandoned.Add(task { do! next.Close() })
         }
 
     member _.Start() = startSender ()
@@ -276,9 +314,7 @@ type internal TransportClient
         else
             Task.CompletedTask
 
-    member _.Reconnect() =
-        if reconnect.CurrentCount = 0 then
-            reconnect.Release() |> ignore
+    member _.Reconnect() = reconnect.Writer.TryWrite() |> ignore
 
     member _.Receive() =
         task {
@@ -290,7 +326,7 @@ type internal TransportClient
                 let mutable connected = false
 
                 while not connected && not cancellation.IsCancellationRequested do
-                    do! reconnect.WaitAsync cancellation
+                    do! reconnect.Reader.ReadAsync cancellation
 
                     try
                         match! current.Reconnect cancellation with
@@ -311,10 +347,9 @@ type internal TransportClient
 
     member _.Close() : Task =
         task {
-            use _wake = reconnect
 
             if sender.IsSome && not (obj.ReferenceEquals(connection, initialConnection)) then
                 task { do! connection.Close() } |> track
 
-            do! Task.WhenAll(Seq.append pending (Option.toList abandoned))
+            do! Task.WhenAll(Seq.append pending abandoned)
         }

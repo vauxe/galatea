@@ -35,6 +35,7 @@
   </Target>
 
   <ItemGroup>
+    <Compile Include="../Shared/Sync.fs" Link="Sync.fs" />
     <Compile Include="Supervisor.fs" />
     <Compile Include="Transport/SocketClientConnection.fs" />
     <Compile Include="CliArgs.fs" />

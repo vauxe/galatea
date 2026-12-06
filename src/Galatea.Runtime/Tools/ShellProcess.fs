@@ -6,6 +6,7 @@ open System.IO
 open System.Threading.Tasks
 open Galatea.App.Common
 
+[<NoEquality; NoComparison>]
 type internal LaunchedCommand =
     {
         stdin: Stream

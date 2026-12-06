@@ -6,6 +6,7 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Avatar
 open Galatea.App.Common
@@ -70,7 +71,11 @@ module internal ClientRuntime =
             fun _ -> invalidOp "Client has not started."
 
         let mutable stopped = false
-        let pendingChanged = new SemaphoreSlim(0, 1)
+
+        let pendingChanged =
+            Channel.CreateBounded<unit>(
+                BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
+            )
 
         let ready =
             TaskCompletionSource<UiApp>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -122,18 +127,22 @@ module internal ClientRuntime =
                 setupAutoOpen = defaultArg autoSetup false
             }
 
-        let shells = Dictionary<string, UserShell>()
+        let shells = ConcurrentDictionary<string, UserShell>(StringComparer.Ordinal)
         let shellTasks = ResizeArray<Task>()
-        let backgroundTasks = ResizeArray<Task>()
-        let ownedAttachments = ConcurrentDictionary<string, unit>()
+        let backgroundTasks = ConcurrentDictionary<Task, byte>()
+        let ownedAttachments = ConcurrentDictionary<string, unit>(StringComparer.Ordinal)
         let readClipboardImage = defaultArg readClipboardImage ClientClipboard.readImage
 
         let trackBackground (work: Task) =
-            lock backgroundTasks (fun () ->
-                backgroundTasks.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
+            if backgroundTasks.TryAdd(work, 0uy) then
+                work.ContinueWith(
+                    Action<Task>(fun finished -> backgroundTasks.TryRemove finished |> ignore),
+                    CancellationToken.None,
+                    (TaskContinuationOptions.ExecuteSynchronously
+                     ||| TaskContinuationOptions.NotOnFaulted),
+                    TaskScheduler.Default
+                )
                 |> ignore
-
-                backgroundTasks.Add work)
 
         let deleteAttachment path =
             try
@@ -171,7 +180,11 @@ module internal ClientRuntime =
         let preferenceWriter = ClientPreferences.Writer()
 
         let enqueueCopy =
-            ClientClipboard.orderedWrites (fun text token -> copyText app.Value text token)
+            ClientClipboard.orderedWrites (fun text token ->
+                task {
+                    let! ui = ready.Task.WaitAsync token
+                    return! copyText ui text token
+                })
 
         let setupWorker =
             setupServices
@@ -205,7 +218,11 @@ module internal ClientRuntime =
         let paths =
             PathPickerWorker(defaultArg readPathPicker PathPickerIO.read, postAsync, cancellation)
 
-        let pulseWake = new SemaphoreSlim(0, 1)
+        let pulseWake =
+            Channel.CreateBounded<unit>(
+                BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
+            )
+
         let mutable pulseTick = 0
         let mutable pulsePending = 0
         let mutable pulseActive = 0
@@ -409,7 +426,7 @@ module internal ClientRuntime =
                                     pending <- remaining
 
                                     if pending then
-                                        do! pendingChanged.WaitAsync deadline.Token
+                                        do! pendingChanged.Reader.ReadAsync deadline.Token
 
                                 let! rejected = onLoop deadline.Token (fun () -> exitRejected)
 
@@ -509,9 +526,9 @@ module internal ClientRuntime =
 
                                     do!
                                         enqueue cancellation (fun () ->
-                                            shells.Remove id |> ignore
                                             post (ClientEvent.ShellFinished(target, id, share, result)))
                                 finally
+                                    shells.TryRemove id |> ignore
                                     (shell :> IDisposable).Dispose()
                             })
                     )
@@ -560,10 +577,10 @@ module internal ClientRuntime =
 
                 let write () =
                     match preferencesPath with
-                    | Some path -> ClientPreferences.update path (ClientPreferences.mergeEdit baseline updated)
-                    | None -> Error "Preferences file path is unavailable."
+                    | Some path -> ClientPreferences.updateAsync path (ClientPreferences.mergeEdit baseline updated)
+                    | None -> Task.FromResult(Error "Preferences file path is unavailable.")
 
-                preferenceWriter.Enqueue(write, fun result -> postAsync (ClientEvent.PreferencesSaved(id, result)))
+                preferenceWriter.EnqueueAsync(write, fun result -> postAsync (ClientEvent.PreferencesSaved(id, result)))
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> stage.ApplyAvatar target
             | ClientEffect.RefreshAvatarOptions options -> stage.RefreshAvatarOptions options
@@ -670,15 +687,14 @@ module internal ClientRuntime =
             let active = (ClientChrome.activity state).IsSome
             Volatile.Write(&pulseActive, if active then 1 else 0)
 
-            if active && pulseWake.CurrentCount = 0 then
-                pulseWake.Release() |> ignore
+            if active then
+                pulseWake.Writer.TryWrite() |> ignore
 
 
         member _.Start() =
             submit <-
                 eventHandler (fun () -> not stopped && not lifetime.IsCancellationRequested) handle (fun () ->
-                    if pendingChanged.CurrentCount = 0 then
-                        pendingChanged.Release() |> ignore
+                    pendingChanged.Writer.TryWrite() |> ignore
 
                     syncPulseActivity ()
                     invalidate ())
@@ -875,7 +891,7 @@ module internal ClientRuntime =
                                 Interlocked.Exchange(&pulsePending, 1) |> ignore
                                 invalidate ()
                             else
-                                do! pulseWake.WaitAsync cancellation
+                                do! pulseWake.Reader.ReadAsync cancellation
                     with :? OperationCanceledException when lifetime.IsCancellationRequested ->
                         ()
                 }
@@ -926,7 +942,7 @@ module internal ClientRuntime =
                 release cancelConfirmationTimer
                 do! join stage.StopCompanion
                 release transport.StopSending
-                release lifetime.Cancel
+                do! join lifetime.CancelAsync
                 release stage.StopAvatar
 
                 for shell in shells.Values do
@@ -937,15 +953,13 @@ module internal ClientRuntime =
                         yield receive
                         yield! Option.toList shutdownTask
                         yield! shellTasks
-                        yield! lock backgroundTasks backgroundTasks.ToArray
+                        yield! backgroundTasks.Keys
                     ] do
                     do! join (fun () -> running)
 
                 do! join (fun () -> paths.Completion)
                 do! join (fun () -> stage.Completion)
                 do! join transport.Close
-                release pulseWake.Dispose
-                release pendingChanged.Dispose
 
                 for path in ownedAttachments.Keys do
                     match deleteAttachment path with

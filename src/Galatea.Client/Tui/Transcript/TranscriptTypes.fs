@@ -140,23 +140,35 @@ module TranscriptPresentation =
         | None -> None
 
     let private excerpt limit (value: string) =
-        let singleLine =
-            value
-            |> Seq.map (fun c -> if Char.IsWhiteSpace c || Char.IsControl c then ' ' else c)
-            |> Seq.toArray
-            |> String
-            |> fun text -> text.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> String.concat " "
+        let normalized = System.Text.StringBuilder()
+        let mutable space = false
+
+        for c in value do
+            if Char.IsWhiteSpace c || Char.IsControl c then
+                space <- normalized.Length > 0
+            else
+                if space then
+                    normalized.Append(' ') |> ignore
+
+                normalized.Append(c) |> ignore
+                space <- false
+
+        let singleLine = normalized.ToString()
 
         if singleLine.Length <= limit then
             singleLine
         else
             let mutable cut = 0
+            let mutable fitting = true
 
-            while cut < singleLine.Length
-                  && cut + StringInfo.GetNextTextElementLength(singleLine, cut) <= limit - 1 do
-                cut <- cut + StringInfo.GetNextTextElementLength(singleLine, cut)
+            while fitting && cut < limit - 1 do
+                let length = StringInfo.GetNextTextElementLength(singleLine.AsSpan(cut))
+                fitting <- cut + length <= limit - 1
 
-            singleLine.Substring(0, cut).TrimEnd() + "…"
+                if fitting then
+                    cut <- cut + length
+
+            String.Concat(singleLine.AsSpan(0, cut).TrimEnd(), "…".AsSpan())
 
     let awaitingApproval = "Awaiting approval"
 
@@ -222,7 +234,7 @@ type TranscriptRegion =
     | Summary
     | Body
 
-[<RequireQualifiedAccess>]
+[<Struct; RequireQualifiedAccess>]
 type CellRole =
     | Source
     | Decoration

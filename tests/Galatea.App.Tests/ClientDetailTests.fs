@@ -171,7 +171,7 @@ let private existingTests =
 
                     Expect.equal
                         returned.focusOrigin.key
-                        (Some(returned.panel.Value.keyScope.key (collectionList.terminalKey)))
+                        (Some(returned.panel.Value.ControlKey(collectionList.terminalKey)))
                         "focus returns to the collection list"
                 testCase "adding a compatible provider requires a Base URL before sending settings"
                 <| fun () ->
@@ -1777,7 +1777,7 @@ module private ReadOnlyPanels =
                         let key =
                             match panel.state with
 
-                            | _ -> panel.keyScope.key "scroll"
+                            | _ -> panel.ControlKey "scroll"
 
                         let targets = UiLayout.focusables tree ""
 
@@ -1905,7 +1905,7 @@ module private PanelInteraction =
                         Expect.equal
                             confirmation.focusOrigin.key
                             (Some(
-                                confirmation.panel.Value.keyScope.key (
+                                confirmation.panel.Value.ControlKey(
                                     PanelKeys.button confirmationKind "detail:cancel-delete"
                                 )
                             ))
@@ -2048,7 +2048,7 @@ module private PanelInteraction =
                 testCase "Rename uses a one-row scalar input and Enter/Ctrl+S rename"
                 <| fun () ->
                     let state = initial () |> openPanel PanelKind.Rename
-                    let input = state.panel.Value.keyScope.key "title"
+                    let input = state.panel.Value.ControlKey "title"
 
                     let submit =
                         ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rename RenameMsg.Submit)

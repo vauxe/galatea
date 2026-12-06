@@ -18,6 +18,10 @@ type internal PreparedImage =
 
 /// Shared preparation for image tools, attachments, and retained model inputs.
 module internal ImagePreparation =
+    let private exifHeader = "Exif\000\000"B
+    let private littleEndian = "II"B
+    let private gifHeader = "GIF8"B
+
     // Match the high-detail 32-pixel patch grid and prompt budget.
     let private dimensions width height =
         let maximum, patches = 2048, 2500L
@@ -98,12 +102,12 @@ module internal ImagePreparation =
                 // The parser validated the TIFF directory, but reports null for both a
                 // missing tag and an invalid value. Only a missing tag may default to 1.
                 let tiff =
-                    if exif.Span.StartsWith("Exif\000\000"B) then
+                    if exif.Span.StartsWith(exifHeader) then
                         exif.Slice 6
                     else
                         exif
 
-                let little = tiff.Span.StartsWith("II"B)
+                let little = tiff.Span.StartsWith(littleEndian)
 
                 let short offset =
                     let bytes = tiff.Span.Slice(offset, 2)
@@ -132,7 +136,7 @@ module internal ImagePreparation =
     let tryPrepareHigh (bytes: byte[]) =
         try
             let options =
-                if bytes.AsSpan().StartsWith("GIF8"B) then
+                if bytes.AsSpan().StartsWith(gifHeader) then
                     gifOptions
                 else
                     options

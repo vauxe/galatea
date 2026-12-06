@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -206,7 +207,7 @@ module internal AuthCommands =
                         match
                             readLine ()
                             |> Option.bind (fun value ->
-                                match Int32.TryParse value with
+                                match Int32.TryParse(value, CultureInfo.InvariantCulture) with
                                 | true, i -> Some i
                                 | _ -> None)
                         with
@@ -246,13 +247,13 @@ module internal AuthCommands =
                 task {
                     let _ = baseline.Value
 
-                    try
-                        let! models = ChatGptLogin.models path token
-                        token.ThrowIfCancellationRequested()
-                        return Ok(models |> List.map (fun model -> model.slug, model.display_name))
-                    with ProviderErrors.Failure(error, _) ->
-                        token.ThrowIfCancellationRequested()
-                        return Error error.message
+                    let! models = ChatGptLogin.models path token
+                    token.ThrowIfCancellationRequested()
+
+                    return
+                        models
+                        |> Result.map (List.map (fun model -> model.slug, model.display_name))
+                        |> Result.mapError (fun (error, _) -> error.message)
                 }
 
             let configure slug token =
@@ -301,50 +302,64 @@ module internal AuthCommands =
                     match action with
                     | Login requestConsent ->
                         let before = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
-                        let! registration = ChatGptLogin.login path requestConsent cancellation.Token
+
+                        match! ChatGptLogin.login path requestConsent cancellation.Token with
+                        | Error error -> return Error error
+                        | Ok registration ->
+                            status path
+
+                            if
+                                before
+                                |> Option.exists (fun previous ->
+                                    (previous.clientId, previous.subject)
+                                    <> (registration.clientId, registration.subject))
+                            then
+                                Console.WriteLine(
+                                    "If the running host had already used this registration, run /stop-host and reconnect to switch accounts."
+                                )
+
+                            if
+                                registration.tokens
+                                |> Option.exists (fun tokens -> List.contains permission tokens.scopes)
+                            then
+                                do! afterLogin path userCancellation.Token
+                            else
+                                Console.WriteLine("Login saved. Run galatea auth consent to enable ChatGPT plan usage.")
+
+                            return Ok()
+                    | Status ->
                         status path
-
-                        if
-                            before
-                            |> Option.exists (fun previous ->
-                                (previous.clientId, previous.subject)
-                                <> (registration.clientId, registration.subject))
-                        then
-                            Console.WriteLine(
-                                "If the running host had already used this registration, run /stop-host and reconnect to switch accounts."
-                            )
-
-                        if
-                            registration.tokens
-                            |> Option.exists (fun tokens -> List.contains permission tokens.scopes)
-                        then
-                            do! afterLogin path userCancellation.Token
-                        else
-                            Console.WriteLine("Login saved. Run galatea auth consent to enable ChatGPT plan usage.")
-                    | Status -> status path
+                        return Ok()
                     | Logout ->
-                        let! confirmed = ChatGptLogin.logout path cancellation.Token
-                        Console.WriteLine("Signed out locally.")
+                        let! outcome = ChatGptLogin.logout path cancellation.Token
 
-                        if not confirmed then
-                            Console.WriteLine(
-                                "Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings."
-                            )
+                        return
+                            outcome
+                            |> Result.map (fun confirmed ->
+                                Console.WriteLine("Signed out locally.")
+
+                                if not confirmed then
+                                    Console.WriteLine(
+                                        "Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings."
+                                    ))
                     | Models ->
-                        let! models = ChatGptLogin.models path cancellation.Token
+                        let! outcome = ChatGptLogin.models path cancellation.Token
 
-                        if List.isEmpty models then
-                            Console.Error.WriteLine(
-                                "No visible models were returned for this account. Check account eligibility and plan permission with galatea auth status."
-                            )
-                        else
-                            for model in models do
-                                Console.WriteLine($"{model.slug}\t{model.display_name}")
+                        return
+                            outcome
+                            |> Result.map (fun models ->
+                                if List.isEmpty models then
+                                    Console.Error.WriteLine(
+                                        "No visible models were returned for this account. Check account eligibility and plan permission with galatea auth status."
+                                    )
+                                else
+                                    for model in models do
+                                        Console.WriteLine($"{model.slug}\t{model.display_name}"))
                 }
 
             try
                 work.GetAwaiter().GetResult()
-                Ok()
+                |> Result.mapError (fun (error, _) -> error.message)
             with :? OperationCanceledException ->
                 if userCancellation.IsCancellationRequested then
                     Error "Authentication command cancelled."
