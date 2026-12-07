@@ -13,7 +13,7 @@ module ClientPresentation =
     let private shellOutput =
         ClientItem.displayText "Output preview unavailable · View output."
 
-    let private toolOutput expanded text (item: ClientItem) =
+    let private toolOutput text (item: ClientItem) =
         let exactText = item.fullText.TryFind RecordField.Text
 
         let body =
@@ -27,8 +27,9 @@ module ClientPresentation =
                     item
             else
                 match exactText with
-                | Some value -> ToolPresentation.readable value
-                | None when text <> "" && (expanded || item.arguments <> Some text) -> ToolPresentation.readable text
+                | Some value when value <> "" -> ToolPresentation.readable value
+                | Some _ -> ""
+                | None when text <> "" -> ToolPresentation.readable text
                 | None -> ""
 
         let availability =
@@ -40,43 +41,84 @@ module ClientPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
-    let private awaitingApproval (item: ClientItem) = item.awaitingApproval
+    let private toolText (item: ClientItem) (itemText: string) =
+        let output = toolOutput itemText item
 
-    let private toolText expanded (item: ClientItem) (itemText: string) =
-        let hasOutput = itemText <> "" && (expanded || item.arguments <> Some itemText)
-
-        let noOutput =
+        let failed =
             match item.state with
-            | ItemState.Running
-            | ItemState.Streaming -> "No output is available yet."
             | ItemState.Failed
-            | ItemState.Blocked -> "The action failed without saving any output."
-            | ItemState.Unknown -> "No output is available yet; the outcome remains unresolved."
-            | _ -> "No output was saved."
-
-        let result =
-            if hasOutput then
-                let body = toolOutput expanded itemText item
-                Some(if body = "" then noOutput else body)
-            else
-                match item.state with
-                | ItemState.None
-                | ItemState.Complete
-                | ItemState.Returned when not expanded -> None
-                | _ -> Some noOutput
+            | ItemState.Refused
+            | ItemState.Interrupted
+            | ItemState.Unknown -> true
+            | _ -> false
 
         [
-            if expanded then
-                yield! ToolPresentation.argumentsText item |> Option.toList
-            if awaitingApproval item then
-                TranscriptPresentation.awaitingApproval
-            yield! Option.toList result
-            yield! Option.toList (ToolPresentation.diffText item)
+            for arguments in Option.toList (ToolPresentation.argumentsText item) do
+                "### Arguments\n\n" + arguments
+            if item.awaitingApproval then
+                "### Approval\n\n" + TranscriptPresentation.awaitingApproval
+
+            if output <> "" || (not item.awaitingApproval && item.diff.IsNone) then
+                let result =
+                    if output <> "" then
+                        output
+                    else
+                        match item.state with
+                        | ItemState.Running
+                        | ItemState.Streaming -> "No output is available yet."
+                        | ItemState.Failed -> "The action failed without saving any output."
+                        | ItemState.Unknown -> "No output is available yet; the outcome remains unresolved."
+                        | _ -> "No output was saved."
+
+                let heading = if failed then "Failure" else "Result"
+                $"### {heading}\n\n{result}"
+
+            for patch in Option.toList (ToolPresentation.diffText item) do
+                "### Diff\n\n" + patch
         ]
-        |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
-    let private projectLabel (item: ClientItem) (kind: TranscriptKind) =
+    let private reasoningExcerpt streaming (text: string) =
+        let lines = text.ReplaceLineEndings("\n").Split '\n'
+
+        (if streaming then Array.rev lines else lines)
+        |> Array.tryPick (fun line ->
+            let line = line.TrimStart().TrimStart(' ', '\t', '#', '>')
+
+            let line =
+                if
+                    line.Length > 1
+                    && (line[0] = '-' || line[0] = '*' || line[0] = '+')
+                    && Char.IsWhiteSpace line[1]
+                then
+                    line.Substring(2).Trim()
+                else
+                    line.TrimEnd()
+
+            if
+                (line.StartsWith("```", StringComparison.Ordinal)
+                 && not (line.TrimStart('`').Contains('`')))
+                || line.StartsWith("~~~", StringComparison.Ordinal)
+            then
+                None
+            else
+                let text =
+                    if line.Length > 0 && (line[0] = '*' || line[0] = '_') then
+                        let marker = line[0]
+                        let start = line.Length - line.TrimStart(marker).Length
+                        let finish = line.TrimEnd(marker).Length
+
+                        if start <= 2 && start < finish && line.Length - finish = start then
+                            line.Substring(start, finish - start)
+                        else
+                            line
+                    else
+                        line
+
+                let excerpt = TranscriptPresentation.excerpt 100 text
+                if excerpt = "" then None else Some excerpt)
+
+    let private projectLabel expanded (item: ClientItem) (kind: TranscriptKind) =
         if kind = TranscriptKind.Tool then
             let label =
                 match item.tool with
@@ -84,10 +126,17 @@ module ClientPresentation =
                 | None -> TranscriptPresentation.label item.label item.state
 
             let label =
-                match item.diff with
-                | None -> label
-                | Some diff ->
-                    let text = item.fullText.TryFind RecordField.Diff |> Option.defaultValue diff.text
+                match expanded, item.diff with
+                | true, _ ->
+                    {
+                        parts =
+                            label.parts
+                            |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart)
+                    }
+                | false, None -> label
+                | false, Some diff ->
+                    let exact = item.fullText.TryFind RecordField.Diff
+                    let text = defaultArg exact diff.text
                     let lines = text.Split '\n'
 
                     let added =
@@ -106,18 +155,28 @@ module ClientPresentation =
                         parts =
                             (label.parts |> List.filter (fun (role, _) -> role <> OutcomePart))
                             @ [
-                                OutcomePart,
-                                System.String.Format(
-                                    System.Globalization.CultureInfo.InvariantCulture,
-                                    "+{0,4} −{1,4}{2}",
-                                    (added),
-                                    (removed),
-                                    ((if diff.complete then "" else " (partial)"))
-                                )
+                                let partial = if diff.complete || exact.IsSome then "" else " (partial)"
+                                OutcomePart, $"+%d{added} −%d{removed}%s{partial}"
                             ]
                     }
 
-            TranscriptPresentation.withApproval (awaitingApproval item) label
+            TranscriptPresentation.withApproval item.awaitingApproval label
+        elif kind = TranscriptKind.Reasoning then
+            let label = TranscriptPresentation.label item.label item.state
+
+            if expanded then
+                label
+            else
+                let text =
+                    item.fullText.TryFind RecordField.Reasoning
+                    |> Option.defaultWith (fun () -> item.text)
+
+                match reasoningExcerpt (item.state = ItemState.Streaming) text with
+                | Some excerpt ->
+                    {
+                        parts = label.parts @ [ GenericPart, excerpt ]
+                    }
+                | None -> label
         elif kind = TranscriptKind.Compacted then
             match item.recordPosition with
             | Some position -> TranscriptSummary.plain $"Context compacted · through #%d{position}"
@@ -184,25 +243,13 @@ module ClientPresentation =
 
         let outcome = TranscriptPresentation.statePolicy item.state
 
-        let label = projectLabel item kind
-
         {
             id = item.id
             kind = kind
-            summary =
-                (if expanded && kind = TranscriptKind.Tool then
-                     {
-                         parts =
-                             label.parts
-                             |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart)
-                     }
-                 else
-                     label)
-                    .mapText
-                    safe
+            summary = (projectLabel expanded item kind).mapText safe
             text =
                 if kind = TranscriptKind.Tool then
-                    toolText expanded item itemText
+                    toolText item itemText
                 elif kind = TranscriptKind.Shell then
                     shellOutput item
                 elif not item.parts.IsEmpty then
@@ -255,14 +302,17 @@ module ClientPresentation =
 
     let private orderedItems (conversation: ConversationState) = conversation.timeline.Ordered
 
+    let private isExplorationTool (item: ClientItem) =
+        item.kind = ItemKind.Tool
+        && (item.toolIdentity = Some ToolIdentity.ReadFile
+            || item.toolIdentity = Some ToolIdentity.LoadSkill)
+        && (item.state = ItemState.Complete || item.state = ItemState.Returned)
+
     let private projectItems selected (project: ClientItem -> TranscriptEntry) (conversation: ConversationState) =
         let revealed = revealEntry conversation
 
         let exploration (item: ClientItem) =
-            item.kind = ItemKind.Tool
-            && (item.toolIdentity = Some ToolIdentity.ReadFile
-                || item.toolIdentity = Some ToolIdentity.LoadSkill)
-            && (item.state = ItemState.Complete || item.state = ItemState.Returned)
+            isExplorationTool item
             && not (conversation.expanded.Contains item.id)
             && not (Set.contains item.id selected)
             && (revealed <> Some item.id)
@@ -350,16 +400,17 @@ module ClientPresentation =
             selected
             (fun item ->
                 let kind = projectKind item
+                let expanded = conversation.expanded.Contains item.id
 
                 {
                     id = item.id
                     kind = kind
-                    summary = (projectLabel item kind).mapText safe
+                    summary = (projectLabel expanded item kind).mapText safe
                     text = ""
                     readFailed = false
                     state = item.state
                     complete = not (TranscriptPresentation.statePolicy item.state).active
-                    expanded = conversation.expanded.Contains item.id
+                    expanded = expanded
                 })
             conversation
 
@@ -389,6 +440,7 @@ module ClientPresentation =
             let length =
                 match conversation.items.TryFind source.entryId with
                 | Some item when plainBody item -> Some(ClientText.length item.textContent)
+                | Some item when isExplorationTool item && (lookupSummary source.entryId).IsNone -> None
                 | _ -> lookup source.entryId |> Option.map (fun entry -> entry.text.Length)
 
             length
@@ -445,15 +497,15 @@ module ClientPresentation =
             tryAppend = tryAppend
         )
 
-    let private revealSearchMatch (state: ClientSnapshot) target conversation (next: TranscriptState) =
-        match revealEntry conversation, FocusReturns.search state.interaction.focusReturns with
-        | Some id, Some returning when returning.target = target && returning.target = state.selected ->
+    let private revealSearchMatch (state: ClientSnapshot) searchReveal (next: TranscriptState) =
+        match searchReveal with
+        | Some id ->
             let query =
                 state.coveredPanels
                 |> List.tryHead
                 |> Option.bind (fun (panel, _) ->
                     match panel.state with
-                    | PanelPage.Search local -> Some local.query.Text
+                    | PanelPage.Search local -> Some(local.query.Text.Trim())
                     | _ -> None)
                 |> Option.filter (String.IsNullOrEmpty >> not)
 
@@ -463,7 +515,7 @@ module ClientPresentation =
                     next.Entries
                     |> List.tryFind (fun entry -> entry.id = id)
                     |> Option.bind (fun entry ->
-                        let start = entry.text.IndexOf(value, StringComparison.Ordinal)
+                        let start = entry.text.IndexOf(value, StringComparison.OrdinalIgnoreCase)
 
                         if start < 0 then
                             None
@@ -475,13 +527,15 @@ module ClientPresentation =
                     .BeginSelection({ entryId = entryId; offset = start })
                     .ExtendSelection({ entryId = entryId; offset = finish })
             | None -> next
-        | _ -> next
+        | None -> next
 
     let private presentConversation
         previous
         (state: ClientSnapshot)
         (readers: Map<ReaderKey, TranscriptState>)
         (target, conversation: ConversationState)
+        reveal
+        searchReveal
         =
         let before =
             readers.TryFind(ReaderKey.Conversation target)
@@ -511,15 +565,11 @@ module ClientPresentation =
                 projectReader prior conversation before
 
         let next =
-            match revealEntry conversation with
-            | Some id when
-                conversation.historyRequest.IsNone
-                && next.Entries |> List.exists (fun entry -> entry.id = id)
-                ->
-                next.Reveal id
+            match reveal with
+            | Some id when next.Entries |> List.exists (fun entry -> entry.id = id) -> next.Reveal id
             | _ -> next
 
-        let next = revealSearchMatch state target conversation next
+        let next = revealSearchMatch state searchReveal next
 
         let readers =
             match readers.TryFind(ReaderKey.Conversation target) with
@@ -572,23 +622,40 @@ module ClientPresentation =
             ||> Set.fold (fun (readers, conversations) target ->
                 match conversations.TryFind target with
                 | None -> readers, conversations
-                | Some conversation ->
-                    let readers = presentConversation previous state readers (target, conversation)
-
+                | Some original ->
                     let reveal =
-                        match revealEntry conversation, readers.TryFind(ReaderKey.Conversation target) with
-                        | Some id, Some reader when
-                            conversation.historyRequest.IsNone
-                            && reader.Entries |> List.exists (fun entry -> entry.id = id)
-                            ->
+                        if original.historyRequest.IsNone then
+                            revealEntry original
+                        else
                             None
-                        | _ -> conversation.reveal
+
+                    let searchReveal =
+                        match FocusReturns.search state.interaction.focusReturns with
+                        | Some returning when returning.target = target && target = state.selected -> reveal
+                        | _ -> None
+
+                    let conversation =
+                        match searchReveal |> Option.bind original.items.TryFind with
+                        | Some item when item.kind = ItemKind.Tool || item.kind = ItemKind.Reasoning ->
+                            { original with
+                                expanded = original.expanded.Add item.id
+                            }
+                        | _ -> original
+
+                    let readers =
+                        presentConversation previous state readers (target, conversation) reveal searchReveal
+
+                    let conversation =
+                        match reveal, readers.TryFind(ReaderKey.Conversation target) with
+                        | Some id, Some reader when reader.Entries |> List.exists (fun entry -> entry.id = id) ->
+                            { conversation with reveal = None }
+                        | _ -> conversation
 
                     let conversations =
-                        if reveal = conversation.reveal then
+                        if obj.ReferenceEquals(conversation, original) then
                             conversations
                         else
-                            conversations.Add(target, { conversation with reveal = reveal })
+                            conversations.Add(target, conversation)
 
                     readers, conversations)
 

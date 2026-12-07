@@ -399,24 +399,12 @@ let private hintTests =
                                     )
                         ] do
                         let node = UiLayout.tryFind (fun node -> node.Element.Key = key) tree |> Option.get
-                        let hits = UiLayout.pathAt node.Bounds.X node.Bounds.Y tree |> Option.get
-                        Expect.equal (List.last hits).Element.Key key "chip is the actual hit target"
-                        let bindings = Bindings(focus, node.Bounds)
-                        node.Element.Configure |> List.iter (fun configure -> configure bindings)
                         actions.Clear()
 
-                        bindings.Click.Value
-                            {
-                                Column = node.Bounds.X
-                                Row = node.Bounds.Y
-                                LocalColumn = 0
-                                LocalRow = 0
-                                Bounds = node.Bounds
-                                Button = Left
-                                Modifiers = Modifiers.None
-                                ClickCount = 1
-                            }
+                        let hit =
+                            Galatea.App.ClientPanelTestFixture.clickAt node.Bounds.X node.Bounds.Y tree snapshot
 
+                        Expect.equal hit key "chip is the actual hit target"
                         Expect.sequenceEqual actions [ action ] "each chip dispatches its own action"
 
                     let bindings = Bindings(focus)

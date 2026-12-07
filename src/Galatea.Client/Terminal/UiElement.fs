@@ -398,6 +398,7 @@ type ButtonSpec =
     {
         Label: string
         Framed: bool
+        Focusable: bool
         Style: Style option
         Activate: unit -> unit
     }
@@ -509,7 +510,7 @@ type Element =
         NoSelect: bool
         PointerRowKeys: string option list
         PointerHit: (Rect -> int -> int -> PointerHit) option
-        HoverHit: (Rect -> int -> int -> bool) option
+        HoverHit: (Rect -> int -> int -> struct (string * int) voption) option
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
@@ -680,12 +681,13 @@ module Ui =
 
     let canvas spec = element (Canvas spec)
 
-    let private buttonElement framed style label activate =
+    let private buttonElement framed focusable style label activate =
         { element (
               Button
                   {
                       Label = label
                       Framed = framed
+                      Focusable = focusable
                       Style = style
                       Activate = activate
                   }
@@ -693,13 +695,17 @@ module Ui =
             Width = Size.Content
         }
 
-    let button label activate = buttonElement true None label activate
+    let button label activate =
+        buttonElement true true None label activate
 
     let styledButton style label activate =
-        buttonElement true (Some style) label activate
+        buttonElement true true (Some style) label activate
 
     let internal inlineButton style label activate =
-        buttonElement false (Some style) label activate
+        buttonElement false true (Some style) label activate
+
+    let internal inlineClickButton style label activate =
+        buttonElement false false (Some style) label activate
 
     let listBox spec = element (ListBox spec)
     let editor spec = element (Edit(spec, false))

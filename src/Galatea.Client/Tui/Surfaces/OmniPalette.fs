@@ -19,15 +19,14 @@ module internal CommandResults =
         | ClientAction.Avatar AvatarAction.ToggleUiOverlay -> "avatar:toggle-ui"
         | _ -> "command:" + choice.name
 
-    let canvas (palette: TerminalPalette) slash width rows completion onAccept onMove =
+    let canvasFrom (palette: TerminalPalette) slash width rows first completion onAccept onMove =
         let matches = CommandCompletion.matches completion |> List.toArray
         let selected = CommandCompletion.index completion
-        let first = max 0 (selected - rows + 1)
 
         let nameWidth =
             matches
             |> Array.fold (fun n choice -> max n (TextWidth.measure choice.name + (if slash then 3 else 2))) 2
-            |> min (width * 2 / 5)
+            |> min (min (max 16 (width / 3)) (width / 2))
 
         Ui.canvas
             {
@@ -49,7 +48,9 @@ module internal CommandResults =
 
                                 let textStyle =
                                     TerminalTheme.foreground (
-                                        if slash then palette.SlashCommand else palette.Foreground
+                                        if choice.disabledReason.IsSome then palette.Muted
+                                        elif slash then palette.SlashCommand
+                                        else palette.Foreground
                                     )
                                     |> Style.withBackground (
                                         if
@@ -73,13 +74,16 @@ module internal CommandResults =
                                 )
                                 |> ignore
 
-                                let writeMatches x width (prefix: string) fuzzy value (style: Style) =
+                                let writeMatches x width (prefix: string) fuzzy highlight value (style: Style) =
                                     let text = prefix + value
                                     let label = ClientChrome.abbreviate (max 0 width) text
                                     let visible = if label = text then label.Length else label.Length - 1
 
                                     let ranges =
-                                        CommandCompletion.matchRanges fuzzy completion value
+                                        (if highlight then
+                                             CommandCompletion.matchRanges fuzzy completion value
+                                         else
+                                             [])
                                         |> List.choose (fun (start, length) ->
                                             let start = start + prefix.Length
 
@@ -96,7 +100,14 @@ module internal CommandResults =
 
                                     painter.Write(x, y, label, style, ranges = ranges) |> ignore
 
-                                writeMatches 2 (nameWidth - 2) (if slash then "/" else "") true choice.name textStyle
+                                writeMatches
+                                    2
+                                    (nameWidth - 2)
+                                    (if slash then "/" else "")
+                                    true
+                                    choice.disabledReason.IsNone
+                                    choice.name
+                                    textStyle
 
                                 let badge = if slash then "" else CommandRegistry.category choice.action
                                 let badgeWidth = if badge = "" then 0 else TextWidth.measure badge + 2
@@ -107,6 +118,7 @@ module internal CommandResults =
                                     (width - nameWidth - 2 - badgeWidth)
                                     ""
                                     false
+                                    choice.disabledReason.IsNone
                                     description
                                     (TerminalTheme.foreground palette.Muted)
 
@@ -135,6 +147,10 @@ module internal CommandResults =
                         onAccept matches[index].action)
 
             bindings.Wheel <- Some(fun delta _ -> onMove (if delta < 0 then -1 else 1)))
+
+    let canvas palette slash width rows completion onAccept onMove =
+        let first = max 0 (CommandCompletion.index completion - rows + 1)
+        canvasFrom palette slash width rows first completion onAccept onMove
 
 module internal OmniPalette =
     let safe = DisplayText.sanitize true None
@@ -212,13 +228,9 @@ module internal OmniPalette =
                     ClientAction.Avatar AvatarAction.ToggleUiOverlay
                 ],
                 [
-                    "Avatar: Display",
-                    "Choose how the avatar looks",
-                    ClientAction.OpenAvatarSettings AvatarSettingField.Display
-                    "Avatar: Reset camera", "Restore default framing", ClientAction.Avatar AvatarAction.ResetCamera
-                    "Avatar: Diagnostics",
-                    "Show frame rate & details",
-                    ClientAction.Avatar AvatarAction.ToggleDiagnostics
+                    "Display", "Choose how the avatar looks", ClientAction.OpenAvatarSettings AvatarSettingField.Display
+                    "Reset camera", "Restore default framing", ClientAction.Avatar AvatarAction.ResetCamera
+                    "Diagnostics", "Show frame rate & details", ClientAction.Avatar AvatarAction.ToggleDiagnostics
                 ]
             | None -> [], []
 
@@ -250,7 +262,6 @@ module internal OmniPalette =
             |> List.sortBy (fun item ->
                 let isChild = currentSessionId.IsSome && item.parent = currentSessionId
                 (if isChild then 0 else 1), SessionDisplay.snapshot item)
-            |> List.truncate 12
             |> List.map (fun item ->
                 let shortId =
                     if item.session.Length > 8 then
@@ -258,7 +269,7 @@ module internal OmniPalette =
                     else
                         item.session
 
-                "Session: " + SessionDisplay.snapshot item,
+                SessionDisplay.snapshot item,
                 item.state.key + " · #" + shortId,
                 ClientAction.SelectSession item.session)
             |> List.map (suggestion None)
@@ -266,13 +277,23 @@ module internal OmniPalette =
         let modelBindActions () =
             let provider = ClientState.bindingProvider snapshot.conversationDefaults snapshot
 
-            SettingFields.modelChoicesFor provider snapshot.conversationDefaults
-            |> List.truncate 12
-            |> List.map (fun modelId ->
-                let active = (conversation.Model(snapshot.sessions)) = Some modelId
+            let discovered =
+                snapshot.availableModels.TryFind provider
+                |> Option.bind (fun entry -> entry.state.models)
+                |> Option.defaultValue []
+                |> List.map _.slug
 
-                "Model: " + modelId,
-                (if active then "Current model" else "Switch to this model"),
+            let active = conversation.Model(snapshot.sessions)
+
+            SettingFields.modelChoicesFor provider snapshot.conversationDefaults
+            @ discovered
+            |> List.distinct
+            |> List.map (fun modelId ->
+                modelId,
+                (if active = Some modelId then
+                     "Current model"
+                 else
+                     "Switch to this model"),
                 ClientAction.SwitchModel modelId)
             |> List.map (fun ((_, _, action) as choice) ->
                 let reason =
@@ -339,6 +360,10 @@ module internal OmniPalette =
                     }
             }
 
+    let private visibleTop count rows index top =
+        let rows = max 1 rows
+        min (max 0 (count - rows)) (Math.Clamp(top, max 0 (index - rows + 1), index))
+
     let route act finish event state =
         let thenAct action (next, effects) =
             let finished, added = act action next
@@ -370,26 +395,32 @@ module internal OmniPalette =
             Some(
                 finish (
                     changeOmni (fun palette ->
-                        {
-                            editor = editor
-                            selectedAction =
-                                if editor.Text = palette.editor.Text then
-                                    palette.selectedAction
-                                else
-                                    None
-                        })
+                        if editor.Text = palette.editor.Text then
+                            { palette with editor = editor }
+                        else
+                            { OmniPaletteState.create () with
+                                editor = editor
+                            })
                 )
             )
-        | ClientEvent.Act(ClientAction.MoveOmni delta) ->
+        | ClientEvent.Act(ClientAction.MoveOmni(delta, rows)) ->
             Some(
                 finish (
                     changeOmni (fun palette ->
+                        let current = completion palette state
+                        let count = (CommandCompletion.matches current).Length
+                        let index = CommandCompletion.index current
+                        let top = visibleTop count rows index palette.top
+                        let nextIndex = Math.Clamp(index + delta, 0, max 0 (count - 1))
+                        let nextTop = if delta = rows || delta = -rows then top + delta else top
+
                         { palette with
                             selectedAction =
-                                completion palette state
-                                |> CommandCompletion.move delta
+                                current
+                                |> CommandCompletion.select nextIndex
                                 |> CommandCompletion.selected
                                 |> Option.map _.action
+                            top = visibleTop count rows nextIndex nextTop
                         })
                 )
             )
@@ -437,15 +468,20 @@ module internal OmniPalette =
             )
         | _ -> None
 
-    let render (palette: TerminalPalette) surface dispatch (columns, lines) editor retry completion onAccept onMove =
-        let width = max 1 (min (columns - 2) 88)
+    let private render (palette: TerminalPalette) surface dispatch (columns, lines) omni retry completion =
+        let width = max 1 (min (columns - 4) (max 88 (columns * 3 / 4)))
         let innerWidth = max 1 (width - 4)
+        let count = (CommandCompletion.matches completion).Length
 
-        let rows =
-            max 1 (min (lines - 7) (min 10 (max 1 (CommandCompletion.matches completion).Length)))
+        let rows = max 1 (min (lines - 5) (min count (min 16 (max 10 (lines / 2)))))
 
+        let first = visibleTop count rows (CommandCompletion.index completion) omni.top
         let height = rows + 5
+        let editor = omni.editor
         let setEditor = ClientAction.SetOmniEditor >> dispatch
+
+        let onMove delta =
+            dispatch (ClientAction.MoveOmni(delta, rows))
 
         let header =
             Ui.editor
@@ -456,8 +492,8 @@ module internal OmniPalette =
                     PromptStyle =
                         TerminalTheme.foreground palette.Accent
                         |> Style.withAttributes TextAttributes.Bold
-                    ShowPlaceholderWhenFocused = false
-                    Placeholder = "Search…"
+                    ShowPlaceholderWhenFocused = true
+                    Placeholder = "Search commands, sessions, models…"
                     Wrap = false
                     Multiline = false
                     MinimumRows = 1
@@ -479,6 +515,8 @@ module internal OmniPalette =
                 TerminalKeys.configureEditorAccept (fun () -> dispatch (ClientAction.AcceptOmni None)) bindings
                 bindings.Bind(KeyPress.Of Key.Up, fun () -> onMove -1)
                 bindings.Bind(KeyPress.Of Key.Down, fun () -> onMove 1)
+                bindings.Bind(KeyPress.Of Key.PageUp, fun () -> onMove -rows)
+                bindings.Bind(KeyPress.Of Key.PageDown, fun () -> onMove rows)
 
                 TerminalKeys.bindAction bindings KeyActionId.OmniPalette (fun () ->
                     dispatch ClientAction.CloseOmniPalette))
@@ -494,15 +532,32 @@ module internal OmniPalette =
                         ]
                     ]
                 |> Ui.fixedHeight 1
-                CommandResults.canvas palette false innerWidth rows completion onAccept onMove
+                CommandResults.canvasFrom
+                    palette
+                    false
+                    innerWidth
+                    rows
+                    first
+                    completion
+                    (Some >> ClientAction.AcceptOmni >> dispatch)
+                    onMove
                 Ui.horizontal
                     [
-                        Ui.spans Clip [ [ Ui.span "Enter run · Esc close" (TerminalTheme.foreground palette.Muted) ] ]
+                        Ui.spans
+                            Clip
+                            [
+                                [
+                                    Ui.span "↑↓ select · Enter run · Esc close" (TerminalTheme.foreground palette.Muted)
+                                ]
+                            ]
                         |> Ui.fillWidth
                         if editor.HasSelection then
                             ClientChrome.hintControl palette "omni:copy-selection" "Copy selection" (fun () ->
                                 dispatch (ClientAction.Copy editor.SelectedText))
                         yield! Option.toList retry
+                        if count > rows then
+                            let indicator = $" {first + 1}–{first + rows}/{count}"
+                            Ui.spans Clip [ [ TerminalTheme.secondary palette indicator ] ]
                     ]
                 |> Ui.fixedHeight 1
             ]
@@ -531,10 +586,8 @@ module internal OmniPalette =
                         cardSurface
                         dispatch
                         (columns, lines)
-                        omni.editor
+                        omni
                         (ClientChrome.frameCopyRetry palette snapshot dispatch)
-                        (completion omni snapshot)
-                        (Some >> ClientAction.AcceptOmni >> dispatch)
-                        (ClientAction.MoveOmni >> dispatch))
+                        (completion omni snapshot))
             )
         | None -> None

@@ -325,7 +325,7 @@ type internal AvatarView
     member _.FrameCompleted(timing) =
         measurements |> Option.iter (fun value -> value.Observe timing)
 
-    member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
+    member _.RenderDiagnostics(columns, avatar: AvatarInteraction, palette: TerminalPalette) =
         if avatar.diagnostics && not avatar.uiHidden then
             let request = inputs.Capture()
             let state = AvatarInteraction.applyToScene avatar request.State
@@ -373,8 +373,10 @@ type internal AvatarView
                 details
                 |> List.map (fun text -> [ Ui.span text (TerminalTheme.foreground palette.Muted) ])
 
-            Ui.spans Ellipsis ([ heading ] :: body)
-            |> Ui.fixedWidth (details |> List.map TextWidth.measure |> List.max)
+            let overlay = Ui.spans Ellipsis ([ heading ] :: body)
+
+            overlay
+            |> Ui.fixedWidth (min (UiMeasure.width overlay) (max 1 (columns - 4)))
             |> Ui.fixedHeight (List.length details + 1)
             |> Some
         else

@@ -292,33 +292,76 @@ module internal WorkerProcess =
         let blue = Array.zeroCreate<uint32> 256
 
         member _.Apply columns rows (scrims: GraphicsScrim list) width height (samples: uint32 array) =
-            for scrim in scrims do
-                let x0 = scrim.Column * width / columns
-                let x1 = (scrim.Column + scrim.Columns) * width / columns
-                let y0 = scrim.Row * height / rows
-                let y1 = (scrim.Row + scrim.Rows) * height / rows
-                let struct (r, g, b) = scrim.Tint
-                let amount = scrim.Amount
+            let subtract (covered: Rect) (area: Rect) =
+                let overlap = area.Intersect covered
 
-                let redTint, greenTint, blueTint =
-                    float r * amount, float g * amount, float b * amount
+                if overlap.Width = 0 || overlap.Height = 0 then
+                    [ area ]
+                else
+                    [
+                        if area.Y < overlap.Y then
+                            { area with
+                                Height = overlap.Y - area.Y
+                            }
+                        if overlap.Bottom < area.Bottom then
+                            { area with
+                                Y = overlap.Bottom
+                                Height = area.Bottom - overlap.Bottom
+                            }
+                        if area.X < overlap.X then
+                            { overlap with
+                                X = area.X
+                                Width = overlap.X - area.X
+                            }
+                        if overlap.Right < area.Right then
+                            { overlap with
+                                X = overlap.Right
+                                Width = area.Right - overlap.Right
+                            }
+                    ]
 
-                for channel = 0 to 255 do
-                    let source = float channel * (1. - amount)
-                    red[channel] <- uint32 (Math.Round(source + redTint))
-                    green[channel] <- uint32 (Math.Round(source + greenTint)) <<< 8
-                    blue[channel] <- uint32 (Math.Round(source + blueTint)) <<< 16
+            let mutable covered = []
 
-                for y = y0 to y1 - 1 do
-                    for x = x0 to x1 - 1 do
-                        let i = (y * width + x) * 2
-                        let word = samples[i]
+            for scrim in List.sortByDescending _.Amount scrims do
+                let x = scrim.Column * width / columns
+                let y = scrim.Row * height / rows
 
-                        samples[i] <-
-                            (word &&& 0xff000000u)
-                            ||| red[int (byte word)]
-                            ||| green[int (byte (word >>> 8))]
-                            ||| blue[int (byte (word >>> 16))]
+                let area =
+                    {
+                        X = x
+                        Y = y
+                        Width = (scrim.Column + scrim.Columns) * width / columns - x
+                        Height = (scrim.Row + scrim.Rows) * height / rows - y
+                    }
+
+                let visible =
+                    List.fold (fun regions prior -> List.collect (subtract prior) regions) [ area ] covered
+
+                if not visible.IsEmpty then
+                    covered <- area :: covered
+                    let struct (r, g, b) = scrim.Tint
+                    let amount = scrim.Amount
+
+                    let redTint, greenTint, blueTint =
+                        float r * amount, float g * amount, float b * amount
+
+                    for channel = 0 to 255 do
+                        let source = float channel * (1. - amount)
+                        red[channel] <- uint32 (Math.Round(source + redTint))
+                        green[channel] <- uint32 (Math.Round(source + greenTint)) <<< 8
+                        blue[channel] <- uint32 (Math.Round(source + blueTint)) <<< 16
+
+                    for region in visible do
+                        for y = region.Y to region.Bottom - 1 do
+                            for x = region.X to region.Right - 1 do
+                                let i = (y * width + x) * 2
+                                let word = samples[i]
+
+                                samples[i] <-
+                                    (word &&& 0xff000000u)
+                                    ||| red[int (byte word)]
+                                    ||| green[int (byte (word >>> 8))]
+                                    ||| blue[int (byte (word >>> 16))]
 
     let internal tintGraphics columns rows scrims width height samples =
         GraphicsTintScratch().Apply columns rows scrims width height samples

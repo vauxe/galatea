@@ -203,6 +203,8 @@ let private waitForSelection (selected: ConcurrentQueue<string>) (cancellation: 
             do! Task.Delay(10, cancellation)
     }
 
+let private hubRows = HubRows.rows (TerminalTheme.createForBackground None) 110
+
 let private existingTests =
     [
         testList
@@ -487,7 +489,7 @@ let private existingTests =
                         ]
                         |> List.map QueryResponseFixtures.entry
 
-                    let rows = HubRows.rows entries Set.empty
+                    let rows = hubRows entries Set.empty
 
                     Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                     Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -514,8 +516,121 @@ let private existingTests =
                                     }
                             }
 
-                    let refreshed = HubRows.rows (HubModel.rows updated page) Set.empty
+                    let refreshed = hubRows (HubModel.rows updated page) Set.empty
                     Expect.stringContains refreshed[0].label "新标题" "live Session update overrides loaded panel row"
+
+                testCase "wide Hub rows preserve long session metadata and use semantic tones"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground None
+                    let title = "A conversation title that exceeds thirty-six columns"
+                    let preview = "A long session excerpt that comfortably exceeds forty columns"
+                    let directory = absolutePath "/project/a-workspace-directory-with-a-very-long-name"
+                    let row = item "wide" None title "Needs response" 0 10L
+
+                    let row =
+                        { row with
+                            snapshot =
+                                { row.snapshot with
+                                    preview = preview
+                                    state = SessionRunState.Waiting
+                                    workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
+                                }
+                        }
+
+                    let wide = HubRows.rows palette 200 [ row ] Set.empty |> List.exactlyOne
+                    let narrow = HubRows.rows palette 66 [ row ] Set.empty |> List.exactlyOne
+
+                    for text in [ title; directory; preview ] do
+                        Expect.stringContains wide.label text "the whole label fits at wide width"
+
+                    Expect.isLessThanOrEqual
+                        (TextWidth.measure narrow.label)
+                        64
+                        "keeps within the narrow list after the selection marker"
+
+                    let tone row (text: string) color =
+                        Expect.exists
+                            row.ranges
+                            (fun (start, length, style) ->
+                                row.label.Substring(start, length).Contains(text, StringComparison.Ordinal)
+                                && style = ListRangeStyle.Styled(Style.foreground color))
+                            $"style for {text}"
+
+                    tone wide "Needs response" palette.Attention
+                    tone wide directory palette.Muted
+                    tone wide preview palette.Muted
+
+                    let worktree =
+                        { row with
+                            activity = "Running"
+                            snapshot =
+                                { row.snapshot with
+                                    state = SessionRunState.Running
+                                    workspace =
+                                        WorkspaceSnapshot.Worktree(
+                                            directory,
+                                            "checkout",
+                                            directory,
+                                            "main",
+                                            SnapshotWorktreeState.Active,
+                                            Some preview,
+                                            SnapshotAccess.ReadWrite
+                                        )
+                                }
+                        }
+
+                    let running = HubRows.rows palette 230 [ worktree ] Set.empty |> List.exactlyOne
+                    tone running "Running" palette.Accent
+                    tone running "Worktree" palette.Accent
+
+                    let tight entry budget =
+                        let status = " · " + entry.activity
+                        let width = 4 + TextWidth.measure status + 2 * budget
+                        let rendered = HubRows.rows palette width [ entry ] Set.empty |> List.exactlyOne
+
+                        let metadataStart =
+                            rendered.label.IndexOf(status, StringComparison.Ordinal) + status.Length
+
+                        Expect.isLessThanOrEqual (TextWidth.measure rendered.label) (width - 2) "no row overflow"
+                        rendered, metadataStart
+
+                    for budget in 6..7 do
+                        let rendered, start = tight row budget
+
+                        Expect.stringStarts
+                            (rendered.label.Substring start)
+                            " · …/"
+                            "the directory precedes the excerpt"
+
+                    for budget in 6..11 do
+                        let rendered, start = tight worktree budget
+
+                        Expect.exists
+                            rendered.ranges
+                            (fun (offset, _, style) ->
+                                offset = start && style = ListRangeStyle.Styled(Style.foreground palette.Accent))
+                            "the Worktree label precedes its detail and excerpt"
+
+                    let state = ClientPanelTestFixture.groups ()
+                    let _, tree = ClientPanelTestFixture.frame 150 40 ignore state
+
+                    match
+                        (ClientPanelTestFixture.find (ClientPanelTestFixture.main PanelKind.Hub) tree).Element.Node
+                    with
+                    | ListBox spec ->
+                        let label = ClientPanelTestFixture.group.title
+
+                        let index =
+                            spec.Items
+                            |> Seq.findIndex (fun item -> item.StartsWith(label, StringComparison.Ordinal))
+
+                        Expect.exists
+                            spec.StyledRanges[index]
+                            (fun (start, _, style) ->
+                                start = label.Length
+                                && style = ListRangeStyle.Styled(Style.foreground palette.Muted))
+                            "group member counts use the muted suffix after the primary title"
+                    | _ -> failtest "Expected the Hub list"
 
                 testCase "rows keep children nested and promote live attention"
                 <| fun () ->
@@ -533,7 +648,7 @@ let private existingTests =
                         HubModel.accept SessionsQuery.empty (SessionPage.create loaded None) index HubModel.Empty
 
                     let rows = HubModel.rows index page
-                    let initial = HubRows.rows rows Set.empty
+                    let initial = hubRows rows Set.empty
 
                     Expect.equal
                         (initial |> List.map _.id)
@@ -542,7 +657,7 @@ let private existingTests =
 
                     Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
 
-                    let expanded = HubRows.rows rows (Set.singleton "root-a")
+                    let expanded = hubRows rows (Set.singleton "root-a")
 
                     Expect.equal
                         (expanded |> List.map _.id)
@@ -565,7 +680,7 @@ let private existingTests =
                                 activity = "Needs resolution: shell"
                             }
 
-                    let updated = HubRows.rows (HubModel.rows live page) (Set.singleton "root-a")
+                    let updated = hubRows (HubModel.rows live page) (Set.singleton "root-a")
 
                     Expect.equal
                         (updated |> List.map _.id)
@@ -574,7 +689,7 @@ let private existingTests =
 
                     Expect.stringContains updated[3].label "Needs resolution: shell" "live Call names the activity"
 
-                    let collapsed = HubRows.rows (HubModel.rows live page) Set.empty
+                    let collapsed = hubRows (HubModel.rows live page) Set.empty
                     Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
                     Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
 
@@ -1261,6 +1376,25 @@ let private existingTests =
                                 task {
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[B"
+                                    do! waitForFocusedSession presentation "Project B" cancellation
+                                    let listKey = presentation.FocusedNode.Value.MetricName
+                                    presentation.Push "\t"
+
+                                    let! nextKey =
+                                        presentation.WaitForFrame(
+                                            "Tab leaves the Hub list",
+                                            (fun frame ->
+                                                frame.FocusedNode
+                                                |> Option.map _.MetricName
+                                                |> Option.filter ((<>) listKey)),
+                                            cancellation
+                                        )
+
+                                    Expect.isTrue
+                                        (nextKey.EndsWith("detail:delete", StringComparison.Ordinal))
+                                        "Tab reaches Delete"
+
+                                    presentation.Push "\u001b[Z"
                                     do! waitForFocusedSession presentation "Project B" cancellation
                                     updateRows reordered
 

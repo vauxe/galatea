@@ -42,7 +42,7 @@ module internal SetupWizardView =
     let private button dispatch id title message =
         Ui.button title (fun () -> dispatch message) |> Ui.key (key id)
 
-    let private entry (palette: TerminalPalette) dispatch field (value: TextEditor) label placeholder masked =
+    let private entryInput (palette: TerminalPalette) dispatch field (value: TextEditor) placeholder masked =
         let value = if masked then value.WithoutUndo() else value
         let change next = dispatch (Msg.Edit(field, next))
 
@@ -60,35 +60,26 @@ module internal SetupWizardView =
                 MaximumRows = 1
             }
 
-        let input =
-            (if masked then Ui.maskedEditor spec else Ui.editor spec)
-            |> Ui.key (key (string<Field> field))
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureLineEditing value change bindings
+        (if masked then Ui.maskedEditor spec else Ui.editor spec)
+        |> Ui.key (key (string<Field> field))
+        |> Ui.bind (fun bindings ->
+            TerminalKeys.configureLineEditing value change bindings
 
-                let bind id action =
-                    TerminalKeys.bindAction bindings id action
+            let bind id action =
+                TerminalKeys.bindAction bindings id action
 
-                bind KeyActionId.ComposerExit (fun () -> change (value.DeleteForward()))
-                bind KeyActionId.SpaceBack (fun () -> change (value.MoveWordLeft()))
+            bind KeyActionId.ComposerExit (fun () -> change (value.DeleteForward()))
+            bind KeyActionId.SpaceBack (fun () -> change (value.MoveWordLeft()))
 
-                if not masked then
-                    TerminalKeys.configurePointerCopy (Msg.CopyFrameText >> dispatch) bindings
-                    bind KeyActionId.ComposerUndo (fun () -> change (value.Undo()))
+            if not masked then
+                TerminalKeys.configurePointerCopy (Msg.CopyFrameText >> dispatch) bindings
+                bind KeyActionId.ComposerUndo (fun () -> change (value.Undo()))
 
-                bind KeyActionId.PanelDismiss (fun () -> dispatch Msg.Escape)
-                bind KeyActionId.ComposerInterrupt (fun () -> dispatch Msg.Cancel)
+            bind KeyActionId.PanelDismiss (fun () -> dispatch Msg.Escape)
+            bind KeyActionId.ComposerInterrupt (fun () -> dispatch Msg.Cancel)
+            TerminalKeys.configureEditorAccept (fun () -> dispatch Msg.Advance) bindings)
 
-                TerminalKeys.configureEditorAccept
-                    (fun () ->
-                        dispatch (
-                            if field = Field.ModelId then
-                                Msg.AcceptModelId
-                            else
-                                Msg.Advance
-                        ))
-                    bindings)
-
+    let private entryFrame (palette: TerminalPalette) label input =
         input
         |> Ui.pad 1 1 0 0
         |> TerminalTheme.inputWell palette
@@ -99,26 +90,30 @@ module internal SetupWizardView =
                 Title = label
             }
 
+    let private entry palette dispatch field value label placeholder masked =
+        entryInput palette dispatch field value placeholder masked
+        |> entryFrame palette label
+
     type private ChoiceRow<'a> =
         | Heading of string
         | Item of 'a * label: string * badge: string * ListValueTone
 
-    let private choices width id rows selected onFocus onActivate =
+    let private choices focusable width id rows selected pointerKeys onFocus onActivate =
         let format =
             function
             | Heading title -> title, None
             | Item(_, label, badge, tone) ->
                 // The list draws its selection marker in the first two cells.
-                let available = width - 2
+                let available = max 1 (width - 2)
 
                 let badge =
                     ClientChrome.singleLine badge |> ClientChrome.abbreviate (max 1 (available / 2))
 
                 let label =
                     ClientChrome.singleLine label
-                    |> ClientChrome.abbreviate (available - TextWidth.measure badge - 1)
+                    |> ClientChrome.abbreviate (max 1 (available - TextWidth.measure badge - 1))
 
-                let gap = available - TextWidth.measure label - TextWidth.measure badge
+                let gap = max 0 (available - TextWidth.measure label - TextWidth.measure badge)
                 label + String.replicate gap " " + badge, Some(label.Length + gap, tone)
 
         let items, columns = List.map format rows |> List.unzip
@@ -136,26 +131,29 @@ module internal SetupWizardView =
             | Some(Item(value, _, _, _)) -> action value
             | _ -> ()
 
-        Ui.listBox
-            {
-                Items = items |> ImmutableArray.CreateRange
-                SectionHeaders = headers
-                Dividers = Set.empty
-                ActivateOnClick = false
-                StyledRanges = Map.empty
-                ValueColumns = columns |> ImmutableArray.CreateRange
-                ActiveWhenUnfocused = true
-                ViewKey = None
-                Selected =
-                    rows
-                    |> List.tryFindIndex (function
-                        | Item(value, _, _, _) -> value = selected
-                        | _ -> false)
-                    |> Option.defaultValue -1
-                OnFocus = invoke onFocus
-                OnActivate = invoke onActivate
-            }
-        |> Ui.key (key id)
+        let element =
+            Ui.listBox
+                {
+                    Items = items |> ImmutableArray.CreateRange
+                    SectionHeaders = headers
+                    Dividers = Set.empty
+                    ActivateOnClick = false
+                    StyledRanges = Map.empty
+                    ValueColumns = columns |> ImmutableArray.CreateRange
+                    ActiveWhenUnfocused = true
+                    ViewKey = if focusable then None else Some(key id)
+                    Selected =
+                        rows
+                        |> List.tryFindIndex (function
+                            | Item(value, _, _, _) -> value = selected
+                            | _ -> false)
+                        |> Option.defaultValue -1
+                    OnFocus = invoke onFocus
+                    OnActivate = invoke onActivate
+                }
+            |> Ui.pointerRows pointerKeys
+
+        if focusable then element |> Ui.key (key id) else element
 
     let private providerControls width (palette: TerminalPalette) dispatch (form: ProviderForm) =
         let entry = entry palette dispatch
@@ -294,7 +292,7 @@ module internal SetupWizardView =
                 let choose = Msg.SelectProvider >> dispatch
 
                 yield
-                    choices width "providers" rows form.choice choose (fun choice ->
+                    choices true width "providers" rows form.choice [] choose (fun choice ->
                         choose choice
                         dispatch Msg.Advance)
 
@@ -436,7 +434,7 @@ module internal SetupWizardView =
             min (TextWidth.measure provider) (max (available / 2) (available - TextWidth.measure credential))
 
         Ui.spans
-            Wrap
+            Clip
             [
                 [
                     Ui.span "◆ " (color palette.Accent)
@@ -449,99 +447,215 @@ module internal SetupWizardView =
                 ]
             ]
 
-    let private modelBody (data: Data) width (palette: TerminalPalette) dispatch state (form: ModelForm) =
-        let options = modelChoices data state form
+    let private modelBody
+        (data: Data)
+        width
+        availableBodyRows
+        (palette: TerminalPalette)
+        dispatch
+        feedback
+        state
+        (form: ModelForm)
+        =
+        let summary = modelSummary width palette form
 
-        let target =
-            match form.credential with
-            | ChatGpt(provider, _) -> provider.name
-            | ApiKey(provider, _) ->
-                match
-                    System.Uri.TryCreate(
-                        defaultArg provider.endpoint provider.kind.defaultBaseUrl,
-                        System.UriKind.Absolute
-                    )
-                with
-                | true, NonNull uri -> uri.Host
-                | _ -> provider.name
+        if form.save <> Editing then
+            [ summary ]
+        else
+            let candidates = modelCandidates data state form
+            let hasCatalog = not candidates.IsEmpty
+            let reserveList = hasCatalog || (discoverySource state form.credential).IsSome
+            let query = form.query.Text.Trim()
+            let support = reasoning data state form
 
-        [
-            if form.save = Editing then
-                match form.discovery, data.models with
-                | Discovering _, None ->
-                    yield note palette.Muted ("Loading models from " + target + "… You can also type a model ID below.")
-                | Discovering _, Some _ -> yield note palette.Muted ("Refreshing models from " + target + "…")
-                | Discovered, Some [] ->
-                    yield note palette.Muted ("No models returned by " + target + ". Enter a model ID below.")
-                | Discovered, _ when form.filterText.IsSome ->
-                    yield
-                        note
-                            palette.Muted
-                            (if options.IsEmpty then
-                                 "No matching models in list. Save uses your custom Model ID."
-                             else
-                                 $"{options.Length} matching models"
-                                 + (if selectedModel options form < 0 then
-                                        " · Enter selects the first"
+            let target =
+                match form.credential with
+                | ChatGpt(provider, _) -> provider.name
+                | ApiKey(provider, _) ->
+                    match
+                        System.Uri.TryCreate(
+                            defaultArg provider.endpoint provider.kind.defaultBaseUrl,
+                            System.UriKind.Absolute
+                        )
+                    with
+                    | true, NonNull uri -> uri.Host
+                    | _ -> provider.name
+
+            let status =
+                [
+                    match form.discovery, data.models with
+                    | Discovering _, None ->
+                        let detail = if hasCatalog then "…" else "… Enter a model ID."
+
+                        yield note palette.Muted ("Loading models from " + target + detail)
+                    | Discovering _, Some _ -> yield note palette.Muted ("Refreshing models from " + target + "…")
+                    | Discovered, Some [] ->
+                        yield note palette.Muted ("No models returned by " + target + ". Enter a model ID.")
+                    | DiscoveryFailed reason, _ ->
+                        yield note palette.Attention ("Could not fetch models (" + reason + "). Enter a model ID.")
+                    | Discovered, _ when hasCatalog && query <> "" ->
+                        let catalogMatches =
+                            candidates
+                            |> List.filter (function
+                                | ModelCandidate.Catalog _ -> true
+                                | ModelCandidate.Custom _ -> false)
+                            |> List.length
+
+                        yield
+                            note
+                                palette.Muted
+                                (if catalogMatches = 0 then
+                                     "No matching models. Enter saves custom ID."
+                                 elif catalogMatches = 1 then
+                                     "1 matching model"
+                                 else
+                                     $"{catalogMatches} matching models")
+                    | Unrequested, _ when not hasCatalog -> yield note palette.Muted "Enter a model ID."
+                    | _ -> ()
+
+                    for hint in Option.toList state.sandbox do
+                        yield note palette.Muted hint
+
+                    yield! Option.toList feedback
+                ]
+                |> Ui.vertical
+
+            let label, placeholder =
+                if hasCatalog then
+                    "Filter or custom Model ID", "Type to filter or enter a custom ID"
+                else
+                    "Model ID", "Enter a model ID"
+
+            let input = entryInput palette dispatch Field.ModelId form.query placeholder false
+            let height element = UiMeasure.height element width
+            let editorHeight = height (entryFrame palette label input)
+
+            let reasoningControl =
+                match support, form.reasoningEffort with
+                | ReasoningSupport.Supported(_, preferred), effort ->
+                    let value = defaultArg effort preferred
+
+                    Ui.inlineButton
+                        (TerminalTheme.reasoningEffortStyle palette value)
+                        ("Reasoning ‹ " + value + " ›")
+                        (fun () -> dispatch (Msg.CycleReasoning 1))
+                    |> Ui.key (key "reasoning")
+                    |> Ui.bind (fun bindings ->
+                        bindings.Bind("Left", fun () -> dispatch (Msg.CycleReasoning -1))
+                        bindings.Bind("Right", fun () -> dispatch (Msg.CycleReasoning 1))
+                        bindings.Bind(KeyPress.Of Key.Space, fun () -> dispatch (Msg.CycleReasoning 1)))
+                | ReasoningSupport.Unknown, Some value ->
+                    note palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
+                | _ -> Ui.empty
+
+            let retry =
+                match form.discovery with
+                | DiscoveryFailed _ -> true
+                | Discovered -> data.models = Some []
+                | _ -> false
+
+            let belowList =
+                [
+                    // Leave room for the editor, status, one list row and the summary.
+                    let minimumRows = editorHeight + 3 + (if retry then 1 else 0)
+
+                    if reserveList && availableBodyRows > minimumRows then
+                        yield reasoningControl |> Ui.fixedHeight (max 1 (height reasoningControl))
+                    else
+                        yield reasoningControl
+
+                    if retry then
+                        yield button dispatch "refresh" "Refresh models" Msg.RefreshModels
+
+                    yield summary
+                ]
+
+            let belowRows = belowList |> List.sumBy height
+            let roomForStatus = availableBodyRows - editorHeight - belowRows - 1
+            let statusHeight = height status
+
+            let statusRows =
+                if not reserveList then statusHeight
+                elif statusHeight = 0 then min 1 (max 0 roomForStatus)
+                else min statusHeight (max 1 roomForStatus)
+
+            let status =
+                if statusHeight > statusRows then
+                    Ui.scroll status
+                    |> Ui.key (key "model-status")
+                    |> Ui.focusable
+                    |> Ui.fixedHeight statusRows
+                else
+                    status |> Ui.fixedHeight statusRows
+
+            let listRows = max 1 (availableBodyRows - editorHeight - statusRows - belowRows)
+            let page = max 1 (listRows - 1)
+
+            let editor =
+                input
+                |> Ui.bind (fun bindings ->
+                    bindings.Bind(KeyPress.Of Key.Up, fun () -> dispatch (Msg.MoveModel -1))
+                    bindings.Bind(KeyPress.Of Key.Down, fun () -> dispatch (Msg.MoveModel 1))
+                    bindings.Bind(KeyPress.Of Key.PageUp, fun () -> dispatch (Msg.MoveModel -page))
+                    bindings.Bind(KeyPress.Of Key.PageDown, fun () -> dispatch (Msg.MoveModel page))
+
+                    if form.query.Text = "" then
+                        TerminalKeys.bindAction bindings KeyActionId.SpaceBack (fun () -> dispatch Msg.Back)
+
+                        match support with
+                        | ReasoningSupport.Supported _ ->
+                            bindings.Bind(KeyPress.Of Key.Left, fun () -> dispatch (Msg.CycleReasoning -1))
+                            bindings.Bind(KeyPress.Of Key.Right, fun () -> dispatch (Msg.CycleReasoning 1))
+                        | _ -> ())
+                |> entryFrame palette label
+
+            let list =
+                if hasCatalog then
+                    let rows =
+                        candidates
+                        |> List.mapi (fun index candidate ->
+                            match candidate with
+                            | ModelCandidate.Catalog(slug, display) ->
+                                let badge =
+                                    if display = slug then
+                                        modelBadge data state form.credential slug
                                     else
-                                        ""))
-                | DiscoveryFailed reason, _ ->
-                    yield note palette.Attention ("Could not fetch models (" + reason + "). Enter a model ID below.")
-                | Unrequested, _ -> yield note palette.Muted "Enter a model ID below."
-                | _ -> ()
-            if form.save = Editing && not options.IsEmpty then
-                let rows =
-                    options
-                    |> List.mapi (fun index (slug, label) ->
-                        let badge =
-                            if label = slug then
-                                modelBadge data state form.credential slug
-                            else
-                                slug
+                                        slug
 
-                        Item(index, label, badge, ListValueTone.Muted))
+                                Item(index, display, badge, ListValueTone.Muted)
+                            | ModelCandidate.Custom slug ->
+                                Item(index, "Use custom ID: " + slug, "custom", ListValueTone.Muted))
 
-                yield
-                    choices width "models" rows (selectedModel options form) (Msg.SelectModel >> dispatch) (fun index ->
-                        dispatch (Msg.SelectModel index)
-                        dispatch Msg.Advance)
-            if form.save = Editing then
-                let label, placeholder =
-                    match data.models with
-                    | Some(_ :: _) -> "Filter or custom Model ID", "Type to filter list or enter any model ID"
-                    | _ -> "Model ID", "Enter a model ID"
+                    let pointerKeys =
+                        candidates
+                        |> List.map (function
+                            | ModelCandidate.Catalog(slug, _) -> Some("catalog:" + slug)
+                            | ModelCandidate.Custom slug -> Some("custom:" + slug))
 
-                yield entry palette dispatch Field.ModelId form.model label placeholder false
+                    choices
+                        false
+                        width
+                        "models"
+                        rows
+                        (selectedModelIndex candidates form)
+                        pointerKeys
+                        (Msg.SelectModel >> dispatch)
+                        ignore
+                    |> Ui.bind (fun bindings ->
+                        bindings.ListClick <-
+                            Some(fun _ _ ->
+                                bindings.Focus.Focus(key "ModelId")
+                                false))
+                else
+                    Ui.empty
 
-                match reasoning data form with
-                | ReasoningSupport.Supported(_, preferred) ->
-                    let value = defaultArg form.reasoningEffort preferred
-
-                    yield
-                        Ui.inlineButton
-                            (TerminalTheme.reasoningEffortStyle palette value)
-                            ("Reasoning ‹ " + value + " ›")
-                            (fun () -> dispatch (Msg.CycleReasoning 1))
-                        |> Ui.key (key "reasoning")
-                        |> Ui.bind (fun bindings ->
-                            bindings.Bind("Left", fun () -> dispatch (Msg.CycleReasoning -1))
-                            bindings.Bind("Right", fun () -> dispatch (Msg.CycleReasoning 1))
-                            bindings.Bind(KeyPress.Of Key.Space, fun () -> dispatch (Msg.CycleReasoning 1)))
-                | ReasoningSupport.Unknown ->
-                    for value in Option.toList form.reasoningEffort do
-                        yield note palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
-                | _ -> ()
-
-                let retry =
-                    match form.discovery with
-                    | DiscoveryFailed _ -> true
-                    | Discovered -> data.models = Some []
-                    | _ -> false
-
-                if retry then
-                    yield button dispatch "refresh" "Refresh models" Msg.RefreshModels
-            yield modelSummary width palette form
-        ]
+            [
+                yield editor
+                yield status
+                if reserveList then
+                    yield list |> Ui.fixedHeight listRows
+                yield! belowList
+            ]
 
     let private progressRail (data: Data) width (palette: TerminalPalette) state =
         let step = stepNumber state
@@ -640,9 +754,9 @@ module internal SetupWizardView =
         let back =
             button dispatch "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
 
-        let dialogue, keys, body, actions =
+        let dialogue, keys, actions =
             match state.step with
-            | Provider form ->
+            | Provider _ ->
                 let settings = baseline data state
 
                 (if settings.IsSome then "Choose a provider."
@@ -661,11 +775,13 @@ module internal SetupWizardView =
                  elif data.preferences.avatar.IsNone then
                      keybar
                          innerWidth
-                         "↑↓ select · Enter continue · Esc back · Ctrl+C exit"
-                         "↑↓ · Enter · Esc back · ^C exit"
+                         "↑↓ select · Tab fields · Enter continue · Esc back"
+                         "↑↓ · Tab · Enter · Esc back · ^C exit"
                  else
-                     keybar innerWidth "↑↓ select · Enter continue · Esc skip" "↑↓ · Enter · Esc"),
-                providerBody settings innerWidth palette dispatch state form,
+                     keybar
+                         innerWidth
+                         "↑↓ select · Tab fields · Enter continue · Esc skip"
+                         "↑↓ · Tab · Enter · Esc skip"),
                 [
                     if state.loading.IsNone then
                         yield primary "advance" (if settings.IsSome then "Continue" else "Retry") Msg.Advance
@@ -683,7 +799,6 @@ module internal SetupWizardView =
                          innerWidth
                          "Enter continue · Tab switch · Esc back · Ctrl+C exit"
                          "Enter · Tab · Esc back · ^C exit"),
-                credentialBody data palette dispatch state credential,
                 [
                     match credential with
                     | ChatGpt(_, SigningIn(_, _, _, true)) -> ()
@@ -707,18 +822,43 @@ module internal SetupWizardView =
                         | _ -> yield back
                 ]
             | Model form ->
+                let hasCatalog = hasCatalogModels data state form.credential
+
+                let hasReasoning =
+                    match reasoning data state form with
+                    | ReasoningSupport.Supported _ -> true
+                    | _ -> false
+
+                let escHint =
+                    if hasCatalog && form.query.Text <> "" then
+                        "Esc clear"
+                    else
+                        "Esc back"
+
                 (match form.save with
                  | Editing -> "Choose a default model."
                  | WritingKey _ -> "Saving API key…"
                  | SavingConfig _ -> "Saving configuration…"),
                 (if form.save = Editing then
-                     keybar
-                         innerWidth
-                         "↑↓ select · Ctrl+S save · r refresh · Esc back"
-                         "↑↓ · Ctrl+S · r refresh · Esc back"
+                     if hasCatalog && hasReasoning && form.query.Text = "" then
+                         keybar
+                             innerWidth
+                             "↑↓ select · ←→ effort · Tab · Enter save · Esc back"
+                             "↑↓ · ←→ effort · Tab · Enter · Esc"
+                     elif hasCatalog then
+                         keybar
+                             innerWidth
+                             ("↑↓ select · Tab switch · Enter save · " + escHint)
+                             ("↑↓ · Tab · Enter · " + escHint)
+                     elif (discoverySource state form.credential).IsSome then
+                         keybar
+                             innerWidth
+                             "Enter save · Tab switch · Ctrl+R refresh · Esc back"
+                             "Enter · Tab · Esc back"
+                     else
+                         keybar innerWidth "Enter save · Tab switch · Esc back" "Enter · Tab · Esc back"
                  else
                      ""),
-                modelBody data innerWidth palette dispatch state form,
                 (if form.save <> Editing then
                      []
                  else
@@ -726,7 +866,7 @@ module internal SetupWizardView =
                          primary "advance" (if state.attached then "Save & launch" else "Save & finish") Msg.Advance
                          back
                      ])
-            | Companion _ -> "", "", [], []
+            | Companion _ -> "", "", []
 
         let step = stepNumber state
 
@@ -747,18 +887,25 @@ module internal SetupWizardView =
                 | CopyProblem reason -> note palette.Attention reason
                 | Notice text -> note palette.Muted text)
 
+        let editingModel =
+            match state.step with
+            | Model { save = Editing } -> true
+            | _ -> false
+
+        let footerFeedback = if editingModel then None else feedback
+
         let navigation =
             Ui.vertical
                 [
                     rule
                     if not actions.IsEmpty then
                         Ui.flow actions
-                    if feedback.IsNone && keys <> "" then
+                    if footerFeedback.IsNone && keys <> "" then
                         Ui.styled (color palette.Muted) keys |> hint
                 ]
 
         let footer =
-            match feedback with
+            match footerFeedback with
             | None -> navigation
             | Some message ->
                 // Keep the rail, one body row, borders and actions visible even for a long provider error.
@@ -778,7 +925,7 @@ module internal SetupWizardView =
         let chromeRows = 3 + UiMeasure.height footer innerWidth
         let maxScrollRows = availableRows - chromeRows
 
-        let elements =
+        let headerElements =
             [
                 yield
                     Ui.spans
@@ -790,24 +937,37 @@ module internal SetupWizardView =
                             ]
                         ]
                     |> hint
-                for hint in Option.toList state.sandbox do
-                    yield note palette.Muted hint
-                yield! body
+                if not editingModel then
+                    for hint in Option.toList state.sandbox do
+                        yield note palette.Muted hint
             ]
 
-        // A list scrolls its own selection. Keep its viewport fully visible when the outer body scrolls.
+        let headerRows =
+            headerElements
+            |> List.sumBy (fun element -> UiMeasure.height element innerWidth)
+
+        let body =
+            match state.step with
+            | Provider form -> providerBody (baseline data state) innerWidth palette dispatch state form
+            | Credential credential -> credentialBody data palette dispatch state credential
+            | Model form -> modelBody data innerWidth (maxScrollRows - headerRows) palette dispatch feedback state form
+            | Companion _ -> []
+
+        let elements = headerElements @ body
+
+        // Size content-height lists here. The model list already uses the same height as its paging bindings.
         let controlRows =
             elements
             |> List.sumBy (fun element ->
-                match element.Node with
-                | ListBox _ -> 0
+                match element.Node, element.Height with
+                | ListBox _, Size.Content -> 0
                 | _ -> UiMeasure.height element innerWidth)
 
         let bodyContent =
             elements
             |> List.map (fun element ->
-                match element.Node with
-                | ListBox spec ->
+                match element.Node, element.Height with
+                | ListBox spec, Size.Content ->
                     element
                     |> Ui.fixedHeight (min spec.Items.Length (max 1 (maxScrollRows - controlRows)))
                 | _ -> element)
@@ -855,6 +1015,7 @@ module internal SetupWizardView =
             |> Ui.bind (fun bindings ->
                 match state.step with
                 | Model form when form.save = Editing && (discoverySource state form.credential).IsSome ->
+                    bindings.Bind("Ctrl+R", fun () -> dispatch Msg.RefreshModels)
                     bindings.Bind("r", fun () -> dispatch Msg.RefreshModels)
                 | _ -> ())
 
@@ -865,7 +1026,7 @@ module internal SetupWizardView =
             ClientChrome.singleLine pack.DisplayName |> ClientChrome.abbreviate (width - 4)
 
         let plate =
-            Ui.styled (bold (TerminalTheme.backdropForeground palette)) (" ◇ " + name + " ")
+            Ui.styled (bold palette.Foreground) (" ◇ " + name + " ")
             |> Ui.noSelect
             |> Ui.frostedScrim palette.Scrim 0.65
             |> Ui.fixedHeight 1

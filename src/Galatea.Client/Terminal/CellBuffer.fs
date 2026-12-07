@@ -155,6 +155,10 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     let scrims = ResizeArray<GraphicsScrim>()
     let mutable backdrop: Cell array = Array.empty
     let mutable hasBackdrop = false
+    // Text writes keep an inherited background's scrim, while replacing foreground and underline.
+    let mutable cellScrims: struct (float * float * Style) array = Array.empty
+    let mutable backdropScrims: struct (float * float * Style) array = Array.empty
+    let mutable hasScrim = false
     let mutable graphics: GraphicsPlacement<GraphicsPayload> voption = ValueNone
 
     let index x y = y * width + x
@@ -170,21 +174,24 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
     let scrimBackground x y =
         let mutable background = Default
-        let mutable i = scrims.Count - 1
+        let mutable amount = 0.
+        let mutable i = 0
 
-        while i >= 0 && background = Default do
+        while i < scrims.Count do
             let scrim = scrims[i]
 
             if
-                x >= scrim.Column
+                scrim.Amount > amount
+                && x >= scrim.Column
                 && x < scrim.Column + scrim.Columns
                 && y >= scrim.Row
                 && y < scrim.Row + scrim.Rows
             then
                 let struct (r, g, b) = scrim.Tint
                 background <- Rgb(r, g, b)
+                amount <- scrim.Amount
 
-            i <- i - 1
+            i <- i + 1
 
         background
 
@@ -202,6 +209,9 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         elif current.Width = 2 && x + 1 < width then
             cells[idx + 1] <- erase current
 
+            if hasScrim then
+                cellScrims[idx + 1] <- cellScrims[idx]
+
     let place x y (cell: Cell) =
         if uint x < uint width && uint y < uint height then
             let idx = y * width + x
@@ -213,13 +223,22 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 | Default, Default when cell.Text <> " " && coveredByGraphics x y -> scrimBackground x y
                 | background, _ -> background
 
+            if current.Width <> 1 then
+                releaseAt idx x
+
+            if hasScrim then
+                let struct (_, amount, original) = cellScrims[idx]
+
+                cellScrims[idx] <-
+                    if cell.Style.Background = Default && current.Style.Background = background then
+                        struct (0., amount, original)
+                    else
+                        Unchecked.defaultof<_>
+
             let cell =
                 { cell with
                     Style = Style.withBackground background cell.Style
                 }
-
-            if current.Width <> 1 then
-                releaseAt idx x
 
             if cell.Width = 2 then
                 if x + 1 < width then
@@ -229,6 +248,9 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                         releaseAt nextIdx (x + 1)
 
                     cells[idx] <- cell
+
+                    if hasScrim then
+                        cellScrims[nextIdx] <- cellScrims[idx]
 
                     cells[nextIdx] <-
                         { cell with
@@ -255,6 +277,7 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             Array.Clear backdrop
 
         hasBackdrop <- false
+        hasScrim <- false
         scrims.Clear()
         graphics <- ValueNone
 
@@ -265,6 +288,13 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             backdrop <- Array.zeroCreate cells.Length
 
         Array.Copy(cells, backdrop, cells.Length)
+
+        if hasScrim then
+            if backdropScrims.Length <> cells.Length then
+                backdropScrims <- Array.zeroCreate cells.Length
+
+            Array.Copy(cellScrims, backdropScrims, cells.Length)
+
         hasBackdrop <- true
 
     member internal _.PlaceCell(x, y, cell) = place x y cell
@@ -331,7 +361,7 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 let rightIdx = rowBase + x1
 
                 if cells[rightIdx].Width = 2 && x1 + 1 < width then
-                    cells[rightIdx + 1] <- erase cells[rightIdx]
+                    releaseAt rightIdx x1
 
                 let length = x1 - x0 + 1
 
@@ -351,8 +381,15 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                                 { spaceCell with
                                     Style = Style.withBackground background style
                                 }
+
+                            if hasScrim then
+                                let struct (_, amount, original) = backdropScrims[i]
+                                cellScrims[i] <- struct (0., amount, original)
                     else
                         Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
+
+                        if hasScrim then
+                            Array.Copy(backdropScrims, leftIdx, cellScrims, leftIdx, length)
 
                         if cells[leftIdx].Width = 0 then
                             cells[leftIdx] <- erase cells[leftIdx]
@@ -361,6 +398,9 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                             cells[rightIdx] <- erase cells[rightIdx]
                 else
                     Array.Fill(cells, spaceCell, leftIdx, length)
+
+                    if hasScrim then
+                        Array.Clear(cellScrims, leftIdx, length)
 
     member this.Fill(x, y, columns, rows, style) =
         this.FillArea(x, y, columns, rows, style, false)
@@ -392,26 +432,77 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 Rgb(mix r1 r2, mix g1 g2, mix b1 b2)
             | _ -> color
 
-        let dimCell (cell: Cell) =
-            let style = cell.Style
-            let attrs = style.Attributes &&& ~~~TextAttributes.Bold
+        let dimCell column row i (target: Cell array) (applied: struct (float * float * Style) array) =
+            let cell = target[i]
 
-            let attrs =
-                match style.Foreground, tint with
-                | Rgb _, Rgb _ -> attrs
-                | _ -> attrs ||| TextAttributes.Dim
+            if not (cell.SameOutput(Cell.blank) && coveredByGraphics column row) then
+                let style = cell.Style
+                let struct (fgAmount, bgAmount, basis) = applied[i]
 
-            { cell with
-                Style =
-                    { style with
-                        Foreground = dimColor style.Foreground
-                        Background = dimColor style.Background
-                        UnderlineColor = dimColor style.UnderlineColor
-                        Attributes = attrs
-                    }
-            }
+                if factor > fgAmount || factor > bgAmount then
+                    let foreground, underline =
+                        if fgAmount = 0. then
+                            style.Foreground, style.UnderlineColor
+                        else
+                            basis.Foreground, basis.UnderlineColor
+
+                    let background = if bgAmount = 0. then style.Background else basis.Background
+                    let originalAttrs = if fgAmount = 0. then style.Attributes else basis.Attributes
+                    let attrs = originalAttrs &&& ~~~TextAttributes.Bold
+
+                    let attrs =
+                        match style.Foreground, tint with
+                        | Rgb _, Rgb _ -> attrs
+                        | _ -> attrs ||| TextAttributes.Dim
+
+                    applied[i] <-
+                        struct (max fgAmount factor,
+                                max bgAmount factor,
+                                { style with
+                                    Foreground = foreground
+                                    Background = background
+                                    UnderlineColor = underline
+                                    Attributes = originalAttrs
+                                })
+
+                    target[i] <-
+                        { cell with
+                            Style =
+                                { style with
+                                    Foreground =
+                                        if factor > fgAmount then
+                                            dimColor foreground
+                                        else
+                                            style.Foreground
+                                    Background =
+                                        if factor > bgAmount then
+                                            dimColor background
+                                        else
+                                            style.Background
+                                    UnderlineColor =
+                                        if factor > fgAmount then
+                                            dimColor underline
+                                        else
+                                            style.UnderlineColor
+                                    Attributes = if factor > fgAmount then attrs else style.Attributes
+                                }
+                        }
 
         if factor > 0. && x0 <= x1 && y0 <= y1 then
+            if not hasScrim then
+                if cellScrims.Length <> cells.Length then
+                    cellScrims <- Array.zeroCreate cells.Length
+                else
+                    Array.Clear cellScrims
+
+                if hasBackdrop then
+                    if backdropScrims.Length <> cells.Length then
+                        backdropScrims <- Array.zeroCreate cells.Length
+                    else
+                        Array.Clear backdropScrims
+
+                hasScrim <- true
+
             match tint with
             | Rgb(r, g, b) when hasBackdrop || graphics.IsSome ->
                 scrims.Add
@@ -429,16 +520,10 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 for column = x0 to x1 do
                     let i = index column row
 
-                    let dim (cell: Cell) =
-                        if cell.SameOutput(Cell.blank) && coveredByGraphics column row then
-                            cell
-                        else
-                            dimCell cell
-
-                    cells[i] <- dim cells[i]
+                    dimCell column row i cells cellScrims
 
                     if hasBackdrop then
-                        backdrop[i] <- dim backdrop[i]
+                        dimCell column row i backdrop backdropScrims
 
     /// A conventional modal scrim discards hardware graphics.
     member this.Dim(tint: Color, amount: float) =

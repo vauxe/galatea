@@ -214,8 +214,8 @@ module internal SetupRosterView =
             | Compact -> []
 
         match form.activity with
-        | Idle when state.packScan.IsNone -> slots None
-        | Downloading job when state.packScan.IsNone && layout <> Compact -> slots (Some job)
+        | Idle -> slots None
+        | Downloading job when layout <> Compact -> slots (Some job)
         | _ -> []
 
     let render (data: Data) (palette: TerminalPalette) dispatch (state: Model) form columns rows tileFrame =
@@ -323,7 +323,7 @@ module internal SetupRosterView =
             |> Ui.pad 1 1 0 0
             |> frame palette.Hairline "◇ Galatea"
             |> centered columns rows (min 36 (columns - 2))
-        | _ when state.packScan.IsSome ->
+        | OfferDownload when state.packScan.IsSome ->
             Ui.vertical
                 [
                     Ui.wrapped "Checking local companions…"

@@ -35,9 +35,10 @@ module TerminalLayout =
         && rows >= 6
         && Galatea.Avatar.WorkerProtocol.validDimensions columns rows
 
-    /// Reserve actual chrome before choosing a readable arrangement. Layout is
-    /// derived from terminal cells; it never owns document or navigation state.
-    let shortcutRows rows = min 13 (max 1 (rows - 7))
+    let shortcutColumns columns =
+        if columns >= 105 then 3
+        elif columns >= 68 then 2
+        else 1
 
     let calculate rows draftRows =
         let supportingRows = if rows >= 7 then 1 else 0

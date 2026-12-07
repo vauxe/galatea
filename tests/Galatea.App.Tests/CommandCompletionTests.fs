@@ -76,22 +76,12 @@ let private existingTests =
 
                     Expect.isEmpty (CommandCompletion.matches slashQuery) "leading slash is not stripped in omni search"
 
-                testCase "moving and updating query preserves selected choice when choices reorder"
+                testCase "updating query preserves selected choice when choices reorder"
                 <| fun _ ->
-                    let moved = CommandCompletion.empty |> update "" |> CommandCompletion.move 1
-
-                    Expect.equal
-                        (CommandCompletion.selected moved |> Option.map _.name)
-                        (Some "continue")
-                        "moving shifts selection"
-
-                    Expect.equal
-                        (moved |> CommandCompletion.move -5 |> CommandCompletion.index)
-                        2
-                        "moving backwards wraps across the list"
-
                     let reordered =
-                        moved
+                        CommandCompletion.empty
+                        |> update ""
+                        |> CommandCompletion.select 1
                         |> CommandCompletion.updateQuery "" [ choice "continue"; choice "copy"; choice "compact" ]
 
                     Expect.equal

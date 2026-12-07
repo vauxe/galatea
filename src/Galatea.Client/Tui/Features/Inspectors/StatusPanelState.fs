@@ -42,17 +42,9 @@ module internal StatusPanelState =
         | StatusList.Sessions -> "sessions"
         | StatusList.BlockedCalls -> "blocked-calls"
 
-    let private hasSessions (state: StatusPanelState) =
-        state.snapshot |> Option.exists (fun status -> not status.sessions.IsEmpty)
+    let focusCandidates = [ "scroll" ]
 
-    let focusCandidates state =
-        [
-            if hasSessions state then
-                yield listKey StatusList.Sessions
-            yield "scroll"
-        ]
-
-    let accept (scope: PanelKeyScope) focused append (status: HostStatusSnapshot) (state: StatusPanelState) =
+    let accept append (status: HostStatusSnapshot) (state: StatusPanelState) =
         let snapshot =
             match append, state.snapshot with
             | true, Some previous ->
@@ -72,24 +64,7 @@ module internal StatusPanelState =
                 }
             | _ -> status
 
-        let next = { state with snapshot = Some snapshot }
-
-        let outcome =
-            if
-                not append
-                && not (hasSessions state)
-                && hasSessions next
-                && focused = Some(scope.key "scroll")
-            then
-                PanelOutcome.Focus
-                    {
-                        scope = scope
-                        local = listKey StatusList.Sessions
-                    }
-            else
-                PanelOutcome.Stay
-
-        next, outcome
+        { state with snapshot = Some snapshot }
 
     let update message (state: StatusPanelState) =
         match message with

@@ -934,7 +934,7 @@ let tests =
                             changed
                             |> apply ClientAction.OpenOmniPalette
                             |> fst
-                            |> apply (ClientAction.SetOmniEditor(TextEditor "Avatar: Diagnostics"))
+                            |> apply (ClientAction.SetOmniEditor(TextEditor "Diagnostics"))
                             |> fst
                             |> apply (ClientAction.AcceptOmni None)
 
@@ -951,7 +951,7 @@ let tests =
                             diagnostics
                             |> apply ClientAction.OpenOmniPalette
                             |> fst
-                            |> apply (ClientAction.SetOmniEditor(TextEditor "Avatar: Reset camera"))
+                            |> apply (ClientAction.SetOmniEditor(TextEditor "Reset camera"))
                             |> fst
                             |> apply (ClientAction.AcceptOmni None)
 
@@ -4839,9 +4839,9 @@ let tests =
                                         waitFor "Escape restores the untouched draft" (fun () ->
                                             device.Contains "retained draft")
 
-                                    device.Push "\u0010Avatar: Diagnostics\r"
+                                    device.Push "\u0010Diagnostics\r"
                                     do! waitFor "diagnostic renderer label" (fun () -> device.Contains "Synthetic GPU")
-                                    device.Push "\u0010Avatar: Diagnostics\r"
+                                    device.Push "\u0010Diagnostics\r"
                                     do! waitFor "diagnostics closed" (fun () -> not (device.Contains "Synthetic GPU"))
                                     device.Push " appended"
 
@@ -4883,7 +4883,7 @@ let tests =
                                     waitFor "Config closed" (fun () ->
                                         device.Contains "❯ " && not (device.Contains "◇ Config"))
                             })
-                    testCaseTask "Avatar: Display opens Config and switches Chars, Pixel, Braille, and Kitty live"
+                    testCaseTask "Display opens Config and switches Chars, Pixel, Braille, and Kitty live"
                     <| fun () ->
                         task {
                             do!
@@ -4902,7 +4902,7 @@ let tests =
                                                         (AvatarRenderMode.Cell CellDisplay.Chars)
                                                     && device.Contains "AAAAAAAA")
 
-                                            device.Push "\u0010Avatar: Display\r"
+                                            device.Push "\u0010Display\r"
 
                                             do!
                                                 waitFor "Display settings focused" (fun () ->
@@ -5003,7 +5003,7 @@ let tests =
                                                             (AvatarRenderMode.Cell CellDisplay.Chars)
                                                         && device.Contains "AAAAAAAA")
 
-                                                device.Push "\u0010Avatar: Display\r"
+                                                device.Push "\u0010Display\r"
 
                                                 do!
                                                     waitFor "remote display footer" (fun () ->
@@ -5339,7 +5339,7 @@ let tests =
                                                     waitFor "show UI after color save" (fun () ->
                                                         not (device.Contains "Esc show UI"))
 
-                                                device.Push "\u0010Avatar: Display\r"
+                                                device.Push "\u0010Display\r"
                                                 let display, _ = List.last cycle
 
                                                 do!
@@ -5360,7 +5360,7 @@ let tests =
                                                         && renderer.Request.State.Mode = mode
                                                         && renderer.Request.State.Color = StageColor.Mono)
 
-                                                device.Push "\u0010Avatar: Display\r"
+                                                device.Push "\u0010Display\r"
 
                                                 do!
                                                     waitFor "restart Config shows saved choice" (fun () ->
@@ -6257,19 +6257,19 @@ let tests =
 
                                                     do! press "/" filter
                                                     do! press "\u001b[B" tree
-                                                    do! press "\u001b[A" home
+                                                    do! press "\u001b[A" filter
+                                                    do! presentation.TabToMetric(home, token)
                                                     do! press "\u001b[D" last
                                                     do! press "\u001b[C" home
-                                                    do! press "\u001b[A" filter
-                                                    do! press "\u001b[B" tree
-                                                    do! press "\u001b[A" home
                                                     do! press "\u001b[C" target
                                                     do! press "\u001b[B" tree
-                                                    do! press "\u001b[A" home
+                                                    do! press "\u001b[A" filter
+                                                    do! presentation.TabToMetric(home, token)
                                                     do! press "\u001b[C" target
                                                     do! press "/" filter
                                                     do! press "\u001b[B" tree
-                                                    do! press "\u001b[A" home
+                                                    do! press "\u001b[A" filter
+                                                    do! presentation.TabToMetric(home, token)
                                                     do! press "\u001b[C" target
 
                                                     if not folder then
@@ -6357,9 +6357,9 @@ let tests =
                                                 |> Option.exists (fun item ->
                                                     item.Contains(name, StringComparison.Ordinal)))
 
-                                        let directPath extension path =
+                                        let directPath path =
                                             task {
-                                                do! shown ("Files · " + extension)
+                                                do! shown "Choose Model"
                                                 do! presentation.TabToMetric("path-picker:list", cancellation.Token)
                                                 presentation.Push "/"
                                                 do! presentation.WaitForFocusedMetric(pathEntry, cancellation.Token)
@@ -6540,7 +6540,7 @@ let tests =
                                                         presentation.Push "\r"
                                                         do! shown "Choose Model"
 
-                                                        do! directPath ".pmx" modelB
+                                                        do! directPath modelB
 
                                                         do!
                                                             waitFor
@@ -6582,9 +6582,11 @@ let tests =
 
                                                         do!
                                                             presentation.WaitForFocusedMetric(
-                                                                homePath,
+                                                                pathEntry,
                                                                 cancellation.Token
                                                             )
+
+                                                        do! presentation.TabToMetric(homePath, cancellation.Token)
 
                                                         presentation.Push "\u001b[C"
 
@@ -6620,7 +6622,7 @@ let tests =
                                                             waitFor "model picker for failure case" (fun () ->
                                                                 presentation.ScreenContains "Choose Model")
 
-                                                        do! directPath ".pmx" modelA
+                                                        do! directPath modelA
 
                                                         do!
                                                             waitFor
@@ -6637,7 +6639,7 @@ let tests =
                                                             waitFor "model picker for recovery" (fun () ->
                                                                 presentation.ScreenContains "Choose Model")
 
-                                                        do! directPath ".pmx" modelB
+                                                        do! directPath modelB
 
                                                         do!
                                                             waitFor "renderer recovered" (fun () ->

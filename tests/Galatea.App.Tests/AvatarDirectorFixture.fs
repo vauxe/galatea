@@ -218,7 +218,9 @@ type CompanionScenario
     member _.RenderBackdrop(width, height, avatar, dispatch, palette) =
         view.RenderBackdrop(width, height, avatar, dispatch, poke, palette)
 
-    member _.RenderDiagnostics(avatar, palette) = view.RenderDiagnostics(avatar, palette)
+    member _.RenderDiagnostics(columns, avatar, palette) =
+        view.RenderDiagnostics(columns, avatar, palette)
+
     member _.CanRenderBackdrop(width, height, _avatar: AvatarInteraction) = view.CanRenderBackdrop(width, height)
     member _.NextDisplay(mode) = view.NextDisplay(mode)
     member _.NotifyUserActivity() = director.NotifyUserActivity()

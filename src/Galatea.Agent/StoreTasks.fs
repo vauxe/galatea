@@ -79,6 +79,28 @@ module internal StoreTasks =
             [ "@session", box id ]
             readTask
 
+    let inlineToolFacts transaction (message: StoredMessage) (call: string) =
+        let (SessionId session) = message.message.session
+        let parent = message.message.parent |> Option.map (fun (MessageId id) -> id)
+
+        // Inline replies from one assistant batch form a consecutive chain of results.
+        query
+            transaction
+            """WITH RECURSIVE issuing(id, parent_id, kind) AS (
+                   SELECT id, parent_id, kind FROM messages WHERE id = @parent AND session_id = @session
+                   UNION ALL
+                   SELECT m.id, m.parent_id, m.kind FROM issuing i JOIN messages m ON m.id = i.parent_id
+                    WHERE i.kind = 'result' AND m.session_id = @session
+               )
+               SELECT t.facts FROM issuing i JOIN tasks t ON t.turn_id = i.id
+                WHERE i.kind = 'assistant' AND t.session_id = @session AND t.call_id = @call
+                  AND t.done = 1 LIMIT 2;"""
+            [ "@parent", optional parent; "@session", box session; "@call", box call ]
+            (fun reader -> text reader 0)
+        |> function
+            | [ Some facts ] -> Some(TaskFactsJson.read facts)
+            | _ -> None
+
     let pageTasks transaction (SessionId session) (messages: StoredMessage list) =
         let turns, explicitIds =
             messages

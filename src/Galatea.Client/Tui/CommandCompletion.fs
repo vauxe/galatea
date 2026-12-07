@@ -127,16 +127,17 @@ module CommandCompletion =
             Some 1
         elif item.name.Contains(query, StringComparison.OrdinalIgnoreCase) then
             Some 2
-        elif item.description.Contains(query, StringComparison.OrdinalIgnoreCase) then
+        elif (defaultArg item.disabledReason item.description).Contains(query, StringComparison.OrdinalIgnoreCase) then
             Some 3
         else
             fuzzyGaps query item.name ignore |> Option.map ((+) 4)
 
-    let private rankChoices query choices =
+    let private rankChoices enabledFirst query choices =
         choices
         |> List.choose (fun item -> scoreMatch query item |> Option.map (fun score -> score, item))
         |> List.sortWith (fun (a, x) (b, y) ->
-            let score = compare a b
+            let score =
+                compare (enabledFirst && x.disabledReason.IsSome, a) (enabledFirst && y.disabledReason.IsSome, b)
 
             if score <> 0 then
                 score
@@ -144,7 +145,7 @@ module CommandCompletion =
                 StringComparer.OrdinalIgnoreCase.Compare(x.name, y.name))
         |> List.map snd
 
-    let filterChoices (query: string) choices = rankChoices (query.Trim()) choices
+    let filterChoices (query: string) choices = rankChoices true (query.Trim()) choices
 
     let prioritize predicate completion =
         let urgent, rest = completion.matches |> List.partition predicate
@@ -153,7 +154,7 @@ module CommandCompletion =
             matches = urgent @ rest
         }
 
-    let updateQuery (rawQuery: string) choices completion =
+    let private update enabledFirst (rawQuery: string) choices completion =
         let normalized = rawQuery.Trim()
 
         let previous =
@@ -162,7 +163,7 @@ module CommandCompletion =
             else
                 None
 
-        let found = rankChoices normalized choices
+        let found = rankChoices enabledFirst normalized choices
 
         let index =
             previous
@@ -175,14 +176,8 @@ module CommandCompletion =
             matches = found
         }
 
-    let move direction completion =
-        let count = List.length completion.matches
-
-        if count = 0 then
-            completion
-        else
-            let next = (completion.index + direction % count + count) % count
-            { completion with index = next }
+    let updateQuery query choices completion = update true query choices completion
+    let internal updateSlashQuery query choices completion = update false query choices completion
 
     let select index completion =
         if index >= 0 && index < List.length completion.matches then

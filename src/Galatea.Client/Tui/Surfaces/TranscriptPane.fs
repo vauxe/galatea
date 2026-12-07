@@ -227,14 +227,19 @@ module internal TranscriptPane =
         |> Ui.horizontal
         |> Ui.key "group.members"
 
-    let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
+    type private TipMotion =
+        | Spinning
+        | Static of wakeInMs: int
+
+    let private tip (reader: TranscriptState) (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         match state.activeGroup with
         | _ when not state.connected || not reader.Follow -> None
-        | Some group when ClientState.runningGroupMembers group > 0 && group.streams.IsEmpty -> Some "Working…"
+        | Some group when ClientState.runningGroupMembers group > 0 && group.streams.IsEmpty ->
+            Some(struct ("Working…", Spinning))
         | Some _ -> None
-        | None when ClientState.hasPendingCancel state.selected state -> Some "Stopping…"
+        | None when ClientState.hasPendingCancel state.selected state -> Some(struct ("Stopping…", Spinning))
         | None when view.shellMode -> None
         | None ->
             let step =
@@ -255,7 +260,8 @@ module internal TranscriptPane =
 
             match step with
             | _ when hasProse -> None
-            | _ when reader.Entries |> List.exists TranscriptPresentation.isSpinning -> Some "Working…"
+            | _ when reader.Entries |> List.exists TranscriptPresentation.isSpinning ->
+                Some(struct ("Working…", Spinning))
             | Some(session, step) when
                 session.state = SessionRunState.Running
                 && (session.stepping || step <> ModelStep.Inactive)
@@ -264,16 +270,55 @@ module internal TranscriptPane =
                     |> List.exists (fun call -> not call.target.isModel && call.state = CallRunState.Running)
                 )
                 ->
-                let upstream =
+                let remaining =
                     state.turnTimings.TryFind session.session
-                    |> Option.exists (fun timing -> state.nowMs - timing.stepStartedMs >= 12000L)
+                    |> Option.map (fun timing -> timing.stepStartedMs + 12000L - state.nowMs)
 
-                if upstream then
+                match remaining with
+                | Some ms when ms <= 0L ->
                     let provider = session.binding.provider |> Option.defaultValue "upstream"
-                    Some("Waiting on " + ClientChrome.singleLine provider + "…")
-                else
-                    Some "Waiting for model…"
+                    Some(struct ("Waiting on " + ClientChrome.singleLine provider + "…", Static 0))
+                | _ ->
+                    let interval =
+                        remaining
+                        |> Option.map (min (int64 Int32.MaxValue) >> int)
+                        |> Option.defaultValue 0
+
+                    Some(struct ("Waiting for model…", Static interval))
             | _ -> None
+
+    let internal transcriptTip reader state =
+        tip reader state |> Option.map (fun struct (text, _) -> text)
+
+    let internal pulseInterval (state: ClientSnapshot) (bounds: string -> Rect option) =
+        let visible key =
+            bounds key |> Option.filter (fun area -> area.Width > 0 && area.Height > 0)
+
+        if
+            state.setup.IsSome
+            || Stage.hidden state
+            || TerminalLayout.hasDrawer (ComposerTray.visiblePanel state)
+        then
+            0
+        elif (visible "horizon.latest").IsSome && ClientChrome.latestSpins state then
+            100
+        else
+            match visible "conversation" with
+            | Some area ->
+                let reader = state.interaction.reader state.readerKey
+
+                if not reader.Follow then
+                    0
+                elif reader.VisibleRows |> Array.exists (ConversationView.spins reader) then
+                    100
+                elif area.Height > 1 then
+                    match tip reader state with
+                    | Some(struct (_, Spinning)) -> 100
+                    | Some(struct (_, Static interval)) -> interval
+                    | None -> 0
+                else
+                    0
+            | None -> 0
 
     let internal conversationLayout (state: ClientSnapshot) width height reader =
         ConversationView.layout state.activeGroup.IsNone (transcriptTip reader state).IsSome width height reader
@@ -302,10 +347,15 @@ module internal TranscriptPane =
         let pulse = ClientChrome.pulseGlyph framePulse
 
         let spineTip =
-            transcriptTip reader snapshot
-            |> Option.map (fun description ->
+            tip reader snapshot
+            |> Option.map (fun struct (description, motion) ->
                 [
-                    Ui.span ("  " + pulse + " ") (TerminalTheme.foreground palette.Accent)
+                    let glyph =
+                        match motion with
+                        | Spinning -> pulse
+                        | Static _ -> "⠋"
+
+                    Ui.span ("  " + glyph + " ") (TerminalTheme.foreground palette.Accent)
                     Ui.span description (TerminalTheme.foreground palette.Muted)
                 ])
 

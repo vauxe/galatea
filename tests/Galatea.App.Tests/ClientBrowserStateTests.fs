@@ -618,10 +618,12 @@ let tests =
 
                         let firstSplit, firstTone = list.ValueColumns[0].Value
 
-                        Expect.isGreaterThanOrEqual
-                            firstSplit
-                            (label.Length + 3)
-                            "spaces inside a label do not set the value column"
+                        Expect.equal firstSplit (label.Length + 2) "the value follows the full label and two spaces"
+
+                        Expect.equal
+                            (list.ValueColumns[1] |> Option.map fst)
+                            (Some firstSplit)
+                            "shorter labels share the same compact value column"
 
                         Expect.equal
                             (list.Items[0].Substring firstSplit)

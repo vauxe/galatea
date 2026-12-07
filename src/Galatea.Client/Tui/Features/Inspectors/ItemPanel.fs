@@ -80,7 +80,24 @@ module internal ItemPanel =
 
             if diagnostics then
                 for item in Option.toList toolItem do
-                    yield (display ReaderSlot.Diagnostics "Diagnostics" (ToolPresentation.detailText item))
+                    let arguments =
+                        item.fullText.TryFind RecordField.Arguments |> Option.orElse item.arguments
+
+                    let output = item.fullText.TryFind RecordField.Text |> Option.defaultValue item.text
+
+                    let result, problem =
+                        match item.state with
+                        | ItemState.Failed
+                        | ItemState.Refused
+                        | ItemState.Interrupted
+                        | ItemState.Unknown -> None, Some output
+                        | _ -> Some output, None
+
+                    yield
+                        display
+                            ReaderSlot.Diagnostics
+                            ""
+                            (ToolPresentation.detailText arguments result problem (ToolPresentation.diffText item))
 
                     if
                         item.diff
@@ -89,20 +106,6 @@ module internal ItemPanel =
                     then
                         yield (button "load-diff" "View full diff" (ItemMsg.LoadText(item.id, RecordField.Diff)))
 
-                    if item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments then
-                        yield
-                            (buttons
-                                [
-                                    if not (item.fullText.ContainsKey RecordField.Arguments) then
-                                        button
-                                            "load-arguments"
-                                            "Load exact arguments"
-                                            (ItemMsg.LoadText(item.id, RecordField.Arguments))
-                                    button
-                                        "copy-arguments"
-                                        "Copy exact arguments"
-                                        (ItemMsg.CopyRecord(item.id, CopyContent.Record RecordField.Arguments))
-                                ])
         }
 
     let private renderRecordMetadata
@@ -138,7 +141,7 @@ module internal ItemPanel =
                         ]
                         |> String.concat "\n\n"
 
-                    yield (display ReaderSlot.Diagnostics "Diagnostics" diagnostic)
+                    yield (display ReaderSlot.Diagnostics "" diagnostic)
         }
 
     let private partKey action id index =
@@ -159,7 +162,6 @@ module internal ItemPanel =
                     match retained with
                     | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Saved Markdown"
                     | Some item when ClientItem.isShell item -> "Literal output"
-                    | Some item when item.kind = ItemKind.Tool -> "Tool output"
                     | _ -> "Saved text"
 
                 yield
@@ -257,20 +259,16 @@ module internal ItemPanel =
                             match contextCode with
                             | Some code -> "copy-code", "Copy code", (fun () -> dispatch (ItemMsg.Copy code))
                             | None -> ()
-                        "add-selection",
-                        "Add to message",
-                        (fun () ->
-                            if chunked && wholeItem then
-                                dispatch (ItemMsg.Notice "Open Details to load the full text before adding it.")
-                            elif selectedText <> "" then
+                        if selectedText <> "" && not (chunked && wholeItem) then
+                            "add-selection",
+                            "Add to message",
+                            (fun () ->
                                 let quoted =
                                     selectedText.Replace("\r\n", "\n").Split('\n')
                                     |> Array.map (fun line -> "> " + line)
                                     |> String.concat "\n"
 
-                                dispatch (ItemMsg.AddExcerpt(quoted + "\n"))
-                            else
-                                dispatch (ItemMsg.Notice "Select text before adding it."))
+                                dispatch (ItemMsg.AddExcerpt(quoted + "\n")))
                         if not contextSelected then
                             if
                                 retained
@@ -304,28 +302,30 @@ module internal ItemPanel =
         =
         let dispatch = context.dispatch
         let inspection = local.inspection
-        let contextId = inspection.itemId
         let selectedPartIndex = inspection.selectedPartIndex
 
         PanelContent.build {
 
             for item in Option.toList retained do
-                if not toolItem then
-                    for value in item.arguments |> Option.toList do
-                        yield (text ($"Arguments · {value.Length} characters"))
+                let exact = item.fullText.TryFind RecordField.Arguments
 
-                        yield
-                            (buttons
-                                [
+                for value in exact |> Option.orElse item.arguments |> Option.toList do
+                    if not toolItem then
+                        yield text $"Arguments · {value.Length} characters"
+
+                    yield
+                        buttons
+                            [
+                                if exact.IsNone then
                                     button
                                         "load-arguments"
                                         "Load exact arguments"
-                                        (ItemMsg.LoadText(contextId, RecordField.Arguments))
-                                    button
-                                        "copy-arguments"
-                                        "Copy exact arguments"
-                                        (ItemMsg.CopyRecord(contextId, CopyContent.Record RecordField.Arguments))
-                                ])
+                                        (ItemMsg.LoadText(item.id, RecordField.Arguments))
+                                button
+                                    "copy-arguments"
+                                    "Copy exact arguments"
+                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record RecordField.Arguments))
+                            ]
 
                 if not item.parts.IsEmpty then
                     yield
@@ -347,7 +347,13 @@ module internal ItemPanel =
                             string<int> index, label, fun () -> dispatch (ItemMsg.SelectPart index))
 
                     yield
-                        PanelWidgets.list context.scope "parts" 6 (Option.map string<int> selectedPartIndex) ignore rows
+                        PanelWidgets.list
+                            context.scope
+                            "parts"
+                            6
+                            (Option.map string<int> selectedPartIndex)
+                            (int >> ItemMsg.SelectPart >> dispatch)
+                            rows
 
                 match selectedPartIndex with
                 | Some index when index >= 0 && index < item.parts.Length ->
@@ -359,14 +365,15 @@ module internal ItemPanel =
                         yield
                             (buttons
                                 [
-                                    button
-                                        (partKey "load" item.id index)
-                                        "Load exact part text"
-                                        (ItemMsg.LoadText(contextId, field))
+                                    if not (item.fullText.ContainsKey field) then
+                                        button
+                                            (partKey "load" item.id index)
+                                            "Load exact part text"
+                                            (ItemMsg.LoadText(item.id, field))
                                     button
                                         (partKey "copy" item.id index)
                                         "Copy exact part text"
-                                        (ItemMsg.CopyRecord(contextId, CopyContent.Record field))
+                                        (ItemMsg.CopyRecord(item.id, CopyContent.Record field))
                                 ])
 
                         let content = item.fullText.TryFind field |> Option.defaultValue preview
@@ -455,9 +462,6 @@ module internal ItemPanel =
                 contextId
 
         PanelContent.build {
-            if diagnostics then
-                yield (text contextId)
-
             let retained = ClientConversations.tryItem contextId view
             let wholeItem = retained.IsSome && not contextSelected
             let toolItem = retained |> Option.exists (fun item -> item.kind = ItemKind.Tool)
@@ -469,10 +473,8 @@ module internal ItemPanel =
                 |> Option.toList do
                 yield (button "inspect-call" "Inspect Call" (ItemMsg.InspectCall callId))
 
-            let sourceItem = retained
-
             let sourceText =
-                sourceItem
+                retained
                 |> Option.map (ClientItem.displayText "Preview unavailable. Open the full output to read it.")
                 |> Option.defaultValue contextText
 
@@ -489,7 +491,7 @@ module internal ItemPanel =
                     contextText
 
             let chunked =
-                sourceItem
+                retained
                 |> Option.exists (fun item ->
                     ClientItem.needsTextRead item
                     && not (item.fullText.ContainsKey(ClientItem.textField item)))
@@ -497,20 +499,23 @@ module internal ItemPanel =
             if diagnostics && chunked then
                 yield (text "Preview shown. Copy includes the full text.")
 
-                for item in sourceItem |> Option.toList do
+                for item in retained |> Option.toList do
                     yield
                         (button "load-text" "View full content" (ItemMsg.LoadText(item.id, ClientItem.textField item)))
 
             yield! renderRetainedSource diagnostics button display retained sourceText toolDetails
 
-            let links = itemLinks selectedText
-
             yield! renderItemActions state context local retained selectedText chunked wholeItem toolItem
 
             if diagnostics then
                 yield! renderItemParts context local button display retained toolItem
-                yield! renderItemLinks context local links
+                yield! renderItemLinks context local (itemLinks selectedText)
         }
-        |> PanelWidgets.sheet
-            (if diagnostics then "Diagnostics" else "Message actions")
-            (if diagnostics then "↑↓ scroll" else "↑↓ action · Enter run")
+        |> PanelWidgets.present
+            panel.state.surface
+            (PanelHeader.Title((if diagnostics then "Diagnostics" else "Message actions"), ""))
+            (if diagnostics then
+                 "↑↓ scroll · Tab actions"
+             else
+                 "↑↓ action · Enter run")
+            ignore

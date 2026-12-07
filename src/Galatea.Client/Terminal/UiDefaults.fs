@@ -1,28 +1,10 @@
 namespace Galatea.Terminal
 
 module internal UiDefaults =
-    let rec private currentEditor key masked (element: Element) =
-        match element.Node with
-        | Edit(spec, currentMask) when element.Key = key && currentMask = masked -> Some spec
-        | Stack(_, children)
-        | Flow children -> children |> List.tryPick (currentEditor key masked)
-        | Layers layers -> layers |> List.tryPick (fun layer -> currentEditor key masked layer.Content)
-        | Padded(_, _, _, _, child)
-        | Bordered(_, child)
-        | Painted(_, child)
-        | FrostedScrim(_, _, child)
-        | Scroll child
-        | Placed(_, _, child) -> currentEditor key masked child
-        | Empty
-        | Label _
-        | Canvas _
-        | Button _
-        | ListBox _
-        | Edit _ -> None
-
     /// A control's own input handling, before element configuration.
     let bind
-        (view: unit -> Element)
+        (root: unit -> Arranged)
+        invalidateLayout
         (interaction: unit -> UiInteractionState)
         (inputView: UiViewState)
         updateInteraction
@@ -34,12 +16,14 @@ module internal UiDefaults =
 
         match element.Node with
         | Button spec ->
-            target.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
-            target.Bind(KeyPress.Of Key.Space, spec.Activate, BindingRole.Activate)
-            target.Bind(KeyPress.Of Key.Left, (fun () -> target.Focus.FocusHorizontal -1))
-            target.Bind(KeyPress.Of Key.Right, (fun () -> target.Focus.FocusHorizontal 1))
-            target.Bind(KeyPress.Of Key.Up, (fun () -> target.Focus.FocusVertical -1))
-            target.Bind(KeyPress.Of Key.Down, (fun () -> target.Focus.FocusVertical 1))
+            if spec.Focusable then
+                target.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
+                target.Bind(KeyPress.Of Key.Space, spec.Activate, BindingRole.Activate)
+                target.Bind(KeyPress.Of Key.Left, (fun () -> target.Focus.FocusHorizontal -1))
+                target.Bind(KeyPress.Of Key.Right, (fun () -> target.Focus.FocusHorizontal 1))
+                target.Bind(KeyPress.Of Key.Up, (fun () -> target.Focus.FocusVertical -1))
+                target.Bind(KeyPress.Of Key.Down, (fun () -> target.Focus.FocusVertical 1))
+
             target.Click <- Some(fun _ -> spec.Activate())
         | Scroll _ when key <> "" ->
             let scroll delta =
@@ -100,7 +84,8 @@ module internal UiDefaults =
             let vertical direction =
                 match seek (current () + direction) direction with
                 | Some index -> go index
-                | None -> target.Focus.FocusVertical direction
+                | None when direction < 0 -> target.Focus.FocusVertical direction
+                | None -> ()
 
             let page = max 1 (node.Bounds.Height - 1)
             target.Bind(KeyPress.Of Key.Up, (fun () -> vertical -1))
@@ -173,8 +158,24 @@ module internal UiDefaults =
 
             let editor = spec.Editor
 
+            let currentEditor () =
+                root ()
+                |> UiLayout.tryFind (fun node ->
+                    node.Element.Key = key
+                    && (match node.Element.Node with
+                        | Edit(_, currentMask) -> currentMask = masked
+                        | _ -> false))
+                |> Option.bind (fun node ->
+                    match node.Element.Node with
+                    | Edit(current, _) -> Some current
+                    | _ -> None)
+
+            let change (current: EditSpec) editor =
+                current.OnChange editor
+                invalidateLayout ()
+
             let pointerEditor () =
-                currentEditor key masked (view ())
+                currentEditor ()
                 |> Option.filter (fun current -> current.Editor.Text = editor.Text)
 
             let bind (press: KeyPress) (action: unit -> unit) = target.Bind(press, action)
@@ -240,12 +241,12 @@ module internal UiDefaults =
                 Some(fun args ->
                     // Drag already moved the cursor on press. A delayed click
                     // must not publish the old editor after intervening input.
-                    match currentEditor key masked (view ()) with
+                    match currentEditor () with
                     | Some current when obj.ReferenceEquals(current.Editor, editor) ->
                         let placed = current.Editor.SetCursor(editorOffset inputView current args)
 
                         if not (obj.ReferenceEquals(placed, current.Editor)) then
-                            current.OnChange placed
+                            change current placed
                     | _ -> ())
 
             let copySelection (editor: TextEditor) =
@@ -257,8 +258,8 @@ module internal UiDefaults =
                 Some(fun args ->
                     pointerEditor ()
                     |> Option.iter (fun current ->
-                        let selected = current.Editor.SelectWordAt(editorOffset inputView spec args)
-                        current.OnChange selected
+                        let selected = current.Editor.SelectWordAt(editorOffset inputView current args)
+                        change current selected
                         copySelection selected))
 
             target.Wheel <-
@@ -271,16 +272,16 @@ module internal UiDefaults =
                 Some(fun args ->
                     pointerEditor ()
                     |> Option.map (fun current ->
-                        let mutable selected = current.Editor.SetCursor(editorOffset inputView spec args)
+                        let mutable selected = current.Editor.SetCursor(editorOffset inputView current args)
 
-                        current.OnChange selected
+                        change current selected
 
                         let mutable last = struct (args.Column, args.Row)
 
                         let move (moved: MouseArgs) =
                             last <- struct (moved.Column, moved.Row)
 
-                            match currentEditor key masked (view ()) with
+                            match currentEditor () with
                             | Some current when obj.ReferenceEquals(current.Editor, selected) ->
                                 let height = max 1 moved.Bounds.Height
 
@@ -297,7 +298,7 @@ module internal UiDefaults =
                                 selected <-
                                     selected.SetCursor(editorOffset (interaction ()).View current clamped, true)
 
-                                current.OnChange selected
+                                change current selected
                             | _ -> ()
 
                         {
@@ -308,7 +309,7 @@ module internal UiDefaults =
                                     if last <> struct (released.Column, released.Row) then
                                         move released
 
-                                    match currentEditor key masked (view ()) with
+                                    match currentEditor () with
                                     | Some current when obj.ReferenceEquals(current.Editor, selected) ->
                                         copySelection selected
                                     | _ -> ()

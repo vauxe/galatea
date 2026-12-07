@@ -72,6 +72,7 @@ let private context: ProjectionContext =
         group = None
         instance = "instance"
         subject = fun _ arguments -> Some arguments
+        inlineToolFacts = fun _ _ -> None
         toolKind = fun _ -> None
         suggest = fun _ _ _ -> None
         providerName = fun _ -> None
@@ -277,6 +278,167 @@ let private projectionTests =
                     Expect.isFalse content.complete "a capped body can be read in slices"
                     Expect.equal content.parts [ HistoryPart.Text(String.replicate 1_365 "界") ] "4 KiB UTF-8 preview"
                 | other -> failtestf "Unexpected projection %O" other
+
+            testCase "call subjects extract common targets in priority order"
+            <| fun () ->
+                for key in [ "query"; "skill"; "name"; "title"; "role"; "selector"; "session"; "group_id" ] do
+                    let arguments = "{\"command\":\" \",\"path\":null,\"" + key + "\":\"target\"}"
+                    Expect.equal (CallArguments.displaySubject arguments) (Some "target") key
+
+                Expect.equal
+                    (CallArguments.displaySubject """{"query":"lookup","path":"./file"}""")
+                    (Some "./file")
+                    "existing target priority is preserved"
+
+            testCase "tool summaries keep successful output compact and preserve the first error line"
+            <| fun () ->
+                let call =
+                    {
+                        id = "call"
+                        name = "probe"
+                        arguments = "{}"
+                    }
+
+                let returned text = Outcome.Returned [ Part.Text text ]
+                let reason = "\r\n \t\r\nPermission check failed.\r\nExtra diagnostics."
+
+                let cases =
+                    [
+                        returned "Nothing changed.", "Nothing changed."
+                        returned "let a = 1\r\nlet b = 2\r\n", "2 lines"
+                        returned (String.replicate 100 "x"), "100 chars"
+                        returned """[{"file":"a.fs"},{"file":"b.fs"}]""", "2 items"
+                        returned """{"payload":{"secret":"value"},"status":"ready"}""", "ready"
+                        returned """{"content":"a","bytes":1}""", "2 fields"
+                        returned ("{\"payload\":\"" + String.replicate 9_000 "x" + "\"}"), "JSON object (partial)"
+                        Outcome.Returned [ Part.Saved(FileRef "results/output", "first\nsecond") ], "2 lines (partial)"
+                        Outcome.Failed reason, "Permission check failed."
+                        Outcome.Denied reason, "Permission check failed."
+                        Outcome.Unknown reason, "Permission check failed."
+                        Outcome.Cancelled, "Cancelled before it started."
+                        Outcome.Returned [ Part.TodoList [] ], "Cleared"
+                    ]
+
+                for outcome, expected in cases do
+                    let view =
+                        linear [ turn "" [ call ]; MessageBody.Result(call.id, TaskReply.Finished outcome) ]
+
+                    let messages, tasks = records view
+
+                    let item =
+                        RecordProjection.items messages tasks
+                        |> List.find (fun item -> item.kind = ItemKind.Tool)
+
+                    Expect.equal (item.summary |> Option.bind _.outcome) (Some expected) expected
+
+            testCaseTask "foreground and background shell summaries use the issuing task's exit and timeout facts"
+            <| fun () ->
+                Fixtures.withDirectory "shell-summary" (fun directory ->
+                    task {
+                        use store = Store.Open directory
+
+                        let session =
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
+
+                        let context =
+                            { context with
+                                inlineToolFacts = fun stored call -> store.InlineToolFacts(stored, call)
+                            }
+
+                        let call =
+                            {
+                                id = "call"
+                                name = "shell"
+                                arguments = """{"command":"check"}"""
+                            }
+
+                        let other =
+                            { call with
+                                id = "other"
+                                name = "probe"
+                            }
+
+                        let outcome = Outcome.Returned [ Part.Text "first\nsecond" ]
+                        let append body = store.Append(session.id, body, at)
+
+                        let latest () =
+                            BackendProjection.readPage
+                                cursorTag
+                                store
+                                context
+                                (fun _ -> None)
+                                session.id
+                                (conversation 1)
+                            |> Result.defaultWith (snd >> failtest)
+
+                        for code, timeout, expected in
+                            [
+                                Some 0, false, "exit 0"
+                                Some 1, true, "exit 1 · timed out"
+                                None, true, "timed out"
+                            ] do
+                            for foreground in [ true; false ] do
+                                let issuing = append (turn "" [ other; call ])
+
+                                let started =
+                                    store.CreateTask(
+                                        session.id,
+                                        call,
+                                        TaskState.Active ActiveTaskState.Running,
+                                        turn = issuing.message.id
+                                    )
+
+                                store.SetTaskState(
+                                    started.id,
+                                    TaskState.Done outcome,
+                                    at,
+                                    facts = TaskFacts.Shell(code, timeout)
+                                )
+                                |> ignore
+
+                                append (MessageBody.Result(other.id, TaskReply.Finished(Outcome.Returned [])))
+                                |> ignore
+
+                                let reply =
+                                    if foreground then
+                                        TaskReply.Finished outcome
+                                    else
+                                        TaskReply.Started(started.id, started.output)
+
+                                let result = append (MessageBody.Result(call.id, reply))
+                                let page = latest ()
+                                let live = BackendProjection.messageRecord context (fun _ -> None) result
+
+                                Expect.equal
+                                    page.messages
+                                    [ live ]
+                                    "live and paged results agree across the batch boundary"
+
+                                let assistant = BackendProjection.messageRecord context (fun _ -> None) issuing
+
+                                let item =
+                                    RecordProjection.items [ assistant; live ] page.tasks
+                                    |> List.find (fun item -> item.kind = ItemKind.Tool && item.label = "shell")
+
+                                Expect.equal (item.summary |> Option.bind _.outcome) (Some expected) expected
+
+                        append (turn "" [ call ]) |> ignore
+                        append (MessageBody.Result(call.id, TaskReply.Finished outcome)) |> ignore
+
+                        match (latest ()).messages.Head.body with
+                        | MessageContent.Result(_, ToolReply.Finished result) ->
+                            Expect.equal
+                                result.summary
+                                (Some "2 lines")
+                                "reused call IDs do not inherit earlier task facts"
+                        | other -> failtestf "Expected an inline result, got %O" other
+
+                        Expect.equal
+                            (RecordProjection.factRows (TaskFactsSnapshot.Shell(Some 0, false)))
+                            [ "exit_code", "0"; "timed_out", "false" ]
+                            "inspectors retain separate structured facts"
+                    })
 
             testCase "capability search matches every field before pagination and bounds UTF-8 descriptions"
             <| fun () ->

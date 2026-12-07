@@ -150,29 +150,6 @@ module internal TranscriptSummaryLayout =
             }
         ]
 
-    let private tabularGap (next: SummaryPart) totalSpaces =
-        let start = next.start - summarySeparator.Length
-        let sepCopy = summarySeparator
-        let spaces = max 1 totalSpaces
-
-        [
-            yield
-                {
-                    text = " "
-                    copyText = sepCopy
-                    sourceStart = start
-                    sourceEnd = start + summarySeparator.Length
-                }
-            for _ = 2 to spaces do
-                yield
-                    {
-                        text = " "
-                        copyText = ""
-                        sourceStart = -1
-                        sourceEnd = -1
-                    }
-        ]
-
     let private joinParts (rendered: (SummaryPart * SummarySpec list) list) =
         let nonempty = rendered |> List.filter (fun (_, specs) -> not specs.IsEmpty)
 
@@ -256,74 +233,7 @@ module internal TranscriptSummaryLayout =
             else
                 rendered
 
-        let avail = max 0 (width - TextWidth.measure marker)
-
-        let tabularSpecs =
-            if avail >= 56 && status.IsNone then
-                match rendered with
-                | [ (actionPart, actionSpecs); (subjectPart, subjectSpecs); (outcomePart, outcomeSpecs) ] when
-                    actionPart.role = ActionPart
-                    && subjectPart.role = SubjectPart
-                    && outcomePart.role = OutcomePart
-                    ->
-                    let actionWidth = specWidth actionSpecs
-                    let outcomeWidth = specWidth outcomeSpecs
-                    let subjectStartCol = max 12 (actionWidth + 2)
-                    let maxSubjectWidth = avail - subjectStartCol - 2 - outcomeWidth
-
-                    if maxSubjectWidth >= 8 then
-                        let fittedSubject =
-                            if specWidth subjectSpecs <= maxSubjectWidth then
-                                subjectSpecs
-                            else
-                                clipSpecs
-                                    maxSubjectWidth
-                                    (subjectPart.text.Contains('/') || subjectPart.text.Contains('\\'))
-                                    (elements subjectPart)
-
-                        let gap1 = subjectStartCol - actionWidth
-                        let gap2 = avail - subjectStartCol - specWidth fittedSubject - outcomeWidth
-
-                        Some(
-                            actionSpecs
-                            @ tabularGap subjectPart gap1
-                            @ fittedSubject
-                            @ tabularGap outcomePart gap2
-                            @ outcomeSpecs
-                        )
-                    else
-                        None
-                | [ (actionPart, actionSpecs); (secondPart, secondSpecs) ] when actionPart.role = ActionPart ->
-                    let actionWidth = specWidth actionSpecs
-                    let secondWidth = specWidth secondSpecs
-
-                    match secondPart.role with
-                    | OutcomePart ->
-                        let gap = avail - actionWidth - secondWidth
-
-                        if gap >= 2 then
-                            Some(actionSpecs @ tabularGap secondPart gap @ secondSpecs)
-                        else
-                            None
-                    | SubjectPart ->
-                        let subjectStartCol = max 12 (actionWidth + 2)
-
-                        if subjectStartCol + secondWidth <= avail then
-                            Some(
-                                actionSpecs
-                                @ tabularGap secondPart (subjectStartCol - actionWidth)
-                                @ secondSpecs
-                            )
-                        else
-                            None
-                    | _ -> None
-                | _ -> None
-            else
-                None
-
-        tabularSpecs
-        |> Option.defaultWith (fun () -> joinParts rendered)
-        |> clipSpecs avail false
+        joinParts rendered |> clipSpecs (width - TextWidth.measure marker) false
 
     let summaryGlyphs width marker (entry: TranscriptEntry) =
         let parts, _ = model entry
@@ -340,21 +250,22 @@ module internal TranscriptSummaryLayout =
                 let all = joinParts parts
 
                 match parts |> List.tryFind (fun (part, _) -> part.role = StatusPart) with
-                | Some(status, badge) when specWidth all > budget ->
-                    let remaining = budget - specWidth badge - TextWidth.measure summarySeparator
+                | Some(_, badge) when specWidth all > budget ->
+                    let separatorWidth = TextWidth.measure summarySeparator
+                    let mutable remaining = budget - specWidth badge
 
-                    if remaining > 0 then
-                        parts
-                        |> List.map (fun (part, specs) ->
-                            part,
-                            (if part.role = StatusPart then
-                                 specs
-                             else
-                                 clipSpecs remaining false specs))
-                        |> joinParts
-                        |> clipSpecs budget false
-                    else
-                        clipSpecs budget false (elements status)
+                    parts
+                    |> List.map (fun (part, specs) ->
+                        if part.role = StatusPart then
+                            part, clipSpecs budget false specs
+                        else
+                            let fitted = clipSpecs (remaining - separatorWidth) false specs
+
+                            if not fitted.IsEmpty then
+                                remaining <- remaining - separatorWidth - specWidth fitted
+
+                            part, fitted)
+                    |> joinParts
                 | _ -> clipSpecs budget false all
             else
                 parts |> List.map (fun part -> part, elements part) |> joinParts

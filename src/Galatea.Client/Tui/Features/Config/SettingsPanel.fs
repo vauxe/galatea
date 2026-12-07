@@ -11,11 +11,11 @@ open PanelWidgets
 module internal SettingsPanel =
     let private rowDescription hasSession =
         function
-        | FormField.Session SettingField.Model -> "Model that answers next in this chat."
-        | FormField.Session SettingField.ReasoningEffort -> "How much the model thinks before replying."
+        | FormField.Session SettingField.Model -> "Model for this chat and new chats."
+        | FormField.Session SettingField.ReasoningEffort -> "Reasoning depth for this chat and new chats."
         | FormField.Session SettingField.Workdir -> "Folder the agent works in."
         | FormField.Session SettingField.Tools -> "Tools the agent can use in this chat."
-        | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "When tools require approval in this chat."
+        | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "Approval mode for this chat and new chats."
         | FormField.SettingsRow SettingsRowId.Providers -> "Configure API endpoints and provider credentials."
         | FormField.SettingsRow SettingsRowId.ClassifierModel -> "Model used to review tool approval requests."
         | FormField.SettingsRow SettingsRowId.PermissionRules -> "Allow, ask, or deny matching tool requests."
@@ -541,12 +541,18 @@ module internal SettingsPanel =
                 openView ()
             | RowMode.ReadOnly -> ()
 
+        let valueWidth =
+            rows
+            |> Seq.choose (tryRow >> Option.map _.label)
+            |> menuLabelWidth frame.width
+            |> menuValueWidth frame.width
+
         let describe row =
             let value =
                 match row.mode with
                 | RowMode.Choice tone ->
                     let display =
-                        ClientChrome.abbreviate (max 0 (menuValueWidth frame.width - 4)) (safeDisplay row.display)
+                        ClientChrome.abbreviate (max 0 (valueWidth - 4)) (safeDisplay row.display)
 
                     panelValue tone ("‹ " + display + " ›")
                 | RowMode.Subpage _ -> plain (row.display + " ›")
@@ -659,9 +665,9 @@ module internal SettingsPanel =
                         $"Use braille/mono %s{link} to save bandwidth, or ssh -C for SSH."
                     else
                         $"Use braille/mono %s{link} to save bandwidth."
-                | Some { mode = RowMode.Choice _ }, _, _ -> "←→ step · Enter choose · / filter · Esc close"
-                | Some { mode = RowMode.ReadOnly }, _, _ -> "Read only · / filter · Esc close"
-                | _ -> "↑↓ move · Enter open · / filter · Esc close"
+                | Some { mode = RowMode.Choice _ }, _, _ -> "←→ step · Enter choose · / filter"
+                | Some { mode = RowMode.ReadOnly }, _, _ -> "Read only · / filter"
+                | _ -> "↑↓ move · Enter open · / filter"
 
             yield renderMenuHint frame hint
         }
@@ -670,5 +676,4 @@ module internal SettingsPanel =
         let settings = frame.state.conversationDefaults
         let header = PanelHeader.FilterBar(heading { frame with width = width } settings)
 
-        view frame local
-        |> PanelWidgets.present PanelSurface.Sheet header "↑↓ select · Enter open" ignore
+        view frame local |> PanelWidgets.present PanelSurface.Sheet header "" ignore

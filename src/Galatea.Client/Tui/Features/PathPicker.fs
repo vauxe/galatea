@@ -11,7 +11,7 @@ module internal PathPickerView =
             |> List.map (fun continues -> if continues then "│ " else "  ")
             |> String.concat ""
 
-        let branch = if row.last then "└─" else "├─"
+        let branch = if row.last then "╰─ " else "├─ "
 
         let prefix, suffix =
             match row.entry.kind with
@@ -34,31 +34,8 @@ module internal PathPickerView =
         let focusFilter () = dispatch PathPickerAction.FocusFilter
         let focusList () = dispatch PathPickerAction.FocusList
 
-        let note value =
-            Ui.spans Wrap [ [ TerminalTheme.secondary context.palette (safeDisplay value) ] ]
-
         let controlKey = PanelKeys.button PanelKind.PathPicker >> context.scope.key
         let select = PathPickerAction.Select >> dispatch
-
-        let renderList height rows =
-            if List.isEmpty rows then
-                note (
-                    if picker.reading.IsSome || picker.notice.IsSome then
-                        ""
-                    else
-                        "No matching items."
-                )
-                |> Ui.focusable
-                |> Ui.key (context.scope.key PathPicker.listKey.terminalKey)
-                |> Ui.bind TerminalKeys.configureControl
-                |> Ui.fixedHeight 1
-            else
-                PanelWidgets.listWithKey
-                    (context.scope.key PathPicker.listKey.terminalKey)
-                    height
-                    picker.selectedPath
-                    select
-                    rows
 
         let bindTree (bindings: Bindings) =
             bindings.Bind("/", focusFilter)
@@ -68,7 +45,7 @@ module internal PathPickerView =
                 KeyPress.Of Key.Up,
                 fun () ->
                     if bindings.SelectedListIndex() |> Option.forall ((=) 0) then
-                        bindings.Focus.Focus(controlKey "path-home")
+                        focusFilter ()
                     else
                         up |> Option.iter (fun run -> run ())
             )
@@ -86,7 +63,7 @@ module internal PathPickerView =
 
                     bindings.Bind(KeyPress.Of Key.Down, focusList))
             else
-                note ("[" + title + "]")
+                PanelWidgets.note context.palette ("[" + title + "]")
                 |> Ui.key (controlKey button)
                 |> Ui.fixedWidth (TextWidth.measure title + 2)
 
@@ -148,58 +125,64 @@ module internal PathPickerView =
             buttons (primary @ navigation)
 
         let status =
-            if busy then
-                "Reading local filesystem…"
-            elif
+            match picker.notice with
+            | Some notice -> Some(PanelWidgets.attentionNote context.palette notice)
+            | None when busy -> Some(PanelWidgets.note context.palette "Reading local filesystem…")
+            | None when
                 root |> Option.exists _.truncated
                 || picker.expanded |> Map.exists (fun _ listing -> listing.truncated)
-            then
-                $"Listing truncated to %d{PathPicker.maximumEntries} entries per folder. Enter a path to jump directly."
-            elif root.IsSome && (rows |> Array.forall ((=) PathTreeItem.Parent)) then
-                "No entries match."
-            else
-                match picker.options.kind with
-                | PathPickerKind.Folder -> "Files marked · are previews. Use Select this folder to confirm."
-                | PathPickerKind.File [] -> "Files"
-                | PathPickerKind.File extensions -> "Files · " + String.concat ", " extensions
+                ->
+                Some(
+                    PanelWidgets.note
+                        context.palette
+                        $"Listing truncated to %d{PathPicker.maximumEntries} entries per folder. Enter a path to jump directly."
+                )
+            | None when rows |> Array.forall ((=) PathTreeItem.Parent) ->
+                Some(PanelWidgets.note context.palette "No entries match.")
+            | None -> None
+
+        let heading =
+            PanelWidgets.note
+                context.palette
+                (root
+                 |> Option.map (fun listing ->
+                     "⌂  "
+                     + ClientChrome.abbreviate (max 1 (context.width - 3)) (safeDisplay listing.directory))
+                 |> Option.defaultValue "⌂  Local filesystem")
+
+        let key = context.scope.key PathPicker.listKey.terminalKey
 
         let body =
             [
-                yield
-                    note (
-                        root
-                        |> Option.map (fun listing ->
-                            "⌂  "
-                            + ClientChrome.abbreviate (max 1 (context.width - 3)) (safeDisplay listing.directory))
-                        |> Option.defaultValue "⌂  Local filesystem"
-                    )
-
+                yield heading
                 yield bar
 
-                yield
-                    match picker.notice with
-                    | Some notice ->
-                        Ui.spans
-                            Wrap
-                            [
-                                [
-                                    Ui.span (safeDisplay notice) (TerminalTheme.foreground context.palette.Attention)
-                                ]
-                            ]
-                    | None -> note status
-
                 if rows.Length > 0 then
-                    yield
-                        rows
-                        |> Array.map (fun item ->
-                            let name, action =
-                                match item with
-                                | PathTreeItem.Parent -> "../", PathPickerAction.Parent
-                                | PathTreeItem.Entry row -> label folder row, PathPickerAction.Activate row.entry.path
+                    yield! Option.toList status
 
-                            PathPicker.treeKey item, name, (fun () -> dispatch action))
-                        |> Array.toList
-                        |> renderList (max 1 (context.height - UiMeasure.height bar context.width - 2))
+                    let reserved =
+                        (heading :: bar :: Option.toList status)
+                        |> List.sumBy (fun row -> UiMeasure.height row context.width)
+
+                    let entries =
+                        [
+                            for item in rows do
+                                let name, action =
+                                    match item with
+                                    | PathTreeItem.Parent -> "../", PathPickerAction.Parent
+                                    | PathTreeItem.Entry row ->
+                                        label folder row, PathPickerAction.Activate row.entry.path
+
+                                PathPicker.treeKey item, name, (fun () -> dispatch action)
+                        ]
+
+                    yield
+                        PanelWidgets.listWithKey
+                            key
+                            (max 1 (context.height - reserved))
+                            picker.selectedPath
+                            select
+                            entries
                         |> Ui.bind (fun bindings ->
                             bindTree bindings
 
@@ -227,7 +210,12 @@ module internal PathPickerView =
                                 dispatch PathPickerAction.Parent))
 
                 else
-                    yield renderList 1 [] |> Ui.bind bindTree
+                    yield
+                        defaultArg status (PanelWidgets.note context.palette "No entries match.")
+                        |> Ui.focusable
+                        |> Ui.key key
+                        |> Ui.bind TerminalKeys.configureControl
+                        |> Ui.bind bindTree
             ]
 
         let title = "◇ Choose " + picker.options.label

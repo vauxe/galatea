@@ -65,7 +65,7 @@ let private initial panelName =
             )
     }
 
-let private inspectSized columns lines state verify =
+let private inspectView render columns lines state verify =
     task {
         let mutable published = state, []
         let snapshot () = Volatile.Read(&published)
@@ -85,10 +85,7 @@ let private inspectSized columns lines state verify =
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
         let app, running =
-            startView
-                presentation
-                (fun () -> ClientPresentationFixture.renderPanels panels (fst (snapshot ())) columns lines)
-                cancellation.Token
+            startView presentation (fun () -> render panels (fst (snapshot ())) columns lines) cancellation.Token
 
         let update action =
             task {
@@ -105,6 +102,12 @@ let private inspectSized columns lines state verify =
             withAsyncCleanup (fun () -> verify presentation cancellation.Token actOnLoop replace snapshot) (fun () ->
                 stopView app running)
     }
+
+let private inspectSized = inspectView ClientPresentationFixture.renderPanels
+
+let private inspectClient =
+    inspectView (fun panels state columns lines ->
+        ClientPanelTestFixture.renderWithPalette panels.palette columns lines panels.dispatch state)
 
 let private inspect state verify =
     task { return! inspectSized 110 32 state verify }
@@ -137,6 +140,138 @@ let private existingTests =
         testList
             "unit"
             [
+                testCaseTask "omni searches beyond the first twelve and pages a steady result window"
+                <| fun () ->
+                    task {
+                        let initial = ClientState.create "/project" "main"
+
+                        let sessions =
+                            [
+                                for index in 1..32 do
+                                    let id = $"session-{index:D2}"
+
+                                    id,
+                                    { session id None with
+                                        title = Some $"Review target {index:D2}"
+                                    }
+                            ]
+
+                        let discovered =
+                            [
+                                for index in 1..15 do
+                                    SettingsFixtures.availableModel
+                                        $"catalog-{index:D2}"
+                                        $"Catalog {index:D2}"
+                                        None
+                                        None
+                            ]
+
+                        let state =
+                            { initial with
+                                connection = ConnectionState.Connected
+                                sessions = QueryResponseFixtures.cached sessions
+                                availableModels =
+                                    Map.ofList
+                                        [
+                                            None,
+                                            {
+                                                definition = None
+                                                state = AvailableModelState.Ready discovered
+                                            }
+                                        ]
+                            }
+
+                        do!
+                            inspectClient 160 42 state (fun presentation token _ _ _ ->
+                                task {
+                                    do! presentation.WaitForBounds(ComposerControl.Editor.key, token) :> Task
+                                    presentation.Push "\u0010"
+                                    do! shown presentation token "Search commands, sessions, models…"
+                                    let width = presentation.Bounds OmniControl.Card.key |> Option.get |> _.Width
+                                    Expect.equal width 120 "the wide modal grows with the terminal"
+
+                                    presentation.Push "Review target"
+                                    do! shown presentation token "1–16/32"
+                                    let rows = presentation.Bounds "omni:results" |> Option.get |> _.Height
+                                    Expect.equal rows 16 "a tall modal shows more than ten rows"
+                                    presentation.Push "\u001b[6~"
+                                    do! shown presentation token "❯ Review target 17"
+                                    do! shown presentation token "17–32/32"
+                                    presentation.Push "\u001b[B\u001b[B"
+                                    do! shown presentation token "❯ Review target 19"
+                                    presentation.Push "\u001b[A"
+                                    do! shown presentation token "❯ Review target 18"
+                                    do! shown presentation token "17–32/32"
+                                    presentation.Push "\u001b[5~"
+                                    do! shown presentation token "❯ Review target 02"
+                                    do! shown presentation token "1–16/32"
+
+                                    presentation.Push " 15"
+                                    do! shown presentation token "❯ Review target 15"
+                                    do! shown presentation token "#session-"
+
+                                    Expect.isFalse
+                                        (presentation.Screen.Contains "Session:")
+                                        "the category is not repeated in the name"
+
+                                    let row =
+                                        presentation.Screen.Split('\n')
+                                        |> Array.find (fun line -> line.Contains "❯ Review target 15")
+
+                                    Expect.stringContains row "Session" "the session category badge is present"
+
+                                    presentation.Push "\u0010"
+                                    do! presentation.WaitForNoBounds(OmniControl.Card.key, token)
+                                    presentation.Push "\u0010catalog-15"
+                                    do! shown presentation token "❯ catalog-15"
+
+                                    let row =
+                                        presentation.Screen.Split('\n')
+                                        |> Array.find (fun line -> line.Contains "❯ catalog-15")
+
+                                    Expect.stringContains row "Model" "the model category badge is present"
+                                    Expect.isFalse (row.Contains "Model:") "the model name has no category prefix"
+                                })
+                    }
+
+                testCaseTask "End moves inside a draft while the conversation is scrolled up"
+                <| fun () ->
+                    task {
+                        let text = "first line\nsecond line"
+                        let baseState = ClientState.create "/project" "main"
+                        let editor = TextEditor(text).SetCursor(2)
+                        let reader = TranscriptState().PauseFollowing()
+
+                        let state =
+                            { baseState with
+                                interaction =
+                                    { baseState.interaction with
+                                        editors = Map.ofList [ ClientState.composerKey baseState, editor ]
+                                        readers = Map.ofList [ baseState.readerKey, reader ]
+                                    }
+                            }
+
+                        do!
+                            inspectClient 110 32 state (fun presentation token _ _ snapshot ->
+                                task {
+                                    do! focusEditor presentation token ComposerControl.Editor.key
+                                    presentation.Push "\u001b[F"
+
+                                    let! _ =
+                                        presentation.WaitForFrame(
+                                            "End moved to the end of the first draft line",
+                                            (fun frame -> frame.FocusedEditor |> Option.filter ((=) (text, 10))),
+                                            token
+                                        )
+
+                                    let updated, _ = snapshot ()
+
+                                    Expect.isFalse
+                                        (updated.interaction.reader updated.readerKey).Follow
+                                        "End did not reattach the reader"
+                                })
+                    }
+
                 testCase "avatar command roots show the overlay toggle and search opens Appearance on Display"
                 <| fun () ->
                     let state = ClientState.create (Path.GetTempPath()) "main"
@@ -191,7 +326,7 @@ let private existingTests =
                             "the menu routes the same action as the shortcut"
 
                         Expect.isFalse (List.contains "Render mode" (names root)) "the root omits blind cycling"
-                        Expect.isFalse (List.contains "Avatar: Display" (names root)) "Display lives in search"
+                        Expect.isFalse (List.contains "Display" (names root)) "Display lives in search"
 
                     let hidden, _ =
                         ClientTransition.update
@@ -201,8 +336,8 @@ let private existingTests =
 
                     Expect.contains (names (omni "" hidden)) "Show UI" "hidden avatar offers Show UI"
 
-                    let matchDisplay = omni "Avatar: Display" state |> List.head
-                    Expect.equal matchDisplay.name "Avatar: Display" "Display is discoverable in search"
+                    let matchDisplay = omni "Display" state |> List.head
+                    Expect.equal matchDisplay.name "Display" "Display is discoverable in search"
 
                     let config, _ =
                         ClientTransition.update 0L (ClientEvent.Act matchDisplay.action) state
@@ -804,7 +939,7 @@ let private existingTests =
                                     "2 queued"
                                     "19 turn steps"
                                     "3 consecutive tool failures"
-                                    "110 ms"
+                                    "<1s"
                                 ] do
                                 do! shown presentation token text
 
@@ -1184,8 +1319,8 @@ let private existingTests =
                             do!
                                 inspect state (fun presentation token _ replace snapshot ->
                                     task {
-                                        do! shown presentation token "1. fixture · ✓"
-                                        do! shown presentation token "1. local-plan"
+                                        do! shown presentation token "fixture · ✓"
+                                        do! shown presentation token "local-plan"
                                         let key = PanelList.Models.terminalKey
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[B\u001b[B"
@@ -1208,13 +1343,11 @@ let private existingTests =
                                                 provider = Some "z-plan"
                                                 models =
                                                     [
-                                                        {
-                                                            slug = "remote-plan"
-                                                            display_name = "Remote plan model"
-                                                            reasoning_levels = Some [ "small"; "large" ]
-                                                            context_window = None
-                                                            default_reasoning_level = Some "large"
-                                                        }
+                                                        SettingsFixtures.availableModel
+                                                            "remote-plan"
+                                                            "Remote plan model"
+                                                            (Some [ "small"; "large" ])
+                                                            (Some "large")
                                                     ]
                                             }
 
@@ -1234,7 +1367,7 @@ let private existingTests =
 
                                         do! replace updated
                                         do! shown presentation token "Remote plan model · remote-plan"
-                                        do! absent presentation token "1. local-plan"
+                                        do! absent presentation token "local-plan"
                                         do! shown presentation token "‹ large ›"
 
                                         presentation.Push "/"
@@ -1242,10 +1375,10 @@ let private existingTests =
                                         do! presentation.WaitForBounds(filterKey, token) :> Task
                                         do! presentation.TabToMetric(filterKey, token)
                                         presentation.Push "ReMoTe"
-                                        do! absent presentation token "1. fixture"
+                                        do! absent presentation token "fixture"
                                         do! shown presentation token "Remote plan model"
                                         presentation.Push "\u001b"
-                                        do! shown presentation token "1. fixture"
+                                        do! shown presentation token "fixture"
                                         do! presentation.TabToMetric(key, token)
 
                                         presentation.Push "\r"
@@ -1295,8 +1428,7 @@ let private existingTests =
                                 inspect state (fun presentation token _ _ snapshot ->
                                     task {
                                         let key = PanelList.Models.terminalKey
-                                        do! shown presentation token "[x] Also save as default for new chats"
-                                        do! shown presentation token "1. gpt-5.4 · ✓"
+                                        do! shown presentation token "gpt-5.4 · ✓"
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[C"
                                         do! shown presentation token "‹ high ›"
@@ -1476,7 +1608,8 @@ let private existingTests =
 
                     inspect state (fun presentation token _ _ _ ->
                         task {
-                            do! shown presentation token "12.4k / 200k tokens"
+                            do! shown presentation token "12k / 200k tokens"
+                            do! shown presentation token "connected"
 
                             for label, value in
                                 [
@@ -1484,7 +1617,6 @@ let private existingTests =
                                     "Session", "root"
                                     "Directory", "/report"
                                     "Git branch", "topic"
-                                    "Connection", "connected"
                                     "Model", "fixture"
                                     "Reasoning effort", "high"
                                     "Default provider", "openai"
@@ -1500,6 +1632,7 @@ let private existingTests =
 
                             for hidden in
                                 [
+                                    "Connection"
                                     "Quit"
                                     "Launch mode"
                                     "Copy full status"
@@ -1610,7 +1743,7 @@ let private existingTests =
                             |> List.map _.Text
                             |> String.concat ""
 
-                        Expect.stringContains horizon "   600/  1.0k tok" "the horizon shows the inherited limit"
+                        Expect.stringContains horizon " · 600/1.0k tok" "the horizon shows the inherited limit"
 
                         do!
                             inspect state (fun presentation token _ replace _ ->
@@ -1643,7 +1776,7 @@ let private existingTests =
 
                                     Expect.equal
                                         rows["Budget"].text
-                                        "1000 tokens (400 left)"
+                                        "1.0k tokens (400 left)"
                                         "the root sets the shared limit"
                                 })
                     }
@@ -1678,7 +1811,7 @@ let private existingTests =
                         do!
                             inspect state (fun terminal token _ _ snapshot ->
                                 task {
-                                    do! shown terminal token "Restore a prior prompt to the composer"
+                                    do! shown terminal token "0 subsequent turns"
                                     do! terminal.TabToMetric(state.panel.Value.ControlKey "prompts", token)
                                     terminal.Push "\r"
 
@@ -1729,7 +1862,7 @@ let private existingTests =
                         do!
                             inspect state (fun presentation token _ _ _ ->
                                 task {
-                                    do! shown presentation token "0 subsequent turn(s)"
+                                    do! shown presentation token "0 subsequent turns"
                                     do! presentation.TabToMetric(state.panel.Value.ControlKey "prompts", token)
 
                                     Expect.stringContains
@@ -1745,13 +1878,13 @@ let private existingTests =
                                         "older prompts are above newer prompts"
 
                                     presentation.Push "\u001b[A"
-                                    do! shown presentation token "1 subsequent turn(s)"
+                                    do! shown presentation token "1 subsequent turn"
                                     presentation.Push "\u001b[D"
-                                    do! shown presentation token "2 subsequent turn(s)"
+                                    do! shown presentation token "2 subsequent turns"
                                     presentation.Push "\u001b[C"
-                                    do! shown presentation token "1 subsequent turn(s)"
+                                    do! shown presentation token "1 subsequent turn"
                                     presentation.Push "\u001b[B"
-                                    do! shown presentation token "0 subsequent turn(s)"
+                                    do! shown presentation token "0 subsequent turns"
                                 })
                     }
 
@@ -1892,11 +2025,38 @@ module private PanelInteraction =
                             (PanelList.Capabilities.terminalKey)
                             (ClientAction.ToggleTool "read")
                             (tools ())
-                testCase "Tools r refreshes and m loads more"
+                testCase "Tools shortcuts work on the list and More tools, and the panel reports pending capabilities"
                 <| fun () ->
-                    let key = PanelList.Capabilities.terminalKey
-                    expectAction "r" key ClientAction.SearchCapabilities (tools ())
-                    expectAction "m" key (ClientAction.RefreshCapabilities("", Some "more")) (tools ())
+                    let state = tools ()
+
+                    let draft =
+                        { ClientState.create "/project" "draft" with
+                            connection = ConnectionState.Connected
+                        }
+
+                    for state, status in
+                        [
+                            draft |> PanelRouter.openPanel (PanelPage.Tools ToolsModel.Empty), "Loading tools…"
+                            draft |> openPanel PanelKind.Tools, "Refreshing tools…"
+                        ] do
+                        let screen, _ = frame 80 24 ignore state
+                        Expect.stringContains screen status "capabilities are loading"
+
+                    for control in
+                        [
+                            PanelList.Capabilities.terminalKey
+                            PanelKeys.button PanelKind.Tools "more-results"
+                        ] do
+                        for key, expected in
+                            [
+                                "r", ClientAction.SearchCapabilities
+                                "m", ClientAction.RefreshCapabilities("", Some "more")
+                                "/", ClientAction.FocusPanelFilter FormField.CapabilityQuery
+                            ] do
+                            let actions = ResizeArray<ClientAction>()
+                            let _, tree = frame 110 40 actions.Add state
+                            Expect.isTrue (tryPressFocused key control tree) $"{key} works on {control}"
+                            Expect.equal (actions |> Seq.toList |> List.collect actionsOnly) [ expected ] key
                 for key, expected in
                     [
                         "Enter", DetailAction.OpenProfile "reviewer"
@@ -1914,16 +2074,15 @@ module private PanelInteraction =
                             (Some(state.panel.Value.ControlKey(main PanelKind.Profiles)))
                             "profile list first"
 
-                        expectAction key (main PanelKind.Profiles) (ClientAction.Detail expected) state
-                        let next, _ = invoke key (main PanelKind.Profiles) state
+                        let next, _ = routeFocused key state
 
-                        match key with
-                        | "s" ->
+                        match expected with
+                        | DetailAction.StartProfileNamed(_, false) ->
                             Expect.equal
                                 (ClientState.conversation next).setup.profile
                                 (Some "reviewer")
                                 "starts draft with profile"
-                        | "w" ->
+                        | DetailAction.StartProfileNamed(_, true) ->
                             Expect.equal next.panel.Value.name PanelKind.PathPicker "opens folder picker"
 
                             let picked =
@@ -1949,12 +2108,16 @@ module private PanelInteraction =
                                 ((ClientState.conversation picked).Workdir(picked.sessions))
                                 "/chosen"
                                 "chosen folder used"
-                        | "d" ->
+                        | DetailAction.ConfirmProfileDeleteNamed _ ->
                             Expect.equal
                                 next.panel.Value.state
                                 (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "reviewer")))
                                 "direct confirmation"
-                        | _ -> ()
+                        | DetailAction.OpenProfile _ ->
+                            Expect.equal next.panel.Value.name PanelKind.ProfileDetail "Enter opens the profile"
+                        | DetailAction.NewProfile ->
+                            Expect.equal (profileMode next.panel.Value) ProfileDetail.New "n opens the new profile"
+                        | _ -> failtestf "Unexpected shortcut %s" key
                 testCase "profile delete cancellation restores its exact list or edited form"
                 <| fun () ->
                     let listed = profiles ()
@@ -2026,10 +2189,11 @@ module private PanelInteraction =
                 testCase "Profiles keybar keeps Esc close visible at 84x24"
                 <| fun () ->
                     let screen, _ = frame 84 24 ignore (profiles ())
+                    Expect.stringContains screen "[Esc Close]" "the shared keycap fits"
 
                     Expect.stringContains
                         screen
-                        "↑↓ · Enter edit · n new · s start · w folder · d del · / filter"
+                        "↑↓ · Enter edit · n new · s start · w folder · d del"
                         "all profile shortcuts fit on one row"
                 testCase "empty Profiles keeps initial list focus and n opens New profile"
                 <| fun () ->
@@ -2047,7 +2211,7 @@ module private PanelInteraction =
                     let created, _ = routeFocused "n" state
 
                     Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n creates"
-                testCase "Profiles n stays scoped to its list target"
+                testCase "Profiles n works from the scroll area of an empty list"
                 <| fun () ->
                     let empty = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
                     let scroll = routeFocused "Shift+Tab" empty |> fst
@@ -2057,9 +2221,9 @@ module private PanelInteraction =
                         (Some(empty.panel.Value.ControlKey "scroll"))
                         "keyboard reaches scroll body"
 
-                    let unchanged, effects = routeFocused "n" scroll
-                    Expect.equal unchanged.panel scroll.panel "scroll body has no profile shortcut"
-                    Expect.isEmpty effects "non-list n emits nothing"
+                    let created, effects = routeFocused "n" scroll
+                    Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n is a panel shortcut"
+                    Expect.isEmpty effects "opening the editor sends no request"
                 for covered in [ false; true ] do
                     testCase (sprintf "delayed profile delete after Escape removes matching editors covered=%b" covered)
                     <| fun () ->
@@ -2074,7 +2238,7 @@ module private PanelInteraction =
                             edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
 
                         let deleting, effects =
-                            confirmation |> routeFocused "Left" |> fst |> routeFocused "Enter"
+                            confirmation |> routeFocused "Right" |> fst |> routeFocused "Enter"
 
                         let id =
                             effects
@@ -2127,7 +2291,7 @@ module private PanelInteraction =
 
                         let _, effects = routeFocused "Ctrl+S" listed
                         Expect.isEmpty effects "Save after the late reply cannot recreate the profile"
-                testCase "delayed Tools refresh preserves active filter focus and r m remain text"
+                testCase "delayed Tools refresh preserves active filter focus and r m slash remain text"
                 <| fun () ->
                     let refreshing, effects = routeFocused "r" (tools ())
 
@@ -2163,13 +2327,13 @@ module private PanelInteraction =
                         (Some(replied.panel.Value.ControlKey(PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)))
                         "reply leaves filter focused"
 
-                    let typed, effects = typeFocused "rm" replied
-                    Expect.isEmpty effects "typing r m never refreshes or pages"
+                    let typed, effects = typeFocused "rm/" replied
+                    Expect.isEmpty effects "typing in the filter sends no requests"
 
                     Expect.equal
                         (ClientEditors.pageText typed.panel.Value FormField.CapabilityQuery "")
-                        "rm"
-                        "filter receives both letters"
+                        "rm/"
+                        "the editor receives all three shortcut characters"
                 for loading in [ false; true ] do
                     testCase (sprintf "Profiles loading=%b routes its first n through the focused list" loading)
                     <| fun () ->
@@ -2186,9 +2350,8 @@ module private PanelInteraction =
                             (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
                             "list owns initial focus"
 
-                        let _, tree = frame 110 40 ignore focused
-
-                        find (PanelKeys.button PanelKind.Profiles "detail:new") tree |> ignore
+                        let screen, _ = frame 110 40 ignore focused
+                        Expect.isFalse (screen.Contains "[New profile]") "the keybar keeps the new shortcut"
 
                         let created, effects = routeFocused "n" focused
 

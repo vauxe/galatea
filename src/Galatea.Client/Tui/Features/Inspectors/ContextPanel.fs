@@ -15,14 +15,6 @@ module internal ContextPanel =
         else
             "—"
 
-    let internal tokens count =
-        if count >= 1_000_000L then
-            ClientChrome.formatTokens count
-        elif count >= 1000L then
-            (float count / 1000.).ToString("0.0", CultureInfo.InvariantCulture) + "k"
-        else
-            string<int64> count
-
     let internal segments cells (value: ContextBreakdownSnapshot) =
         let window = max 1L value.context_window
         let reserved = max 0L (min window value.reserved_output)
@@ -78,9 +70,9 @@ module internal ContextPanel =
                     Ui.span (String(glyph, count)) (TerminalTheme.foreground (segmentColor palette glyph))
                 Ui.span
                     ("]  "
-                     + tokens value.context_window
+                     + ClientChrome.formatTokens value.context_window
                      + " window · "
-                     + tokens value.reserved_output
+                     + ClientChrome.formatTokens value.reserved_output
                      + " reserved output")
                     (TerminalTheme.foreground palette.Muted)
             ]
@@ -90,19 +82,16 @@ module internal ContextPanel =
     let view (context: PanelRenderContext<ContextMsg>) (state: ClientSnapshot) loading breakdown =
         let actions =
             [
-                "C", "c compact now", "compact", "Compact", ContextMsg.Compact, ClientAction.CompactContext None
-                "T", "t manage tools", "browse-tools", "Tools", ContextMsg.BrowseTools, ClientAction.BrowseTools
+                "C", "c compact now", ContextMsg.Compact, ClientAction.CompactContext None
+                "T", "t manage tools", ContextMsg.BrowseTools, ClientAction.BrowseTools
             ]
-            |> List.filter (fun (_, _, _, _, _, action) -> (CommandRegistry.reason state action).IsNone)
-
-        let note value =
-            Ui.spans Wrap [ [ TerminalTheme.secondary context.palette (safeDisplay value) ] ]
+            |> List.filter (fun (_, _, _, action) -> (CommandRegistry.reason state action).IsNone)
 
         let section = sectionHeader context.palette context.width
         let grid = kvGrid context.palette context.width
 
         let counts rows =
-            grid (List.map (fun (label, count) -> label, plain (tokens count)) rows)
+            grid (List.map (fun (label, count) -> label, plain (ClientChrome.formatTokens count)) rows)
 
         let body =
             [
@@ -121,7 +110,7 @@ module internal ContextPanel =
                         else
                             "Context usage is unavailable."
 
-                    yield note message
+                    yield PanelWidgets.note context.palette message
                 | Some value ->
                     yield bar context value
 
@@ -133,17 +122,15 @@ module internal ContextPanel =
                             "▒ User & assistant", value.user_tokens + value.assistant_tokens
                             "▥ Tool results", value.tool_results_tokens
                             "▒ Summaries & notices", value.summary_and_notices_tokens
-                            "· Microcompacted", int64 value.microcompacted_results
-                            "Image parts", int64 value.image_parts
                         ]
-                        |> List.map (fun (label, count) -> label, plain (tokens count))
+                        |> List.map (fun (label, count) -> label, plain (ClientChrome.formatTokens count))
 
                     let spend =
                         [
-                            "Input", plain (tokens value.spent.input)
-                            "Output", plain (tokens value.spent.output)
-                            "Cache read", plain (tokens value.spent.cache_read)
-                            "Cache write", plain (tokens value.spent.cache_write)
+                            "Input", plain (ClientChrome.formatTokens value.spent.input)
+                            "Output", plain (ClientChrome.formatTokens value.spent.output)
+                            "Cache read", plain (ClientChrome.formatTokens value.spent.cache_read)
+                            "Cache write", plain (ClientChrome.formatTokens value.spent.cache_write)
                             "Cache hit", plain (percent value.spent.cache_read value.spent.input)
                         ]
 
@@ -161,20 +148,30 @@ module internal ContextPanel =
                         else
                             [ TerminalTheme.fieldLabelSpan context.palette ("  " + label) ]
 
-                    yield kvGridWithLabels context.palette context.width legend breakdown
+                    yield
+                        kvGridWithLabels
+                            context.palette
+                            context.width
+                            legend
+                            (breakdown
+                             @ [
+                                 "· Microcompacted", plain ($"{value.microcompacted_results} results")
+                                 "· Image parts", plain (string<int> value.image_parts)
+                             ])
+
                     yield section "Session spend"
                     yield grid spend
 
                     for audit in Option.toList value.cache_audit do
                         yield
-                            note (
-                                "Estimated prior-input shortfall "
-                                + tokens audit.estimated_prior_input_shortfall
-                                + " tokens"
-                            )
+                            PanelWidgets.note
+                                context.palette
+                                ("Estimated prior-input shortfall "
+                                 + ClientChrome.formatTokens audit.estimated_prior_input_shortfall
+                                 + " tokens")
 
                     if value.anchored_to_reported then
-                        yield note "Total anchored to provider-reported input. Categories are approximate."
+                        yield PanelWidgets.note context.palette "Provider input total · estimated breakdown"
 
                     if not value.top_consumers.IsEmpty then
                         yield section "Largest consumers"
@@ -199,27 +196,23 @@ module internal ContextPanel =
                     | Some rate -> rate.ToString("0.#%", CultureInfo.InvariantCulture)
                     | None -> percent value.spent.cache_read value.spent.input
 
-                $"Context · {usage} ({input} / {usable} usable)", "cache " + rate
+                $"Context · {usage} ({ClientChrome.formatTokens input} / {ClientChrome.formatTokens usable} usable)",
+                "cache " + rate
             | None -> "Context", ""
 
         {
             surface = PanelSurface.Sheet
             header = PanelHeader.Title(title, summary)
             body = body
-            pinnedActions =
-                [
-                    if not actions.IsEmpty then
-                        yield
-                            Ui.flow
-                                [
-                                    for _, _, key, label, message, _ in actions ->
-                                        PanelWidgets.button context.scope key label (fun () -> context.dispatch message)
-                                ]
-                ]
+            pinnedActions = []
             readers = Map.empty
-            hint = actions |> List.map (fun (_, hint, _, _, _, _) -> hint) |> String.concat " · "
+            hint =
+                if actions.IsEmpty then
+                    "↑↓ scroll"
+                else
+                    actions |> List.map (fun (_, hint, _, _) -> hint) |> String.concat " · "
             bindShortcuts =
                 fun bindings ->
-                    for shortcut, _, _, _, message, _ in actions do
+                    for shortcut, _, message, _ in actions do
                         bindings.Bind(shortcut, fun () -> context.dispatch message)
         }

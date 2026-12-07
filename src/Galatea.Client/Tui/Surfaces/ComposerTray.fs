@@ -52,7 +52,11 @@ module ComposerTray =
 
     let referencePaths (state: ClientSnapshot) =
         state.interaction.reference
-        |> Option.bind _.paths
+        |> Option.bind (fun reference ->
+            reference.paths
+            |> Option.map (
+                List.filter (fun path -> path.Contains(reference.query, StringComparison.OrdinalIgnoreCase))
+            ))
         |> Option.defaultValue []
         |> List.map (fun path ->
             match state.activeGroup with
@@ -132,7 +136,7 @@ module ComposerTray =
                     { reference with
                         queryId = id
                         query = query
-                        paths = None
+                        searching = true
                     })
                 state
 
@@ -140,8 +144,15 @@ module ComposerTray =
 
     let pathsFound id paths state =
         match currentReference id state with
-        | Some reference when reference.paths.IsNone ->
-            setTray (ComposerTray.Reference { reference with paths = Some paths }) state, []
+        | Some reference ->
+            setTray
+                (ComposerTray.Reference
+                    { reference with
+                        paths = Some paths
+                        searching = false
+                    })
+                state,
+            []
         | _ -> state, []
 
     let refreshReference state =
@@ -239,6 +250,7 @@ module ComposerTray =
                 queryId = ""
                 query = ""
                 paths = None
+                searching = true
                 selected = None
             }
 
@@ -277,18 +289,23 @@ module ComposerTray =
     let openShortcuts (state: ClientSnapshot) =
         let state = cancelPromptSearch state
 
-        if state.interaction.shortcuts.IsSome then
+        if state.interaction.shortcutsOpen then
             state, []
         else
             let origin =
                 FocusReturns.omni state.interaction.focusReturns
                 |> Option.defaultValue state.focusOrigin
 
-            let next = setTray (ComposerTray.Shortcuts 0) state
+            let next = setTray ComposerTray.Shortcuts state
+            let terminal = next.interaction.terminal
 
             { next with
                 interaction =
                     { next.interaction with
+                        terminal =
+                            { terminal with
+                                View = terminal.View.WithScroll(shortcutsKey, 0)
+                            }
                         focusIntent =
                             FocusIntent.Return(
                                 {
@@ -309,7 +326,7 @@ module ComposerTray =
         match state.interaction.composerTray with
         | ComposerTray.HistorySearch _ -> cancelPromptSearch state
         | ComposerTray.Reference reference -> closeReference reference state
-        | ComposerTray.Shortcuts _ ->
+        | ComposerTray.Shortcuts ->
             let next = setTray ComposerTray.None state
             let returns = next.interaction.focusReturns
 
@@ -348,7 +365,7 @@ module ComposerTray =
         | ComposerTray.Reference _ when ownerChanged || modal || panelChanged -> setTray ComposerTray.None state
         | ComposerTray.Reference reference when reference.workdir <> ((conversation state).Workdir(state.sessions)) ->
             closeTray state
-        | ComposerTray.Shortcuts _ when not ownerChanged && not panelChanged && not modal ->
+        | ComposerTray.Shortcuts when not ownerChanged && not panelChanged && not modal ->
             match state.interaction.focusIntent with
             | FocusIntent.Return(focus, preserve) when
                 focus.region = FocusRegion.Panel && focus.key <> Some shortcutsKey
@@ -371,7 +388,7 @@ module ComposerTray =
                         }
                 }
             | _ -> state
-        | ComposerTray.Shortcuts _ when ownerChanged || panelChanged ->
+        | ComposerTray.Shortcuts when ownerChanged || panelChanged ->
             let next = setTray ComposerTray.None state
 
             { next with
@@ -386,7 +403,7 @@ module ComposerTray =
         | _ -> state
 
     let visiblePanel (state: ClientSnapshot) =
-        if state.interaction.shortcuts.IsSome || state.interaction.reference.IsSome then
+        if state.interaction.shortcutsOpen || state.interaction.reference.IsSome then
             None
         else
             state.panel
@@ -398,28 +415,100 @@ module ComposerTray =
         | _ -> state
 
     let shortcutEntries =
-        let key action = ClientKeys.keysFor action |> List.head
+        let keys actions =
+            actions |> List.collect ClientKeys.keysFor |> String.concat " / "
+
+        let key action = keys [ action ]
+        let dismiss = key KeyActionId.PanelDismiss
 
         [
-            "!", "shell mode"
-            "/", "slash commands"
-            "@", "files & members"
-            "?", "shortcuts"
-            key KeyActionId.PanelPreviousControl, "cycle mode"
-            key KeyActionId.OpenModelPicker, "switch model"
-            key KeyActionId.OmniPalette, "omni-palette"
-            "Esc Esc", "rewind prompt"
-            key KeyActionId.OpenExternalEditor, "edit in $EDITOR"
-            key KeyActionId.PromptHistory, "prompt history"
-            key KeyActionId.PasteImage, "paste image"
-            key KeyActionId.ToggleUiOverlay, "hide/show avatar"
+            "Commands & modes",
+            [
+                "/", "commands"
+                "@", "files & members"
+                "!", "shell"
+                "?", "shortcuts"
+                key KeyActionId.OmniPalette, "palette"
+                key KeyActionId.OpenModelPicker, "switch model"
+                key KeyActionId.PanelPreviousControl, "mode / previous"
+                dismiss, "dismiss / stop"
+                dismiss + " " + dismiss, "rewind prompt"
+            ]
+            "Navigation",
+            [
+                keys [ KeyActionId.SpaceBack; KeyActionId.EmptySpaceBack ] + " (empty)", "back / Hub"
+                key KeyActionId.SpaceForward, "open / child"
+                keys [ KeyActionId.SpacePrevious; KeyActionId.SpaceNext ], "siblings"
+                key KeyActionId.PanelNextControl, "complete / next"
+                "Up / Down", "move / recall"
+                "Left / Right", "move / tree"
+            ]
+            "Editing",
+            [
+                key KeyActionId.ComposerSend, "send / run"
+                key KeyActionId.ComposerNewline, "newline"
+                key KeyActionId.ComposerInterrupt, "stop / clear / exit"
+                key KeyActionId.ComposerExit, "exit / delete"
+                keys [ KeyActionId.ComposerStartLine; KeyActionId.ComposerEndLine ], "line ends"
+                "Home / End", "line ends"
+                keys
+                    [
+                        KeyActionId.ComposerDeleteBefore
+                        KeyActionId.ComposerDeleteAfter
+                        KeyActionId.ComposerDeleteWord
+                    ],
+                "delete left/right/word"
+                "Alt+B / Alt+F", "move by word"
+                "Ctrl+Left / Ctrl+Right", "move by word"
+                "Backspace / Delete", "delete (Ctrl: by word)"
+                "Shift+Arrows", "extend selection"
+                key KeyActionId.ComposerUndo, "undo"
+                key KeyActionId.OpenExternalEditor, "edit in $EDITOR"
+                key KeyActionId.PromptHistory, "prompt history"
+                key KeyActionId.PasteImage, "paste image"
+            ]
+            "Reading & stage",
+            [
+                "End", "latest"
+                key KeyActionId.ConversationSelect, "select text"
+                "Enter", "toggle detail"
+                "PageUp / PageDown", "page"
+                "Ctrl+Home / Ctrl+End", "top / bottom"
+                key KeyActionId.ToggleUiOverlay, "hide/show UI"
+                "m / c / r", "display / color / reset PMX"
+                "Tab (stage)", "framing / next character"
+            ]
         ]
 
-    let selectShortcut index state =
-        match state.interaction.composerTray with
-        | ComposerTray.Shortcuts _ when index >= 0 && index < shortcutEntries.Length ->
-            setTray (ComposerTray.Shortcuts index) state, []
-        | _ -> state, []
+    let private shortcutGrid columns headingStyle keyStyle =
+        let count = TerminalLayout.shortcutColumns columns
+        let pack = if count = 1 then Ui.vertical else Ui.flow
+        let laneWidth = max 1 (columns / count - 1)
+        let lanes = Array.create count (0, [])
+
+        for heading, entries in shortcutEntries do
+            let group =
+                Ui.vertical
+                    [
+                        Ui.spans Wrap [ [ Ui.span heading headingStyle ] ]
+                        entries
+                        |> List.map (fun (key, description) ->
+                            Ui.spans Wrap [ [ Ui.span key keyStyle; Ui.span (" " + description) Style.Default ] ]
+                            |> Ui.pad 0 1 0 0)
+                        |> pack
+                    ]
+
+            let lane = Array.minBy (fun index -> fst lanes[index]) [| 0 .. count - 1 |]
+            let height, groups = lanes[lane]
+            lanes[lane] <- height + UiMeasure.height group laneWidth, group :: groups
+
+        lanes
+        |> Array.map (fun (_, groups) -> Ui.vertical (List.rev groups) |> Ui.pad 0 1 0 0 |> Ui.fillWidth)
+        |> Array.toList
+        |> Ui.horizontal
+
+    let shortcutHeight columns =
+        UiMeasure.height (shortcutGrid columns Style.Default Style.Default) columns + 1
 
     let acceptSlash act action (state: ClientSnapshot) =
         let setComposer editor =
@@ -453,7 +542,7 @@ module ComposerTray =
 
         match event with
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.InsertComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.SetEditor _ | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ | ClientAction.OpenExternalEditor as action) when
-            state.interaction.shortcuts.IsSome
+            state.interaction.shortcutsOpen
             ->
             Some(
                 let dismissed = act ClientAction.CloseComposerTray state
@@ -464,7 +553,7 @@ module ComposerTray =
                     dismissed
             )
         | ClientEvent.Act(ClientAction.ComposerEnter | ClientAction.ComposerTab | ClientAction.Escape | ClientAction.ComposerDismiss | ClientAction.HandleInterrupt | ClientAction.DismissOrInterrupt) when
-            state.interaction.shortcuts.IsSome && not (omniPaletteVisible state)
+            state.interaction.shortcutsOpen && not (omniPaletteVisible state)
             ->
             Some(act ClientAction.CloseComposerTray state)
         | ClientEvent.Act(ClientAction.Escape | ClientAction.ComposerDismiss | ClientAction.HandleInterrupt | ClientAction.DismissOrInterrupt) when
@@ -473,7 +562,6 @@ module ComposerTray =
             Some(act ClientAction.CloseComposerTray state)
         | ClientEvent.Act ClientAction.OpenShortcuts -> Some(finish openShortcuts)
         | ClientEvent.Act ClientAction.CloseComposerTray -> Some(finish (fun state -> closeTray state, []))
-        | ClientEvent.Act(ClientAction.SelectShortcut index) -> Some(finish (selectShortcut index))
         | ClientEvent.Act(ClientAction.SelectReference(id, path)) -> Some(finish (selectReference id path))
         | ClientEvent.Act(ClientAction.AcceptSlash action) ->
             Some(
@@ -579,7 +667,7 @@ module ComposerTray =
         let selected = selectedPrompt snapshot prompts
         let rows = max 1 (min available (min 6 prompts.Length))
         let first = max 0 (selected - rows + 1)
-        let width = max 1 (min columns 88)
+        let width = max 1 columns
 
         Ui.canvas
             {
@@ -641,7 +729,7 @@ module ComposerTray =
         |> Ui.placed 0 (max 0 (available - rows))
 
     let slashView (palette: TerminalPalette) surface columns available top completion onAccept onMove =
-        let width = max 1 (min columns 88)
+        let width = max 1 columns
 
         let rows =
             max 1 (min available (min 8 (max 1 (CommandCompletion.matches completion).Length)))
@@ -652,31 +740,36 @@ module ComposerTray =
         |> defaultArg surface id
         |> Ui.placed 0 (max 0 (top - rows))
 
-    let shortcutView (palette: TerminalPalette) height (state: ClientSnapshot) selected dispatch =
-        let labels = shortcutEntries |> List.map (fun (key, label) -> key + " " + label)
+    let shortcutView (palette: TerminalPalette) columns height (state: ClientSnapshot) dispatch =
         let dismiss () = dispatch ClientAction.CloseComposerTray
-
-        let content =
-            Ui.listBox
-                {
-                    Items = labels |> ImmutableArray.CreateRange
-                    SectionHeaders = Set.empty
-                    Dividers = Set.empty
-                    ActivateOnClick = false
-                    StyledRanges = Map.empty
-                    ValueColumns = ImmutableArray.Empty
-                    ActiveWhenUnfocused = false
-                    ViewKey = None
-                    Selected = selected
-                    OnFocus = ClientAction.SelectShortcut >> dispatch
-                    OnActivate = fun _ -> dismiss ()
-                }
-            |> Ui.key shortcutsKey
-
         let close = ClientChrome.hintControl palette "help:escape" "Esc Close" dismiss
 
+        let width =
+            if height = 1 then
+                max 1 (columns - UiMeasure.width close)
+            else
+                columns
+
+        let bodyRows = max 1 (height - 1)
+
+        let grid =
+            shortcutGrid
+                width
+                (TerminalTheme.foreground palette.SecondaryAccent
+                 |> Style.withAttributes TextAttributes.Bold)
+                (TerminalTheme.foreground palette.Accent)
+
+        let content =
+            (if UiMeasure.height grid width > bodyRows then
+                 Ui.scroll grid
+             else
+                 grid)
+            |> Ui.key shortcutsKey
+            |> Ui.focusable
+            |> Ui.fixedHeight bodyRows
+
         (if height > 1 then
-             Ui.vertical [ content |> Ui.fixedHeight (height - 1); close ]
+             Ui.vertical [ content; close ]
          else
              Ui.horizontal [ content |> Ui.fillWidth; close ])
         |> Ui.inRegion FocusRegion.Panel
@@ -701,7 +794,7 @@ module ComposerTray =
                 ] do
                 bindings.Bind(KeyPress.Of press, fun () -> change (edit ()))
 
-            bindings.Bind(KeyPress.Of Key.Enter, fun () -> dispatch ClientAction.ClosePanel)
+            TerminalKeys.bindAction bindings KeyActionId.ComposerSend dismiss
 
             TerminalKeys.bindAction bindings KeyActionId.OpenExternalEditor (fun () ->
                 dispatch ClientAction.OpenExternalEditor)
@@ -764,10 +857,11 @@ module ComposerTray =
                     + " close"
                 ))
 
-            if reference.paths.IsNone then
-                yield (text "Searching paths…")
-            elif candidates.IsEmpty then
-                yield (text "No matching paths")
+            if candidates.IsEmpty then
+                if reference.paths.IsNone || reference.searching then
+                    yield (text "Searching paths…")
+                else
+                    yield (text "No matching paths")
 
             yield
                 (Ui.listBox

@@ -12,16 +12,14 @@ type SessionListRow =
     {
         id: string
         label: string
-        guideLength: int
+        ranges: (int * int * ListRangeStyle) list
         hasChildren: bool
     }
 
     override this.ToString() = this.label
 
 module HubRows =
-    let rows (loaded: SessionListEntry list) (expanded: Set<string>) =
-        let entries = loaded
-
+    let rows (palette: TerminalPalette) width (entries: SessionListEntry list) (expanded: Set<string>) =
         let known = entries |> List.map _.snapshot.session |> Set.ofList
         let childrenByParent = entries |> List.groupBy _.snapshot.parent |> Map.ofList
 
@@ -59,62 +57,128 @@ module HubRows =
                 [ item, "", false ])
         |> List.map (fun (item, guides, isLast) ->
             let id = item.snapshot.session
-            let parent = item.snapshot.parent |> Option.defaultValue ""
-
+            let child = item.snapshot.parent.IsSome
 
             let childCount = children id |> List.length
 
-            let marker = if Set.contains id expanded then "▾" else "▸"
-
-            let branch = (if isLast then "╰─ " else "├─ ")
-
-            let prefix =
-                if parent <> "" then
-                    if childCount > 0 then
-                        " " + guides + branch + marker + " "
-                    else
-                        " " + guides + branch
-                elif childCount > 0 then
-                    marker + " "
+            let marker =
+                if childCount > 0 then
+                    if Set.contains id expanded then "▾ " else "▸ "
+                elif child then
+                    ""
                 else
                     "  "
 
-            let title = SessionDisplay.listed item |> ClientChrome.abbreviate 36
+            let branch = if isLast then "╰─" else "├─"
+
+            let prefix =
+                if child then
+                    " " + guides + branch + " " + marker
+                else
+                    marker
+
+            let muted = Some palette.Muted
+            let activity = ClientChrome.singleLine item.activity
+
+            let activityColor =
+                match item.snapshot.state with
+                | SessionRunState.Running -> Some palette.Accent
+                | SessionRunState.Waiting -> Some palette.Attention
+                | _ -> muted
+
+            let workspace, path, detail =
+                match item.snapshot.workspace with
+                | WorkspaceSnapshot.Worktree(_, _, _, _, state, diff, access) ->
+                    Some($"Worktree · {access.key} · {state.key}"), None, diff |> Option.map ClientChrome.singleLine
+                | other -> None, WorkspaceSnapshot.directory other, None
+
+            let title = SessionDisplay.listed item |> safeDisplay
 
             let excerpt =
                 if
                     item.snapshot.title.IsSome
                     && not (String.IsNullOrWhiteSpace item.snapshot.preview)
                 then
-                    " · "
-                    + ClientChrome.abbreviate 40 (SessionDisplay.name None item.snapshot.preview)
+                    Some(SessionDisplay.name None item.snapshot.preview |> safeDisplay)
                 else
-                    ""
+                    None
+
+            let separator = " · "
+            let separatorWidth = TextWidth.measure separator
+
+            let metadata =
+                [
+                    let location =
+                        path
+                        |> Option.map (ClientChrome.directory Int32.MaxValue)
+                        |> Option.defaultValue "no workspace"
+
+                    defaultArg workspace location, (if workspace.IsSome then Some palette.Accent else muted)
+
+                    for text in Option.toList detail @ Option.toList excerpt do
+                        text, muted
+                ]
+
+            let available =
+                max 0 (width - 2 - TextWidth.measure (prefix + separator + activity))
+
+            let metadataWidth =
+                metadata
+                |> List.sumBy (fun (text, _) -> separatorWidth + TextWidth.measure text)
+
+            let title =
+                ClientChrome.abbreviate (max (available / 2) (available - metadataWidth)) title
+
+            let mutable remaining = available - TextWidth.measure title
+            let mutable demand = metadataWidth
+
+            let label, ranges =
+                styledLabel
+                    [
+                        if child then
+                            " ", None
+
+                            for index in 0 .. guides.Length / 3 - 1 do
+                                if guides[index * 3] = '│' then
+                                    let color = palette.IndentGuides[index % palette.IndentGuides.Length]
+                                    "│", (if color = Default then None else Some color)
+                                    "  ", None
+                                else
+                                    "   ", None
+
+                            branch,
+                            (if palette.TreeGuide = Default then
+                                 None
+                             else
+                                 Some palette.TreeGuide)
+
+                            " ", None
+
+                        marker, None
+                        title, None
+                        separator, muted
+                        activity, activityColor
+
+                        for index, (text, color) in List.indexed metadata do
+                            demand <- demand - separatorWidth - TextWidth.measure text
+                            let slots = min (remaining / (separatorWidth + 1)) (metadata.Length - index)
+
+                            if slots > 0 then
+                                let share = max (remaining / slots) (remaining - demand) - separatorWidth
+
+                                let text =
+                                    match path, index with
+                                    | Some directory, 0 -> ClientChrome.directory share directory
+                                    | _ -> ClientChrome.abbreviate share text
+
+                                remaining <- remaining - separatorWidth - TextWidth.measure text
+                                separator + text, color
+                    ]
 
             {
                 id = id
-                label =
-                    prefix
-                    + title
-                    + " · "
-                    + item.activity
-                    + " · "
-                    + (match item.snapshot.workspace with
-                       | WorkspaceSnapshot.Worktree(_, _, _, _, state, diff, access) ->
-                           "Worktree · "
-                           + access.key
-                           + " · "
-                           + state.key
-                           + (diff
-                              |> Option.map (fun value ->
-                                  " · " + ClientChrome.abbreviate 40 (value.Replace('\n', ' ')))
-                              |> Option.defaultValue "")
-                       | other ->
-                           WorkspaceSnapshot.directory other
-                           |> Option.map (ClientChrome.directory 32)
-                           |> Option.defaultValue "no workspace")
-                    + excerpt
-                guideLength = if parent = "" then 0 else 1 + guides.Length + branch.Length
+                label = label
+                ranges = ranges
                 hasChildren = childCount > 0
             })
 
@@ -148,9 +212,18 @@ module internal Hub =
         else
             None
 
-    let private groupLabel (group: GroupSummary) =
-        let label = $"{group.title} · {group.member_count} members"
-        if group.archived then label + " · Archived" else label
+    let private groupLabel (palette: TerminalPalette) (group: GroupSummary) =
+        let metadata = $" · {group.member_count} members"
+
+        styledLabel
+            [
+                group.title, None
+                (if group.archived then
+                     metadata + " · Archived"
+                 else
+                     metadata),
+                Some palette.Muted
+            ]
 
     let private sessionEntries query browser index =
         HubModel.rows index browser
@@ -164,52 +237,59 @@ module internal Hub =
         let canAct = browser.confirmation.IsNone
         let groups = ClientGroups.matchingGroups (HubModel.query browser).query state
 
-        let newGroup label = Some(HubRowId.NewGroup), label
+        let newGroup = Some(HubRowId.NewGroup), "+ New group…", []
+        let presets = Some HubRowId.Presets, "Create from preset…", []
 
         let cursor = HubModel.cursor panel.request.IsSome browser
 
         let sessionRows = sessionEntries query browser state.sessions
-        let values = HubRows.rows sessionRows browser.expandedSessions
+
+        let values =
+            HubRows.rows frame.palette frame.width sessionRows browser.expandedSessions
+
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
             match groups, state.groupListError with
-            | [], _ when ClientGroups.groupListPending state -> [ None, "Loading groups…" ]
-            | [], _ when not state.connected -> [ None, "Reconnect to load groups" ]
-            | [], Some reason -> [ None, "Group search failed · " + reason ]
-            | [], None when query = "" -> [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
+            | [], _ when ClientGroups.groupListPending state -> [ None, "Loading groups…", [] ]
+            | [], _ when not state.connected -> [ None, "Reconnect to load groups", [] ]
+            | [], Some reason -> [ None, "Group search failed · " + reason, [] ]
+            | [], None when query = "" -> [ newGroup; presets ]
             | _ ->
                 [
                     for group in groups do
-                        Some(HubRowId.Group group.group_id), groupLabel group
+                        let label, ranges = groupLabel frame.palette group
+                        Some(HubRowId.Group group.group_id), label, ranges
                     if groups.IsEmpty then
-                        None, "No matching groups."
-                    newGroup "+ New group…"
-                    Some HubRowId.Presets, "Create from preset…"
+                        None, "No matching groups.", []
+                    newGroup
+                    presets
                 ]
 
         let sessionItems =
             [
                 for row in values do
-                    yield Some(HubRowId.Session row.id), row.label
+                    yield Some(HubRowId.Session row.id), row.label, row.ranges
                 if values.IsEmpty then
                     yield
                         None,
                         (if panel.request.IsSome then "Loading sessions…"
                          elif not state.connected then "Reconnect to load sessions."
                          elif panel.notice.IsSome then "Session search failed."
-                         else "No matching sessions.")
+                         else "No matching sessions."),
+                        []
                 for token in Option.toList cursor do
-                    yield Some(HubRowId.MoreSessions token), "More sessions…"
+                    yield Some(HubRowId.MoreSessions token), "More sessions…", []
             ]
 
-        let initialGroup = groupRows |> List.tryPick fst
+        let rowId (id, _, _) = id
+        let initialGroup = groupRows |> List.tryPick rowId
 
         let initialSession =
             ClientState.selectedSession state
             |> Option.filter (fun session -> sessions.ContainsKey session.session)
             |> Option.map (fun session -> HubRowId.Session session.session)
-            |> Option.orElseWith (fun () -> sessionItems |> List.tryPick fst)
+            |> Option.orElseWith (fun () -> sessionItems |> List.tryPick rowId)
 
         let initialRow =
             match browser.hubStart with
@@ -222,9 +302,9 @@ module internal Hub =
             if browser.attentionOnly then
                 []
             else
-                (None, "Groups") :: groupRows
+                (None, "Groups", []) :: groupRows
 
-        let rows = groupSection @ ((None, "Sessions") :: sessionItems)
+        let rows = groupSection @ ((None, "Sessions", []) :: sessionItems)
         let firstSession = groupSection.Length + 1
 
         let headings =
@@ -234,7 +314,7 @@ module internal Hub =
                 set [ 0; groupSection.Length ]
 
         let find row =
-            rows |> List.tryFindIndex (fst >> (=) (Some row))
+            rows |> List.tryFindIndex (rowId >> (=) (Some row))
 
         let focused = browser.focusedRow
 
@@ -249,10 +329,10 @@ module internal Hub =
         let rows, selected =
             match focused with
             | Some(HubRowId.MoreSessions token) when loadingMore = Some token ->
-                rows @ [ None, "Loading more sessions…" ], rows.Length
+                rows @ [ None, "Loading more sessions…", [] ], rows.Length
             | Some((HubRowId.Session _ | HubRowId.MoreSessions _) as id) when (find id).IsNone ->
                 let unavailable =
-                    None, "Selected Session is unavailable. Move to a session to continue."
+                    None, "Selected Session is unavailable. Move to a session to continue.", []
 
                 List.insertAt firstSession unavailable rows, firstSession
             | _ ->
@@ -270,7 +350,7 @@ module internal Hub =
                 rows, Option.defaultValue fallback selected
 
         let rowAt index =
-            rows |> List.tryItem index |> Option.bind fst
+            rows |> List.tryItem index |> Option.bind rowId
 
         let activate =
             function
@@ -418,30 +498,15 @@ module internal Hub =
             yield
                 Ui.listBox
                     {
-                        Items = rows |> Seq.map (snd >> safeDisplay) |> ImmutableArray.CreateRange
+                        Items =
+                            rows
+                            |> Seq.map (fun (_, label, _) -> safeDisplay label)
+                            |> ImmutableArray.CreateRange
                         StyledRanges =
                             rows
                             |> List.indexed
-                            |> List.choose (fun (index, (row, label)) ->
-                                match row with
-                                | Some(HubRowId.Session id) when sessions.ContainsKey id ->
-
-                                    let parts =
-                                        [
-                                            for pos in 0 .. sessions[id].guideLength - 1 do
-                                                if label[pos] <> ' ' then
-                                                    let color =
-                                                        if label[pos] = '│' then
-                                                            frame.palette.IndentGuides[(pos / 3) %
-                                                                                           frame.palette
-                                                                                               .IndentGuides.Length]
-                                                        else
-                                                            frame.palette.TreeGuide
-
-                                                    yield pos, 1, ListRangeStyle.Styled(TerminalTheme.foreground color)
-                                        ]
-
-                                    if parts.IsEmpty then None else Some(index, parts)
+                            |> List.choose (function
+                                | index, (Some(HubRowId.Session _ | HubRowId.Group _), _, ranges) -> Some(index, ranges)
                                 | _ -> None)
                             |> Map.ofList
                         ValueColumns = ImmutableArray.Empty
@@ -457,7 +522,7 @@ module internal Hub =
                                 if canAct then
                                     rowAt index |> Option.iter (activate >> dispatch)
                     }
-                |> Ui.pointerRows (rows |> List.map (fst >> Option.map rowKey))
+                |> Ui.pointerRows (rows |> List.map (rowId >> Option.map rowKey))
                 |> Ui.key (panel.listViewKey PanelList.Hub)
                 |> Ui.fixedHeight listHeight
                 |> Ui.bind (fun bindings ->
@@ -562,7 +627,7 @@ module internal Hub =
                     (if browser.confirmation.IsSome && panel.request.IsSome then
                          ""
                      elif browser.confirmation.IsSome then
-                         "Tab switch · Enter confirm focused · Esc cancel"
+                         "Tab switch · Enter confirm focused"
                      else
                          "↑↓ select · Enter open · ←→ children · n new · d delete · / search")
         }

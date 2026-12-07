@@ -133,8 +133,8 @@ let tests =
 
                         let catalog =
                             { SettingsFixtures.defaults with
-                                provider_models = Map.ofList [ "openai", [ for i in 1..10 -> sprintf "model-%d" i ] ]
-                                model_choices = [ for i in 1..10 -> sprintf "model-%d" i ]
+                                provider_models = Map.ofList [ "openai", [ for i in 1..30 -> sprintf "model-%d" i ] ]
+                                model_choices = [ for i in 1..30 -> sprintf "model-%d" i ]
                             }
 
                         let picker =
@@ -185,7 +185,7 @@ let tests =
                             |> Option.map _.Bounds
                             |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
 
-                        for width, height in [ 80, 24; 126, 40 ] do
+                        for width, height in [ 80, 24; 126, 50 ] do
                             let compact = frame width height picker
                             let drawer = bounds "compact.dock" compact
                             let rule = bounds (picker.panel.Value.ControlKey "heading") compact
@@ -196,9 +196,17 @@ let tests =
                                 (0, width, (bounds ComposerControl.Editor.key compact).Y - 1)
                                 "the dock fills the pane width and ends on the last row"
 
-                            Expect.isTrue
-                                (drawer.Height > 0 && drawer.Height <= 12)
-                                "the populated picker stays compact"
+                            if height = 24 then
+                                Expect.isTrue
+                                    (drawer.Height > 0 && drawer.Height <= 12)
+                                    "the short picker stays compact"
+                            else
+                                Expect.isGreaterThan drawer.Height 12 "the taller picker grows with its catalog"
+
+                                let models =
+                                    bounds (picker.panel.Value.ControlKey(PanelList.Models.terminalKey)) compact
+
+                                Expect.isGreaterThan models.Height 7 "more model rows become visible"
 
                             Expect.equal
                                 (rule.X, rule.Width, rule.Height, rule.Y)

@@ -940,8 +940,13 @@ let private existingTests =
                     let ready, _ = detail (DetailAction.SetSessionProfile(Some "reviewer")) choosing
                     let ready, _ = detail DetailAction.ToggleRawPrompt ready
 
-                    let ready, _ =
+                    let saving, effects =
                         detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) ready
+
+                    let id, _, patch = settingsUpdate effects
+
+                    let ready, _ =
+                        receive (ServerFrame.Reply(HostReply.Settings(id, snapshotWith patch example))) saving
 
                     let editing = ready |> openDetail SettingsDetail.Instructions
 
@@ -1788,7 +1793,7 @@ module private ReadOnlyPanels =
                         let dismissed = apply ClientAction.Escape state
                         Expect.isNone dismissed.panel "Esc dismisses independently"
                         Expect.equal dismissed.focusOrigin.region FocusRegion.Composer "focus returns to composer"
-                testCase "Status keybar shows the focus-revealed scroll range in its first frame"
+                testCase "Status keybar follows the viewport as focus moves into the host list"
                 <| fun () ->
                     let active: HostSessionStatus =
                         {
@@ -1830,7 +1835,18 @@ module private ReadOnlyPanels =
 
                     let scope = state.panel.Value.keyScope
 
-                    let screen, tree = frame 40 12 ignore state
+                    let _, first = frame 40 12 ignore state
+                    let initialScroll = find (scope.key "scroll") first
+                    Expect.equal initialScroll.Bounds.Y initialScroll.Children.Head.Bounds.Y "status starts at the top"
+
+                    let focused =
+                        ClientTransition.commitTerminal
+                            { state.interaction.terminal with
+                                FocusedKey = scope.key (StatusPanelState.listKey StatusList.Sessions)
+                            }
+                            state
+
+                    let screen, tree = frame 40 12 ignore focused
                     let scroll = find (scope.key "scroll") tree
                     let content = scroll.Children.Head
                     let offset = scroll.Bounds.Y - content.Bounds.Y
@@ -1850,7 +1866,50 @@ module private ReadOnlyPanels =
                         expected
                         "same-frame range uses arranged slice"
 
-                    Expect.isFalse (screen.Contains "1–10/18") "stale pre-reveal range is absent"
+                    Expect.isFalse (screen.Contains "0 turn steps") "zero turn steps are omitted"
+                    Expect.isFalse (screen.Contains "0 consecutive tool failures") "zero failures are omitted"
+                testCase "Tool call Markdown separates result, facts and retained content"
+                <| fun () ->
+                    let issuer =
+                        HistoryResponseFixtures.assistant
+                            "root"
+                            "assistant"
+                            None
+                            1L
+                            ""
+                            [ HistoryResponseFixtures.call "call" "shell" "{}" ]
+
+                    let outcome =
+                        HistoryResponseFixtures.outcome OutcomeKind.Returned """{"exit_code":0}"""
+
+                    let task =
+                        { HistoryResponseFixtures.task "root" "task" "call" "shell" (TaskRunState.Done outcome) with
+                            facts = Some(TaskFactsSnapshot.Shell(Some 0, false))
+                        }
+
+                    let callId = RecordProjection.callKey issuer.id task.call_id
+
+                    let state =
+                        Galatea.App.ClientPanelTestFixture.initial ()
+                        |> receive (ServerFrame.Event(HostEvent.Message issuer))
+                        |> fst
+                        |> receive (ServerFrame.Event(HostEvent.Task task))
+                        |> fst
+                        |> PanelRouter.openPanel (PanelPage.Call { reference = CallRef.Call callId })
+
+                    let item =
+                        (ClientState.conversation state).items
+                        |> Map.values
+                        |> Seq.find (fun item -> item.call = Some callId)
+
+                    let panel = PanelView.prepare ignore palette None state state.panel.Value 80 24
+                    let reader = panel.readers |> Map.values |> Seq.exactlyOne
+                    let markdown = (reader.Entries |> List.exactlyOne).text
+
+                    let expected =
+                        $"Exit code: 0\n\nexit_code: 0\ntimed_out: false\n\n{item.label} · {item.state.key}\n{item.text}"
+
+                    Expect.stringContains markdown expected "each section starts a Markdown block"
                 testCase "Status formats uptime and storage with human units"
                 <| fun () ->
                     Expect.equal (StatusPanel.duration 760000L) "12m 40s" "uptime"
@@ -1901,6 +1960,10 @@ module private PanelInteraction =
                             screen
                             "Tab switch · Enter confirm focused"
                             "keybar describes focused activation"
+
+                        if kind = PanelKind.Hub then
+                            Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
+                            Expect.isFalse (screen.Contains "· Esc cancel") "no duplicate dismissal hint"
 
                         let cancelled, effects = routeFocused "Enter" confirmation
                         Expect.isEmpty effects "Enter on Cancel sends no delete"
@@ -2002,12 +2065,7 @@ module private PanelInteraction =
 
                         Expect.isFalse (tryPressFocused (string<int> number) input tree) "digit remains editor text"
                         Expect.isEmpty actions "no accidental approval"
-                for key, expected in
-                    [
-                        "Enter", RewindMsg.Confirm "prompt"
-                        "f", RewindMsg.Fork "prompt"
-                        "l", RewindMsg.Older "older"
-                    ] do
+                for key, expected in [ "Enter", RewindMsg.Confirm "prompt"; "f", RewindMsg.Fork "prompt" ] do
                     testCase ("Rewind " + key + " uses the scoped prompt picker")
                     <| fun () ->
                         let state = rewind ()

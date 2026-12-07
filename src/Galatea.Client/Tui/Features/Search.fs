@@ -43,15 +43,6 @@ module internal Search =
                 bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
                 bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
 
-        let labelWidth =
-            if context.width < 40 then
-                max 1 (context.width / 3)
-            else
-                min 28 (max 24 (context.width / 3))
-
-        let note value =
-            Ui.spans Wrap [ [ TerminalTheme.secondary context.palette value ] ]
-
         let entries = local.page |> Option.map _.entries |> Option.defaultValue []
         let cursor = SearchState.moreCursor loading local
 
@@ -124,27 +115,25 @@ module internal Search =
                     yield
                         Ui.horizontal
                             [
-                                Ui.styled (TerminalTheme.fieldLabel context.palette) "Find in conversation"
-                                |> Ui.fixedWidth labelWidth
+                                Ui.styled (TerminalTheme.fieldLabel context.palette) "Query" |> Ui.fixedWidth 6
                                 entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
                                 ClientChrome.hintControl context.palette (context.scope.key "submit") "Search" submit
                             ]
                         |> Ui.fixedHeight 1
-                    if loading then
-                        yield note "Searching conversation…"
-                    elif entries.IsEmpty then
+                    if not loading && entries.IsEmpty then
                         if cursor.IsSome then
-                            yield note "Search incomplete. Continue to search older history."
+                            yield
+                                PanelWidgets.note context.palette "Search incomplete. Continue to search older history."
                         elif local.page.IsSome then
-                            yield note "No matching messages."
+                            yield PanelWidgets.note context.palette "No matching messages."
                         else
-                            yield note "Type a keyword and press Enter to search."
+                            yield PanelWidgets.note context.palette "Type a keyword and press Enter to search."
 
                     if not entries.IsEmpty then
                         yield
                             PanelWidgets.listWithStyles
                                 (context.scope.key "results")
-                                (max 1 (context.height - 6))
+                                (max 1 (context.height - (if cursor.IsSome then 2 else 1)))
                                 local.selected
                                 (SearchMsg.Select >> dispatch)
                                 (Map.ofSeq ranges)

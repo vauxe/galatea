@@ -387,7 +387,8 @@ module CommandRegistry =
             | ClientAction.SelectSession _ -> "Session"
             | ClientAction.SwitchModel _
             | ClientAction.SetBinding _ -> "Model"
-            | ClientAction.Avatar _ -> "Avatar"
+            | ClientAction.Avatar _
+            | ClientAction.OpenAvatarSettings _ -> "Avatar"
             | ClientAction.RestoreRecovered _
             | ClientAction.CopyRecovered _
             | ClientAction.RetryPending _
@@ -479,7 +480,7 @@ module CommandRegistry =
             || state.interaction.slashDismissed = Some ed.Text
             || state.panel.IsSome
             || state.interaction.reference.IsSome
-            || state.interaction.shortcuts.IsSome
+            || state.interaction.shortcutsOpen
             || (state.interaction.avatar |> Option.exists _.uiHidden)
             || state.focusOrigin.region <> FocusRegion.Composer
         then
@@ -532,7 +533,7 @@ module CommandRegistry =
                         name, choices
 
                 let completion =
-                    CommandCompletion.empty |> CommandCompletion.updateQuery query choices
+                    CommandCompletion.empty |> CommandCompletion.updateSlashQuery query choices
 
                 let count = CommandCompletion.matches completion |> List.length
 

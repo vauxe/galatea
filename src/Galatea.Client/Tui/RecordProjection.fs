@@ -16,9 +16,6 @@ module RecordProjection =
     /// A tool call's identity: its assistant message and the provider call ID.
     let callKey (assistant: string) (callId: string) = assistant + "/" + callId
 
-    let private cap (maximum: int64) (text: string) =
-        Galatea.App.Common.UnicodeText.prefixUtf8Bytes maximum text
-
     let textOf (parts: HistoryPart list) =
         parts
         |> List.choose (function
@@ -34,15 +31,6 @@ module RecordProjection =
         | OutcomeKind.Denied -> ItemState.Refused
         | OutcomeKind.Cancelled -> ItemState.Interrupted
         | OutcomeKind.Unknown -> ItemState.Unknown
-
-    let private summary name (subject: string option) (outcome: OutcomeRecord option) =
-        {
-            action = name
-            subject = subject
-            outcome =
-                outcome
-                |> Option.map (fun value -> cap 512L (value.text.ReplaceLineEndings " "))
-        }
 
     /// One tool call on the chain with the messages and task that settle it.
     type private ChainCall =
@@ -243,30 +231,11 @@ module RecordProjection =
             baseItem entry.assistant ("call:" + key) ItemKind.Tool entry.call.name text true
 
         let toolSummary =
-            match entry.task |> Option.bind _.facts, entry.reply, outcome |> Option.bind _.summary with
-            | Some facts, _, _ ->
-                Some
-                    {
-                        action = entry.call.name
-                        subject = entry.call.subject
-                        outcome =
-                            Some(
-                                factRows facts
-                                |> List.map (fun (label, value) -> label + "=" + value)
-                                |> String.concat " · "
-                            )
-                    }
-            | None, Some(_, ToolReply.Finished _), Some text ->
-                Some
-                    {
-                        action = entry.call.name
-                        subject = entry.call.subject
-                        outcome = Some text
-                    }
-            | _ ->
-                entry.task
-                |> Option.map _.summary
-                |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
+            {
+                action = entry.call.name
+                subject = entry.call.subject
+                outcome = outcome |> Option.bind _.summary
+            }
 
         { item with
             record = Some(RecordId.create key)
@@ -280,7 +249,7 @@ module RecordProjection =
                     {
                         identity = ToolIdentity.ofName entry.call.name
                         arguments = Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments)
-                        summary = toolSummary
+                        summary = Some toolSummary
                         diff = outcome |> Option.bind _.diff
                         awaitingApproval = state = ItemState.Blocked
                         fieldAvailability =

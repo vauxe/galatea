@@ -1062,9 +1062,7 @@ let private run setupOnly () =
                 // The admitted Session still runs, so leaving first asks whether to keep that work.
                 until (fun () -> screen.Contains "Leave running") "leave prompt for running work"
 
-                until
-                    (fun () -> screen.Contains "Background tasks are still running.")
-                    "the prompt explains what is running"
+                until (fun () -> screen.Contains "Background tasks are running.") "the prompt explains what is running"
 
                 Expect.isTrue (screen.Contains "Stop tasks & exit") "the second choice explains that work stops"
                 write "\r"
@@ -1639,7 +1637,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     """{"entries":[{"id":"stream:reply-call","text":"reply selection marker"}]}"""
 
             until (fun () -> screen.Contains "Assistant · reply selection marker") "visible search hit"
-            Expect.isTrue (screen.Contains "Find in conversation") "search picker is visible before dismissal"
+            Expect.isTrue (screen.Contains "◇ Search") "search picker is visible before dismissal"
             write "\u001b"
 
             let! cleared =
@@ -1649,16 +1647,13 @@ let private runKeyboardWorkflow remoteClipboard () =
                     && text "args.view.conversation_query.query" request = "")
 
             until
-                (fun () -> screen.Contains "Find in conversation" && not (screen.Contains "⌕ selection"))
+                (fun () -> screen.Contains "◇ Search" && not (screen.Contains "⌕ selection"))
                 "first Escape clears the filter"
 
             do! respond "history" (text "id" cleared) """{"messages":[],"tasks":[]}"""
             write "\u001b"
 
-            untilStable
-                (fun () -> not (screen.Contains "Find in conversation"))
-                (TimeSpan.FromMilliseconds 250.)
-                "search dismissed"
+            untilStable (fun () -> not (screen.Contains "◇ Search")) (TimeSpan.FromMilliseconds 250.) "search dismissed"
 
             write "\u0010copy\r"
 
@@ -1987,14 +1982,14 @@ let private runKeyboardWorkflow remoteClipboard () =
                 "model filter spans groups"
 
             write "\u001b[B\r"
-            until (fun () -> screen.Contains "[x] Also save as default for new chats") "shared model picker"
+            until (fun () -> screen.Contains "Select model") "shared model picker"
 
             let! pickerQuery =
                 expectRequest "session picker settings" (fun request ->
                     text "op" request = "settings" && text "args.kind" request = "get")
 
             do! respond "settings" (text "id" pickerQuery) settings
-            do! discoverModels ()
+            until (fun () -> screen.Contains "Gateway custom-model · custom-model") "reopen uses the cached catalog"
             write "\u001b"
 
             until
@@ -2062,7 +2057,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 expectRequest "independent host status" (fun request -> text "op" request = "host.status")
 
             do! send (ServerFrame.Reply(HostReply.HostStatus(text "id" status, QueryResponseFixtures.hostStatus)))
-            until (fun () -> screen.Contains "◇ Status" && screen.Contains "Connection") "status inspector"
+            until (fun () -> screen.Contains "◇ Status" && screen.Contains "connected") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
 
@@ -2096,7 +2091,10 @@ let private runKeyboardWorkflow remoteClipboard () =
                     write "\u001b[6~"
 
                     until
-                        (fun () -> screen.Contains "Cache hit" && screen.Contains "25%")
+                        (fun () ->
+                            not (screen.Contains "reserved output")
+                            && screen.Contains "Cache hit"
+                            && screen.Contains "25%")
                         "scroll to total cache hit rate"
 
                     Expect.equal
@@ -2142,7 +2140,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 )
 
             Expect.isTrue (screen.Contains "cache 75%") "latest turn hit fraction"
-            clickTextButton 0 "Compact"
+            write "c"
 
             let! compact =
                 expectRequest "compact from Context" (fun request ->
@@ -2155,7 +2153,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     )
                 )
 
-            clickTextButton 0 "Tools"
+            write "t"
 
             let! capabilities =
                 expectRequest "manage tools from Context" (fun request ->
@@ -2195,7 +2193,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             until
                 (fun () ->
                     screen.Contains "Context · 0%"
-                    && screen.Contains "0 / 1000 usable"
+                    && screen.Contains "0 / 1.0k usable"
                     && screen.Contains("[" + String('░', 35) + String('╳', 5) + "]"))
                 "refreshed Context clamps malformed usage without breaking the terminal"
 

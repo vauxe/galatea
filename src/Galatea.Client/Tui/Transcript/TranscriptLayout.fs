@@ -31,7 +31,7 @@ module internal TranscriptLayout =
                 sourceEnd = -1
             })
 
-    let private headerRows width (entry: TranscriptEntry) showDisclosure hidden =
+    let private headerRows width (entry: TranscriptEntry) showDisclosure =
         let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
 
         if not toolOrReasoning && String.IsNullOrWhiteSpace entry.label then
@@ -91,19 +91,8 @@ module internal TranscriptLayout =
 
             let width = width - success.Length
 
-            let omission =
-                if hidden = 0 then
-                    ""
-                else
-                    let count = $" … {hidden}"
-
-                    if width - TextWidth.measure count >= minimum then count
-                    elif width > minimum then "…"
-                    else ""
-
-            let labelWidth = width - TextWidth.measure omission
-            let labelCells = summaryGlyphs labelWidth marker entry
-            let cells = Array.concat [ markerCells; labelCells; decoration omission; success ]
+            let labelCells = summaryGlyphs width marker entry
+            let cells = Array.concat [ markerCells; labelCells; success ]
             let width = width + success.Length
             let rows = ResizeArray<TranscriptRow>()
             let mutable first = 0
@@ -184,14 +173,8 @@ module internal TranscriptLayout =
                 } =
                 line
 
-            let vocalMeasure =
-                if entry.kind = AssistantMessage || entry.kind = UserMessage then
-                    min width 74
-                else
-                    width
-
             if style = Rule then
-                let cells = decoration (String('─', (max 1 vocalMeasure)))
+                let cells = decoration (String('─', (max 1 width)))
                 rendered.Add((row entry cells false false Rule -1 -1).WithPrefix indent)
             elif horizontal then
                 let item =
@@ -216,12 +199,12 @@ module internal TranscriptLayout =
                 rendered.Add(item.WithPrefix indent)
             else
                 let railCount =
-                    if vocalMeasure < 6 then
+                    if width < 6 then
                         0
                     else
-                        min line.quoteDepth ((vocalMeasure - 2) / 2)
+                        min line.quoteDepth ((width - 2) / 2)
 
-                let lineWidth = vocalMeasure - 2 * railCount
+                let lineWidth = width - 2 * railCount
 
                 let quoteRail =
                     [|
@@ -306,7 +289,6 @@ module internal TranscriptLayout =
             | _ -> [||]
 
         let width = max 1 (width - bodyIndent width entry.kind)
-        let chunks = prepared.Value
 
         let wrapped =
             Dictionary<TranscriptLine array, TranscriptRow list>(HashIdentity.Reference)
@@ -326,17 +308,18 @@ module internal TranscriptLayout =
         let body =
             if
                 (entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted)
-                && entry.text = ""
+                && (not entry.expanded || entry.text = "")
             then
                 []
             else
+                let chunks = prepared.Value
                 (chunks.tail :: chunks.finalized) |> List.rev |> List.collect render
 
         let header =
             if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
                 []
             else
-                headerRows width entry (entry.kind = Shell) 0
+                headerRows width entry (entry.kind = Shell)
                 |> List.map (fun row -> row.WithPrefix indent)
 
         let notice = omissionRow width entry
@@ -458,10 +441,14 @@ module internal TranscriptLayout =
                 []
 
         if entry.kind = Tool || entry.kind = Reasoning then
-            let hidden = if entry.expanded then 0 else max 0 (body.Length - 3)
-            headerRows width entry true hidden @ List.skip hidden body @ retry
+            headerRows width entry true @ body @ retry
         elif entry.kind = Compacted then
-            let hasBody = not body.IsEmpty
+            let hasBody =
+                if entry.expanded then
+                    not body.IsEmpty
+                else
+                    entry.text <> ""
+
             let seam = compactedSeamRow width entry hasBody
 
             if entry.expanded && hasBody then

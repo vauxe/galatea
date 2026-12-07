@@ -500,6 +500,41 @@ let tests =
 
                                 Expect.equal samples[i] expected "only covered color is blended"
                                 Expect.equal samples[i + 1] 0xFF5A82D2u "picking data is preserved"
+                    testCase "overlapping graphics scrims tint each pixel once at the strongest amount"
+                    <| fun () ->
+                        let samples = Array.create (5 * 2) 0xFFC8C8C8u
+
+                        let scrim =
+                            {
+                                Column = 0
+                                Row = 0
+                                Columns = 4
+                                Rows = 1
+                                Tint = struct (0uy, 0uy, 0uy)
+                                Amount = 0.6
+                            }
+
+                        WorkerProcess.tintGraphics
+                            5
+                            1
+                            [
+                                scrim
+                                { scrim with Column = 1; Columns = 2 }
+                                { scrim with
+                                    Column = 3
+                                    Columns = 2
+                                    Amount = 0.8
+                                }
+                            ]
+                            5
+                            1
+                            samples
+
+                        Expect.sequenceEqual
+                            [ for x in 0..4 -> samples[x * 2] ]
+                            [ 0xFF505050u; 0xFF505050u; 0xFF505050u; 0xFF282828u; 0xFF282828u ]
+                            "equal and stronger overlap both blend from the source"
+
                     testCase "graphics reuse keys on post-scrim RGB and gives each frame its own payload"
                     <| fun () ->
                         let graphics = WorkerProcess.GraphicsEncoder()

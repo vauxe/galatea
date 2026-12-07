@@ -15,7 +15,7 @@ module internal Question =
 
         visible |> Option.exists QuestionSnapshot.isApproval
 
-    let private view (frame: PanelRenderFrame) (question: QuestionSnapshot option) selectedOption =
+    let private view (frame: PanelRenderFrame) (question: QuestionSnapshot option) selectedOption switchMembers =
         let state = frame.state
         let dispatch = renderDispatch frame
         let button = renderButton frame
@@ -44,7 +44,6 @@ module internal Question =
                 Option.map2 (fun sid question -> sid, question) (ClientState.conversation state).session question
 
         let pending = ClientState.pendingAnswers state
-        let waiting = QuestionActions.questions state
 
         let pendingDisplay =
             pending
@@ -90,7 +89,7 @@ module internal Question =
                     yield
                         buttons
                             [
-                                if waiting.Length > 1 then
+                                if switchMembers then
                                     yield
                                         button (("detail:previous-member:" + session)) "‹" (fun () ->
                                             dispatch (ClientAction.GroupQuestion -1))
@@ -117,7 +116,7 @@ module internal Question =
                     else
                         question.text
 
-                yield (display session ReaderSlot.Body ("Question " + question.id) bodyText)
+                yield (display session ReaderSlot.Body "" bodyText)
 
                 let submit answer =
                     dispatch (ClientAction.AnswerQuestion(session, question.id, answer))
@@ -128,7 +127,7 @@ module internal Question =
                 then
                     ()
                 elif not active then
-                    yield (text "This question was already resolved. Your draft was kept.")
+                    yield mutedNote frame "This question was already resolved. Your draft was kept."
 
                     if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
                         yield
@@ -136,7 +135,7 @@ module internal Question =
                                 dispatch (ClientAction.OpenPanel PanelKind.Question)))
                 else
                     if not state.connected then
-                        yield (text "Reconnect to send. Your answer was kept.")
+                        yield PanelWidgets.attentionNote frame.palette "Reconnect to send. Your answer was kept."
 
                     let entry = frame.panel.ControlKey(QuestionModel.answerKey question.id)
 
@@ -168,28 +167,29 @@ module internal Question =
                         let listElement =
                             PanelWidgets.listWithKey
                                 (frame.panel.listViewKey slot)
-                                (max 1 (min 10 (frame.height - 6)))
+                                (max 1 (frame.height - 6))
                                 selected
                                 select
                                 rows
                             |> Ui.bind (fun bindings ->
-                                if group && waiting.Length > 1 then
-                                    bindings.Bind(
-                                        KeyPress.Of Key.Left,
-                                        fun () -> dispatch (ClientAction.GroupQuestion -1)
-                                    )
+                                let down = bindings.TryFind(KeyPress.Of Key.Down)
+                                let lastRow = rows.Length - 1
 
-                                    bindings.Bind(
-                                        KeyPress.Of Key.Right,
-                                        fun () -> dispatch (ClientAction.GroupQuestion 1)
-                                    )
+                                bindings.Bind(
+                                    KeyPress.Of Key.Down,
+                                    fun () ->
+                                        if bindings.SelectedListIndex() = Some lastRow then
+                                            bindings.Focus.FocusVertical 1
+                                        else
+                                            down |> Option.iter (fun run -> run ())
+                                )
 
-                                question.options
-                                |> List.truncate 9
-                                |> List.iteri (fun index option ->
-                                    bindings.Bind(string<int>(index + 1), fun () -> submit option))
-
-                                if not approval then
+                                if approval then
+                                    question.options
+                                    |> List.truncate 9
+                                    |> List.iteri (fun index option ->
+                                        bindings.Bind(string<int>(index + 1), fun () -> submit option))
+                                else
                                     bindings.Text <-
                                         Some(fun part ->
                                             if
@@ -223,6 +223,10 @@ module internal Question =
                             ""
                             editor
                             (fun next -> dispatch (ClientAction.SetQuestionDraft(key, next)))
+                            (fun bindings ->
+                                if switchMembers && editor.Length = 0 then
+                                    bindings.Remove(KeyPress.Of Key.Left)
+                                    bindings.Remove(KeyPress.Of Key.Right))
 
                     yield
                         Ui.horizontal
@@ -231,36 +235,30 @@ module internal Question =
                                 button (("submit-answer:" + session + ":" + question.id)) "Submit" submitAnswer
                             ]
                         |> Ui.fixedHeight 1
+
+                    let hint =
+                        if question.options.IsEmpty then
+                            "Enter submit"
+                        elif approval then
+                            let digits =
+                                match min 9 question.options.Length with
+                                | 1 -> "1 choose"
+                                | count -> $"1–{count} choose"
+
+                            "↑↓ select · " + digits + " · Enter confirm"
+                        else
+                            "↑↓ select · Enter submit"
+
+                    yield renderMenuHint frame (if switchMembers then "←→ member · " + hint else hint)
             | None when pendingDisplay.IsEmpty ->
                 yield
-                    (text (
-                        if group then
-                            "No group members are waiting for an answer."
-                        else
-                            "There is no unanswered question in this Session."
-                    ))
+                    mutedNote
+                        frame
+                        (if group then
+                             "No group members are waiting for an answer."
+                         else
+                             "There is no unanswered question in this Session.")
             | _ -> ()
-
-            let targetSubmitting =
-                match target with
-                | Some(sid, question) ->
-                    pendingDisplay
-                    |> List.exists (fun (_, session, id, _) -> sid = session && question.id = id)
-                | None -> not pendingDisplay.IsEmpty
-
-            let hint =
-                match Option.map snd target with
-                | _ when targetSubmitting -> "Esc dismiss"
-                | Some q when QuestionSnapshot.isApproval q && not q.options.IsEmpty ->
-                    let digits =
-                        match min 9 q.options.Length with
-                        | 1 -> "1 choose"
-                        | count -> $"1–{count} choose"
-
-                    "↑↓ select · " + digits + " · Enter confirm · Esc dismiss"
-                | _ -> "↑↓ select · Enter submit · Esc dismiss"
-
-            yield renderMenuHint frame hint
         }
 
     let presentation (frame: PanelRenderFrame) width model =
@@ -271,10 +269,12 @@ module internal Question =
 
         let state = frame.state
 
+        let waiting = QuestionActions.questions state
+        let switchMembers = waiting.Length > 1
+
         let title =
             match QuestionActions.currentQuestion state with
             | Some(sid, handle, _) ->
-                let waiting = QuestionActions.questions state
                 let index = waiting |> List.findIndex (fun (id, _, _) -> id = sid)
                 $"@{handle} · {(index + 1)}/{waiting.Length}"
             | None ->
@@ -308,5 +308,14 @@ module internal Question =
         let glyph = if approval then "✦ " else "◇ "
         let header = PanelHeader.FilterBar(rule palette width (glyph + title) "")
 
-        view frame question selected
-        |> PanelWidgets.present (PanelSurface.Dock None) header "" ignore
+        let shortcuts (bindings: Bindings) =
+            if switchMembers then
+                for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
+                    let step () =
+                        renderDispatch frame (ClientAction.GroupQuestion delta)
+
+                    bindings.Bind(KeyPress.Of key, step)
+                    bindings.Bind(KeyPress.Of(key, Modifiers.Alt), step)
+
+        view frame question selected switchMembers
+        |> PanelWidgets.present (PanelSurface.Dock None) header (if switchMembers then "←→ member" else "") shortcuts

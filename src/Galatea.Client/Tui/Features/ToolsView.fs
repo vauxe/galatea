@@ -67,14 +67,7 @@ module internal ToolsView =
                         ClientState.metadataFailure state.selected state
                         |> Option.defaultValue "Session details are unavailable."
 
-                yield
-                    (Ui.spans
-                        Wrap
-                        [
-                            [
-                                Ui.span (safeDisplay status) (TerminalTheme.foreground frame.palette.Attention)
-                            ]
-                        ])
+                yield (PanelWidgets.attentionNote frame.palette status)
 
                 if not (ClientState.hasPendingMetadata (Some state.selected) state) then
                     yield
@@ -82,7 +75,7 @@ module internal ToolsView =
                             dispatch ClientAction.RefreshSelectedSessionMetadata))
         ]
 
-    let view (frame: PanelRenderFrame) (local: ToolsModel) =
+    let presentation (frame: PanelRenderFrame) width (local: ToolsModel) =
         let state = frame.state
         let panel = frame.panel
         let dispatch = send frame << PanelMsg.Tools << ListInput.Invoke
@@ -137,10 +130,13 @@ module internal ToolsView =
                 Some "tools unavailable"
             elif startEmpty then
                 Some "inherited selection too large"
+            elif
+                capabilities
+                |> Option.forall (fun view -> view.status = CapabilityStatus.Loading && allowed.IsNone)
+            then
+                Some "loading tools"
             elif allowed.IsNone then
                 Some "waiting for tool selection"
-            elif capabilities.IsNone then
-                Some "loading tools"
             else
                 None
 
@@ -149,13 +145,7 @@ module internal ToolsView =
                 capabilities
                 |> Option.exists (fun view -> view.status = CapabilityStatus.Failed)
             then
-                Ui.spans
-                    Wrap
-                    [
-                        [
-                            Ui.span (safeDisplay text) (TerminalTheme.foreground frame.palette.Attention)
-                        ]
-                    ]
+                PanelWidgets.attentionNote frame.palette text
             else
                 mutedNote frame text
 
@@ -168,18 +158,85 @@ module internal ToolsView =
 
         let loadMore cursor () = dispatch (ToolsMsg.More(query, cursor))
 
-        let configureList (bindings: Bindings) =
-            bindListFilter frame FormField.CapabilityQuery bindings
-            bindings.Bind("R", refresh)
+        let bindShortcuts (bindings: Bindings) =
+            bindings.Bind("/", fun () -> renderDispatch frame (ClientAction.FocusPanelFilter FormField.CapabilityQuery))
+
+            if state.connected then
+                bindings.Bind("R", refresh)
 
             for cursor in Option.toList more do
                 bindings.Bind("M", loadMore cursor)
 
-        PanelContent.build {
-            for reason in Option.toList readOnly do
-                yield mutedNote frame ("Read only · " + reason)
+        let intro =
+            [
+                if
+                    not entries.IsEmpty
+                    || (readOnly <> Some "offline" && readOnly <> Some "loading tools")
+                then
+                    for reason in Option.toList readOnly do
+                        yield mutedNote frame ("Read only · " + reason)
 
-            yield! missingMetadata frame
+                yield! missingMetadata frame
+
+                if not entries.IsEmpty then
+                    for notice in capabilities |> Option.bind _.notice |> Option.toList do
+                        yield status notice
+            ]
+
+        let actions =
+            [
+                if startEmpty then
+                    yield
+                        renderButton frame "start-empty-draft-tools" "Start with no tools" (fun () ->
+                            dispatch ToolsMsg.StartEmpty)
+
+                for cursor in Option.toList more do
+                    yield renderButton frame "more-results" "More tools" (loadMore cursor)
+            ]
+
+        let header =
+            let counts =
+                capabilities |> Option.map (fun view -> entries.Length, view.entries.Length)
+
+            let summary =
+                counts
+                |> Option.map (fun (_, loaded) ->
+                    match allowed with
+                    | Some names -> $"{names.Count} enabled · {loaded} loaded"
+                    | None -> $"{loaded} loaded")
+
+            renderFilterHeading
+                { frame with width = width }
+                "Allowed tools"
+                summary
+                counts
+                FormField.CapabilityQuery
+                "/ filter"
+                (fun () ->
+                    renderDispatchMany
+                        frame
+                        [
+                            ClientAction.PanelMessage(panel.scope, PanelMsg.Tools(ListInput.Invoke ToolsMsg.Search))
+                            ClientAction.FocusPanelList key
+                        ])
+                key
+
+        let hint =
+            [
+                if not entries.IsEmpty then
+                    if readOnly.IsNone then
+                        "↑↓ choose · Space/Enter toggle"
+                    else
+                        "↑↓ browse"
+                if state.connected then
+                    "r refresh"
+                if more.IsSome then
+                    "m more"
+            ]
+            |> String.concat " · "
+
+        PanelContent.build {
+            yield! intro
 
             if entries.IsEmpty then
                 let notice =
@@ -192,23 +249,14 @@ module internal ToolsView =
                 yield
                     status notice
                     |> Ui.focusable
-                    |> Ui.key (frame.panel.ControlKey key.terminalKey)
-                    |> Ui.bind (fun bindings ->
-                        TerminalKeys.configureControl bindings
-                        configureList bindings)
-
-                yield renderButton frame "refresh-capabilities" "Refresh" refresh
+                    |> Ui.key (panel.listViewKey key)
+                    |> Ui.bind TerminalKeys.configureControl
+                    |> Ui.bind (bindListFilter frame FormField.CapabilityQuery)
             else
-                for view in Option.toList capabilities do
-                    for notice in Option.toList view.notice do
-                        yield status notice
+                let reserved =
+                    intro @ actions |> List.sumBy (fun row -> UiMeasure.height row frame.width)
 
                 let detailHeight = if frame.height <= 5 then 2 else 3
-
-                let listFrame =
-                    { frame with
-                        height = max 1 (frame.height - detailHeight)
-                    }
 
                 yield
                     entries
@@ -224,14 +272,14 @@ module internal ToolsView =
                             if readOnly.IsNone then
                                 dispatch (ToolsMsg.Toggle item.name))
                     |> renderList
-                        listFrame
+                        frame
                         key
                         local.selected
                         (ListInput.Select >> PanelMsg.Tools >> send frame)
-                        (listFrame.height - 2)
-                        (Some "No matching items.")
+                        (frame.height - detailHeight - reserved)
+                        None
                     |> Ui.bind (fun bindings ->
-                        configureList bindings
+                        bindListFilter frame FormField.CapabilityQuery bindings
 
                         bindings.TryFind(KeyPress.Of Key.Enter)
                         |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
@@ -242,48 +290,6 @@ module internal ToolsView =
                             footer = [ details detailHeight frame item ]
                         }
 
-            if startEmpty then
-                yield
-                    renderInlineHint
-                        frame
-                        "The inherited selection is too large to edit. Start with an empty selection to choose tools."
-
-                yield
-                    renderButton frame "start-empty-draft-tools" "Start with no tools" (fun () ->
-                        dispatch ToolsMsg.StartEmpty)
-
-            for cursor in Option.toList more do
-                yield renderButton frame "more-results" "More tools" (loadMore cursor)
-
-            yield
-                renderMenuHint
-                    frame
-                    ((readOnly
-                      |> Option.map (fun reason -> "Read only · " + reason)
-                      |> Option.defaultValue "↑↓ choose · Space/Enter toggle")
-                     + " · / filter · r refresh · Esc close")
+            yield! actions
         }
-
-    let presentation (frame: PanelRenderFrame) width local =
-        let header =
-            renderFilterHeading
-                { frame with width = width }
-                "Allowed tools"
-                None
-                None
-                FormField.CapabilityQuery
-                "/ filter"
-                (fun () ->
-                    renderDispatchMany
-                        frame
-                        [
-                            ClientAction.PanelMessage(
-                                frame.panel.scope,
-                                PanelMsg.Tools(ListInput.Invoke ToolsMsg.Search)
-                            )
-                            ClientAction.FocusPanelList PanelList.Capabilities
-                        ])
-                PanelList.Capabilities
-
-        view frame local
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "↑↓ select · Enter open" ignore
+        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) hint bindShortcuts

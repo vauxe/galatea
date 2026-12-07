@@ -671,6 +671,75 @@ let private existingTests =
                     Expect.equal expanded.height 5 "an offscreen title reserves a tip row"
                     Expect.isNone (expanded.reader.HitTest(5, expanded.height)) "the tip row has no transcript hit"
 
+                testCase "pulse cadence follows visible spinners and a single static wait deadline"
+                <| fun () ->
+                    let waiting = state ()
+
+                    let viewport key =
+                        if key = "conversation" then
+                            Some
+                                {
+                                    X = 0
+                                    Y = 0
+                                    Width = 80
+                                    Height = 10
+                                }
+                        else
+                            None
+
+                    let interval state =
+                        TranscriptPane.pulseInterval state viewport
+
+                    Expect.equal (interval { waiting with nowMs = 0L }) 12000 "sleep until the wait changes"
+
+                    let almost = { waiting with nowMs = 11900L }
+                    Expect.equal (interval almost) 100 "the wait may be exactly one spinner interval"
+
+                    let palette = TerminalTheme.createForBackground None
+
+                    let cells =
+                        TranscriptPane.render palette ignore 1 false almost 80 10 id
+                        |> ClientAvatarFixture.draw 80 10
+
+                    Expect.isTrue
+                        (Array.init cells.Height cells.RowText
+                         |> Array.exists (fun row ->
+                             row.Contains("⠋ Waiting for model…", System.StringComparison.Ordinal)))
+                        "the static tip ignores the current braille animation frame"
+
+                    Expect.equal (interval { waiting with nowMs = 12000L }) 0 "upstream wait needs no more redraws"
+
+                    let streaming =
+                        ClientTransition.update
+                            4000L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("abcd-one", None, true, "trace"))))
+                            waiting
+                        |> fst
+
+                    Expect.equal (interval streaming) 100 "visible reasoning animates"
+
+                    let hidden =
+                        { streaming with
+                            interaction =
+                                { streaming.interaction with
+                                    avatar =
+                                        Some
+                                            { AvatarInteraction.initial with
+                                                uiHidden = true
+                                            }
+                                }
+                        }
+
+                    Expect.equal (interval hidden) 0 "hidden UI has no spinner"
+
+                    let covered, _ =
+                        ClientTransition.update
+                            4000L
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
+                            streaming
+
+                    Expect.equal (interval covered) 0 "covering panels suppress the conversation pulse"
+
                 testCase "streaming prose leaves the bottom row free when reasoning scrolls offscreen"
                 <| fun () ->
                     let delta reasoning text =
@@ -700,6 +769,22 @@ let private existingTests =
                     Expect.isNone viewport.active "reasoning header is above the live viewport"
                     Expect.isFalse viewport.bottomTip "no reserved bottom row"
                     Expect.equal viewport.height 6 "prose keeps the full viewport"
+
+                    let prepared =
+                        ClientTransition.commitReaders
+                            (streamed.interaction.readers.Add(streamed.readerKey, viewport.reader))
+                            streamed
+
+                    let bounds key =
+                        if key = "conversation" then
+                            Some { X = 0; Y = 0; Width = 80; Height = 6 }
+                        else
+                            None
+
+                    Expect.equal
+                        (TranscriptPane.pulseInterval prepared bounds)
+                        0
+                        "prose with offscreen activity has no pulse"
 
                     Expect.stringContains
                         (Array.last viewport.reader.VisibleRows).text
@@ -802,7 +887,7 @@ let private existingTests =
                                 { state with
                                     conversations = state.conversations.Add("draft", draft)
                                 })
-                            "Context window: 119.8k tokens"
+                            "Context window: 120k tokens"
                             "host-resolved 128000 minus 8192"
 
                 testCase "draft status subtracts output for project and picker models at million scale"
@@ -850,7 +935,7 @@ let private existingTests =
 
                     Expect.stringContains
                         (render changed)
-                        "Context window: 122.9k tokens"
+                        "Context window: 123k tokens"
                         "picker resolves a smaller model"
 
                     let saved =
@@ -858,12 +943,11 @@ let private existingTests =
 
                     Expect.stringContains
                         (render saved)
-                        "Context window: 28.7k tokens"
+                        "Context window: 29k tokens"
                         "destination inherits explicit window and output"
 
                     for total in [ 1_048_576L; 1_040_384L ] do
                         Expect.equal (ClientChrome.formatTokens total) "1.0M" "chrome"
-                        Expect.equal (ContextPanel.tokens total) "1.0M" "context inspector"
 
                 testCase
                     "horizon renders model, reasoning effort, and context percentage while details expose full model ID"
@@ -1349,7 +1433,7 @@ module private Presentation =
                     for y in editor.Y - 1 .. editor.Y + editor.Height do
                         for x in 0..99 do
                             Expect.equal buffer[x, y].Style.Background Color.Default "native canvas stays native"
-                testCase "context gauge thresholds and fixed telemetry width are stable"
+                testCase "context gauge thresholds and compact telemetry fill the horizon"
                 <| fun () ->
                     let horizon ratio =
                         ready ()
@@ -1381,18 +1465,15 @@ module private Presentation =
 
                         Expect.equal (spansText spans |> TextWidth.measure) 100 "full-width optical instrument"
 
-                    let percent n =
-                        horizon n
-                        |> List.find (fun span -> span.Text.Trim().EndsWith('%'))
-                        |> _.Text
-                        |> TextWidth.measure
-
-                    Expect.equal (percent 9000L) (percent 99000L) "percentage fields do not move"
+                    for tokens, percent in [ 9000L, "9%"; 99000L, "99%"; 100000L, "100%" ] do
+                        let spans = horizon tokens
+                        Expect.stringContains (spansText spans) (" · " + percent + " · ") "compact percentage"
+                        Expect.equal (spansText spans |> TextWidth.measure) 100 "the track still fills the row"
 
                     Expect.stringContains
                         (horizon 18000L |> spansText)
-                        "   12k tok"
-                        "token telemetry uses a fixed field"
+                        " · 12k tok"
+                        "unbudgeted tokens follow a single separator"
                 testCase "empty draft retains the landing hero under slash and omni overlays"
                 <| fun () ->
                     let initial = ClientState.create "/project" "draft"
@@ -1487,6 +1568,9 @@ module private ContextBar =
                     let actions = ResizeArray<ClientAction>()
                     let screen, tree = frame 110 32 actions.Add state
                     Expect.stringContains screen "reserved output" "visual legend"
+                    Expect.stringContains screen "(92k / 184k usable)" "header uses compact tokens"
+                    Expect.isFalse (screen.Contains "[Compact]") "compact is in the keybar"
+                    Expect.isFalse (screen.Contains "[Tools]") "tools is in the keybar"
                     let lines = screen.Split('\n')
                     let breakdown = lines |> Array.findIndex (fun line -> line.Contains "Breakdown")
                     let spend = lines |> Array.findIndex (fun line -> line.Contains "Session spend")

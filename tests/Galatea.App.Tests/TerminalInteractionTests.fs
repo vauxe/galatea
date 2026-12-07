@@ -668,7 +668,7 @@ let private completionTests =
                     ]
 
                 let original = CommandCompletion.empty |> CommandCompletion.updateQuery "" choices
-                let moved = original |> CommandCompletion.move 1
+                let moved = original |> CommandCompletion.select 1
                 let narrowed = original |> CommandCompletion.updateQuery "help" choices
 
                 Expect.equal
@@ -699,7 +699,7 @@ let private completionTests =
                 let moved =
                     CommandCompletion.empty
                     |> CommandCompletion.updateQuery "" [ choice "new"; choice "sessions"; choice "settings" ]
-                    |> CommandCompletion.move 1
+                    |> CommandCompletion.select 1
 
                 Expect.equal
                     (CommandCompletion.selected moved |> Option.map _.name)
@@ -791,28 +791,52 @@ let private completionTests =
 
             testCase "Help lists the keys to press in each area"
             <| fun _ ->
-                let help =
-                    ComposerTray.shortcutEntries
-                    |> List.map (fun (key, label) -> key + " " + label)
-                    |> String.concat "\n"
+                let groups = ComposerTray.shortcutEntries
 
-                for shortcut in
+                Expect.equal
+                    (groups |> List.map fst)
+                    [ "Commands & modes"; "Navigation"; "Editing"; "Reading & stage" ]
+                    "each area has a heading"
+
+                for heading, entries in groups do
+                    Expect.isNonEmpty entries heading
+                    let labels = entries |> List.map fst
+                    Expect.hasLength (List.distinct labels) labels.Length $"unique key labels in {heading}"
+
+                    Expect.all
+                        entries
+                        (fun (key, label) -> not (String.IsNullOrWhiteSpace key || String.IsNullOrWhiteSpace label))
+                        heading
+
+                let labels = groups |> List.collect snd |> List.map fst
+
+                let chords =
+                    labels
+                    |> List.collect (fun label -> label.Replace(" (empty)", "").Split(" / ") |> Array.toList)
+                    |> Set.ofList
+
+                for action in ClientKeys.actions do
+                    for key in ClientKeys.keysFor action.id do
+                        Expect.contains chords key action.label
+
+                let esc = ClientKeys.keysFor KeyActionId.PanelDismiss |> List.exactlyOne
+
+                for label in
                     [
-                        "/ slash commands"
-                        "! shell mode"
-                        "@ files & members"
-                        "? shortcuts"
-                        "Ctrl+P omni-palette"
-                        "Ctrl+R prompt history"
-                        "Alt+P switch model"
-                        "Ctrl+G edit in $EDITOR"
-                        "Ctrl+V paste image"
-                        "Alt+V hide/show avatar"
-                        "Esc Esc rewind prompt"
+                        "/"
+                        "!"
+                        "@"
+                        "?"
+                        $"{esc} {esc}"
+                        "Alt+B / Alt+F"
+                        "Ctrl+Home / Ctrl+End"
+                        "m / c / r"
                     ] do
-                    Expect.stringContains help shortcut "the shortcut is listed"
+                    Expect.contains labels label "extra shortcuts and sequences are listed"
 
-                Expect.isLessThan (help.Split(' ').Length) 125 "the guide fits a short panel"
+                let reading = groups |> List.last |> snd |> List.map fst
+                Expect.contains reading "End" "the latest-message key is listed in Reading"
+                Expect.contains reading "Enter" "the detail key is listed in Reading"
         ]
 
 let private editorSuspendTest =
@@ -1806,6 +1830,150 @@ let private committedFrameTests =
     testList
         "committed frames/unit"
         [
+            testCaseTask "the first frame shows theme previews, saved switches and OSC 11 reports without a stage"
+            <| fun () ->
+                task {
+                    use peer = new ClientConnectionFixture()
+                    use stop = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                    let presentation = TestPresentation(width = 120, background = (18uy, 20uy, 26uy))
+                    let root = Directory.CreateTempSubdirectory("galatea-theme-frame-")
+                    let path = Path.Combine(root.FullName, "tui.json")
+
+                    let preferences =
+                        { ClientPreferences.defaults with
+                            theme = ClientTheme.Light
+                            companion =
+                                { Galatea.Avatar.CompanionOptions.defaults with
+                                    Mode = Galatea.Avatar.CompanionMode.Off
+                                }
+                        }
+
+                    let resolve theme background =
+                        let capabilities = presentation.App.Value.Capabilities
+
+                        TerminalTheme.resolve
+                            theme
+                            { capabilities with
+                                Background = background
+                            }
+
+                    let color =
+                        function
+                        | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
+                        | Default -> Nullable()
+                        | Indexed index -> failtestf "Expected truecolor, got palette index %d" index
+
+                    let background (frame: TestFrame) = frame.Cell(0, 0).Value.Background
+
+                    let accent (frame: TestFrame) =
+                        let x, y = frame.FindText("◇ Galatea").Value
+                        frame.Cell(x, y).Value.Foreground
+
+                    Expect.equal (ClientPreferences.save path preferences) (Ok()) "write the initial theme"
+
+                    let running =
+                        TerminalClient.runWithPreferences
+                            presentation.Device
+                            presentation.Attachments
+                            (fun _ -> Ok())
+                            (Some path)
+                            ""
+                            "main"
+                            peer.Connection
+                            stop.Token
+
+                    do!
+                        Galatea.TestSupport.withAsyncCleanup
+                            (fun () ->
+                                task {
+                                    let screen text =
+                                        presentation.WaitForFrame(
+                                            text,
+                                            (fun frame -> if frame.ScreenContains text then Some frame else None),
+                                            stop.Token
+                                        )
+
+                                    let! light = screen "◇ Galatea"
+
+                                    Expect.equal
+                                        (background light)
+                                        (color (resolve ClientTheme.Light None).Background)
+                                        "initial theme"
+
+                                    let choice label =
+                                        presentation.WaitForFrame(
+                                            $"theme choice {label}",
+                                            (fun frame ->
+                                                if frame.FocusedListItem = Some label then
+                                                    Some frame
+                                                else
+                                                    None),
+                                            stop.Token
+                                        )
+
+                                    presentation.Push "/theme\r"
+                                    let! _ = choice "Light"
+                                    presentation.Push "\u001b[A"
+                                    let! preview = choice "Dark"
+
+                                    Expect.equal
+                                        (background preview)
+                                        (color (resolve ClientTheme.Dark None).Background)
+                                        "first preview frame"
+
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForFocusedRegion("composer", stop.Token)
+                                    presentation.Push "/theme auto\r"
+                                    let! saved = screen "Theme set to Auto."
+
+                                    Expect.equal
+                                        (background saved)
+                                        (color Default)
+                                        "first frame after switching to Auto"
+
+                                    let reported = (240uy, 240uy, 240uy)
+
+                                    let next =
+                                        presentation.WaitForFrame(
+                                            "first frame after OSC 11",
+                                            (fun frame ->
+                                                let capabilities = presentation.App.Value.Capabilities
+
+                                                if
+                                                    frame.CompositionSequence > saved.CompositionSequence
+                                                    && capabilities.Background = Some reported
+                                                then
+                                                    Some frame
+                                                else
+                                                    None),
+                                            stop.Token
+                                        )
+
+                                    presentation.Push "\u001b]11;rgb:f0f0/f0f0/f0f0\u001b\\"
+                                    let! updated = next
+                                    let expected = resolve ClientTheme.Auto (Some reported)
+
+                                    Expect.notEqual
+                                        (accent saved)
+                                        (color expected.Accent)
+                                        "the report changes the accent"
+
+                                    Expect.equal
+                                        (accent updated)
+                                        (color expected.Accent)
+                                        "the first frame uses the reported background"
+                                })
+                            (fun () ->
+                                task {
+                                    stop.Cancel()
+
+                                    try
+                                        do! running
+                                    finally
+                                        root.Delete true
+                                })
+                }
+
             testCaseTask "focus, text and clicks wait for commit on both sides of the device write"
             <| fun () ->
                 task {
@@ -2570,19 +2738,15 @@ let tests =
                                                 presentation.Push "\u001b[27u"
                                                 do! wait "Esc Esc rewind"
                                                 presentation.Push "\u001b[27u"
-                                                do! wait "Restore a prior prompt to the"
-                                                do! wait "composer"
+                                                let impact = if columns = 40 then "0 turns" else "0 subsequent turns"
+                                                do! wait impact
+                                                do! wait "f fork"
                                                 presentation.Push "\u001b"
 
-                                                do!
-                                                    presentation.WaitForAbsent(
-                                                        "Restore a prior prompt",
-                                                        cancellation.Token
-                                                    )
+                                                do! presentation.WaitForAbsent(impact, cancellation.Token)
 
                                                 presentation.Push "\u001b[27u\u001b[27u"
-                                                do! wait "Restore a prior prompt to the"
-                                                do! wait "composer"
+                                                do! wait impact
                                                 presentation.Push "\u001b[D"
 
                                                 presentation.Push "\r"
@@ -2703,7 +2867,7 @@ let tests =
 
                                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                                 presentation.Push "\u001b[27u\u001b[27u"
-                                                do! wait "Confirm pending rewind"
+                                                do! wait (if columns = 40 then "Confirm" else "Confirm pending rewind")
 
                                                 let! reopened = presentation.WaitForPanelScope(cancellation.Token)
 
@@ -3035,9 +3199,8 @@ let tests =
 
                                 do! replyToModelDiscovery reader writer presentation cancellation.Token None
                                 do! presentation.WaitFor("Fixture discovery offline.", cancellation.Token)
-                                do! presentation.WaitFor("[x] Also save as default for new chats", cancellation.Token)
                                 do! presentation.WaitForFocusedMetric("model-picker:list", cancellation.Token)
-                                presentation.Push(" \r")
+                                presentation.Push("\r")
 
                                 do!
                                     presentation.WaitForFocusedMetric(
@@ -3046,6 +3209,43 @@ let tests =
                                     )
 
                                 presentation.Push("\u0001\u000bselected-model\r")
+
+                                let! write =
+                                    expectRequest
+                                        reader
+                                        writer
+                                        presentation
+                                        cancellation.Token
+                                        "global model update"
+                                        (function
+                                         | Request.Settings(_, SettingsRequest.Update _) -> true
+                                         | _ -> false)
+
+                                match write with
+                                | Request.Settings(id,
+                                                   SettingsRequest.Update("project-v1",
+                                                                          [ ConfigurationSection.Model(Some model) ])) ->
+                                    Expect.equal model.model "selected-model" "the new model becomes the default"
+                                    Expect.isNone model.reasoning_effort "the default effort is cleared"
+
+                                    use original = JsonDocument.Parse projectSettings
+                                    let previous = SettingsFixtures.snapshot original.RootElement
+
+                                    let updated =
+                                        { previous with
+                                            version = "project-v2"
+                                            config =
+                                                { previous.config with
+                                                    model = Some model
+                                                }
+                                        }
+
+                                    do!
+                                        writer.Notify(
+                                            ServerFrame.Reply(HostReply.Settings(id, updated)),
+                                            cancellation.Token
+                                        )
+                                | other -> failtestf "Expected a versioned model update, got %O" other
 
                                 do!
                                     presentation.WaitForFocusedMetric(
@@ -3501,7 +3701,7 @@ let tests =
                                     (Some("draft", 0))
                                     "closing the inline Rename form restores the draft"
 
-                                do! presentation.WaitForAbsent("Current Session:", cancellation.Token)
+                                do! presentation.WaitForAbsent("◇ Rename", cancellation.Token)
 
                                 for y = resizedBounds.Y to resizedBounds.Y + resizedBounds.Height - 1 do
                                     for x = resizedBounds.X to resizedBounds.X + resizedBounds.Width - 1 do
@@ -3513,7 +3713,7 @@ let tests =
                                 presentation.Push("\u0010Search")
                                 do! presentation.WaitFor("❯ search", cancellation.Token)
                                 presentation.Push("\r")
-                                do! presentation.WaitFor("Find in conversation", cancellation.Token)
+                                do! presentation.WaitFor("◇ Search", cancellation.Token)
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                                 do! presentation.TabToRegion("conversation", cancellation.Token)
@@ -3851,7 +4051,7 @@ let tests =
 
                                     do! presentation.WaitFor("review answer", cancellation.Token)
                                     presentation.Push("\u0010search\r")
-                                    do! presentation.WaitFor("Find in conversation", cancellation.Token)
+                                    do! presentation.WaitFor("◇ Search", cancellation.Token)
                                     presentation.Push("review\r")
 
                                     let! searchHistory =
@@ -3899,7 +4099,7 @@ let tests =
                                         "first Escape clears the focused query"
 
                                     presentation.Push("\u001b")
-                                    do! presentation.WaitForAbsent("Find in conversation", cancellation.Token)
+                                    do! presentation.WaitForAbsent("◇ Search", cancellation.Token)
 
                                     presentation.Push("\u0010copy\r")
 
@@ -3936,15 +4136,6 @@ let tests =
                                             (Request.id reopenedModel)
                                             testSettings
                                             cancellation.Token
-
-
-                                    do!
-                                        replyToModelDiscovery
-                                            reader
-                                            writer
-                                            presentation
-                                            cancellation.Token
-                                            (Some [ "echo"; "review-model" ])
 
                                     do! presentation.WaitFor("Select model · openai / review-model", cancellation.Token)
 
@@ -4164,13 +4355,16 @@ let tests =
                                     do! presentation.TabToRegion("conversation", cancellation.Token)
                                     presentation.Push("\r")
 
-                                    // Expanding a call shows its stored outcome; it needs no further read.
+                                    // Expanding a call shows formatted arguments alongside its result.
                                     do! presentation.WaitFor("No output is available yet.", cancellation.Token)
 
+                                    Expect.isTrue
+                                        (presentation.ScreenContains "Arguments")
+                                        "tool expansion labels the arguments"
 
-                                    Expect.isFalse
+                                    Expect.isTrue
                                         (presentation.ScreenContains "inspection argument marker")
-                                        "ordinary tool expansion prioritizes the outcome"
+                                        "tool expansion shows the formatted arguments"
 
                                     do! presentation.TabToRegion("composer", cancellation.Token)
                                     presentation.Push("\u0010message actions\r")

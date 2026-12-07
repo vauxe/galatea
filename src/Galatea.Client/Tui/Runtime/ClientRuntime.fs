@@ -138,6 +138,10 @@ module internal ClientRuntime =
             else
                 initial
 
+        let mutable directorInput =
+            let initial = state
+            lazy (DirectorInput.project initial)
+
         let shells = ConcurrentDictionary<string, UserShell>(StringComparer.Ordinal)
         let shellTasks = ResizeArray<Task>()
         let backgroundTasks = ConcurrentDictionary<Task, byte>()
@@ -226,23 +230,20 @@ module internal ClientRuntime =
         let paths =
             PathPickerWorker(defaultArg readPathPicker PathPickerIO.read, postAsync, cancellation)
 
-        let pulseWake =
-            Channel.CreateBounded<unit>(
-                BoundedChannelOptions(1, SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite)
-            )
-
+        let pulseClock = new PeriodicTimer(Timeout.InfiniteTimeSpan)
         let mutable pulseTick = 0
         let mutable pulsePending = 0
-        let mutable pulseActive = 0
-        let mutable reconciledSize = device.Size
+        let mutable pulseInterval = 0
 
-        let reconcile () =
-            reconciledSize <- device.Size
-            invalidate ()
+        let setPulseInterval interval =
+            if interval <> pulseInterval then
+                Volatile.Write(&pulseInterval, interval)
 
-        let reconcileSize () =
-            if reconciledSize <> device.Size then
-                reconcile ()
+                pulseClock.Period <-
+                    if interval > 0 then
+                        TimeSpan.FromMilliseconds(float interval)
+                    else
+                        Timeout.InfiniteTimeSpan
 
         let pathReadId (snapshot: ClientSnapshot) =
             snapshot.panel
@@ -641,10 +642,14 @@ module internal ClientRuntime =
             match event with
             | ClientEvent.ReadersPrepared _
             | ClientEvent.SubscriptionRegistered _ -> false
+            | ClientEvent.Tick ->
+                pulseTick <- pulseTick + 1
+                false
             | ClientEvent.StageFeedbackChanged _ ->
                 syncConfirmationTimer ()
                 false
             | _ ->
+                directorInput <- lazy (DirectorInput.project next)
                 paths.Reconcile(pathReadId next, next.interaction.reference |> Option.map _.queryId)
                 syncConfirmationTimer ()
 
@@ -655,24 +660,11 @@ module internal ClientRuntime =
                 syncSubscription (not connected && state.connected) (groupOpenVersion <> state.groupOpenVersion)
                 List.iter execute effects
 
-                match event with
-                | ClientEvent.Tick ->
-                    pulseTick <- pulseTick + 1
-                    false
-                | _ -> true
-
-        let syncPulseActivity () =
-            let active = (ClientChrome.activity state).IsSome
-            Volatile.Write(&pulseActive, if active then 1 else 0)
-
-            if active then
-                pulseWake.Writer.TryWrite() |> ignore
-
+                true
 
         let dispatch =
             eventHandler (fun () -> not stopped && not cancellation.IsCancellationRequested) handle (fun () ->
                 pendingChanged.Writer.TryWrite() |> ignore
-                syncPulseActivity ()
                 invalidate ())
 
         let loadPreferences () =
@@ -700,7 +692,7 @@ module internal ClientRuntime =
             | Some wizard ->
                 let palette, screen = stage.PrepareSetup(ClientEvent.Setup >> post, state, wizard)
 
-                frame palette screen ignore
+                frame palette screen (fun _ -> setPulseInterval 0)
             | None ->
                 let struct (columns, lines) = device.Size
 
@@ -723,7 +715,8 @@ module internal ClientRuntime =
                         state
 
                 frame palette prepared.element (fun bounds ->
-                    post (ClientEvent.ReadersPrepared(prepared.readers, bounds)))
+                    post (ClientEvent.ReadersPrepared(prepared.readers, bounds))
+                    setPulseInterval (TranscriptPane.pulseInterval state bounds))
 
         let mutable firstFrame = true
 
@@ -757,7 +750,6 @@ module internal ClientRuntime =
                                 AvatarInteraction.automaticGraphics (Some capabilities)
                             )
                         )),
-                afterUpdate = reconcileSize,
                 focusChanged = (ClientEvent.TerminalFocusChanged >> post),
                 userActivity = stage.NotifyUserActivity,
                 frameDrawn = stage.FrameDrawn,
@@ -769,14 +761,31 @@ module internal ClientRuntime =
                             firstFrame <- false
                             state.preferences.avatar |> Option.iter (Some >> stage.ApplyAvatar)
 
-                        if Interlocked.Exchange(&pulsePending, 0) = 1 then
+                        let pulsed = Interlocked.Exchange(&pulsePending, 0) = 1 && pulseInterval > 0
+
+                        if pulsed then
                             post ClientEvent.Tick
 
-                        stage.BeforeFrame state
+                        let paletteChanged =
+                            stage.BeforeFrame(
+                                state,
+                                { directorInput.Value with
+                                    transitionMs = state.nowMs
+                                }
+                            )
+
                         let feedback = stage.UpdateFeedback state.feedback
 
-                        if not (obj.ReferenceEquals(feedback, state.feedback)) then
-                            post (ClientEvent.StageFeedbackChanged feedback)),
+                        let feedbackChanged = not (obj.ReferenceEquals(feedback, state.feedback))
+
+                        if feedbackChanged then
+                            post (ClientEvent.StageFeedbackChanged feedback)
+
+                        pulsed
+                        || paletteChanged
+                        || feedbackChanged
+                        || state.setup.IsSome
+                        || state.interaction.avatar.IsSome),
                 fallback = (fun region targets -> ClientNavigation.fallback state region targets)
             )
 
@@ -803,13 +812,15 @@ module internal ClientRuntime =
             let clock =
                 task {
                     try
-                        while not lifetime.IsCancellationRequested do
-                            if Volatile.Read(&pulseActive) = 1 then
-                                do! Task.Delay(100, cancellation)
+                        let mutable active = true
+
+                        while active do
+                            let! tick = pulseClock.WaitForNextTickAsync cancellation
+                            active <- tick
+
+                            if tick && Volatile.Read(&pulseInterval) > 0 then
                                 Interlocked.Exchange(&pulsePending, 1) |> ignore
                                 invalidate ()
-                            else
-                                do! pulseWake.Reader.ReadAsync cancellation
                     with :? OperationCanceledException when lifetime.IsCancellationRequested ->
                         ()
                 }
@@ -826,6 +837,7 @@ module internal ClientRuntime =
                     invalidOp "A client run can only start once."
 
                 use _lifetime = lifetime
+                use _pulseClock = pulseClock
                 let mutable receive = Task.CompletedTask
                 let mutable failure: exn option = None
 

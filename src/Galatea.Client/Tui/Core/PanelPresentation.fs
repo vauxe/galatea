@@ -60,7 +60,6 @@ type HostIntent =
     | RetryPending of string
     | Rewind of string
     | ForkBefore of string * closePanel: bool
-    | LoadOlder of string
     | SearchHistory of string option
     | RevealSearchHit of RecordId * entry: string
     | CopyAndDismiss of string

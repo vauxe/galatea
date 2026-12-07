@@ -1,7 +1,6 @@
 module internal Galatea.App.ClientConfigTestFixture
 
 open System
-open System.Collections.Generic
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -107,59 +106,13 @@ let refuse id reason state =
         state
 
 let drawFrame palette width height dispatch state =
-
-    let element =
-        TerminalClientView.render
-            {
-                columns = width
-                lines = height
-                palette = palette
-                pulse = 0
-                dispatch = dispatch
-
-
-                terminalLink = None
-                nextCompanionDisplay = fun display -> display.Next
-                nextCompanionCharacter = None
-                renderAvatar = None
-            }
-            state
-
-    let bounds =
-        {
-            X = 0
-            Y = 0
-            Width = width
-            Height = height
-        }
-
-    let tree =
-        UiLayout.arrange state.interaction.terminal.View state.interaction.terminal.FocusedKey element bounds bounds
-
-    let buffer = CellBuffer(width, height)
-
-    UiDraw.draw
-        (TerminalTheme.theme palette)
-        (UiPrepare.update state.interaction.terminal.View tree)
-        state.interaction.terminal.FocusedKey
-        (HashSet<Arranged>(HashIdentity.Reference))
-        ValueNone
-        Style.Default
-        buffer
-        tree
-    |> ignore
-
-    buffer, tree
+    ClientViewTestFixture.drawClient palette width height dispatch false state
 
 let frame width height dispatch state =
-    let buffer, tree =
-        drawFrame (TerminalTheme.createForBackground None) width height dispatch state
+    drawFrame (TerminalTheme.createForBackground None) width height dispatch state
+    |> ClientViewTestFixture.screen
 
-    String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ], tree
-
-let find key tree =
-    UiLayout.tryFind (fun node -> matchesMetric key node.Element.Key) tree
-    |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
+let find = ClientPanelScreenTestFixture.find
 
 let rec nodes (node: Arranged) =
     seq {
@@ -188,7 +141,8 @@ let configure (node: Arranged) =
         bindings.Bind(KeyPress.Of Key.Up, ignore)
     | Button _ ->
         UiDefaults.bind
-            (fun () -> node.Element)
+            (fun () -> node)
+            ignore
             (fun () -> UiInteractionState.Empty)
             UiViewState.Empty
             ignore

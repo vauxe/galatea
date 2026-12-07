@@ -14,10 +14,18 @@ module internal PanelView =
 
         let read slot action = send (PanelMsg.Read(slot, action))
 
+        let discoveryActivity = ModelPicker.discoveryActivity panel state
+
         let activities =
             [
                 for id in Option.toList panel.request do
-                    yield PanelWidgets.requestActivity state id
+                    let activity = PanelWidgets.requestActivity state id
+
+                    if activity <> "Loading…" || discoveryActivity.IsNone then
+                        yield activity
+
+                yield! Option.toList discoveryActivity
+
                 match panel.state with
                 | PanelPage.Settings _
                 | PanelPage.BackdropDim _ when state.preferencesPending.IsSome || ClientRequests.savingDefaults state ->
@@ -26,19 +34,12 @@ module internal PanelView =
             ]
             |> List.distinct
 
-        let feedback =
-            PanelWidgets.headingFeedback palette state (panel.name <> PanelKind.Notice) panel.notice
+        let alerts, transient =
+            PanelWidgets.statusFeedback palette state (panel.name <> PanelKind.Notice) panel.notice
 
-        let activity = activities |> List.map (TerminalTheme.secondary palette)
-
-        let spans =
-            [
-                for index, span in List.indexed (activity @ feedback) do
-                    if index > 0 then
-                        yield TerminalTheme.secondary palette " · "
-
-                    yield span
-            ]
+        let footerStatus =
+            (List.map (TerminalTheme.secondary palette) activities @ Option.toList transient)
+            |> PanelWidgets.separateStatus palette
 
         let notices =
             [
@@ -58,7 +59,11 @@ module internal PanelView =
                             ]
             ]
 
-        let status = PanelChrome.statusStrip panel.keyScope width height spans
+        let status =
+            alerts
+            |> PanelWidgets.separateStatus palette
+            |> PanelChrome.statusStrip panel.keyScope width height
+
         let occupied = status |> List.sumBy (fun row -> UiMeasure.height row width)
         let bodyWidth = PanelChrome.bodyWidth width
         let noticeRows = notices |> List.sumBy (fun row -> UiMeasure.height row bodyWidth)
@@ -103,6 +108,7 @@ module internal PanelView =
                     (ClientAction.CopySelection >> scoped)
                     retry
                     status
+                    footerStatus
                     { presentation with
                         header = header
                         body = notices @ presentation.body

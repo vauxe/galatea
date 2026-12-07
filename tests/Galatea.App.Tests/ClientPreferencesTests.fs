@@ -360,7 +360,6 @@ let private integration =
                         palette.Foreground
                         palette.RecessedWell
                         palette.Surface
-                        palette.FloatingSurface
                         palette.Selection
                         palette.Hover
                         palette.AddedBackground

@@ -219,7 +219,7 @@ module internal ConfigDetailActions =
                 | SettingsDetail.Hook _, SettingsCollection.Hooks -> openDetail detail state
                 | _ -> state, []
         | DetailAction.SetSessionPermission mode, PanelPage.Settings _, _ ->
-            SettingsActions.setSessionPermission mode state
+            SettingsActions.sessionPermission mode state.conversationDefaults state
         | DetailAction.ToggleRawPrompt, PanelPage.Settings _, _ when (conversation state).session.IsNone ->
             SettingsActions.actStepSetting (FormField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
         | DetailAction.SetSessionProfile name,

@@ -100,7 +100,7 @@ module internal ConfigDetailPanel =
                     (standardListHeight listFrame)
                     id
 
-            yield renderMenuHint frame "↑↓ move · Enter open · Esc back"
+            yield renderMenuHint frame "↑↓ move · Enter open"
         }
 
     let settings (frame: PanelRenderFrame) (local: ConfigDetailModel) =
@@ -145,7 +145,7 @@ module internal ConfigDetailPanel =
                                 activate (Some name)
                         ]
 
-                yield renderMenuHint frame "↑↓ select · Enter open · Esc back"
+                yield renderMenuHint frame "↑↓ select · Enter open"
             }
         | _ ->
             let actions =

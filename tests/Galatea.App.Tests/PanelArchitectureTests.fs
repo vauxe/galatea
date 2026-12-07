@@ -7,6 +7,25 @@ open Galatea.Tui
 
 open Galatea.App.ClientPanelTestFixture
 
+let private palette = TerminalTheme.createForBackground None
+
+let private keybar width state =
+    let buffer, tree = ClientConfigTestFixture.drawFrame palette width 40 ignore state
+    let scope = state.panel.Value.keyScope
+    let bar = find (scope.key "keybar") tree
+    Expect.equal bar.Bounds.Height 1 "the keybar takes one row"
+    buffer, tree, bar.Bounds.Y
+
+let private bodyTop state tree =
+    (find (panelKey "scroll" state) tree).Bounds.Y
+
+let private stableBody width pending settled =
+    let buffer, tree, y = keybar width pending
+    let idleBuffer, idleTree, idleY = keybar width settled
+    Expect.equal (bodyTop pending tree) (bodyTop settled idleTree) "the body stays in place"
+    Expect.equal y idleY "the keybar stays on the same row"
+    (buffer, tree, y), (idleBuffer, idleTree, idleY)
+
 let private receive notification state =
     ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
@@ -64,23 +83,40 @@ let tests =
     testList
         "panel architecture/unit"
         [
-            testCase "Config keeps activity and feedback visible with the filter focused"
+            testCase "Config keeps loading, saving and feedback in the keybar without moving its body"
             <| fun () ->
                 let loading =
                     initial ()
                     |> openPanel PanelKind.Settings
                     |> apply (ClientAction.FocusPanelFilter FormField.SettingsFilter)
 
-                let screen state = frame 120 64 ignore state |> fst
+                let confirmed =
+                    { loading with
+                        feedback = ClientFeedback.confirm "Copied." loading.feedback
+                    }
 
-                let before =
-                    screen
-                        { loading with
-                            feedback = ClientFeedback.confirm "Copied." loading.feedback
-                        }
+                let settled =
+                    loading
+                    |> receive (
+                        ServerFrame.Reply(
+                            HostReply.Settings(loading.panel.Value.request.Value, SettingsFixtures.defaults)
+                        )
+                    )
 
-                for word in [ "Loading…"; "✓ Copied." ] do
-                    Expect.stringContains before word "filter header exposes both states"
+                for width in [ 48; 80; 120 ] do
+                    let (buffer, _, y), _ = stableBody width confirmed settled
+                    let row = buffer.RowText y
+                    Expect.stringContains row "Loading… · ✓ Copied." "both statuses fit before the controls"
+
+                    Expect.isTrue
+                        (row.EndsWith("[Esc Clear filter]", System.StringComparison.Ordinal))
+                        "Escape is right aligned"
+
+                    for text, color in [ "Loading…", palette.Muted; "✓ Copied.", palette.Accent ] do
+                        let x = row.IndexOf(text, System.StringComparison.Ordinal)
+                        Expect.equal buffer[x, y].Style.Foreground color text
+
+                let before = frame 120 64 ignore confirmed |> fst
 
                 for row in
                     [
@@ -97,8 +133,8 @@ let tests =
 
                     Expect.stringContains line "Loading…" row
 
-                let pending =
-                    loading |> apply (ClientAction.StepSetting(FormField.Notifications, 1))
+                let pending, effects =
+                    settled |> act (ClientAction.StepSetting(FormField.Notifications, 1))
 
                 Expect.isSome pending.preferencesPending "preference write started"
 
@@ -106,12 +142,135 @@ let tests =
                     pending
                     |> apply (ClientAction.BrowseSetting(FormField.Avatar AvatarSettingField.Model))
 
-                let during = screen blocked
+                let operation =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.SavePreferences(id, _) -> Some id
+                        | _ -> None)
 
-                for word in [ "Saving…"; "Saving preferences…" ] do
-                    Expect.stringContains during word "pending local save remains visible"
+                let saved, _ =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.PreferencesSaved(operation, Ok pending.preferencesPending.Value.preferences))
+                        pending
 
-            testCase "History search reports searching while a copy confirmation is visible"
+                let (buffer, _, y), _ = stableBody 80 blocked saved
+
+                Expect.stringContains
+                    (buffer.RowText y)
+                    "Saving… · Saving preferences…"
+                    "pending local save uses the keybar"
+
+
+            testCase "Keybar prioritizes status over range, preserves tones on overflow, and keeps clean joins"
+            <| fun () ->
+                let scope: PanelKeyScope = { id = PanelId 1L }
+                let terminal = (initial ()).interaction.terminal
+
+                let status =
+                    [
+                        TerminalTheme.secondary palette "Loading… · "
+                        Ui.span "✓ Copied." (TerminalTheme.foreground palette.Accent)
+                    ]
+
+                let presentation =
+                    {
+                        surface = PanelSurface.Sheet
+                        header = PanelHeader.Title("Settings", "")
+                        body = List.replicate 12 (Ui.text "Setting")
+                        pinnedActions = []
+                        hint = "Enter apply"
+                        readers = Map.empty
+                        bindShortcuts = ignore
+                    }
+
+                let draw extra =
+                    let width = UiLayout.lineWidth status + TextWidth.measure "[Esc Close]" + extra
+
+                    let bounds =
+                        { Rect.Empty with
+                            Width = width
+                            Height = 6
+                        }
+
+                    let element =
+                        PanelChrome.render
+                            scope
+                            palette
+                            width
+                            bounds.Height
+                            terminal
+                            "Esc Close"
+                            ignore
+                            ignore
+                            ignore
+                            None
+                            []
+                            status
+                            presentation
+
+                    let tree = UiLayout.arrange terminal.View "" element bounds bounds
+
+                    let buffer =
+                        ClientViewTestFixture.drawArranged
+                            (TerminalTheme.theme palette)
+                            terminal.View
+                            ""
+                            ValueNone
+                            width
+                            bounds.Height
+                            tree
+
+                    let bar = find (scope.key "keybar") tree
+                    Expect.equal (bar.Bounds.Width, bar.Bounds.Height) (width, 1) "the keybar fills exactly one row"
+                    let y = bar.Bounds.Y
+                    let row = buffer.RowText y
+                    Expect.equal (TextWidth.measure row) width "the rendered line uses the exact display width"
+
+                    Expect.isTrue
+                        (row.EndsWith("[Esc Close]", System.StringComparison.Ordinal))
+                        "Escape stays right aligned"
+
+                    row, buffer, y
+
+                let clipped, buffer, y = draw -3
+                Expect.stringContains clipped "Loading… · ✓ Cop…[Esc Close]" "only the status tail is ellipsized"
+                Expect.equal buffer[0, y].Style.Foreground palette.Muted "loading tone"
+                Expect.equal buffer[clipped.IndexOf('✓'), y].Style.Foreground palette.Accent "confirmation tone"
+                Expect.equal buffer[clipped.LastIndexOf('…'), y].Style.Foreground palette.Accent "ellipsis tone"
+
+                let narrow, _, _ = draw 4
+
+                Expect.isTrue
+                    (narrow.EndsWith(" Loading… · ✓ Copied. [Esc Close]", System.StringComparison.Ordinal))
+                    "full status takes priority over the range"
+
+                for extra in [ 13; 16 ] do
+                    let row, _, _ = draw extra
+
+                    Expect.isTrue
+                        (row.EndsWith(" Loading… · ✓ Copied. 1–4/12 [Esc Close]", System.StringComparison.Ordinal))
+                        "status, range and Escape appear in order with single spaces"
+
+                    Expect.isFalse (row.Contains "Enter") "a hint that does not fit leaves no stub"
+
+            testCase "Backdrop dim renders its pending save in the keybar without adding rows"
+            <| fun () ->
+                let editing =
+                    ClientConfigTestFixture.config ()
+                    |> apply (ClientAction.OpenSettingChoice FormField.BackdropDim)
+                    |> ClientConfigTestFixture.set FormField.BackdropDim "75"
+
+                let pending, effects =
+                    act (panelMessage (PanelMsg.BackdropDim BackdropDimMsg.Save) editing) editing
+
+                Expect.isNonEmpty effects "the preference save is in flight"
+                Expect.equal pending.panel.Value.name PanelKind.BackdropDim "the editor stays open"
+                let (buffer, _, y), (idleBuffer, _, idleY) = stableBody 80 pending editing
+                Expect.stringContains (buffer.RowText y) "Saving…" "saving status appears in the bottom keybar"
+                Expect.isFalse ((idleBuffer.RowText idleY).Contains "Saving…") "idle editor has no save status"
+
+            testCase "History search keeps activity and a copy confirmation in the keybar"
             <| fun () ->
                 let search = initial () |> openPanel PanelKind.Search
 
@@ -121,17 +280,78 @@ let tests =
 
                 let pending = edited |> apply (ClientAction.SearchHistory None)
 
-                let screen, _ =
-                    frame
-                        100
-                        32
-                        ignore
-                        { pending with
-                            feedback = ClientFeedback.confirm "Copied." pending.feedback
-                        }
+                let confirmed =
+                    { pending with
+                        feedback = ClientFeedback.confirm "Copied." pending.feedback
+                    }
 
-                Expect.stringContains screen "Searching…" "verb identifies a history search"
-                Expect.stringContains screen "✓ Copied." "copy feedback survives alongside the search"
+                let settled =
+                    pending
+                    |> receive (
+                        ServerFrame.Reply(
+                            HostReply.History(
+                                pending.panel.Value.request.Value,
+                                "root",
+                                HistoryResponseFixtures.page [] [] None
+                            )
+                        )
+                    )
+
+                let (buffer, tree, y), (_, settledTree, _) = stableBody 48 confirmed settled
+
+                Expect.stringContains
+                    (buffer.RowText y)
+                    "Searching… · ✓ Copied."
+                    "search and copy feedback share the keybar"
+
+
+                Expect.equal
+                    (find (panelKey "query" confirmed) tree).Bounds.Y
+                    (find (panelKey "query" settled) settledTree).Bounds.Y
+                    "the search entry stays anchored"
+
+            testCase "Active conditions and attention notices wrap above the body in bold attention style"
+            <| fun () ->
+                let state = initial () |> openPanel PanelKind.Settings
+                let condition = "A connection problem needs attention before the next request."
+                let attention = "Check the active connection and retry when the host is reachable."
+
+                let state =
+                    { state with
+                        feedback =
+                            state.feedback
+                            |> ClientFeedback.report FeedbackOwner.Connection "test" None condition
+                            |> ClientFeedback.select state.active.target
+                            |> ClientFeedback.attention attention
+                    }
+
+                let buffer, tree, y = keybar 44 state
+                let heading = (find (panelKey "heading" state) tree).Bounds
+                let top = bodyTop state tree
+
+                let status =
+                    [ for row in heading.Bottom .. top - 1 -> (buffer.RowText row).Trim() ]
+                    |> String.concat " "
+
+                for message in [ condition; attention ] do
+                    Expect.stringContains status ("! " + message) "the full alert is readable across rows"
+
+                let markers =
+                    [
+                        for row in heading.Bottom .. top - 1 do
+                            let x = (buffer.RowText row).IndexOf('!')
+
+                            if x >= 0 then
+                                yield buffer[x, row].Style
+                    ]
+
+                Expect.hasLength markers 2 "both alerts have a marker"
+
+                for style in markers do
+                    Expect.equal style.Foreground palette.Attention "attention foreground"
+                    Expect.equal (style.Attributes &&& TextAttributes.Bold) TextAttributes.Bold "bold attention"
+
+                Expect.stringContains (buffer.RowText y) "Loading…" "the keybar still shows activity"
 
             testCase "Profiles show loading, offline refusals and attention styling"
             <| fun () ->
@@ -373,10 +593,9 @@ let tests =
                         description = "Use wider columns"
                     }
 
-                let picker = ChoicePicker.init "Width" [ value ] None (Some false) false
-                let updated, _ = ChoicePicker.update ChoicePickerAction.ToggleDefault picker
-                let _, selected = ChoicePicker.update (ChoicePickerAction.Confirm value.key) updated
-                Expect.equal selected (Some(ChoiceOutcome.Confirmed(value, Some true))) "returns a value and save flag"
+                let picker = ChoicePicker.init "Width" [ value ] None false
+                let _, selected = ChoicePicker.update (ChoicePickerAction.Confirm value.key) picker
+                Expect.equal selected (Some(ChoiceOutcome.Confirmed value)) "returns the selected value"
 
             testCase "a busy preference write keeps the rejected choice in its Dock"
             <| fun () ->
@@ -682,7 +901,7 @@ let tests =
 
                 Expect.isEmpty replacement.interaction.readers "replaced reader is evicted"
 
-            testCase "Status accepts an empty reply on scroll and moves focus only when a list arrives"
+            testCase "Status keeps focus on the scroll area as host lists arrive"
             <| fun () ->
                 let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
                 let scope = opened.panel.Value.keyScope
@@ -709,23 +928,16 @@ let tests =
 
                 Expect.equal received.panel.Value.request None "the matching reply retires the request"
 
-                Expect.equal
-                    received.focusOrigin.key
-                    (Some(scope.key "sessions"))
-                    "list gets focus on the same transition"
+                Expect.equal received.focusOrigin.key (Some scroll) "the reply preserves focus"
 
                 let _, tree = frame 80 24 ignore received
                 let targets = UiLayout.focusables (UiFocus.scopeOf tree) ""
-                let candidates = PanelRouter.focusCandidates received.panel.Value
 
-                let fallback =
-                    targets
-                    |> List.filter (fun target -> target.Key <> scope.key "sessions")
-                    |> FocusResolver.resolve candidates
+                Expect.isTrue
+                    (targets |> List.exists (fun target -> target.Key = scope.key "sessions"))
+                    "list is reachable"
 
-                Expect.equal (fallback |> Option.map _.Key) (Some scroll) "missing list falls back to scroll"
-
-            testCase "Status accepts its pending reply while covered and restores list focus"
+            testCase "Status accepts its pending reply while covered and restores scroll focus"
             <| fun () ->
                 let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
                 let scope = opened.panel.Value.keyScope
@@ -742,9 +954,9 @@ let tests =
                 Expect.equal (statusState parent).snapshot (Some statusWithSession) "covered instance accepted reply"
 
                 let restored = accepted |> apply ClientAction.ClosePanel
-                Expect.equal restored.focusOrigin.key (Some(scope.key "sessions")) "covered focus intent is restored"
+                Expect.equal restored.focusOrigin.key (Some(scope.key "scroll")) "covered scroll focus is restored"
 
-            testCase "a covered Status scrolls its newly focused Session list into the 40 by 10 viewport"
+            testCase "a covered Status preserves its top viewport when the Session list arrives"
             <| fun () ->
                 let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
                 let scope = opened.panel.Value.keyScope
@@ -757,17 +969,10 @@ let tests =
                     |> receive (ServerFrame.Reply(HostReply.HostStatus(statusRequest effects, statusWithSession)))
                     |> apply ClientAction.ClosePanel
 
-                let listKey = scope.key "sessions"
-                Expect.equal restored.focusOrigin.key (Some listKey) "focus returns to the Session list"
-                let _, tree = frame 40 10 ignore restored
-                let list = find listKey tree
-                Expect.isGreaterThan list.Clip.Height 0 "the focused list has a visible row"
-                Expect.isGreaterThan list.Clip.Width 0 "the visible row fits the narrow viewport"
-
-                let _, manuallyScrolled =
-                    restored |> withScroll (scope.key "scroll") 0 |> frame 40 10 ignore
-
-                Expect.equal (find listKey manuallyScrolled).Clip.Height 0 "the old scroll offset would hide the list"
+                Expect.equal restored.focusOrigin.key (Some(scope.key "scroll")) "focus returns to the scroll area"
+                let screen, _ = frame 40 10 ignore restored
+                Expect.stringContains screen "Session" "the top section is visible"
+                Expect.isFalse (screen.Contains "Active sessions") "the viewport stays at the top"
 
             testCase "Status reconnect discards covered host data and fetches a fresh snapshot on return"
             <| fun () ->
@@ -1094,8 +1299,9 @@ let tests =
                     context
                     |> apply (ClientAction.VisitSession("root", SessionDestination.Call(CallRef.Call "call-1")))
 
-                Expect.equal call.focusOrigin.key (Some(panelKey "reader-call" call)) "Call opens on its reader"
-                let _, tree = frame 80 24 ignore call
+                let screen, tree = frame 80 24 ignore call
+                Expect.stringContains screen "Waiting for task details." "pending call explains the wait"
+                Expect.isFalse (screen.Contains "Result: Unavailable") "pending call omits the empty result"
                 let targets = UiLayout.focusables (UiFocus.scopeOf tree) ""
 
                 let fallback =
@@ -1135,8 +1341,14 @@ let tests =
 
                 Expect.equal
                     alerts.focusOrigin.key
-                    (Some(panelKey "dismiss-notice" alerts))
-                    "Alerts opens on its first action"
+                    (Some(panelKey "reader-summary" alerts))
+                    "Alerts opens on its summary"
+
+                let afterEnter, _ = routeFocused "Enter" alerts
+                Expect.equal afterEnter.feedback.notice alerts.feedback.notice "Enter leaves the notice visible"
+
+                let empty, _ = frame 80 24 ignore (initial () |> openPanel PanelKind.Notice)
+                Expect.isFalse (empty.Contains "[Hide notice]") "the empty panel has no dismiss action"
 
                 let panel = alerts.panel.Value
 
@@ -1350,21 +1562,19 @@ let tests =
                     Expect.isNone secondPage.panel.Value.request "the search request settles"
                 | page -> failtestf "Expected Search, got %O" page
 
-            testCase "composer trays own their selection and input without allocating panel instances"
+            testCase "composer trays handle input without allocating panel instances"
             <| fun () ->
                 let draft = ClientState.create "/project" "draft"
                 let opened = draft |> apply ClientAction.OpenShortcuts
-                let down, _ = routeFocused "Down" opened
-                let up, _ = routeFocused "Up" down
-                Expect.equal down.interaction.composerTray (ComposerTray.Shortcuts 1) "Down selects the next row"
-                Expect.equal up.interaction.composerTray (ComposerTray.Shortcuts 0) "Up selects the previous row"
+                let focused = resolveFocused opened
+                Expect.equal focused.interaction.terminal.FocusedKey ComposerTray.shortcutsKey "the grid owns focus"
 
-                let typed, effects = typeFocused "hello" down
+                let typed, effects = typeFocused "hello" opened
                 Expect.isEmpty effects "typing does not send a message"
                 Expect.equal (ClientState.composerEditor typed).Text "hello" "the first key is forwarded"
                 Expect.equal typed.interaction.composerTray ComposerTray.None "typing dismisses Shortcuts"
 
-                let pasted = down |> apply (ClientAction.PasteComposerText "@literal")
+                let pasted = opened |> apply (ClientAction.PasteComposerText "@literal")
                 Expect.equal (ClientState.composerEditor pasted).Text "@literal" "paste forwards literal text"
                 Expect.equal pasted.interaction.composerTray ComposerTray.None "paste dismisses Shortcuts"
 
@@ -1383,7 +1593,7 @@ let tests =
                 | ComposerTray.Slash 0 -> ()
                 | other -> failtestf "Expected Slash, got %O" other
 
-                for state in [ opened; down; up; typed; pasted; edited; slash ] do
+                for state in [ focused; typed; pasted; edited; slash ] do
                     Expect.isNone state.panel "the active panel slot stays empty"
                     Expect.isEmpty state.coveredPanels "no tray creates a covered panel"
 

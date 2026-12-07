@@ -627,6 +627,8 @@ type internal TerminalRunLoop<'Layout>
 
                                 handled <- handled + 1
 
+                            callbacks.AfterUpdate()
+
                             if inputChanged then
                                 dirty <- true
 
@@ -634,7 +636,6 @@ type internal TerminalRunLoop<'Layout>
                                 if run.Suspension.IsNone && not run.Cancellation.IsCancellationRequested then
                                     callbacks.PrepareLayout()
 
-                            callbacks.AfterUpdate()
                         else
                             finishInput ()
 

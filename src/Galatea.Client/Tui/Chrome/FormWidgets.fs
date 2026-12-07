@@ -50,6 +50,7 @@ module internal FormWidgets =
                 binding.placeholder
                 editor
                 (fun next -> renderChangePage frame (PanelAction.SetField(key, next)))
+                ignore
         | DetailInput.Multiline -> renderMultilineEditor frame field.label key value
         | DetailInput.Path ->
             Ui.horizontal
@@ -94,20 +95,15 @@ module internal FormWidgets =
                              bindings.Bind(KeyPress.Of Key.Space, step 1)
                              bindings.Bind(KeyPress.Of Key.Enter, binding.accept))
                      else
-                         Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground frame.palette.SecondaryAccent) ] ]
+                         Ui.inlineButton (TerminalTheme.foreground frame.palette.SecondaryAccent) label (step 1)
                          |> Ui.fixedWidth valueWidth
-                         |> Ui.focusable
                          |> Ui.key (buttonKey frame.panel (("detail:choice:" + fieldKey)))
                          |> Ui.bind (fun bindings ->
                              TerminalKeys.configureNavigation bindings
-                             bindings.Click <- Some(fun _ -> step 1 ())
                              bindings.Bind(KeyPress.Of Key.Left, step -1)
 
                              for press in [ Key.Right; Key.Space; Key.Enter ] do
-                                 bindings.Bind(KeyPress.Of press, step 1)
-
-                             bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                             bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)))
+                                 bindings.Bind(KeyPress.Of press, step 1)))
                     following
                     Ui.empty |> Ui.fillWidth
                 ]

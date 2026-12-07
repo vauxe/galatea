@@ -2,6 +2,7 @@ module Galatea.Terminal.TerminalFlowTests
 
 open System
 open System.Diagnostics
+open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -54,6 +55,34 @@ let tests =
             testList
                 "unit"
                 [
+                    testCaseTask "DA1 ends a probe with only partial DECRQM replies"
+                    <| fun () ->
+                        task {
+                            use mailbox = new UiMailbox()
+                            use writer = new TerminalWriter(ignore)
+                            let buffered = Queue<UiDelivery>()
+                            let originalModes = Dictionary<int, ModeSetting>()
+
+                            do!
+                                mailbox.SendInputAsync(
+                                    [
+                                        Reply(ModeReport(2026, ModeSetting.Disabled))
+                                        Reply(DeviceAttributes "62;4;22")
+                                    ],
+                                    CancellationToken.None
+                                )
+
+                            let! capabilities, finished =
+                                (TerminalCapabilities.probe mailbox buffered writer originalModes CancellationToken.None)
+                                    .WaitAsync(TimeSpan.FromMilliseconds 225.)
+
+                            Expect.isTrue capabilities.Sixel "the DA1 response is retained"
+                            Expect.isTrue capabilities.SynchronizedOutput "supported mode result is retained"
+                            Expect.isNone capabilities.ColorUpdateMode "unsupported queries do not delay startup"
+                            Expect.equal originalModes.Count 1 "only reported modes are saved"
+                            Expect.isFalse finished "the terminal session can start"
+                        }
+
                     testCaseTask "input capacity includes dequeued work and control signals stay independent"
                     <| fun () ->
                         task {

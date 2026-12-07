@@ -1,6 +1,9 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Generic
+open System.Runtime.CompilerServices
+open System.Threading
 open Galatea.App.Common
 open Galatea.Terminal
 
@@ -48,8 +51,6 @@ type TerminalPalette =
         RecessedWell: Color
         /// Raised surface for input, user cards, and drawers.
         Surface: Color
-        /// Floating surface for overlays and the omni-palette.
-        FloatingSurface: Color
         /// Backdrop scrim target color used when dimming underlying layers.
         Scrim: Color
         /// Primary phosphor carrier accent (Miku cyan on dark, studio teal on light).
@@ -66,6 +67,7 @@ type TerminalPalette =
         SelectedText: Color
         /// Translucent selection wash that preserves legible syntax foregrounds.
         SelectionTint: Color
+        ColorDepth: ColorDepth
         Hover: Color
         /// Syntax colors for code, readable on the code surface.
         Keyword: Color
@@ -101,7 +103,7 @@ module TerminalTheme =
 
     let contrast = ColorPalette.contrast
 
-    let private ansi =
+    let private ansi depth =
         {
             Background = Default
             CursorColor = Default
@@ -148,7 +150,6 @@ module TerminalTheme =
             Foreground = Default
             RecessedWell = Default
             Surface = Default
-            FloatingSurface = Default
             Scrim = Default
             Accent = Indexed 6uy
             SecondaryAccent = Indexed 5uy
@@ -160,6 +161,7 @@ module TerminalTheme =
             Selection = Default
             SelectedText = Indexed 6uy
             SelectionTint = Default
+            ColorDepth = depth
             Hover = Default
             Keyword = Indexed 5uy
             Literal = Indexed 2uy
@@ -188,10 +190,23 @@ module TerminalTheme =
         | color -> color
 
     let private black, white = hex 0, hex 0xFFFFFF
-    let private surfaces colors = colors @ List.map quantized colors
+
+    let private surfaces depth colors =
+        if depth = Palette256 then
+            colors @ List.map quantized colors
+        else
+            colors
 
     let private worstContrast backgrounds color =
         backgrounds |> List.map (contrast color) |> List.min
+
+    let private outputContrast depth backgrounds color =
+        let original = worstContrast backgrounds color
+
+        if depth = Palette256 then
+            min original (worstContrast backgrounds (quantized color))
+        else
+            original
 
     let private strongestInk backgrounds =
         if worstContrast backgrounds black > worstContrast backgrounds white then
@@ -201,16 +216,12 @@ module TerminalTheme =
 
     // Palette256 rounds again at output. Check that rendered pair too, so a
     // barely readable RGB foreground cannot fall below 4.5 after quantization.
-    let private readableOn backgrounds ink color =
+    let private readableOn depth backgrounds ink color =
         let worst = backgrounds |> List.minBy (contrast ink)
         let adjusted = ColorPalette.ensureReadable worst ink color
 
         let readable candidate =
-            let rounded = quantized candidate
-
-            backgrounds
-            |> List.forall (fun background ->
-                contrast candidate background >= 4.5 && contrast rounded background >= 4.5)
+            outputContrast depth backgrounds candidate >= 4.5
 
         if readable adjusted then
             adjusted
@@ -219,13 +230,11 @@ module TerminalTheme =
             |> Seq.map (fun step -> ColorPalette.blend adjusted ink (float step / 255.))
             |> Seq.tryFind readable
             |> Option.defaultWith (fun () ->
-                [ adjusted; ink; black; white ]
-                |> List.maxBy (fun candidate ->
-                    min (worstContrast backgrounds candidate) (worstContrast backgrounds (quantized candidate))))
+                [ adjusted; ink; black; white ] |> List.maxBy (outputContrast depth backgrounds))
 
-    let private createPalette custom theme reportedBackground reportedForeground =
+    let private createPalette depth custom theme reportedBackground reportedForeground =
         match theme, reportedBackground with
-        | ClientTheme.Auto, None -> ansi
+        | ClientTheme.Auto, None -> ansi depth
         | _ ->
             let automatic = theme = ClientTheme.Auto
             let native = reportedBackground |> Option.map rgb
@@ -317,7 +326,7 @@ module TerminalTheme =
                 if automatic then
                     preferLight canvas
                 else
-                    strongestInk (surfaces [ canvas ]) = black
+                    strongestInk (surfaces depth [ canvas ]) = black
 
             let ink = if light then black else white
             let away = if light then white else black
@@ -325,7 +334,7 @@ module TerminalTheme =
             // that cannot carry the common text ink at both supported color depths.
             let safeFill fill =
                 let safe candidate =
-                    contrast ink candidate >= 4.5 && contrast ink (quantized candidate) >= 4.5
+                    outputContrast depth [ ink ] candidate >= 4.5
 
                 if safe fill then
                     fill
@@ -338,7 +347,7 @@ module TerminalTheme =
             let surfaceInk = if contrast ink background >= 9. then ink else away
 
             let nativeSurface amount =
-                ColorPalette.blend background surfaceInk amount |> readableOn [ ink ] away
+                ColorPalette.blend background surfaceInk amount |> readableOn depth [ ink ] away
 
             let stage = if automatic then nativeSurface 0.04 else background
 
@@ -351,15 +360,6 @@ module TerminalTheme =
                     |> Option.defaultWith (fun () -> nativeSurface 0.07)
                     |> safeFill
 
-            let floating =
-                if automatic then
-                    nativeSurface 0.14
-                else
-                    first [ "editorWidget.background"; "quickInput.background"; "menu.background" ]
-                    |> Option.map paint
-                    |> Option.defaultWith (fun () -> nativeSurface 0.13)
-                    |> safeFill
-
             let wash color amount =
                 let tint = ColorPalette.blend background color amount
 
@@ -370,9 +370,7 @@ module TerminalTheme =
 
                     seq { 0..255 }
                     |> Seq.map (fun step -> ColorPalette.blend tint away (float step / 255.))
-                    |> Seq.find (fun candidate ->
-                        contrast ink candidate >= minimum
-                        && contrast ink (quantized candidate) >= minimum)
+                    |> Seq.find (fun candidate -> outputContrast depth [ ink ] candidate >= minimum)
                 else
                     safeFill tint
 
@@ -410,28 +408,6 @@ module TerminalTheme =
             let inactiveSelectionTint =
                 overlay [ "list.inactiveSelectionBackground"; "editor.inactiveSelectionBackground" ] keyword 0.14
 
-            let backgrounds =
-                let painted =
-                    [
-                        stage
-                        surface
-                        floating
-                        hover
-                        selectionTint
-                        inactiveSelectionTint
-                        keycapBackground
-                        slashCommandBackground
-                        findMatchBackground
-                        findHighlightBackground
-                    ]
-
-                if automatic then
-                    background :: surfaces painted
-                else
-                    surfaces (background :: painted)
-
-            let readable = readableOn backgrounds ink
-
             let editorFg =
                 first [ "editor.foreground" ]
                 |> Option.orElse data.globalForeground
@@ -447,20 +423,26 @@ module TerminalTheme =
                 else
                     editorFg
 
-            let foreground = readable preferred
+            let foreground =
+                if automatic then
+                    readableOn depth (surfaces depth [ background; stage; surface ]) ink preferred
+                else
+                    preferred
+
+            let onFills fills color =
+                let backgrounds = surfaces depth fills
+                readableOn depth backgrounds (strongestInk backgrounds) color
 
             let selection =
                 color "button.background" [ "list.activeSelectionBackground"; "focusBorder" ]
 
             let selection =
-                let backgrounds = surfaces [ selection ]
+                let backgrounds = surfaces depth [ selection ]
 
                 if worstContrast backgrounds (strongestInk backgrounds) >= 4.5 then
                     selection
                 else
                     safeFill selection
-
-            let buttonBackgrounds = surfaces [ selection ]
 
             let structural key related =
                 VsCodeTheme.composite background (sample key related)
@@ -469,10 +451,9 @@ module TerminalTheme =
                 Background = if automatic then Default else background
                 RecessedWell = stage
                 Surface = surface
-                FloatingSurface = floating
                 Scrim =
                     if automatic then
-                        readableOn [ ink ] away background
+                        readableOn depth [ ink ] away background
                     else
                         first [ "editorCursor.background" ]
                         |> Option.map paint
@@ -485,13 +466,13 @@ module TerminalTheme =
                         |> safeFill
                 Selection = selection
                 SelectedText =
-                    readableOn
-                        buttonBackgrounds
-                        (strongestInk buttonBackgrounds)
+                    onFills
+                        [ selection ]
                         (color "button.foreground" [ "list.activeSelectionForeground"; "editor.foreground" ])
                 Foreground = foreground
                 Hover = hover
                 SelectionTint = selectionTint
+                ColorDepth = depth
                 AddedBackground = addedBackground
                 RemovedBackground = removedBackground
                 FindMatchBackground = findMatchBackground
@@ -500,147 +481,113 @@ module TerminalTheme =
                 SlashCommandBackground = slashCommandBackground
                 InactiveSelectionTint = inactiveSelectionTint
                 Hairline = structural "widget.border" [ "panel.border"; "contrastBorder" ]
-                ComposerBorder = readable (structural "panel.border" [ "widget.border"; "contrastBorder" ])
+                ComposerBorder = structural "panel.border" [ "widget.border"; "contrastBorder" ]
                 CheckpointRule = structural "chat.checkpointSeparator" [ "panel.border"; "widget.border" ]
                 TreeGuide = structural "tree.indentGuidesStroke" [ "editorIndentGuide.background1"; "widget.border" ]
                 CursorColor = color "terminalCursor.foreground" [ "editorCursor.foreground"; "editor.foreground" ]
                 Placeholder =
-                    readable (
-                        color "input.placeholderForeground" [ "descriptionForeground"; "editorInlayHint.foreground" ]
-                    )
-                Info = readable (color "editorInfo.foreground" [ "terminal.ansiBlue" ])
-                MatchHighlight = readable (color "list.highlightForeground" [ "focusBorder"; "textLink.foreground" ])
-                SlashCommand = readable (color "chat.slashCommandForeground" [ "textLink.foreground"; "focusBorder" ])
+                    color "input.placeholderForeground" [ "descriptionForeground"; "editorInlayHint.foreground" ]
+                Info = color "editorInfo.foreground" [ "terminal.ansiBlue" ]
+                MatchHighlight =
+                    onFills
+                        [ findMatchBackground; findHighlightBackground ]
+                        (color "list.highlightForeground" [ "focusBorder"; "textLink.foreground" ])
+                SlashCommand = color "chat.slashCommandForeground" [ "textLink.foreground"; "focusBorder" ]
                 EditedFile =
-                    readable (
-                        color
-                            "chat.editedFileForeground"
-                            [ "gitDecoration.modifiedResourceForeground"; "editorInfo.foreground" ]
-                    )
-                Gauge = readable (color "gauge.foreground" [ "editorInfo.foreground"; "terminal.ansiBlue" ])
-                GaugeWarning =
-                    readable (color "gauge.warningForeground" [ "editorWarning.foreground"; "terminal.ansiYellow" ])
+                    color
+                        "chat.editedFileForeground"
+                        [ "gitDecoration.modifiedResourceForeground"; "editorInfo.foreground" ]
+                Gauge = color "gauge.foreground" [ "editorInfo.foreground"; "terminal.ansiBlue" ]
+                GaugeWarning = color "gauge.warningForeground" [ "editorWarning.foreground"; "terminal.ansiYellow" ]
                 GaugeError =
-                    readable (
-                        color
-                            "gauge.errorForeground"
-                            [ "editorError.foreground"; "errorForeground"; "terminal.ansiRed" ]
-                    )
-                KeycapForeground = readable (color "keybindingLabel.foreground" [ "foreground"; "editor.foreground" ])
-                SectionHeader = readable (color "settings.headerForeground" [ "sideBarTitle.foreground"; "foreground" ])
-                AlertNote =
-                    readable (color "markdownAlert.note.foreground" [ "editorInfo.foreground"; "terminal.ansiBlue" ])
+                    color "gauge.errorForeground" [ "editorError.foreground"; "errorForeground"; "terminal.ansiRed" ]
+                KeycapForeground = color "keybindingLabel.foreground" [ "foreground"; "editor.foreground" ]
+                SectionHeader = color "settings.headerForeground" [ "sideBarTitle.foreground"; "foreground" ]
+                AlertNote = color "markdownAlert.note.foreground" [ "editorInfo.foreground"; "terminal.ansiBlue" ]
                 AlertTip =
-                    readable (
-                        color
-                            "markdownAlert.tip.foreground"
-                            [ "gitDecoration.addedResourceForeground"; "terminal.ansiGreen" ]
-                    )
-                AlertImportant = readable (color "markdownAlert.important.foreground" [ "terminal.ansiMagenta" ])
+                    color
+                        "markdownAlert.tip.foreground"
+                        [ "gitDecoration.addedResourceForeground"; "terminal.ansiGreen" ]
+                AlertImportant = color "markdownAlert.important.foreground" [ "terminal.ansiMagenta" ]
                 AlertWarning =
-                    readable (
-                        color "markdownAlert.warning.foreground" [ "editorWarning.foreground"; "terminal.ansiYellow" ]
-                    )
-                AlertCaution =
-                    readable (color "markdownAlert.caution.foreground" [ "editorError.foreground"; "errorForeground" ])
-                Muted = readable (color "descriptionForeground" [ "editorInlayHint.foreground"; "foreground" ])
-                SecondaryAccent =
-                    readable (color "editorCursor.foreground" [ "terminalCursor.foreground"; "focusBorder" ])
-                Attention = readable warning
-                Error = readable error
-                Link = readable (color "textLink.foreground" [ "terminal.ansiCyan"; "focusBorder" ])
-                Added = readableOn (backgrounds @ surfaces [ addedBackground ]) ink added
+                    color "markdownAlert.warning.foreground" [ "editorWarning.foreground"; "terminal.ansiYellow" ]
+                AlertCaution = color "markdownAlert.caution.foreground" [ "editorError.foreground"; "errorForeground" ]
+                Muted = color "descriptionForeground" [ "editorInlayHint.foreground"; "foreground" ]
+                SecondaryAccent = color "editorCursor.foreground" [ "terminalCursor.foreground"; "focusBorder" ]
+                Attention = warning
+                Error = error
+                Link = color "textLink.foreground" [ "terminal.ansiCyan"; "focusBorder" ]
+                Added = onFills [ addedBackground ] added
                 ListMarker =
-                    readable (
-                        syntax [ "markup.list"; "punctuation.definition.list.begin.markdown" ] [] (fun () -> keyword)
-                    )
+                    syntax [ "markup.list"; "punctuation.definition.list.begin.markdown" ] [] (fun () -> keyword)
                 TableBorder =
-                    readable (
-                        syntax [ "markup.table"; "punctuation.separator" ] [] (fun () ->
-                            structural "widget.border" [ "panel.border" ])
-                    )
+                    syntax [ "markup.table"; "punctuation.separator" ] [] (fun () ->
+                        structural "widget.border" [ "panel.border" ])
                 HeadingPunctuation =
-                    readable (
-                        syntax [ "punctuation.definition.heading.markdown"; "markup.heading" ] [] (fun () -> heading)
-                    )
+                    syntax [ "punctuation.definition.heading.markdown"; "markup.heading" ] [] (fun () -> heading)
                 Macro =
-                    readable (
-                        syntax
-                            [
-                                "meta.decorator"
-                                "entity.name.function.macro"
-                                "entity.name.function.preprocessor"
-                                "meta.preprocessor"
-                            ]
-                            [ "macro"; "decorator" ]
-                            (seedSyntax "meta.decorator")
-                    )
+                    syntax
+                        [
+                            "meta.decorator"
+                            "entity.name.function.macro"
+                            "entity.name.function.preprocessor"
+                            "meta.preprocessor"
+                        ]
+                        [ "macro"; "decorator" ]
+                        (seedSyntax "meta.decorator")
                 Variable =
-                    readable (
-                        syntax
-                            [ "variable.other.normal.shell"; "variable.other"; "variable" ]
-                            [ "variable" ]
-                            (seedSyntax "variable.other.normal.shell")
-                    )
+                    syntax
+                        [ "variable.other.normal.shell"; "variable.other"; "variable" ]
+                        [ "variable" ]
+                        (seedSyntax "variable.other.normal.shell")
                 Section =
-                    readable (
-                        syntax
-                            [
-                                "entity.name.section.group-title.ini"
-                                "entity.name.section"
-                                "entity.name.class"
-                                "entity.name.type"
-                            ]
-                            [ "class"; "namespace" ]
-                            (seedSyntax "entity.name.section.group-title.ini")
-                    )
-                Regex = readable (syntax [ "string.regexp"; "string" ] [ "regexp" ] (seedSyntax "string.regexp"))
-                Accent = readable keyword
-                Keyword = readable keyword
-                Literal = readable literal
-                Comment = readable comment
-                Number = readable (syntax [ "constant.numeric" ] [ "number" ] (seedSyntax "constant.numeric"))
+                    syntax
+                        [
+                            "entity.name.section.group-title.ini"
+                            "entity.name.section"
+                            "entity.name.class"
+                            "entity.name.type"
+                        ]
+                        [ "class"; "namespace" ]
+                        (seedSyntax "entity.name.section.group-title.ini")
+                Regex = syntax [ "string.regexp"; "string" ] [ "regexp" ] (seedSyntax "string.regexp")
+                Accent = keyword
+                Keyword = keyword
+                Literal = literal
+                Comment = comment
+                Number = syntax [ "constant.numeric" ] [ "number" ] (seedSyntax "constant.numeric")
                 Constant =
-                    readable (
-                        syntax
-                            [ "constant.language"; "constant.other"; "constant" ]
-                            [ "enumMember"; "constant" ]
-                            (seedSyntax "constant.language")
-                    )
+                    syntax
+                        [ "constant.language"; "constant.other"; "constant" ]
+                        [ "enumMember"; "constant" ]
+                        (seedSyntax "constant.language")
                 TypeName =
-                    readable (
-                        syntax
-                            [ "entity.name.type"; "support.type"; "entity.name.class" ]
-                            [ "type"; "class"; "interface" ]
-                            (seedSyntax "entity.name.type")
-                    )
-                Function = readable func
-                Operator = readable (syntax [ "keyword.operator" ] [ "operator" ] (seedSyntax "keyword.operator"))
+                    syntax
+                        [ "entity.name.type"; "support.type"; "entity.name.class" ]
+                        [ "type"; "class"; "interface" ]
+                        (seedSyntax "entity.name.type")
+                Function = func
+                Operator = syntax [ "keyword.operator" ] [ "operator" ] (seedSyntax "keyword.operator")
                 Punctuation =
-                    readable (
-                        syntax
-                            [ "punctuation.separator"; "punctuation.definition"; "punctuation" ]
-                            []
-                            (seedSyntax "punctuation.separator")
-                    )
+                    syntax
+                        [ "punctuation.separator"; "punctuation.definition"; "punctuation" ]
+                        []
+                        (seedSyntax "punctuation.separator")
                 Property =
-                    readable (
-                        syntax
-                            [
-                                "variable.other.property"
-                                "support.type.property-name"
-                                "entity.other.attribute-name"
-                                "variable.other.member"
-                            ]
-                            [ "property"; "parameter" ]
-                            (seedSyntax "variable.other.property")
-                    )
-                Heading = readable heading
-                InlineCode =
-                    readable (syntax [ "markup.inline.raw"; "markup.raw"; "markup.fenced_code" ] [] (fun () -> literal))
-                Quote = readable (syntax [ "markup.quote" ] [] (fun () -> comment))
-                Removed = readableOn (backgrounds @ surfaces [ removedBackground ]) ink removed
-                Hunk = readable keyword
+                    syntax
+                        [
+                            "variable.other.property"
+                            "support.type.property-name"
+                            "entity.other.attribute-name"
+                            "variable.other.member"
+                        ]
+                        [ "property"; "parameter" ]
+                        (seedSyntax "variable.other.property")
+                Heading = heading
+                InlineCode = syntax [ "markup.inline.raw"; "markup.raw"; "markup.fenced_code" ] [] (fun () -> literal)
+                Quote = syntax [ "markup.quote" ] [] (fun () -> comment)
+                Removed = onFills [ removedBackground ] removed
+                Hunk = keyword
                 ChartColors =
                     [|
                         for name, ansiName in
@@ -651,12 +598,12 @@ module TerminalTheme =
                                 "orange", "BrightYellow"
                                 "yellow", "Yellow"
                                 "red", "Red"
-                            ] -> readable (color ("charts." + name) [ "terminal.ansi" + ansiName ])
+                            ] -> color ("charts." + name) [ "terminal.ansi" + ansiName ]
                     |]
                 GroupColors =
                     [|
                         for index, ansiName in Array.indexed [| "Cyan"; "Blue"; "Green"; "Magenta"; "Yellow" |] ->
-                            readable (color $"scmGraph.foreground{index + 1}" [ "terminal.ansi" + ansiName ])
+                            color $"scmGraph.foreground{index + 1}" [ "terminal.ansi" + ansiName ]
                     |]
                 IndentGuides =
                     [|
@@ -706,7 +653,7 @@ module TerminalTheme =
         struct (backdrop, foreground)
 
     let internal ansi16WithBackdrop backdrop =
-        { ansi with
+        { ansi Palette16 with
             RecessedWell = backdrop.RecessedWell
             Scrim = backdrop.Scrim
         }
@@ -722,7 +669,7 @@ module TerminalTheme =
             | _ -> theme, None
 
         let palette =
-            createPalette custom theme capabilities.Background capabilities.Foreground
+            createPalette capabilities.Output.ColorDepth custom theme capabilities.Background capabilities.Foreground
 
         if capabilities.Output.ColorDepth = Palette16 then
             ansi16WithBackdrop palette
@@ -735,54 +682,9 @@ module TerminalTheme =
     let createForCapabilities capabilities = resolve ClientTheme.Auto capabilities
 
     let createForBackground reportedBackground =
-        createPalette None ClientTheme.Auto reportedBackground None
+        createPalette TrueColor None ClientTheme.Auto reportedBackground None
 
-    let private backdropContrast (palette: TerminalPalette) =
-        match palette.Scrim with
-        | Rgb _ as scrim ->
-            let ink = strongestInk (surfaces [ scrim ])
-            let referenceScrim = ColorPalette.blend ink scrim 0.72
-
-            // Mid-gray scrims can exhaust this polarity's contrast budget.
-            // Do not let ensureReadable flip text to the opposite polarity.
-            if contrast ink referenceScrim < 4.5 then
-                None
-            else
-                let backgrounds =
-                    if contrast ink (quantized referenceScrim) >= 4.5 then
-                        [ referenceScrim; quantized referenceScrim ]
-                    else
-                        [ referenceScrim ]
-
-                let painted =
-                    [
-                        palette.RecessedWell
-                        palette.Surface
-                        palette.FloatingSurface
-                        palette.SelectionTint
-                        palette.InactiveSelectionTint
-                        palette.Hover
-                        palette.AddedBackground
-                        palette.RemovedBackground
-                    ]
-                    |> List.filter (function
-                        | Rgb _ -> true
-                        | _ -> false)
-
-                Some(ink, backgrounds @ surfaces painted)
-        | _ -> None
-
-    let private liftColor ink backgrounds =
-        function
-        | Rgb _ as color -> readableOn backgrounds ink color
-        | color -> color
-
-    let internal backdropForeground (palette: TerminalPalette) =
-        match backdropContrast palette with
-        | Some(ink, backgrounds) -> liftColor ink backgrounds palette.Foreground
-        | None -> palette.Foreground
-
-    let internal transparentChrome (palette: TerminalPalette) =
+    let overBackdrop (palette: TerminalPalette) =
         if
             palette.Background = Default
             && palette.KeycapBackground = Default
@@ -800,76 +702,8 @@ module TerminalTheme =
                 FindHighlightBackground = Default
             }
 
-    let overBackdrop (palette: TerminalPalette) =
-        let transparent = transparentChrome palette
-
-        match backdropContrast palette with
-        | Some(ink, backgrounds) ->
-            let readable = liftColor ink backgrounds
-            let selectedText = readable palette.SelectedText
-            // A button keeps its own fill even when its text also has to read on the scrim.
-            let selection =
-                match palette.Selection, selectedText with
-                | Rgb _, Rgb _ when selectedText <> palette.SelectedText ->
-                    let backgrounds = surfaces [ selectedText ]
-                    readableOn backgrounds (strongestInk backgrounds) palette.Selection
-                | _ -> palette.Selection
-
-            { transparent with
-                SelectedText = selectedText
-                Selection = selection
-                Foreground = readable palette.Foreground
-                Placeholder = readable palette.Placeholder
-                Info = readable palette.Info
-                MatchHighlight = readable palette.MatchHighlight
-                SlashCommand = readable palette.SlashCommand
-                EditedFile = readable palette.EditedFile
-                Gauge = readable palette.Gauge
-                GaugeWarning = readable palette.GaugeWarning
-                GaugeError = readable palette.GaugeError
-                KeycapForeground = readable palette.KeycapForeground
-                SectionHeader = readable palette.SectionHeader
-                AlertNote = readable palette.AlertNote
-                AlertTip = readable palette.AlertTip
-                AlertImportant = readable palette.AlertImportant
-                AlertWarning = readable palette.AlertWarning
-                AlertCaution = readable palette.AlertCaution
-                ListMarker = readable palette.ListMarker
-                TableBorder = readable palette.TableBorder
-                HeadingPunctuation = readable palette.HeadingPunctuation
-                Macro = readable palette.Macro
-                Variable = readable palette.Variable
-                Section = readable palette.Section
-                Regex = readable palette.Regex
-                ChartColors = Array.map readable palette.ChartColors
-                GroupColors = Array.map readable palette.GroupColors
-                ComposerBorder = readable palette.ComposerBorder
-                Muted = readable palette.Muted
-                Accent = readable palette.Accent
-                SecondaryAccent = readable palette.SecondaryAccent
-                Attention = readable palette.Attention
-                Error = readable palette.Error
-                Keyword = readable palette.Keyword
-                Literal = readable palette.Literal
-                Comment = readable palette.Comment
-                Number = readable palette.Number
-                Constant = readable palette.Constant
-                TypeName = readable palette.TypeName
-                Function = readable palette.Function
-                Operator = readable palette.Operator
-                Punctuation = readable palette.Punctuation
-                Property = readable palette.Property
-                Heading = readable palette.Heading
-                InlineCode = readable palette.InlineCode
-                Quote = readable palette.Quote
-                Link = readable palette.Link
-                Added = readable palette.Added
-                Removed = readable palette.Removed
-                Hunk = readable palette.Hunk
-            }
-        | _ -> transparent
-
-    let avatarPalette = createPalette None ClientTheme.Dark None None |> overBackdrop
+    let avatarPalette =
+        createPalette TrueColor None ClientTheme.Dark None None |> overBackdrop
 
     let canvasStyle (palette: TerminalPalette) (painter: Painter) =
         let background =
@@ -888,26 +722,39 @@ module TerminalTheme =
 
     let foreground color = Style.foreground color
 
+    let private mutedForeground color =
+        let style = foreground color
+
+        if color = Default then
+            Style.withAttributes TextAttributes.Dim style
+        else
+            style
+
     let reasoningEffortStyle (palette: TerminalPalette) (effort: string) =
         match ReasoningEffort.tryFind effort |> Option.map _.tier with
-        | Some EffortTier.None -> foreground palette.Muted
+        | Some EffortTier.None -> mutedForeground palette.Placeholder
         | Some EffortTier.Minimal -> foreground palette.Accent
-        | Some EffortTier.Low -> foreground palette.Literal
-        | Some EffortTier.Medium -> foreground palette.Function
+        | Some EffortTier.Low -> foreground palette.AlertTip
+        | Some EffortTier.Medium -> foreground palette.AlertNote
         | Some EffortTier.High -> foreground palette.Attention
         | Some EffortTier.ExtraHigh ->
-            let style = foreground palette.Number
+            let color =
+                if palette.GroupColors.Length > 4 then
+                    palette.GroupColors[4]
+                else
+                    palette.Attention
 
-            if palette.Number = palette.Attention then
+            let style = foreground color
+
+            if color = palette.Attention then
                 style |> Style.withAttributes TextAttributes.Bold
             else
                 style
         | Some EffortTier.Maximum -> foreground palette.SecondaryAccent
-        | Some EffortTier.Ultra -> foreground palette.Keyword |> Style.withAttributes TextAttributes.Bold
+        | Some EffortTier.Ultra -> foreground palette.AlertCaution |> Style.withAttributes TextAttributes.Bold
         | _ -> foreground palette.Foreground
 
-    let fieldLabel (palette: TerminalPalette) =
-        foreground palette.Muted |> Style.withAttributes TextAttributes.Dim
+    let fieldLabel (palette: TerminalPalette) = mutedForeground palette.Muted
 
     let fieldLabelSpan palette text = Ui.span text (fieldLabel palette)
 
@@ -921,6 +768,32 @@ module TerminalTheme =
                 }
                 child
 
+    let private selectionInk = ConditionalWeakTable<TerminalPalette, Color -> Color>()
+
+    let private makeSelectionInk =
+        ConditionalWeakTable<TerminalPalette, Color -> Color>.CreateValueCallback(fun palette ->
+            let backgrounds = surfaces palette.ColorDepth [ palette.SelectionTint ]
+            let ink = strongestInk backgrounds
+            let cache = Dictionary<Color, Color>()
+            let gate = Lock()
+
+            fun color ->
+                let candidate = if color = Default then palette.Foreground else color
+
+                Galatea.Sync.withLock gate (fun () ->
+                    match cache.TryGetValue candidate with
+                    | true, foreground -> foreground
+                    | _ ->
+                        let foreground = readableOn palette.ColorDepth backgrounds ink candidate
+
+                        if cache.Count < 128 then
+                            cache.Add(candidate, foreground)
+
+                        foreground))
+
+    let private selectedForeground palette color =
+        selectionInk.GetValue (palette, makeSelectionInk) color
+
     /// Paint a selected text range using `SelectionTint` so legible syntax
     /// foregrounds survive selection instead of inverting to monochrome.
     let selectionStyle (palette: TerminalPalette) (baseStyle: Style) =
@@ -931,16 +804,8 @@ module TerminalTheme =
                 Attributes = baseStyle.Attributes ||| TextAttributes.Reverse
             }
         else
-            let candidateFg =
-                if baseStyle.Foreground = Default then
-                    palette.Foreground
-                else
-                    baseStyle.Foreground
-
-            let backgrounds = surfaces [ palette.SelectionTint ]
-
             { baseStyle with
-                Foreground = readableOn backgrounds (strongestInk backgrounds) candidateFg
+                Foreground = selectedForeground palette baseStyle.Foreground
                 Background = palette.SelectionTint
                 Attributes = baseStyle.Attributes &&& ~~~TextAttributes.Reverse
             }
@@ -956,8 +821,7 @@ module TerminalTheme =
             if tint = Default then
                 palette.Foreground
             else
-                let backgrounds = surfaces [ tint ]
-                readableOn backgrounds (strongestInk backgrounds) palette.Foreground
+                selectedForeground palette palette.Foreground
 
         {
             CursorColor = palette.CursorColor

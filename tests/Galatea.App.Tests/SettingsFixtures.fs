@@ -18,6 +18,15 @@ let changeProvider (original: ProviderDto) kind endpoint keyEnv keyFile authFile
         (defaultArg keyFile original.key_file)
         (defaultArg authFile original.auth_file)
 
+let availableModel slug name levels defaultLevel : AvailableModel =
+    {
+        slug = slug
+        display_name = name
+        reasoning_levels = levels
+        default_reasoning_level = defaultLevel
+        context_window = None
+    }
+
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
         {

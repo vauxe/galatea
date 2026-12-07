@@ -108,12 +108,16 @@ module internal ClientNotifications =
             next.interaction.editors.TryFind(EditorKey.composer next.selected false)
 
         let view = conversation next
+        let reader = next.interaction.reader next.readerKey
 
         if
             next.active = ActiveSurface.Session key
             && question.IsSome
             && previousQuestion <> (question |> Option.map _.id)
             && canAutoOpenQuestion next
+            && next.focusOrigin.region <> FocusRegion.Conversation
+            && reader.Follow
+            && reader.Selection.IsNone
             && not view.shellMode
             && view.attachments.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
@@ -1338,7 +1342,7 @@ module internal ClientNotifications =
 
                         updated, effects
                     else
-                        next, []
+                        loadRewindHistory target next
                 | ClientOperation.History, _ ->
                     { next with
                         feedback = requestFeedback pending id "History response has no conversation request." next

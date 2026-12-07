@@ -5,6 +5,20 @@ open System.Collections.Generic
 
 /// Drawing of arranged elements.
 module internal UiDraw =
+    let inlineHoverStyle foreground background (normal: Style) =
+        let style =
+            if background = Default then
+                normal
+            else
+                { normal with
+                    Foreground = foreground
+                    Background = background
+                }
+
+        { style with
+            Attributes = style.Attributes ||| TextAttributes.Underline
+        }
+
     let private resolve (inherited: Style) (style: Style) =
         { style with
             Foreground =
@@ -20,6 +34,18 @@ module internal UiDraw =
         }
 
     let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
+
+    let private highlightForeground (row: Style) focusedSelected reversed (resolved: Style) =
+        match row.Background, resolved.Foreground with
+        | _ when reversed -> row
+        | Rgb _ as background, (Rgb _ as foreground) ->
+            { resolved with
+                Foreground = ColorPalette.ensureReadable background row.Foreground foreground
+                Background = background
+            }
+        | Default, _ -> resolved
+        | _ when focusedSelected -> row
+        | background, _ -> Style.withBackground background resolved
 
     let private fittingPrefix (text: string) limit =
         let mutable finish = 0
@@ -183,6 +209,8 @@ module internal UiDraw =
 
             children inherited
         | Button spec ->
+            let isFocused = isFocused && spec.Focusable
+
             if not spec.Framed then
                 let normal = defaultArg spec.Style theme.Text
 
@@ -193,9 +221,7 @@ module internal UiDraw =
                             Attributes = normal.Attributes ||| TextAttributes.Bold ||| TextAttributes.Underline
                         }
                     elif hovered then
-                        { normal with
-                            Attributes = normal.Attributes ||| TextAttributes.Underline
-                        }
+                        inlineHoverStyle theme.Hover.Foreground theme.Hover.Background normal
                     else
                         normal
 
@@ -244,6 +270,7 @@ module internal UiDraw =
                 elif index < count then
                     let header = spec.SectionHeaders.Contains index
                     let selected = not header && index = current
+                    let focusedSelected = selected && isFocused
 
                     let rowHovered =
                         not header
@@ -253,7 +280,7 @@ module internal UiDraw =
 
                     let style =
                         if header then theme.SectionHeader
-                        elif selected && isFocused then theme.ListSelected
+                        elif focusedSelected then theme.ListSelected
                         elif rowHovered then theme.Hover
                         elif selected then theme.ListInactiveSelected
                         else theme.Text
@@ -261,6 +288,7 @@ module internal UiDraw =
 
                     let ranges = spec.StyledRanges |> Map.tryFind index |> Option.defaultValue []
                     let fillRow = (selected || rowHovered) && style.Background <> Default
+                    let reversed = style.Attributes.HasFlag TextAttributes.Reverse
 
                     if fillRow && ranges.IsEmpty then
                         painter.Fill(0, y, painter.Width, 1, style)
@@ -303,42 +331,26 @@ module internal UiDraw =
                             | ListValueTone.Styled custom ->
                                 let resolved = resolve inherited custom
 
-                                if selected && isFocused && style.Attributes.HasFlag TextAttributes.Reverse then
-                                    style
-                                elif
-                                    selected && isFocused
+                                if
+                                    focusedSelected
                                     || rowHovered
                                     || (selected && theme.ListInactiveSelected.Background <> Default)
                                 then
                                     let attributes =
-                                        if selected && isFocused then
+                                        if focusedSelected then
                                             TextAttributes.Bold
                                         else
                                             style.Attributes
 
-                                    let highlighted = resolved |> Style.withAttributes attributes
-
-                                    match style.Background, resolved.Foreground with
-                                    | Rgb _ as bg, (Rgb _ as fg) ->
-                                        { highlighted with
-                                            Foreground = ColorPalette.ensureReadable bg style.Foreground fg
-                                            Background = bg
-                                        }
-                                    | Default, _ -> highlighted
-                                    | background, _ when not (selected && isFocused) ->
-                                        highlighted |> Style.withBackground background
-                                    | _ -> style
+                                    resolved
+                                    |> Style.withAttributes attributes
+                                    |> highlightForeground style focusedSelected (focusedSelected && reversed)
                                 else
                                     resolved
-                            | _ when
-                                selected
-                                && isFocused
-                                && (style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse)
-                                ->
-                                style
-                            | _ when rowHovered && not (selected && isFocused) -> style
+                            | _ when focusedSelected && (style.Background <> Default || reversed) -> style
+                            | _ when rowHovered && not focusedSelected -> style
                             | _ when theme.Accent.Foreground = Default -> style
-                            | _ when selected && isFocused ->
+                            | _ when focusedSelected ->
                                 if tone = ListValueTone.Attention then
                                     { (resolve inherited theme.Attention) with
                                         Attributes = TextAttributes.Bold
@@ -363,7 +375,15 @@ module internal UiDraw =
                             |> List.map (fun (start, length, range) ->
                                 let cellStyle =
                                     match range with
-                                    | ListRangeStyle.Styled segment -> resolve style segment
+                                    | ListRangeStyle.Styled segment ->
+                                        let resolved = resolve style segment
+
+                                        if (selected || rowHovered) && (reversed || segment.Background = Default) then
+                                            { (highlightForeground style focusedSelected reversed resolved) with
+                                                Attributes = segment.Attributes
+                                            }
+                                        else
+                                            resolved
                                     | ListRangeStyle.BackdropForeground color -> Style.foreground color
 
                                 start, length, cellStyle)

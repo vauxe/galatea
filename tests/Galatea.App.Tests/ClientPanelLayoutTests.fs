@@ -1,7 +1,6 @@
 module Galatea.App.ClientPanelLayoutTests
 
 open System
-open System.Collections.Generic
 open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
@@ -10,6 +9,65 @@ open Galatea.TestSupport
 
 open Galatea.App.ClientPanelTestFixture
 
+let private expectHighlight width state key text focusable =
+    let bounds =
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = 40
+        }
+
+    for background in [ None; Some(18uy, 20uy, 26uy) ] do
+        let palette = TerminalTheme.createForBackground background
+        let theme = TerminalTheme.theme palette
+        let element = renderWithPalette palette width bounds.Height ignore state
+        let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
+        let node = find key tree
+        let x, y = node.Bounds.X + 1, node.Bounds.Y
+        let view = UiPrepare.update UiViewState.Empty tree
+
+        let draw focused hover =
+            let buffer =
+                ClientViewTestFixture.drawArranged theme view focused hover width bounds.Height tree
+
+            Expect.stringContains (buffer.RowText y) text key
+            buffer
+
+        Expect.equal (UiLayout.isFocusable node.Element) focusable key
+        Expect.isTrue (UiLayout.hoverTarget view x y node |> ValueOption.isSome) key
+
+        let restingFrame = draw "" ValueNone
+        let hoverFrame = draw "" (ValueSome(struct (x, y)))
+        let resting = restingFrame[x, y].Style
+        let hovered = hoverFrame[x, y].Style
+
+        Expect.equal (hovered.Attributes &&& TextAttributes.Underline) TextAttributes.Underline key
+        Expect.equal (resting.Attributes &&& TextAttributes.Underline) TextAttributes.None key
+
+        let expectedBackground =
+            if theme.Hover.Background = Default then
+                resting.Background
+            else
+                theme.Hover.Background
+
+        Expect.equal hovered.Background expectedBackground key
+
+        if focusable then
+            let focusFrame = draw node.Element.Key ValueNone
+            let focused = focusFrame[x, y].Style
+            let focusHoverFrame = draw node.Element.Key (ValueSome(struct (x, y)))
+            let emphasis = TextAttributes.Bold ||| TextAttributes.Underline
+            Expect.equal (focused.Attributes &&& emphasis) emphasis key
+            Expect.equal focusHoverFrame[x, y].Style focused key
+
+            if key = ComposerControl.Sharing.key then
+                let leading = node.Bounds.X - 1
+                let space = restingFrame[leading, y]
+                Expect.equal node.Bounds.Width (TextWidth.measure text) "sharing bounds fit the label"
+                Expect.equal space.Text " " "sharing has a leading space outside its bounds"
+                Expect.equal hoverFrame[leading, y].Style space.Style "the leading space stays unhighlighted on hover"
+                Expect.equal focusFrame[leading, y].Style space.Style "the leading space stays unhighlighted on focus"
 
 let private existingTests =
     [
@@ -30,6 +88,8 @@ let private existingTests =
 
                     let state = { initial () with sessions = sessions }
                     let selected = state |> apply (ClientAction.SelectSession "child")
+
+                    expectHighlight 116 selected "strip.hub" "[Hub]" false
 
                     for width in [ 80; 116; 160 ] do
                         let _, tree = frame width 40 ignore selected
@@ -159,6 +219,17 @@ let private existingTests =
                         |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, reader ])
                         |> apply (ClientAction.InsertComposerText "follow-up")
 
+                    expectHighlight 140 active "horizon.latest" "new lines" false
+                    let screen, _ = frame 140 40 ignore active
+
+                    Expect.isFalse
+                        (screen.Contains "new lines · End")
+                        "the clickable landmark does not advertise End while editing"
+
+                    expectHighlight 140 active "footer.permission" (ClientChrome.permissionLabel active) false
+                    expectHighlight 140 active "composer:send" "[Send]" false
+                    expectHighlight 140 active "composer:stop" "[Stop]" false
+
                     for key, action in
                         [
                             "horizon.model", ClientAction.OpenModelSettings
@@ -180,6 +251,7 @@ let private existingTests =
 
                     let quiet = initial ()
 
+                    expectHighlight 120 quiet "footer.keys" "? keys" false
                     Expect.equal (clickActions 120 "footer.keys" quiet) [ ClientAction.OpenShortcuts ] "Help target"
 
                     let stage =
@@ -195,6 +267,21 @@ let private existingTests =
                         quiet
                         |> apply (ClientAction.SetShellMode true)
                         |> apply (ClientAction.InsertComposerText "pwd")
+
+                    let scrolledShell = active |> apply (ClientAction.SetShellMode true)
+                    expectHighlight 140 scrolledShell "horizon.latest" "new lines · End" false
+                    expectHighlight 120 shell "composer:run" "[Run]" false
+                    expectHighlight 120 shell ComposerControl.Sharing.key "Share output: on" true
+
+                    let sharing = ClientAction.SetShellSharing false
+
+                    Expect.equal (clickActions 120 ComposerControl.Sharing.key shell) [ sharing ] "shell sharing click"
+
+                    for key in [ "Enter"; "Space" ] do
+                        expectAction key ComposerControl.Sharing.key sharing shell
+
+                    let unshared = shell |> apply sharing
+                    expectHighlight 120 unshared ComposerControl.Sharing.key "Share output: off" true
 
                     Expect.equal
                         (clickActions 120 "composer:run" shell)
@@ -212,11 +299,77 @@ let private existingTests =
                         (clickActions 120 "footer.details" warned)
                         [ ClientAction.OpenPanel PanelKind.Notice ]
                         "Details target"
+                testCase "Message actions dock keeps the composer and supporting footer visible"
+                <| fun () ->
+                    let message = HistoryResponseFixtures.user "root" "prompt" None 1L "Earlier message"
+
+                    let state =
+                        initial ()
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Message message)))
+                        |> fst
+                        |> apply (ClientAction.InsertComposerText "Unsent draft")
+                        |> apply (ClientAction.InspectConversationItem "input:prompt")
+
+                    let screen, tree = frame 80 24 ignore state
+                    Expect.stringContains screen "Message actions" "the compact dock is visible"
+                    Expect.stringContains screen "Unsent draft" "composer text stays visible"
+
+                    let footer = find "footer.supporting" tree
+                    let bounds = footer.Bounds
+                    Expect.equal (bounds.Intersect footer.Clip).Height 1 "supporting footer stays visible"
+                testCase "Close dialog separates the Session label at narrow widths"
+                <| fun () ->
+                    let state = initial () |> openPanel PanelKind.Close
+
+                    for width in [ 36; 63 ] do
+                        let screen, _ = frame width 24 ignore state
+                        Expect.stringContains screen "Session  #root" "the identifier has a two-cell gap"
+                testCase "Search results use the entire sheet body with or without pagination"
+                <| fun () ->
+                    let entries =
+                        [
+                            for index in 1..40 do
+                                ClientAvatarFixture.item
+                                    (string<int> index)
+                                    ItemKind.User
+                                    ItemState.Complete
+                                    "match"
+                                    None
+                        ]
+
+                    for cursor in [ None; Some "older" ] do
+                        let search =
+                            { SearchState.init () with
+                                page =
+                                    Some
+                                        {
+                                            snapshot = None
+                                            entries = entries
+                                            cursor = cursor
+                                        }
+                            }
+
+                        let state = initial () |> PanelRouter.openPanel (PanelPage.Search search)
+                        let _, tree = frame 80 24 ignore state
+                        let body = (find (panelKey "scroll" state) tree).Bounds
+                        let results = (find (panelKey "results" state) tree).Bounds
+
+                        let last =
+                            if cursor.IsSome then
+                                (find (panelKey "more-results" state) tree).Bounds
+                            else
+                                results
+
+                        Expect.equal (results.Y - body.Y) 1 "query occupies one row"
+                        Expect.equal (last.Y + last.Height) (body.Y + body.Height) "results and paging fill the body"
                 testCase "panel keybar uses scoped Escape and search hint uses the list filter action"
                 <| fun () ->
                     let browser = sessions ()
                     let screen, _ = frame 110 40 ignore browser
                     Expect.stringContains screen "[Esc Close]" "top-level close"
+                    expectHighlight 110 browser (panelKey "escape" browser) "[Esc Close]" false
 
                     Expect.equal
                         (clickActions 110 (panelKey "escape" browser) browser)
@@ -249,28 +402,25 @@ let private existingTests =
                         (clickActions 110 (covered.panel.Value.ControlKey "escape") covered)
                         [ ClientAction.Escape ]
                         "back uses Escape"
+                testCase "non-compact Config choices highlight the value on focus and hover"
+                <| fun () ->
+                    let state =
+                        Galatea.App.ClientConfigTestFixture.config ()
+                        |> Galatea.App.ClientConfigTestFixture.detail (SettingsDetail.Provider None)
+
+                    let key = PanelKeys.button PanelKind.SettingsDetail "detail:choice:provider:kind"
+                    expectHighlight 110 state key "openai" true
                 testCase "panel mouse shortcuts dispatch the same scoped actions as their keys"
                 <| fun () ->
                     let browser = sessions ()
-                    let context = initial () |> openPanel PanelKind.Context
-                    let rewind = rewind ()
                     let approval = question ()
                     let search = initial () |> openPanel PanelKind.Search
 
                     for control, action, state in
                         [
-                            panelKey "compact" context,
-                            panelMessage (PanelMsg.Context ContextMsg.Compact) context,
-                            context
-                            panelKey "browse-tools" context,
-                            panelMessage (PanelMsg.Context ContextMsg.BrowseTools) context,
-                            context
                             inPanel PanelKind.Hub "detail:delete",
                             ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"),
                             browser
-                            panelKey "older" rewind,
-                            panelMessage (PanelMsg.Rewind(RewindMsg.Older "older")) rewind,
-                            rewind
                             inPanel PanelKind.Question (("submit-answer:" + "root" + ":" + "approval")),
                             ClientAction.SubmitQuestionAnswer("root", "approval"),
                             approval
@@ -279,23 +429,6 @@ let private existingTests =
                             search
                         ] do
                         Expect.equal (clickActions 110 control state) [ action ] "panel mouse action"
-
-                    let fork = panelMessage (PanelMsg.Rewind(RewindMsg.Fork "prompt")) rewind
-
-                    Expect.equal
-                        (clickActions 110 (panelKey "fork" rewind) rewind)
-                        [ fork ]
-                        "mouse fork targets the selected prompt"
-
-                    let forked, effects = act fork rewind
-                    Expect.isNone forked.panel "mouse fork closes the panel"
-
-                    Expect.isTrue
-                        (effects
-                         |> List.exists (function
-                             | ClientEffect.Send(Request.Control(_, ControlRequest.Fork(_, _, Some "prompt"))) -> true
-                             | _ -> false))
-                        "mouse fork uses the selected prompt boundary"
 
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 110 40 actions.Add browser
@@ -546,7 +679,6 @@ let private existingTests =
 module private SheetGeometry =
 
     open System
-    open System.Collections.Generic
     open System.IO
     open System.Text.Json.Nodes
     open Expecto
@@ -561,9 +693,47 @@ module private SheetGeometry =
         testList
             "sheet geometry/unit"
             [
+                testCase "key-value grids and grouped Config menus keep short labels close to their values"
+                <| fun () ->
+                    let grid =
+                        PanelWidgets.kvGrid
+                            palette
+                            140
+                            [ "ID", PanelWidgets.plain "value"; "Name", PanelWidgets.plain "label" ]
+
+                    let area =
+                        { Rect.Empty with
+                            Width = 140
+                            Height = 2
+                        }
+
+                    let tree = UiLayout.arrange UiViewState.Empty "" grid area area
+
+                    for row in tree.Children do
+                        Expect.equal row.Children[1].Bounds.X 8 "values align after the longest label and its padding"
+
+                    let state =
+                        initial ()
+                        |> apply (ClientAction.OpenPanel PanelKind.Settings)
+                        |> apply (
+                            ClientAction.UpdatePanel(
+                                PanelAction.SetField(FormField.SettingsFilter, TextEditor "notifications")
+                            )
+                        )
+
+                    let _, tree = frame 140 40 ignore state
+
+                    match (find PanelList.SettingsFields.terminalKey tree).Element.Node with
+                    | ListBox spec ->
+                        Expect.contains
+                            (List.ofSeq spec.Items)
+                            $"Notifications  ‹ {state.preferences.notifications.key} ›"
+                            "the filtered choice stays close to its label"
+                    | _ -> failtest "Expected grouped Settings rows"
+
                 testCase "Standard Sheets keep identical geometry across filter, loading, and covered details"
                 <| fun () ->
-                    for width, height in [ 40, 12; 80, 24; 126, 40; 160, 16 ] do
+                    for width, height in [ 40, 12; 80, 24; 140, 40; 160, 16 ] do
                         let state =
                             initial ()
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
@@ -577,8 +747,8 @@ module private SheetGeometry =
 
                         Expect.equal
                             (find (PanelList.SettingsFields.terminalKey) tree).Bounds.Width
-                            (min 96 (width - 4))
-                            "body measure is bounded in the actual layout"
+                            (width - 4)
+                            "the body spans the sheet inside its insets"
 
                         Expect.equal
                             (find (state.panel.Value.ControlKey "heading") tree).Bounds.Y
@@ -634,4 +804,175 @@ module private SheetGeometry =
             ]
 
 
-let tests = testList "panel layout" (existingTests @ [ SheetGeometry.tests ])
+module private ListScaling =
+    let private check key oldCap state =
+        let _, short = frame 120 24 ignore state
+        let screen, tall = frame 120 80 ignore state
+
+        let visibleRows tree =
+            let node = find key tree
+            let bounds = node.Bounds
+            let visible = bounds.Intersect node.Clip
+            visible.Height
+
+        Expect.isGreaterThan (visibleRows tall) oldCap "the tall viewport exceeds the old list cap"
+        Expect.isGreaterThan (visibleRows tall) (visibleRows short) "more rows fit in the taller viewport"
+        screen
+
+    let tests =
+        testList
+            "panel list scaling/unit"
+            [
+                testCase "profile list uses the available sheet height"
+                <| fun () ->
+                    let state =
+                        profiles ()
+                        |> panelState (
+                            PanelPage.Profiles(ProfilesModel.Create [ for index in 1..32 -> $"profile {index}" ])
+                        )
+
+                    check PanelList.Profiles.terminalKey 10 state |> ignore
+
+                    let _, tree = frame 140 40 ignore state
+                    let list = find PanelList.Profiles.terminalKey tree
+                    Expect.isGreaterThan list.Clip.Height 10 "more than ten rows are visible, including after clipping"
+                    let keybar = find (state.panel.Value.ControlKey "keybar") tree
+                    let clip = list.Clip
+                    Expect.isLessThanOrEqual clip.Bottom keybar.Bounds.Y "the list leaves the footer reachable"
+
+                testCase "Status shows more host session and task rows in a tall sheet"
+                <| fun () ->
+                    let status =
+                        { QueryResponseFixtures.hostStatus with
+                            leaf_tasks_running = 20
+                            leaf_tasks_limit = 20
+                            sessions =
+                                [
+                                    {
+                                        session = "root"
+                                        selector = "root"
+                                        title = None
+                                        parent = None
+                                        workdir = "/project"
+                                        model = "fixture"
+                                        state = SessionRunState.Running
+                                        stepping = true
+                                        turn_steps = 1
+                                        consecutive_tool_failures = 0
+                                        tokens_charged = 0L
+                                        budget_limit = None
+                                        last_activity = 0L
+                                        tasks =
+                                            [
+                                                for index in 1..20 ->
+                                                    {
+                                                        task_id = $"task-{index}"
+                                                        name = $"Task {index}"
+                                                        state = HostTaskState.Running
+                                                        elapsed_ms = None
+                                                    }
+                                            ]
+                                    }
+                                ]
+                        }
+
+                    let state =
+                        initial ()
+                        |> PanelRouter.openPanel (
+                            PanelPage.Status
+                                { StatusPanelState.init with
+                                    snapshot = Some status
+                                }
+                        )
+
+                    check (panelKey (StatusPanelState.listKey StatusList.Sessions) state) 10 state
+                    |> ignore
+
+                testCase "Rewind gives a tall dock to prompt rows and puts the impact in the top rule"
+                <| fun () ->
+                    let state =
+                        rewind ()
+                        |> ClientConversations.change "root" (fun view ->
+                            let prompts =
+                                [
+                                    for index in 1..20 do
+                                        let id = $"prompt-{index}"
+
+                                        yield
+                                            { ClientConversations.item
+                                                  ("input:" + id)
+                                                  ItemKind.User
+                                                  "You"
+                                                  $"Prompt {index}"
+                                                  (ClientItemSource.Record(int64 (index + 1)))
+                                                  ItemState.Included with
+                                                record = Some(RecordId.create id)
+                                                body = ClientItemBody.User(Some true)
+                                            }
+                                ]
+
+                            { view with
+                                timeline = ConversationTimeline.appendLive prompts view.timeline
+                            })
+
+                    let screen = check (panelKey "prompts" state) 15 state
+
+                    let palette = TerminalTheme.createForBackground None
+                    let dock = PanelView.render ignore palette None state state.panel.Value 110 10
+                    Expect.equal (UiMeasure.height dock 110) 10 "prompt rows use the dock's full height budget"
+
+                    let _, tree = frame 110 40 ignore state
+                    let heading = find (panelKey "heading" state) tree
+                    let prompts = find (panelKey "prompts" state) tree
+                    let bounds = heading.Bounds
+                    Expect.equal prompts.Bounds.Y bounds.Bottom "prompt rows start immediately below the rule"
+                    Expect.stringContains screen "0 subsequent turns" "the latest prompt's impact is visible"
+
+                testCase "ChoicePicker grows while keeping its description visible"
+                <| fun () ->
+                    let options =
+                        [
+                            for index in 1..36 ->
+                                {
+                                    key = $"option-{index}"
+                                    label = $"Option {index}"
+                                    description = String.replicate 15 "Choice detail. " + "Description-end"
+                                }
+                        ]
+
+                    let picker = ChoicePicker.init "Choose" options None false
+                    let state = initial () |> PanelRouter.openPanel (PanelPage.ChoicePicker picker)
+                    let screen = check PanelList.Choices.terminalKey 8 state
+                    Expect.stringContains screen "Description-end" "the whole wrapped description fits"
+                    Expect.stringContains screen "[Esc Close]" "the keybar stays visible"
+
+                testCase "Question shows more answer options in a tall dock"
+                <| fun () ->
+                    let question =
+                        {
+                            id = "prompt"
+                            kind = QuestionKind.Prompt
+                            text = "Choose an option"
+                            options = [ for index in 1..24 -> $"Option {index}" ]
+                        }
+
+                    let state =
+                        initial ()
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { root with
+                                            question = Some question
+                                            state = SessionRunState.Waiting
+                                        }
+                                )
+                            ))
+                        |> fst
+
+                    check PanelList.QuestionOptions.terminalKey 10 state |> ignore
+            ]
+
+let tests =
+    testList "panel layout" (existingTests @ [ SheetGeometry.tests; ListScaling.tests ])

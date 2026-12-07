@@ -153,6 +153,7 @@ module internal ClientActions =
                 querySettings (RequestContext.SettingsRead panel.name) request next
             | PanelKind.Context -> requestContext next
             | PanelKind.Profiles -> listProfiles next
+            | PanelKind.Rewind when (conversation next).cursor.IsSome -> loadRewindHistory next.selected next
             | PanelKind.Rewind -> history false next.selected None None next
             | PanelKind.Tools -> Tools.initialize true next
             | _ -> initializePanel panel next
@@ -1227,7 +1228,6 @@ module internal ClientActions =
                             yield ClientAction.ClosePanel
                     ]
                     next
-            | HostIntent.LoadOlder cursor -> route [ ClientAction.LoadHistory(Some cursor, None) ] next
             | HostIntent.SearchHistory cursor -> route [ ClientAction.SearchHistory cursor ] next
             | HostIntent.RevealSearchHit(record, entry) ->
                 route [ ClientAction.RevealSearchResult(HistoryTarget.displayed record entry) ] next

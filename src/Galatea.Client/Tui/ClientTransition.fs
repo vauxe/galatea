@@ -316,11 +316,10 @@ module ClientTransition =
                 refreshed, effects @ gitEffects
 
         let next, discovery = syncAvailableModels state next
-        let next, reads = ClientReads.fillConversationBodies state next
-
-        let next =
-            ClientPresentation.present next.presentationUpdates (Some state) next
-            |> ComposerTray.syncSlash
+        let targets = next.presentationUpdates
+        let next = ClientPresentation.present targets (Some state) next
+        let next, reads = ClientReads.fillConversationBodies state targets next
+        let next = ComposerTray.syncSlash next
 
         let director =
             AvatarDirectorBridge.advance next.nowMs (Some(DirectorInput.project state)) (DirectorInput.project next)
@@ -379,7 +378,7 @@ module ClientTransition =
             state, []
         | Unavailable reason -> finish (actNotice reason)
         | ComposerDismissal result -> result
-        | ClientEvent.Act(ClientAction.AcceptSlash _ | ClientAction.MoveSlash _ | ClientAction.SearchPromptHistory | ClientAction.MovePromptSearch _ | ClientAction.UsePromptHistory _ | ClientAction.OpenShortcuts | ClientAction.CloseComposerTray | ClientAction.SelectShortcut _ | ClientAction.SelectReference _ | ClientAction.CompleteReference _ | ClientAction.TypeComposerText _ | ClientAction.InsertComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.SetEditor _ | ClientAction.ComposerEnter | ClientAction.ComposerTab | ClientAction.ComposerDismiss | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ | ClientAction.CopyComposerSelection | ClientAction.SetShellMode _ | ClientAction.ToggleTodo _)
+        | ClientEvent.Act(ClientAction.AcceptSlash _ | ClientAction.MoveSlash _ | ClientAction.SearchPromptHistory | ClientAction.MovePromptSearch _ | ClientAction.UsePromptHistory _ | ClientAction.OpenShortcuts | ClientAction.CloseComposerTray | ClientAction.SelectReference _ | ClientAction.CompleteReference _ | ClientAction.TypeComposerText _ | ClientAction.InsertComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.SetEditor _ | ClientAction.ComposerEnter | ClientAction.ComposerTab | ClientAction.ComposerDismiss | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ | ClientAction.CopyComposerSelection | ClientAction.SetShellMode _ | ClientAction.ToggleTodo _)
         | ClientEvent.PathsFound _ -> composer event |> Option.defaultValue (state, [])
         | ClientEvent.Act(ClientAction.AcceptOmni _ | ClientAction.SetOmniEditor _ | ClientAction.MoveOmni _ | ClientAction.ToggleOmniPalette | ClientAction.OpenOmniPalette | ClientAction.CloseOmniPalette) ->
             OmniPalette.route act finish event state |> Option.defaultValue (state, [])
@@ -542,7 +541,7 @@ module ClientTransition =
                     | _ -> id),
                 [])
         | ClientEvent.Act ClientAction.ClosePanel when
-            state.interaction.reference.IsSome || state.interaction.shortcuts.IsSome
+            state.interaction.reference.IsSome || state.interaction.shortcutsOpen
             ->
             act ClientAction.CloseComposerTray state
         | ClientEvent.Act ClientAction.ClosePanel -> finish closePanel
@@ -687,7 +686,7 @@ module ClientTransition =
         | ClientEvent.ReadersPrepared _
         | ClientEvent.StageFeedbackChanged _
         | ClientEvent.SubscriptionRegistered _ -> invalidOp "Owner feedback is handled before navigation."
-        | ClientEvent.Tick -> finish (fun current -> current, [])
+        | ClientEvent.Tick -> invalidOp "Ticks only advance the clock."
         | ClientEvent.InvalidReply(id, reason) -> finish (ClientNotifications.invalidReply id reason)
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.FrameCopyRequested text -> state, [ ClientEffect.CopyFrameText text ]
@@ -860,6 +859,11 @@ module ClientTransition =
             state
             |> commitPreparedReaders readers
             |> ClientPresentation.prepareReaderLayouts layoutConversation targets bounds,
+            []
+        | ClientEvent.Tick ->
+            { state with
+                nowMs = max state.nowMs nowMs
+            },
             []
         | ClientEvent.StageFeedbackChanged feedback -> { state with feedback = feedback }, []
         | ClientEvent.SubscriptionRegistered request -> ClientRequests.registerSubscription request state, []

@@ -402,7 +402,6 @@ module TerminalCapabilities =
             let! _ = writer.WriteTextAsync(probeQueries, cancellation)
             let mutable found = TerminalCapabilities.Unknown
             let mutable answered = false
-            let mutable sawDeviceAttributes = false
             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
             timeout.CancelAfter(TimeSpan.FromMilliseconds 300.)
 
@@ -419,7 +418,7 @@ module TerminalCapabilities =
                                 for event in events do
                                     match event with
                                     | Reply(DeviceAttributes _ as reply) ->
-                                        sawDeviceAttributes <- true
+                                        answered <- true
                                         found <- applyReply found reply
                                     | Reply(ModeReport(mode, setting) as reply) ->
                                         if List.contains mode ownedModes then
@@ -442,10 +441,6 @@ module TerminalCapabilities =
                                 if not retained then
                                     (delivery :> IDisposable).Dispose()
 
-                            answered <-
-                                sawDeviceAttributes
-                                && found.ColorUpdateMode.IsSome
-                                && originalModes.Count = ownedModes.Length
                         | Finish ->
                             (delivery :> IDisposable).Dispose()
                             finishRequested <- true

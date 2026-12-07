@@ -80,6 +80,59 @@ let running () =
         )
     )
 
+let drawArranged theme view focused hover width height tree =
+    let buffer = CellBuffer(width, height)
+
+    UiDraw.draw theme view focused (HashSet<Arranged>(HashIdentity.Reference)) hover Style.Default buffer tree
+    |> ignore
+
+    buffer
+
+let renderClient palette width height dispatch avatar state =
+    TerminalClientView.render
+        {
+            columns = width
+            lines = height
+            palette = palette
+            pulse = 0
+            dispatch = dispatch
+
+
+            terminalLink = None
+            nextCompanionDisplay = fun display -> display.Next
+            nextCompanionCharacter = None
+            renderAvatar =
+                if avatar then
+                    Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
+                else
+                    None
+        }
+        state
+
+let drawElement palette width height view focus element =
+    let bounds =
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
+
+    let arranged = UiLayout.arrange view focus element bounds bounds
+
+    drawArranged (TerminalTheme.theme palette) (UiPrepare.update view arranged) focus ValueNone width height arranged,
+    arranged
+
+
+let drawClient palette width height dispatch avatar (state: ClientSnapshot) =
+    let terminal = state.interaction.terminal
+
+    renderClient palette width height dispatch avatar state
+    |> drawElement palette width height terminal.View terminal.FocusedKey
+
+let screen (buffer: CellBuffer, tree) =
+    Array.init buffer.Height buffer.RowText |> String.concat "\n", tree
+
 let renderWith dispatch width height avatar (state: ClientSnapshot) =
     let state = ClientPresentation.present (Set.singleton state.selected) None state
 
@@ -94,53 +147,8 @@ let renderWith dispatch width height avatar (state: ClientSnapshot) =
         else
             state
 
-    let element =
-        TerminalClientView.render
-            {
-                columns = width
-                lines = height
-                palette = palette
-                pulse = 0
-                dispatch = dispatch
-
-
-                terminalLink = None
-                nextCompanionDisplay = fun display -> display.Next
-                nextCompanionCharacter = None
-                renderAvatar =
-                    if avatar then
-                        Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
-                    else
-                        None
-            }
-            state
-
-    let bounds =
-        {
-            X = 0
-            Y = 0
-            Width = width
-            Height = height
-        }
-
-    let arranged =
-        UiLayout.arrange UiViewState.Empty state.interaction.terminal.FocusedKey element bounds bounds
-
-    let prepared = UiPrepare.update UiViewState.Empty arranged
-    let buffer = CellBuffer(width, height)
-
-    UiDraw.draw
-        (TerminalTheme.theme palette)
-        prepared
-        state.interaction.terminal.FocusedKey
-        (HashSet<Arranged>(HashIdentity.Reference))
-        ValueNone
-        Style.Default
-        buffer
-        arranged
-    |> ignore
-
-    buffer, arranged
+    renderClient palette width height dispatch avatar state
+    |> drawElement palette width height UiViewState.Empty state.interaction.terminal.FocusedKey
 
 let render width height avatar state =
     renderWith ignore width height avatar state

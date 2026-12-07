@@ -46,7 +46,7 @@ module internal PanelFocus =
         | PanelPage.ModelPicker _ -> [ PanelList.Models.terminalKey ]
         | PanelPage.ChoicePicker _ -> [ PanelList.Choices.terminalKey ]
         | PanelPage.PathPicker _ -> [ PathPicker.listKey.terminalKey; PathPicker.filterKey ]
-        | PanelPage.Profiles _ -> [ PanelList.Profiles.terminalKey; button "detail:new" ]
+        | PanelPage.Profiles _ -> [ PanelList.Profiles.terminalKey ]
         | PanelPage.ProfileDetail local ->
             match local.mode with
             | ProfileDetail.New -> [ entry (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) ]

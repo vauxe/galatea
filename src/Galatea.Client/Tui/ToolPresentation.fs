@@ -196,31 +196,30 @@ module ToolPresentation =
     let argumentsText (item: ClientItem) =
         item.fullText.TryFind RecordField.Arguments
         |> Option.orElse item.arguments
-        |> Option.filter (fun text -> text.Trim() <> "" && text.Trim() <> "{}")
+        |> Option.filter (fun text ->
+            let value = text.AsSpan().Trim()
+
+            not value.IsEmpty
+            && not (
+                value.Length >= 2
+                && value[0] = '{'
+                && value[value.Length - 1] = '}'
+                && value.Slice(1, value.Length - 2).Trim().IsEmpty
+            ))
         |> Option.map readable
 
-    let detailText (item: ClientItem) =
-        let arguments =
-            item.fullText.TryFind RecordField.Arguments
-            |> Option.orElse item.arguments
-            |> Option.map readable
-            |> Option.defaultValue "No saved inputs."
-
-        let output = item.fullText.TryFind RecordField.Text |> Option.defaultValue item.text
-
+    let detailText arguments result problem diff =
         [
-            "## Arguments"
-            arguments
+            yield "## Arguments"
+            yield arguments |> Option.map readable |> Option.defaultValue "No saved inputs."
 
-            if output <> "" then
-                match item.state with
-                | ItemState.Failed
-                | ItemState.Refused
-                | ItemState.Interrupted
-                | ItemState.Unknown -> "## Failure\n\n" + literal output
-                | _ -> "## Result\n\n" + readable output
+            for output in result |> Option.filter ((<>) "") |> Option.toList do
+                yield "## Result\n\n" + readable output
 
-            for patch in Option.toList (diffText item) do
-                "## Diff\n\n" + patch
+            for failure in problem |> Option.filter ((<>) "") |> Option.toList do
+                yield "## Failure\n\n" + literal failure
+
+            for patch in Option.toList diff do
+                yield "## Diff\n\n" + patch
         ]
         |> String.concat "\n\n"

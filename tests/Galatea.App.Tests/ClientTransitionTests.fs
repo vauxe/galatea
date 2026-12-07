@@ -140,7 +140,7 @@ let private existingTests =
                             ""
                             "the Group composer key does not leak into the Session"
 
-                testCase "clock advancement returns metadata effects for every admitted pending request"
+                testCase "clock advancement leaves pending metadata and presentation alone"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "main"
 
@@ -157,19 +157,13 @@ let private existingTests =
 
                     let next, effects = ClientTransition.update 1234L ClientEvent.Tick initial
 
-                    let sent =
-                        effects
-                        |> List.choose (function
-                            | ClientEffect.Send request -> Some(Request.id request)
-                            | _ -> None)
-                        |> Set.ofList
+                    Expect.equal next.nowMs 1234L "the clock advances"
+                    Expect.isEmpty effects "a tick admits no requests"
+                    Expect.equal next.metadataRefresh initial.metadataRefresh "metadata remains queued"
+                    Expect.isTrue (obj.ReferenceEquals(next.interaction, initial.interaction)) "presentation is reused"
 
-                    Expect.isNonEmpty sent "clock transitions may produce outgoing metadata requests"
-
-                    Expect.equal
-                        (next.pending |> Map.keys |> Set.ofSeq)
-                        sent
-                        "none of those effects may be dropped by the runtime"
+                    let earlier, _ = ClientTransition.update 500L ClientEvent.Tick next
+                    Expect.equal earlier.nowMs next.nowMs "the clock is monotonic"
 
                 testCase "composer Tab completes a slash command and a second Tab accepts it"
                 <| fun () ->
@@ -182,7 +176,7 @@ let private existingTests =
                     Expect.isEmpty effects "completion starts no operation"
 
                     let accepted, effects = apply ClientAction.ComposerTab completed
-                    Expect.equal accepted.interaction.shortcuts (Some 0) "second Tab opens Shortcuts"
+                    Expect.isTrue accepted.interaction.shortcutsOpen "second Tab opens Shortcuts"
                     Expect.isNone accepted.panel "Shortcuts leaves the stack empty"
                     Expect.equal (ClientState.composerEditor accepted).Text "" "acceptance clears the slash draft"
                     Expect.isEmpty effects "Help sends no request"
@@ -355,7 +349,8 @@ let private existingTests =
                         apply (ClientAction.SetOmniEditor(TextEditor text)) opened |> fst
 
                     let unavailable, effects =
-                        query "Stop" initial |> apply (ClientAction.AcceptOmni None)
+                        query "Stop" initial
+                        |> apply (ClientAction.AcceptOmni(Some ClientAction.StopAgent))
 
                     Expect.isEmpty effects "a disabled choice emits no control"
                     Expect.isNone unavailable.interaction.omniPalette "acceptance closes the palette"
@@ -471,6 +466,79 @@ let private existingTests =
                     Expect.isFalse
                         ((ClientState.conversation restored).items.ContainsKey "input:15")
                         "loading the kept prefix cannot bring back the stale page"
+                testCase "a new question keeps the conversation reader and its selection in place"
+                <| fun () ->
+                    let emit snapshot =
+                        ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
+                        >> fst
+
+                    let state = ClientState.create (absolutePath "/project") "main" |> emit session
+
+                    let snapshot =
+                        { session with
+                            question =
+                                Some
+                                    {
+                                        id = "question"
+                                        kind = QuestionKind.Prompt
+                                        text = "Continue?"
+                                        options = [ "Yes"; "No" ]
+                                    }
+                        }
+
+                    let entry =
+                        {
+                            id = "entry"
+                            kind = TranscriptKind.UserMessage
+                            summary = TranscriptSummary.plain ""
+                            text = String.replicate 10 "Read this line.\n"
+                            readFailed = false
+                            state = ItemState.Complete
+                            complete = true
+                            expanded = false
+                        }
+
+                    let reader = TranscriptState().SetEntries([ entry ]).Layout(80, 4)
+
+                    let selected =
+                        reader.MoveToStart().ToggleKeyboardSelection().MoveCursor(1, true).JumpToLatest()
+
+                    Expect.isSome selected.Selection "the following reader has a selection"
+                    Expect.isTrue selected.Follow "selection protection is independent of the scroll lock"
+
+                    for region, reader in
+                        [
+                            FocusRegion.Conversation, reader
+                            FocusRegion.Composer, reader.Scroll(-1)
+                            FocusRegion.Composer, selected
+                        ] do
+                        let viewing =
+                            { state with
+                                interaction =
+                                    { state.interaction with
+                                        terminal =
+                                            { state.interaction.terminal with
+                                                FocusedRegion = region.key
+                                            }
+                                        readers = Map.ofList [ state.readerKey, reader ]
+                                    }
+                            }
+
+                        let updated = emit snapshot viewing
+                        Expect.isNone updated.panel "no question dock interrupts reading"
+                        Expect.equal updated.focusOrigin viewing.focusOrigin "focus stays where the user left it"
+                        Expect.isTrue (ClientState.hasQuestions updated) "the footer can still open the question"
+
+                        Expect.equal
+                            (updated.interaction.reader updated.readerKey).Selection
+                            reader.Selection
+                            "selection survives"
+
+                    Expect.equal
+                        ((emit snapshot state).panel |> Option.map _.name)
+                        (Some PanelKind.Question)
+                        "idle composer still opens the question"
+
                 testCase "double Escape previews history and editing cancels the prime"
                 <| fun () ->
                     let initial, _ =
@@ -1519,9 +1587,9 @@ let private existingTests =
                         "> excerpt\n!"
                         "typing dismisses inline help and preserves the editing key"
 
-                    Expect.isNone typed.interaction.shortcuts "the inline tray closes on editing"
+                    Expect.isFalse typed.interaction.shortcutsOpen "the inline tray closes on editing"
 
-                testCase "reference completion searches locally and inserts the chosen path as text"
+                testCase "reference completion retains matching paths during debounce and replaces them on reply"
                 <| fun () ->
                     let step event state = ClientTransition.update 0L event state
 
@@ -1533,6 +1601,15 @@ let private existingTests =
                     let typeText part =
                         step (ClientEvent.Act(ClientAction.TypeComposerText part))
 
+                    let tray state =
+                        let palette = TerminalTheme.createForBackground None
+
+                        let view =
+                            ComposerTray.referenceView palette 60 state.interaction.reference.Value state ignore
+
+                        let buffer = ClientAvatarFixture.draw 60 6 view
+                        [ for row in 0..5 -> buffer.RowText row ] |> String.concat "\n"
+
                     let search query delay =
                         function
                         | [ ClientEffect.SearchPaths(id, directory, actual, delayMs) ] ->
@@ -1543,7 +1620,12 @@ let private existingTests =
                         | effects -> failtestf "Expected one local search effect, got %O" effects
 
                     let opened, opening = initial |> typeText "@"
-                    search "" 0 opening |> ignore
+                    let openingId = search "" 0 opening
+                    Expect.stringContains (tray opened) "Searching paths…" "the first path search is pending"
+
+                    let opened, _ =
+                        opened
+                        |> step (ClientEvent.PathsFound(openingId, [ "src/Net.fs"; "docs/Note.md" ]))
 
                     let first, firstEffects = opened |> typeText "n"
                     let firstId = search "n" 120 firstEffects
@@ -1551,7 +1633,37 @@ let private existingTests =
                     let typedId = search "no" 120 typingEffects
 
                     let stale, _ = typed |> step (ClientEvent.PathsFound(firstId, [ "old.txt" ]))
-                    Expect.isEmpty (ComposerTray.referenceCandidates stale) "paths for an older query are ignored"
+
+                    Expect.equal
+                        (ComposerTray.referenceCandidates stale)
+                        [ "docs/Note.md" ]
+                        "the retained paths are filtered by the current query, ignoring stale replies"
+
+                    Expect.stringContains (tray stale) "docs/Note.md" "the retained match is visible before the reply"
+                    Expect.isFalse ((tray stale).Contains "Searching paths…") "the match takes the place of status text"
+
+                    let unmatched, unmatchedEffects = stale |> typeText "z"
+                    let unmatchedId = search "noz" 120 unmatchedEffects
+                    let late, _ = unmatched |> step (ClientEvent.PathsFound(typedId, []))
+                    let pending = tray late
+                    Expect.stringContains pending "Searching paths…" "stale replies leave the current search pending"
+                    Expect.isFalse (pending.Contains "No matching paths") "an empty cached filter is provisional"
+
+                    let settled, _ = late |> step (ClientEvent.PathsFound(unmatchedId, []))
+
+                    Expect.stringContains
+                        (tray settled)
+                        "No matching paths"
+                        "the current empty result settles the search"
+
+                    for accept in [ ClientAction.ComposerEnter; ClientAction.ComposerTab ] do
+                        let completed, effects = step (ClientEvent.Act accept) stale
+                        Expect.isEmpty effects "the retained candidate can be accepted before the reply"
+
+                        Expect.equal
+                            (ClientState.composerEditor completed).Text
+                            "see @docs/Note.md "
+                            "inserts the visible path"
 
                     let empty, _ = typed |> step (ClientEvent.PathsFound(typedId, []))
 
@@ -1560,6 +1672,11 @@ let private existingTests =
 
                     let refreshId = search "no" 0 refreshEffects
                     Expect.notEqual refreshId typedId "refresh owns a new search"
+
+                    Expect.stringContains
+                        (tray refreshed)
+                        "Searching paths…"
+                        "refresh marks an empty cache pending again"
 
                     let moved, _ =
                         refreshed
@@ -1579,8 +1696,8 @@ let private existingTests =
                         |> step (ClientEvent.PathsFound(refreshId, [ "docs/note.txt"; "notes/" ]))
 
                     Expect.equal
-                        switchedTray.interaction.shortcuts
-                        (Some 0)
+                        switchedTray.interaction.shortcutsOpen
+                        true
                         "a late reference reply cannot replace Shortcuts"
 
                     Expect.isNone switchedTray.interaction.reference "only one tray owns the composer"
@@ -3473,7 +3590,89 @@ module private PanelInteraction =
         testList
             "rewind action ownership/unit"
             [
-                testCase "rewind preparation blocks focused f and l and direct fork/history actions"
+                testCase "rewind pages automatically and keeps selection across prepends within each open's budget"
+                <| fun () ->
+                    let press action state =
+                        act (panelMessage (PanelMsg.Rewind action) state) state |> fst
+
+                    let selected (state: ClientSnapshot) =
+                        match state.panel.Value.state with
+                        | PanelPage.Rewind local -> local.selectedPrompt
+                        | _ -> failtest "Expected Rewind"
+
+                    let settle sequence cursor state effects =
+                        let id, query = historyRequest effects
+                        Expect.equal query.cursor (Some $"page-{sequence}") "the next older cursor is used"
+
+                        let item =
+                            HistoryResponseFixtures.user
+                                "root"
+                                $"p-{sequence}"
+                                None
+                                (int64 sequence)
+                                $"Prompt {sequence}"
+
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(
+                                    HostReply.History(id, "root", HistoryResponseFixtures.page [ item ] [] cursor)
+                                )
+                            ))
+                            state
+
+                    let loading, effects =
+                        { ClientState.create (absolutePath "/project") "root" with
+                            connection = ConnectionState.Connected
+                        }
+                        |> ClientConversations.change "root" (ConversationState.bind "root")
+                        |> ClientState.history false "root" None None
+
+                    let id, _ = historyRequest effects
+                    let newest = HistoryResponseFixtures.user "root" "prompt" None 100L "Newest prompt"
+                    let firstPage = HistoryResponseFixtures.page [ newest ] [] (Some "page-40")
+
+                    let start, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.History(id, "root", firstPage))))
+                            loading
+
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Rewind) start
+                    let first, effects = settle 40 (Some "page-39") opened effects
+
+                    Expect.equal
+                        (selected first)
+                        (Some "prompt")
+                        "the newest prompt stays highlighted after the first prepend"
+
+                    let changed = press (RewindMsg.Select "p-40") first
+
+                    let final, effects =
+                        ((changed, effects), [ 39..-1..9 ])
+                        ||> List.fold (fun (state, effects) sequence ->
+                            let next, effects = settle sequence (Some $"page-{sequence - 1}") state effects
+                            Expect.equal (selected next) (Some "p-40") "older prompts preserve the user's highlight"
+                            next, effects)
+
+                    Expect.isEmpty effects "one open sends only 32 older reads"
+                    Expect.hasLength (ClientState.rewindPrompts final) 33 "all completed pages contributed prompts"
+
+                    let reopened, effects =
+                        final
+                        |> apply ClientAction.ClosePanel
+                        |> act (ClientAction.OpenPanel PanelKind.Rewind)
+
+                    let complete, effects = settle 8 None reopened effects
+                    Expect.isEmpty effects "an exhausted cursor stops the chain"
+                    Expect.hasLength (ClientState.rewindPrompts complete) 34 "reopening resumes from the saved cursor"
+
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Rewind) start
+                    let closed = apply ClientAction.ClosePanel opened
+                    let _, effects = settle 40 (Some "page-39") closed effects
+                    Expect.isEmpty effects "an in-flight reply cannot extend a closed panel's chain"
+
+                testCase "rewind preparation blocks fork and direct history actions"
                 <| fun () ->
                     let preparing, effects = routeFocused "Enter" (rewind ())
 
@@ -3486,13 +3685,12 @@ module private PanelInteraction =
 
                     Expect.isTrue (ClientState.rewindBusy preparing) "InputDraft counts as busy"
                     let screen, _ = frame 110 40 ignore preparing
+                    Expect.stringContains screen "Preparing…" "the top rule shows request progress"
                     Expect.isFalse (screen.Contains "f fork") "fork hint hidden while preparing"
-                    Expect.isFalse (screen.Contains "l older") "older hint hidden while preparing"
 
-                    for key in [ "f"; "l" ] do
-                        let next, effects = routeFocused key preparing
-                        Expect.isEmpty effects "busy key emits no request"
-                        Expect.equal next.panel.Value.scope preparing.panel.Value.scope "busy key keeps rewind open"
+                    let next, effects = routeFocused "f" preparing
+                    Expect.isEmpty effects "busy fork emits no request"
+                    Expect.equal next.panel.Value.scope preparing.panel.Value.scope "busy key keeps rewind open"
 
                     for action in
                         [
@@ -3529,8 +3727,7 @@ module private PanelInteraction =
                              | _ -> false))
                         "delayed draft starts the intended rewind"
 
-                    for key in [ "f"; "l" ] do
-                        Expect.isEmpty (routeFocused key rewinding |> snd) "mutation also blocks competing actions"
+                    Expect.isEmpty (routeFocused "f" rewinding |> snd) "mutation also blocks fork"
             ]
 
 

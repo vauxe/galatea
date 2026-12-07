@@ -3,7 +3,7 @@ namespace Galatea.Tui
 open Galatea.Terminal
 
 module internal PanelChrome =
-    let bodyWidth width = min 96 (max 1 (width - 4))
+    let bodyWidth width = max 1 (width - 4)
 
     let statusStrip (scope: PanelKeyScope) width height spans =
         [
@@ -33,6 +33,7 @@ module internal PanelChrome =
         copyReader
         retry
         status
+        footerStatus
         (presentation: PanelPresentation)
         =
         let rule = PanelWidgets.rule palette
@@ -103,9 +104,7 @@ module internal PanelChrome =
             else
                 UiMeasure.height wrappedControls width
 
-        let inset content =
-            Ui.horizontal [ content |> Ui.fixedWidth bodyWidth; Ui.empty |> Ui.fillWidth ]
-            |> Ui.pad 2 2 0 0
+        let inset = Ui.pad 2 2 0 0
 
         let body = Ui.vertical presentation.body |> inset
         let total = UiMeasure.height body width
@@ -172,19 +171,26 @@ module internal PanelChrome =
             if reserved > width then
                 wrappedControls
             else
-                let status =
-                    if range <> "" && TextWidth.measure range + 2 <= width - reserved then
-                        " " + range + " "
+                let available = width - reserved
+
+                let range =
+                    if
+                        range <> ""
+                        && UiLayout.lineWidth footerStatus + TextWidth.measure range + 2 <= available
+                    then
+                        (if footerStatus.IsEmpty then " " else "") + range + " "
                     else
                         ""
 
-                let columns = width - reserved - TextWidth.measure status
+                let columns = available - TextWidth.measure range
 
                 Ui.horizontal
                     [
-                        yield rule columns presentation.hint "" |> Ui.fillWidth
-                        if status <> "" then
-                            yield Ui.text status |> Ui.fixedWidth (TextWidth.measure status)
+                        yield
+                            PanelWidgets.keybarRule palette columns presentation.hint footerStatus
+                            |> Ui.fillWidth
+                        if range <> "" then
+                            yield Ui.text range |> Ui.fixedWidth (TextWidth.measure range)
                         yield! controls
                     ]
 

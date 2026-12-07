@@ -324,14 +324,16 @@ let tests =
                 let item =
                     ClientAvatarFixture.item "old" ItemKind.User ItemState.Complete "old match" None
 
-                let search entries cursor request =
+                let search entries cursor =
                     state
                     |> PanelRouter.update (fun panel ->
                         { panel with
-                            request = request
+                            request = None
                             state =
                                 PanelPage.Search
                                     { SearchState.init () with
+                                        query = TextEditor "old"
+                                        submittedQuery = "old"
                                         page =
                                             Some
                                                 {
@@ -343,14 +345,15 @@ let tests =
                         })
 
                 for entries in [ []; [ item ] ] do
-                    let busy = search entries None (Some "search")
-                    shows "Searching conversation…" busy
+                    let busy, _ = search entries None |> act (ClientAction.SearchHistory None)
+                    shows "Searching…" busy
+                    omits "Searching conversation…" busy
                     omits "No matching messages." busy
 
-                let incomplete = search [] (Some "older") None
+                let incomplete = search [] (Some "older")
                 shows "Search incomplete." incomplete
                 omits "No matching messages." incomplete
-                shows "No matching messages." (search [] None None)
+                shows "No matching messages." (search [] None)
 
             testCase "Search paginates only the submitted query and preserves newer in-flight reads"
             <| fun () ->
@@ -570,7 +573,6 @@ let tests =
                     |> PanelRouter.openPanel (PanelPage.Rewind RewindState.init)
                     |> apply (ClientAction.RewindPrompt "input")
 
-                shows "Preparing rewind…" preparing
                 shows "Preparing…" preparing
                 omits "Enter rewind" preparing
 

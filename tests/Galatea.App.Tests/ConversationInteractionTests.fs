@@ -253,7 +253,7 @@ let tests =
                         let entries =
                             [
                                 entry "prompt" UserMessage "" (String.replicate 280 "long question ") true
-                                { entry "tool" Tool "Run" "line one\nplain preview\nline three\nline four" true with
+                                { entry "tool" Tool "Run command" "line one\nline two\nline three\nline four" true with
                                     expanded = false
                                 }
                                 entry
@@ -289,11 +289,11 @@ let tests =
                             pointAt (shown.VisibleRows[row].text.IndexOf(text, StringComparison.Ordinal)) row
 
                         let read = ReaderInteraction.updateWithLayout layout
-                        let preview = target "plain preview"
+                        let header = target "command"
                         let link = target "first"
 
                         for point, expected in
-                            [ preview, ReaderSignal.Expand "tool"; link, ReaderSignal.OpenLink "src/A.fs" ] do
+                            [ header, ReaderSignal.Expand "tool"; link, ReaderSignal.OpenLink "src/A.fs" ] do
                             let pressed, signals = read (ReaderAction.BeginDrag point) shown
                             Expect.isEmpty signals "press does not activate the target"
                             Expect.isTrue pressed.Follow "press keeps the live viewport"
@@ -323,17 +323,17 @@ let tests =
                         let _, signals = read (ReaderAction.Click release) finished
                         Expect.equal signals [ ReaderSignal.Copy "copy source" ] "stationary Copy still copies the code"
 
-                        let pressed, _ = read (ReaderAction.BeginDrag preview) shown
+                        let pressed, _ = read (ReaderAction.BeginDrag header) shown
 
                         let moved =
-                            { preview with
-                                column = preview.column + 3
-                                screenPoint = struct (preview.column + 3, preview.row)
+                            { header with
+                                column = header.column + 3
+                                screenPoint = struct (header.column + 3, header.row)
                             }
 
-                        let dragged, _ = read (ReaderAction.Drag(preview, moved)) pressed
+                        let dragged, _ = read (ReaderAction.Drag(header, moved)) pressed
                         Expect.isFalse dragged.Follow "drag movement pauses following"
-                        Expect.equal dragged.SelectedText "plai" "drag extends the source selection"
+                        Expect.equal dragged.SelectedText "comm" "drag extends the source selection"
                         let redrawn, inset = layout width height dragged
                         Expect.equal inset 1 "the sticky prompt appears after the drag"
 
@@ -344,8 +344,8 @@ let tests =
                                 row = moved.row - inset
                             }
 
-                        let _, signals = read (ReaderAction.FinishDrag(preview, released)) redrawn
-                        Expect.equal signals [ ReaderSignal.Copy "plai" ] "drag release copies the selected text"
+                        let _, signals = read (ReaderAction.FinishDrag(header, released)) redrawn
+                        Expect.equal signals [ ReaderSignal.Copy "comm" ] "drag release copies the selected text"
 
                     testCase "wheel drag extends through a user divider in the scroll direction"
                     <| fun () ->
@@ -436,7 +436,10 @@ let tests =
                         let started, _ = read (ReaderAction.BeginDrag origin) shown
                         let extended, _ = read (ReaderAction.ScrollDrag(-3, origin, sticky)) started
                         Expect.equal extended.Top 0 "wheel reaches the first prompt"
-                        Expect.isNone extended.PreviousUser "sticky row disappears at the opening divider"
+
+                        Expect.isNone
+                            (extended.PreviousUserAtHeight(height - 1))
+                            "sticky row disappears at the opening divider"
 
                         Expect.stringStarts
                             extended.SelectedText
@@ -492,7 +495,19 @@ let tests =
                         withConversation width 12 [ alpha; bravo ] "[Copy]" (fun _ terminal copies _ setEntries token ->
                             task {
                                 let! _, y = waitForPoint terminal "─ alpha" token
-                                let x = width - 5
+                                let! x, copyRow = waitForPoint terminal "[Copy]" token
+                                Expect.equal copyRow y "Copy shares the code header row"
+
+                                let underlined () =
+                                    (terminal.Cell(x - 1, y - 1) |> Option.get).Attributes.HasFlag
+                                        TextAttributes.Underline
+
+                                Expect.isFalse (underlined ()) "Copy rests without an underline"
+                                terminal.Push(sgr 35 x y 'M')
+                                do! waitUntil terminal token "code Copy highlighted" underlined
+                                terminal.Push(sgr 35 (x - 1) y 'M')
+                                do! waitUntil terminal token "hover leaves the Copy label" (underlined >> not)
+
                                 holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
 
                                 do!
@@ -718,7 +733,7 @@ let tests =
                                                 })
 
                         }
-                    testCaseTask "the title and preview toggle details on release and preserve link and Copy priority"
+                    testCaseTask "the header and expanded body toggle on release and preserve link and Copy priority"
                     <| fun () ->
                         let links = ConcurrentQueue<string>()
                         let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
@@ -759,11 +774,21 @@ let tests =
                                         ordinary.Background
                                         "hover changes only foreground"
 
-                                    presentation.Push(sgr 35 60 (y + 4) 'M')
+                                    presentation.Push(sgr 35 60 24 'M')
 
                                     do!
                                         waitUntil presentation cancellation "hover left title" (fun () ->
                                             (title ()).Foreground = ordinary.Foreground)
+
+                                    presentation.Push(sgr 0 60 y 'M')
+
+                                    Expect.isFalse
+                                        (view ()).Entries.Head.expanded
+                                        "press alone leaves the block folded"
+
+                                    presentation.Push(sgr 0 60 y 'm')
+                                    do! presentation.WaitFor("line01", cancellation)
+                                    Expect.equal expansions.Count 1 "blank title space expands the block"
 
                                     let bodyLine = y + 1
                                     presentation.Push(sgr 35 1 bodyLine 'M')
@@ -784,17 +809,11 @@ let tests =
                                         ordinary.Background
                                         "body hover keeps the backdrop"
 
-                                    presentation.Push(sgr 35 60 (y + 4) 'M')
+                                    presentation.Push(sgr 35 60 24 'M')
 
                                     do!
                                         waitUntil presentation cancellation "hover removed" (fun () ->
                                             (title ()).Foreground = ordinary.Foreground)
-
-                                    presentation.Push(sgr 0 60 y 'M')
-                                    Expect.isFalse (view ()).Entries.Head.expanded "press alone leaves the preview"
-                                    presentation.Push(sgr 0 60 y 'm')
-                                    do! presentation.WaitFor("line01", cancellation)
-                                    Expect.equal expansions.Count 1 "blank title space expands the block"
 
                                     do! presentation.ClickText("link", cancellation)
                                     do! waitUntil presentation cancellation "link opened" (fun () -> links.Count = 1)
@@ -811,12 +830,12 @@ let tests =
                                         waitUntil presentation cancellation "body collapsed" (fun () ->
                                             not (view ()).Entries.Head.expanded)
 
-                                    Expect.equal (view ()).Rows.Length 4 "collapse restores three preview rows"
+                                    Expect.equal (view ()).Rows.Length 1 "collapse restores the header alone"
                                     do! presentation.WaitForAbsent("line01", cancellation)
 
-                                    do! presentation.ClickText("copy source", cancellation)
+                                    do! presentation.ClickText("Run", cancellation)
                                     do! presentation.WaitFor("line01", cancellation)
-                                    Expect.equal expansions.Count 3 "clicking preview source expands it again"
+                                    Expect.equal expansions.Count 3 "clicking the folded header expands it again"
                                 })
 
                     testCaseTask "right-click without a selection preserves the cursor and clipboard"
@@ -1220,8 +1239,8 @@ let tests =
 
                                             Expect.equal
                                                 (cellAt "quiet").Foreground.Value
-                                                (rgb palette.Muted)
-                                                "strong reasoning stays muted"
+                                                (rgb palette.Placeholder)
+                                                "strong reasoning uses the subtle theme ink"
 
                                             Expect.equal
                                                 (cellAt "Read").Foreground.Value

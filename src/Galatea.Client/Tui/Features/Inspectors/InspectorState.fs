@@ -63,7 +63,6 @@ type ItemMsg =
     | Details
     | ToggleDetails of string
     | AddExcerpt of string
-    | Notice of string
 
 type ItemPanelState =
     {
@@ -123,7 +122,6 @@ module internal ItemPanelState =
         | ItemMsg.Details -> route HostIntent.OpenDiagnostics
         | ItemMsg.ToggleDetails id -> route (HostIntent.ToggleDetails id)
         | ItemMsg.AddExcerpt text -> route (HostIntent.AddExcerpt text)
-        | ItemMsg.Notice text -> route (HostIntent.Notice text)
 
 [<RequireQualifiedAccess>]
 type AlertsMsg =
@@ -134,7 +132,7 @@ type AlertsMsg =
     | Reconnect
 
 module internal AlertsPanelState =
-    let focusCandidates = [ "dismiss-notice"; "reader-summary"; "scroll" ]
+    let focusCandidates = [ "reader-summary"; "scroll" ]
 
     let update =
         function

@@ -104,7 +104,7 @@ module internal TerminalClientView =
 
         let dockedGateLimit =
             if effectiveWorkRows >= 12 then
-                min 12 (max 7 (effectiveWorkRows * 45 / 100))
+                max 7 (effectiveWorkRows * 45 / 100)
             else
                 effectiveWorkRows
 
@@ -183,9 +183,10 @@ module internal TerminalClientView =
                 inputs.pulse
                 content
                 (Composer.widget backdropActive (TranscriptPane.canEmptyBack snapshot) inputs.palette dispatch snapshot)
-                (snapshot.interaction.shortcuts
-                 |> Option.map (fun selected ->
-                     ComposerTray.shortcutView inputs.palette layout.shortcutRows snapshot selected dispatch))
+                (if layout.shortcutRows > 0 then
+                     Some(ComposerTray.shortcutView inputs.palette columns layout.shortcutRows snapshot dispatch)
+                 else
+                     None)
                 (if backdropActive then Some scrim else None)
                 dispatch
 
@@ -208,7 +209,7 @@ module internal TerminalClientView =
         let inputs =
             if backdrop.IsSome then
                 { inputs with
-                    palette = TerminalTheme.transparentChrome inputs.palette
+                    palette = TerminalTheme.overBackdrop inputs.palette
                 }
             else
                 inputs
@@ -242,11 +243,13 @@ module internal TerminalClientView =
                 Ui.layers
                     [
                         match backdrop with
-                        | Some(character, diagnostics) ->
-                            yield character
-                            yield! diagnostics |> Option.map Ui.layer |> Option.toList
+                        | Some(character, _) -> yield character
                         | None -> ()
                         yield! layers
+
+                        match backdrop with
+                        | Some(_, Some diagnostics) -> yield Ui.layer (Ui.pointerTransparent diagnostics)
+                        | _ -> ()
                     ]
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureNavigation bindings

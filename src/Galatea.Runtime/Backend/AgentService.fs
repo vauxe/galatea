@@ -391,6 +391,7 @@ type internal AgentService
             worktree = None
             // A display subject: the command or path exactly as the call wrote it.
             subject = fun _ arguments -> CallArguments.displaySubject arguments
+            inlineToolFacts = fun stored call -> store.InlineToolFacts(stored, call)
             toolKind =
                 fun name ->
                     ToolCatalog.Find(

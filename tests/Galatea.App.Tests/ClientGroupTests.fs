@@ -943,6 +943,13 @@ let private unitTests =
 
                 Expect.equal question beta.question "the dock displays the selected member's question"
 
+                let switched, _ = ClientPanelTestFixture.routeFocused "Left" selected
+
+                Expect.equal
+                    switched.groupQuestion
+                    (Some(alpha.session_id, "shared"))
+                    "Left switches from the text-only question"
+
             testCaseTask "a held Inspect Session cannot open a different waiting member"
             <| fun () ->
                 task {

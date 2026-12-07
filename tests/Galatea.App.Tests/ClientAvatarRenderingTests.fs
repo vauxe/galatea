@@ -92,7 +92,11 @@ let private backpressure =
                                 newStarted.SetResult()
                                 releaseNew.Wait token
 
-                            renderer.Render request)
+                            if request.FitCanvas then
+                                use tileRenderer = new CompanionRenderer()
+                                tileRenderer.Render request
+                            else
+                                renderer.Render request)
                 )
 
             let mutable moved = false
@@ -179,6 +183,7 @@ let private backpressure =
             do! checkedFrame.Task.WaitAsync token
             releaseNew.Set()
             do! tileStarted.Task.WaitAsync token
+            do! companion.WaitForRenderAsync().WaitAsync token
             Expect.equal (Volatile.Read(&tiles)) 1 "equal tiles in a complete gallery message render once"
             Expect.equal (app.Bounds "select" |> Option.map _.Y) (Some 0) "displayed control stays on row zero"
             terminal.Push "\u001b[<0;2;1M\u001b[<0;2;1m"
@@ -209,6 +214,92 @@ let private companionTests =
         "companion"
         [
             backpressure
+            testCaseTask "gallery workers render the visible tiles first and wait for every frame"
+            <| fun () ->
+                task {
+                    use fixture = new CompanionPackFixture.PackFixture()
+                    let pack = fixture.Load()
+                    let capacity = min 4 (max 1 Environment.ProcessorCount)
+                    let started = ConcurrentQueue<CompanionRenderRequest>()
+
+                    let firstWave =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let retiredStarted =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use release = new ManualResetEventSlim()
+                    use releaseRetired = new ManualResetEventSlim()
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+                    let token = timeout.Token
+                    let mutable count = 0
+
+                    let render (request: CompanionRenderRequest) =
+                        started.Enqueue request
+
+                        if request.Columns = 30 then
+                            retiredStarted.SetResult()
+                            releaseRetired.Wait token
+                        else
+                            if Interlocked.Increment(&count) = capacity then
+                                firstWave.SetResult()
+
+                            release.Wait token
+
+                        use renderer = new CompanionRenderer()
+                        renderer.Render request
+
+                    use view = new CompanionView(ignore, renderFrame = render)
+
+                    let tile width silhouette =
+                        view.GalleryRequest(width, 6, CompanionOptions.defaults, pack, silhouette, palette)
+
+                    let requests =
+                        [
+                            for silhouette in [ true; false ] do
+                                for width in 12..19 do
+                                    tile width silhouette
+                        ]
+
+                    try
+                        view.RequestGallery requests
+                        let waiting = view.WaitForRenderAsync()
+                        do! firstWave.Task.WaitAsync token
+
+                        Expect.equal
+                            (Set.ofSeq (Seq.map (fun (r: CompanionRenderRequest) -> r.Columns) started))
+                            (Set.ofList [ 12 .. 11 + capacity ])
+                            "the bounded first wave takes visible tiles in request order"
+
+                        Expect.all (List.ofSeq started) _.Silhouette "no alternate pose starts ahead of visible tiles"
+                        Expect.isFalse waiting.IsCompleted "the workers still own all first-wave renders"
+                        release.Set()
+                        do! waiting.WaitAsync token
+                        Expect.equal started.Count requests.Length "each requested tile renders once"
+                        Expect.isNone (view.BeforeFrame()) "every render succeeded"
+                        Expect.all requests (view.GalleryFrame >> Option.isSome) "every image is ready"
+
+                        view.RequestGallery [ tile 30 false ]
+                        do! retiredStarted.Task.WaitAsync token
+                        view.RequestGallery []
+
+                        Expect.all
+                            requests
+                            (view.GalleryFrame >> Option.isNone)
+                            "closing the gallery releases ready tiles"
+
+                        let draining = view.WaitForRenderAsync()
+                        Expect.isFalse draining.IsCompleted "retiring a running tile does not make the pool idle"
+
+                        let disposal = (view :> IAsyncDisposable).DisposeAsync().AsTask()
+                        Expect.isTrue draining.IsCanceled "shutdown cancels the idle waiter"
+                        Expect.isFalse disposal.IsCompleted "shutdown waits for the retired render"
+                        releaseRetired.Set()
+                        do! disposal.WaitAsync token
+                    finally
+                        release.Set()
+                        releaseRetired.Set()
+                }
             testCaseTask "input backdrop layouts preserve stage geometry without rasterizing"
             <| fun () ->
                 task {
@@ -1732,10 +1823,10 @@ let private cadenceTests =
                     use packs = new Packs()
                     use view = new CompanionScenario(Some packs.Directory, ignore)
                     let! _ = renderAsync view interaction (companionState "claude") 80 24
-                    Expect.isNone (view.RenderDiagnostics(interaction, palette)) "hidden by default"
+                    Expect.isNone (view.RenderDiagnostics(80, interaction, palette)) "hidden by default"
 
                     let overlay =
-                        view.RenderDiagnostics({ interaction with diagnostics = true }, palette)
+                        view.RenderDiagnostics(80, { interaction with diagnostics = true }, palette)
                         |> Option.get
 
                     let cells = draw 80 24 overlay
@@ -1748,6 +1839,13 @@ let private cadenceTests =
 
                     Expect.stringContains text "claude" "pack"
                     Expect.stringContains text "cache" "cache diagnostics"
+
+                    let narrow =
+                        view.RenderDiagnostics(30, { interaction with diagnostics = true }, palette)
+                        |> Option.get
+
+                    Expect.isLessThanOrEqual (UiMeasure.width narrow) 26 "the narrow overlay fits inside its margins"
+                    Expect.equal (UiMeasure.height narrow 30) 3 "diagnostics retain their three lines"
                 }
         ]
 
@@ -1755,6 +1853,44 @@ let private pmxTests =
     testList
         "PMX"
         [
+            testCaseTask "PMX diagnostics reserve four columns and keep a one-column minimum"
+            <| fun () ->
+                task {
+                    let options =
+                        {
+                            Model = "/tmp/test.pmx"
+                            Display = AvatarDisplay.Cell CellDisplay.Chars
+                            Color = StageColor.Color
+                        }
+
+                    use view = new AvatarView(options, new Renderer(), ignore)
+
+                    let avatar =
+                        { AvatarInteraction.initial with
+                            diagnostics = true
+                        }
+
+                    let diagnostics columns =
+                        view.RenderDiagnostics(columns, avatar, palette) |> Option.get
+
+                    let width columns = diagnostics columns |> UiMeasure.width
+
+                    Expect.equal (width 20) 16 "a narrow stage keeps the side insets"
+                    Expect.equal (width 4) 1 "the overlay keeps a minimum width"
+
+                    let wide = diagnostics 80
+
+                    match wide.Node with
+                    | Label(lines, _) ->
+                        let contentWidth = lines |> List.map UiLayout.lineWidth |> List.max
+
+                        Expect.equal
+                            (UiMeasure.width wide)
+                            (min 76 contentWidth)
+                            "wide diagnostics fit their content and margins"
+                    | _ -> failtest "Expected diagnostic text"
+
+                }
             testCaseTask "agent work resumes a parked avatar"
             <| fun () ->
                 task {

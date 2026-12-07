@@ -532,9 +532,9 @@ module internal UiLayout =
 
     let isFocusable (element: Element) =
         match element.Node with
-        | Button _
         | ListBox _
         | Edit _ -> element.Key <> ""
+        | Button spec -> spec.Focusable && element.Key <> ""
         | Canvas spec -> spec.Focusable && element.Key <> ""
         | _ -> element.Focusable && element.Key <> ""
 
@@ -846,15 +846,27 @@ module internal UiLayout =
                 |> Option.map (fun rest -> arranged :: rest)
                 |> Option.orElse (Some [ arranged ])
 
-    let rec hitsHoverTarget column row (arranged: Arranged) =
-        arranged.Clip.Contains(column, row)
-        && (match arranged.Element.Node with
-            | Button _
-            | ListBox _ -> true
+    let hoverTarget (view: UiViewState) column row (arranged: Arranged) =
+        let bounds = arranged.Bounds
+        let key = arranged.Element.Key
+
+        let hit =
+            match arranged.Element.Node with
+            | Button _ -> ValueSome(struct ("", 0))
+            | ListBox spec ->
+                let index = view.ListIndexAt(key, spec, row - bounds.Y)
+
+                if spec.IsSelectable index then
+                    ValueSome(struct ("", index))
+                else
+                    ValueNone
             | Canvas _ ->
-                arranged.Element.HoverHit
-                |> Option.exists (fun hit -> hit arranged.Bounds (column - arranged.Bounds.X) (row - arranged.Bounds.Y))
-            | _ -> List.exists (hitsHoverTarget column row) arranged.Children)
+                match arranged.Element.HoverHit with
+                | Some hit -> hit bounds (column - bounds.X) (row - bounds.Y)
+                | None -> ValueNone
+            | _ -> ValueNone
+
+        hit |> ValueOption.map (fun item -> struct (key, bounds, item))
 
     /// Calculate interaction layout state explicitly before drawing. The input
     /// snapshot and arranged tree remain unchanged and can be rendered repeatedly.

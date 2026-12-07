@@ -1483,7 +1483,8 @@ type Store
                 | None -> changed
                 | Some attached ->
                     conversationWindow transaction session after position attached around pageSize select
-                    |> Result.map (fun window -> project window (pageTasks transaction id))
+                    |> Result.map (fun window ->
+                        project window (pageTasks transaction id) (inlineToolFacts transaction))
 
         match select with
         | None -> read page
@@ -2044,6 +2045,9 @@ type Store
 
     member _.Tasks(session) =
         read (fun transaction -> tasksIn transaction session)
+
+    member internal _.InlineToolFacts(message, call) =
+        read (fun transaction -> inlineToolFacts transaction message call)
 
     member internal _.DeleteRows(SessionId id, now: DateTimeOffset, ?reclaimed: string list) =
         write (fun transaction ->

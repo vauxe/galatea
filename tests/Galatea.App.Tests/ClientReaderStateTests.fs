@@ -694,6 +694,102 @@ let private existingTests =
                     Expect.isNone
                         completed.conversations["main"].reveal
                         "the matching display entry is revealed after the read"
+
+                testCase "search reveal reads a folded chunked detail and return restores its fold"
+                <| fun () ->
+                    for kind in [ ItemKind.Tool; ItemKind.Reasoning ] do
+                        let source =
+                            toolItem "detail" kind 1L ItemState.Complete "first thought\nNeedle in the body\nlast line"
+                            |> ClientItem.setFieldAvailability
+                                (if kind = ItemKind.Tool then
+                                     RecordField.Text
+                                 else
+                                     RecordField.Reasoning)
+                                ContentAvailability.Chunked
+
+                        let source, expectedFields =
+                            if kind = ItemKind.Tool then
+                                ClientViewTestFixture.withToolDiff (Some { text = "+preview"; complete = false }) source,
+                                [ RecordField.Text; RecordField.Diff ]
+                            else
+                                source, [ RecordField.Reasoning ]
+
+                        let recordReads effects =
+                            effects
+                            |> List.choose (function
+                                | ClientEffect.Send(Request.ReadHistory(id,
+                                                                        {
+                                                                            view = HistoryReadView.RecordText(record,
+                                                                                                              field,
+                                                                                                              range)
+                                                                        })) -> Some(id, record, field, range.offset)
+                                | _ -> None)
+
+                        let step event state = ClientTransition.update 0L event state
+
+                        let act action state =
+                            step (ClientEvent.Act action) state |> fst
+
+                        let reader (state: ClientSnapshot) =
+                            (state.interaction.reader state.readerKey).Layout(80, 24)
+
+                        let search =
+                            withItem source
+                            |> ClientPresentationFixture.initialize 80 24
+                            |> act (ClientAction.OpenPanel PanelKind.Search)
+
+                        let search =
+                            act
+                                (ClientAction.PanelMessage(
+                                    search.panel.Value.scope,
+                                    PanelMsg.Search(SearchMsg.Edit(Galatea.Terminal.TextEditor "needle"))
+                                ))
+                                search
+
+                        Expect.isFalse (reader search).Entries.Head.expanded "detail starts folded"
+
+                        let target = HistoryTarget.displayed source.record.Value source.id
+
+                        let loading, effects =
+                            step (ClientEvent.Act(ClientAction.RevealSearchResult target)) search
+
+                        Expect.isEmpty (recordReads effects) "the detail stays folded during the history request"
+
+                        let request =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(Request.ReadHistory(id, _)) -> Some id
+                                | _ -> None)
+
+                        let revealed, effects =
+                            step
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.History(request, "session", HistoryResponseFixtures.page [] [] None)
+                                    )
+                                ))
+                                loading
+
+                        let reads = recordReads effects
+                        Expect.equal (reads |> List.map (fun (_, _, field, _) -> field)) expectedFields "missing fields"
+
+                        for id, record, _, offset in reads do
+                            Expect.equal record source.record.Value "read targets the revealed record"
+                            Expect.equal offset 0L "read starts at the beginning"
+
+                            match revealed.pending[id].context with
+                            | RequestContext.ConversationBody entry ->
+                                Expect.equal entry source.id "background body read"
+                            | _ -> failtest "expected a background body read"
+
+                        let shown = reader revealed
+                        Expect.isTrue (shown.Entry source.id).Value.expanded "search opens the matching block"
+                        Expect.equal shown.SelectedText "Needle" "the displayed match is selected"
+
+                        let returned = act ClientAction.ReturnToSearch revealed
+                        Expect.isFalse (reader returned).Entries.Head.expanded "return restores the original fold"
+                        Expect.equal (returned.panel |> Option.map _.name) (Some PanelKind.Search) "Search is restored"
+
                 testCase "reader preparation keeps reserved-looking conversation names separate"
                 <| fun () ->
                     let initial = ClientState.create "/project" "welcome"
@@ -912,6 +1008,51 @@ let private existingTests =
                         (ClientText.tryAppended original (ClientText.append "tail" original))
                         (Some "tail")
                         "complete source can start a stream"
+                testCase "diagnostics follow the focused part and hide already loaded controls"
+                <| fun () ->
+                    let field = RecordField.part 1
+
+                    let item =
+                        { toolItem "entry" ItemKind.Assistant 1L ItemState.Complete "preview" with
+                            parts = [ HistoryPart.Text "first"; HistoryPart.Text "second preview" ]
+                            fullText = Map.ofList [ field, "second exact" ]
+                        }
+
+                    let inspection =
+                        { ItemInspectionState.empty with
+                            itemId = item.id
+                            selectedPartIndex = Some 0
+                        }
+
+                    let state =
+                        withItem item
+                        |> PanelRouter.openPanel (PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics inspection))
+                        |> ClientPanelTestFixture.resolveFocused
+
+                    let parts = state.panel.Value.ControlKey "parts"
+
+                    let focused =
+                        ClientTransition.commitTerminal
+                            { state.interaction.terminal with
+                                FocusedKey = parts
+                            }
+                            state
+
+                    let before, _ = ClientPanelTestFixture.frame 120 64 ignore focused
+                    Expect.stringContains before "Load exact part text" "unloaded part offers a read"
+
+                    let selected, effects = ClientPanelTestFixture.routeFocused "Down" focused
+                    Expect.isEmpty effects "moving focus does not request text"
+
+                    match selected.panel.Value.state with
+                    | PanelPage.Item local ->
+                        Expect.equal local.inspection.selectedPartIndex (Some 1) "focus selects the part"
+                    | _ -> failtest "Expected Diagnostics"
+
+                    let after, _ = ClientPanelTestFixture.frame 120 64 ignore selected
+                    Expect.isFalse (after.Contains "Load exact part text") "the full part is loaded"
+                    Expect.stringContains after "Copy exact part text" "the loaded part remains copyable"
+
                 testCase "diagnostics shows byte progress only on the exact field being loaded"
                 <| fun () ->
                     let item =
@@ -1527,15 +1668,17 @@ let private existingTests =
                         3
                         "each detail has a single title"
 
-                    for body in [ "reasoning text"; "first file contents"; "second file contents" ] do
-                        Expect.stringContains rendered body "completed detail keeps its preview"
+                    Expect.stringContains rendered "Reasoning · reasoning text" "reasoning shows an excerpt"
+
+                    for body in [ "first file contents"; "second file contents" ] do
+                        Expect.isFalse (rendered.Contains body) "tool bodies stay folded"
 
                     for entry in reader.Entries do
                         let rows =
                             reader.Rows
                             |> Array.filter (fun row -> row.entryId = entry.id && not row.IsEmpty)
 
-                        Expect.isLessThanOrEqual rows.Length 4 "title and at most three preview rows"
+                        Expect.equal rows.Length 1 "only the title is rendered"
 
                     let expandedState =
                         { state with
@@ -1591,6 +1734,33 @@ let private existingTests =
 
                     Expect.equal firstItem.text firstText "an older client snapshot remains unchanged"
                     Expect.equal firstText chunk "the earlier revision remains independently readable"
+                testCase "a text cursor clears before layout when its tool joins an exploration group"
+                <| fun () ->
+                    let first = ClientViewTestFixture.tool "item1" "read" "/src/readme.md"
+                    let second = ClientViewTestFixture.tool "item2" "skill" "guide"
+                    let initial = withItem first |> initialize 80 24
+                    let key = initial.readerKey
+                    let position = TranscriptPosition.Text { entryId = first.id; offset = 0 }
+                    let reader = (initial.interaction.reader key).SetCursor position
+                    Expect.equal reader.Cursor (Some position) "the first collapsed tool still has a text source"
+                    Expect.isNone reader.Selection "a cursor alone does not pin the tool open"
+
+                    let initial =
+                        ClientTransition.commitPreparedReaders (Map.ofList [ key, reader ]) initial
+
+                    let merged =
+                        initial
+                        |> ClientConversations.add initial.selected second
+                        |> refresh initial 80 24
+
+                    let reader = merged.interaction.reader key
+                    Expect.isNone reader.Cursor "the merged-away cursor clears before forcing the projection"
+
+                    Expect.equal
+                        (reader.Entries |> List.map _.id)
+                        [ "exploration:item1" ]
+                        "both tools form a single group"
+
                 testCase "cursor validation on a streaming message checks length without flattening"
                 <| fun _ ->
                     let chunk = String.replicate 64 "x"
@@ -2285,19 +2455,8 @@ module private Presentation =
                         UiLayout.tryFind (fun node -> node.Element.Key = "horizon.latest") tree
                         |> Option.get
 
-                    let click = (configured rule).Click |> Option.get
-
-                    click
-                        {
-                            Column = rule.Bounds.X
-                            Row = rule.Bounds.Y
-                            LocalColumn = 0
-                            LocalRow = 0
-                            Bounds = rule.Bounds
-                            Button = MouseButton.Left
-                            Modifiers = Modifiers.None
-                            ClickCount = 1
-                        }
+                    Galatea.App.ClientPanelTestFixture.clickAt rule.Bounds.X rule.Bounds.Y tree state
+                    |> ignore
 
                     Expect.equal
                         (List.ofSeq actions)
@@ -2456,16 +2615,13 @@ module private Rewind =
 
                         state <- prepared
 
-                testCase "Older preserves the selected record then scrolls to a newly loaded prompt"
+                testCase "Automatic Rewind paging preserves the selected record and previews a newly loaded prompt"
                 <| fun () ->
-                    let opened, _, _ =
-                        initial () |> act (ClientAction.OpenPanel PanelKind.Rewind) |> frame 80 24
-
                     let loading, effects =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Act(ClientAction.LoadHistory(Some "older", None)))
-                            opened
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rewind))
+                            (initial ())
 
                     let older = HistoryResponseFixtures.user "s" "u0" None 1L "Oldest prompt"
 

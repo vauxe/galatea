@@ -619,6 +619,35 @@ let tests =
                             (Indexed 1uy)
                             "explicit UI accents override the scrim"
 
+                    testCase "overlapping scrims use the strongest amount while preserving newly written ink"
+                    <| fun () ->
+                        let buffer = CellBuffer(5, 1)
+                        let gray value = Rgb(value, value, value)
+                        let style = Style.foreground (gray 200uy) |> Style.withBackground (gray 100uy)
+                        buffer.Write(0, 0, "abcde", style) |> ignore
+                        buffer.CaptureBackdrop()
+
+                        buffer.DimRect(0, 0, 4, 1, gray 0uy, 0.6)
+                        buffer.Write(2, 0, "X", Style.foreground (gray 150uy)) |> ignore
+                        buffer.DimRect(1, 0, 3, 1, gray 0uy, 0.6)
+
+                        Expect.equal buffer[1, 0].Style.Foreground (gray 80uy) "equal overlap dims once"
+                        Expect.equal buffer[2, 0].Style.Foreground (gray 60uy) "new foreground is dimmed once"
+                        Expect.equal buffer[2, 0].Style.Background (gray 40uy) "inherited background is dimmed once"
+
+                        buffer.DimRect(2, 0, 3, 1, gray 0uy, 0.8)
+                        buffer.DimRect(3, 0, 2, 1, gray 0uy, 0.2)
+                        Expect.equal buffer[2, 0].Style.Foreground (gray 30uy) "stronger scrim starts from new ink"
+                        Expect.equal buffer[3, 0].Style.Foreground (gray 40uy) "weaker scrim cannot compound"
+
+                        buffer.Fill(2, 0, 1, 1, Style.Default)
+                        Expect.equal buffer[2, 0].Text "c" "transparent fill restores the original backdrop glyph"
+
+                        Expect.equal
+                            buffer[2, 0].Style.Background
+                            (gray 20uy)
+                            "restored backdrop uses the strongest scrim"
+
                     testCase "restoring a clipped backdrop fill keeps complete graphemes"
                     <| fun () ->
                         let buffer = CellBuffer(6, 1)

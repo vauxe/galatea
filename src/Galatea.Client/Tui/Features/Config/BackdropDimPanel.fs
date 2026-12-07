@@ -1,31 +1,47 @@
 namespace Galatea.Tui
 
 open System
-open Galatea.App.Common
-open Galatea.Avatar
+open System.Globalization
 open Galatea.Terminal
-open Galatea.Protocol
 
 open PanelWidgets
 
 module internal BackdropDimPanel =
-    let view (frame: PanelRenderFrame) =
-        PanelContent.build {
-            yield
-                renderPanelEntry
-                    false
-                    frame
-                    "Percent (0–100)"
-                    FormField.BackdropDim
-                    ""
-                    (Some(fun () -> send frame (PanelMsg.BackdropDim BackdropDimMsg.Save)))
-
-            yield renderMenuHint frame "Enter save · Esc cancel"
-        }
-
     let presentation frame =
-        let shortcuts bindings =
-            TerminalKeys.bind bindings "Ctrl+S" (fun () -> send frame (PanelMsg.BackdropDim BackdropDimMsg.Save))
+        let field = FormField.BackdropDim
+        let editor = ClientEditors.pageEditor frame.panel field ""
 
-        view frame
-        |> PanelWidgets.present (PanelSurface.Dock None) (PanelHeader.Title("Backdrop dim", "")) "Enter save" shortcuts
+        let save () =
+            send frame (PanelMsg.BackdropDim BackdropDimMsg.Save)
+
+        let change next =
+            renderChangePage frame (PanelAction.SetField(field, next))
+
+        let step delta () =
+            let current =
+                match Int32.TryParse(editor.Text, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+                | true, value -> Math.Clamp(value, 0, 100)
+                | _ -> ClientState.backdropDim frame.state
+
+            change (editor.Replace(string<int>(Math.Clamp(current + delta, 0, 100))))
+
+        PanelContent.build {
+            renderEditorRowWith
+                true
+                frame
+                (Some save)
+                (entryKey frame.panel field)
+                false
+                "Percent (0–100)"
+                ""
+                editor
+                change
+                (fun bindings ->
+                    bindings.Bind(KeyPress.Of Key.Left, step -5)
+                    bindings.Bind(KeyPress.Of Key.Right, step 5))
+        }
+        |> PanelWidgets.present
+            (PanelSurface.Dock None)
+            (PanelHeader.Title("Backdrop dim", ""))
+            "←→ step · Enter/Ctrl+S save"
+            (fun bindings -> TerminalKeys.bind bindings "Ctrl+S" save)

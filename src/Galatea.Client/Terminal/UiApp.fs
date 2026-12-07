@@ -7,18 +7,6 @@ open System.Threading
 open System.Threading.Tasks
 
 [<NoEquality; NoComparison>]
-type private PreparedFocus =
-    {
-        Root: Arranged option
-        Targets: FocusTarget list
-        Interaction: UiInteractionState
-    }
-
-    member this.Node =
-        this.Root
-        |> Option.bind (UiLayout.tryFind (fun node -> node.Element.Key = this.Interaction.FocusedKey))
-
-[<NoEquality; NoComparison>]
 type internal UiFrame =
     {
         Element: Element
@@ -34,6 +22,23 @@ type internal UiFrame =
             SelectionStyle = Style.withAttributes TextAttributes.Reverse
             LayoutPrepared = ignore
         }
+
+[<NoEquality; NoComparison>]
+type private PreparedLayout =
+    {
+        Frame: struct (UiFrame * Arranged * int64) voption
+        Targets: FocusTarget list
+        Interaction: UiInteractionState
+    }
+
+    member this.Root =
+        this.Frame
+        |> ValueOption.map (fun struct (_, root, _) -> root)
+        |> ValueOption.toOption
+
+    member this.Node =
+        this.Root
+        |> Option.bind (UiLayout.tryFind (fun node -> node.Element.Key = this.Interaction.FocusedKey))
 
 /// Runs an element view on a terminal: draws frames when state changes and
 /// dispatches input to the focused element and its ancestors.
@@ -59,7 +64,7 @@ type UiApp
         ?frameDrawn: CellBuffer -> unit,
         ?frameCompleted: UiFrameTiming -> unit,
         ?frameCommitted: UiFrameTiming * PresentedLayout -> unit,
-        ?beforeFrame: unit -> unit,
+        ?beforeFrame: unit -> bool,
         ?fallback: string -> FocusTarget list -> FocusTarget option
     ) =
     static let defaultFrameInterval = TimeSpan.FromMilliseconds 16.
@@ -86,23 +91,41 @@ type UiApp
     [<VolatileField>]
     let mutable prepared =
         {
-            Root = None
+            Frame = ValueNone
             Targets = []
             Interaction = UiInteractionState.Empty
         }
 
     // Only the thread executing a synchronous loop callback can read live interaction.
     let callbackScope = Lock()
+    // Invalidation can arrive from another thread while the loop is arranging a frame.
+    let mutable layoutVersion = 0L
+
+    let invalidateLayout () =
+        Interlocked.Increment(&layoutVersion) |> ignore
+
+    let layoutInteractionChanged (before: UiInteractionState) (after: UiInteractionState) =
+        before.FocusedKey <> after.FocusedKey
+        || before.FocusedRegion <> after.FocusedRegion
+        || not (obj.ReferenceEquals(before.View, after.View))
+
+    let publishInteractionSnapshot state =
+        if layoutInteractionChanged prepared.Interaction state then
+            invalidateLayout ()
+
+        if not (obj.ReferenceEquals(prepared.Interaction, state)) then
+            prepared <- { prepared with Interaction = state }
 
     let onLoop callback arg =
         Galatea.Sync.withLock callbackScope (fun () ->
             let result = callback arg
-            let state = interaction ()
-
-            if not (obj.ReferenceEquals(prepared.Interaction, state)) then
-                prepared <- { prepared with Interaction = state }
-
+            publishInteractionSnapshot (interaction ())
             result)
+
+    let onUpdate callback =
+        onLoop (fun arg ->
+            callback arg
+            invalidateLayout ())
 
     let currentInteraction () =
         if callbackScope.IsHeldByCurrentThread then
@@ -131,8 +154,7 @@ type UiApp
         next
 
     let updateInteraction change =
-        let next = commitInteraction change
-        prepared <- { prepared with Interaction = next }
+        commitInteraction change |> publishInteractionSnapshot
 
     let clearScrollOnFocusChange change (state: UiInteractionState) =
         let next: UiInteractionState = change state
@@ -152,7 +174,8 @@ type UiApp
     let mutable focusRequest: (FocusTarget list -> FocusTarget option) option = None
     let presentation = TerminalPresentation<PresentedLayout>()
 
-    let bindings = Dictionary<Arranged, Bindings>(HashIdentity.Reference)
+    let bindings =
+        Dictionary<Arranged, struct (UiViewState * Bindings)>(HashIdentity.Reference)
 
     let chain () =
         match prepared.Root with
@@ -180,21 +203,6 @@ type UiApp
                 updateFocus (fun state -> { state with FocusedKey = key })
         }
 
-    let bindingsFor view (node: Arranged) =
-        match bindings.TryGetValue node with
-        | true, existing -> existing
-        | _ ->
-            let created = Bindings(focusControl, node.Bounds)
-            UiDefaults.bind (fun () -> (frameView ()).Element) interaction view updateInteraction node created
-
-            for configure in node.Element.Configure do
-                configure created
-
-            bindings[node] <- created
-            created
-
-    let keyBindings node = bindingsFor (interaction ()).View node
-
     let focusTargets root =
         UiLayout.focusables (UiFocus.scopeOf root) ""
 
@@ -211,10 +219,7 @@ type UiApp
 
         targets
 
-    let prepareView () =
-        let struct (width, height) = device.Size
-        let width, height = max 1 width, max 1 height
-
+    let prepareView version width height =
         let bounds =
             {
                 X = 0
@@ -257,7 +262,7 @@ type UiApp
 
         prepared <-
             {
-                Root = Some root
+                Frame = ValueSome(struct (frame, root, version))
                 Targets = targets
                 Interaction = interaction
             }
@@ -267,14 +272,43 @@ type UiApp
             |> Option.map _.Bounds)
 
         bindings.Clear()
-        frame, root, width, height
+        frame, root
 
-    let prepare () = prepareView ()
+    let prepare () =
+        let struct (width, height) = device.Size
+        let width, height = max 1 width, max 1 height
+        publishInteractionSnapshot (interaction ())
+        let version = Volatile.Read(&layoutVersion)
+
+        match prepared.Frame with
+        | ValueSome(struct (frame, root, current)) when
+            current = version && root.Bounds.Width = width && root.Bounds.Height = height
+            ->
+            frame, root
+        | _ -> prepareView version width height
+
+    let prepareRoot () = snd (prepare ())
+
+    let bindingsFor view (node: Arranged) =
+        match bindings.TryGetValue node with
+        | true, struct (inputView, existing) when obj.ReferenceEquals(view, inputView) -> existing
+        | _ ->
+            let created = Bindings(focusControl, node.Bounds)
+
+            UiDefaults.bind prepareRoot invalidateLayout interaction view updateInteraction node created
+
+            for configure in node.Element.Configure do
+                configure created
+
+            bindings[node] <- struct (view, created)
+            created
+
+    let keyBindings node = bindingsFor (interaction ()).View node
 
     let pointer =
         UiPointer(
             presentation,
-            (fun () -> let _, root, _, _ = prepare () in root),
+            prepareRoot,
             bindingsFor,
             interaction,
             updateInteraction,
@@ -285,12 +319,14 @@ type UiApp
 
     let render options =
         let startedAt = Stopwatch.GetTimestamp()
-        beforeFrame |> Option.iter (fun prepare -> prepare ())
 
-        let description, root, width, height = prepareView ()
+        if beforeFrame |> Option.exists (fun update -> update ()) then
+            invalidateLayout ()
+
+        let description, root = prepare ()
         let theme = description.Theme
         let state = interaction ()
-        let buffer = presentation.NextBuffer(width, height)
+        let buffer = presentation.NextBuffer(root.Bounds.Width, root.Bounds.Height)
 
         let focusPath = HashSet<Arranged>(HashIdentity.Reference)
 
@@ -331,7 +367,6 @@ type UiApp
                 View = state.View
             }
 
-        bindings.Clear()
         presentation.Prepare(options, frame, layout, startedAt)
 
     let keyEvent (press: KeyPress) =
@@ -429,6 +464,8 @@ type UiApp
 
                 index <- index + 1
 
+            invalidateLayout ()
+
     let pasteEvent (text: string) =
         chain ()
         |> List.rev
@@ -449,10 +486,12 @@ type UiApp
         | KeyInput press ->
             prepare () |> ignore
             keyEvent press
+            invalidateLayout ()
         | TextInput text -> textEvent text
         | Paste text ->
             prepare () |> ignore
             pasteEvent text
+            invalidateLayout ()
         | MouseInput mouse ->
             pointer.Dispatch mouse
 
@@ -461,6 +500,8 @@ type UiApp
                     { state with
                         Hover = ValueSome(struct (mouse.Column, mouse.Row))
                     })
+
+            invalidateLayout ()
         | FocusChange focused when focused <> windowFocused ->
             windowFocused <- focused
 
@@ -468,6 +509,7 @@ type UiApp
                 pointer.Reset()
 
             focusChanged |> Option.iter (fun notify -> notify focused)
+            invalidateLayout ()
         | FocusChange _
         | Reply _ -> ()
 
@@ -478,7 +520,12 @@ type UiApp
                 dispatchInput event
                 true
             else
-                pointer.Move mouse
+                let changed = pointer.Move mouse
+
+                if changed then
+                    invalidateLayout ()
+
+                changed
         | _ ->
             dispatchInput event
             true
@@ -491,7 +538,7 @@ type UiApp
             presentation,
             {
                 Starting =
-                    onLoop (fun () ->
+                    onUpdate (fun () ->
                         pointer.ClearSelection()
 
                         if not windowFocused then
@@ -502,7 +549,7 @@ type UiApp
                 Render = onLoop render
                 PrepareLayout = onLoop (prepare >> ignore)
                 Dispatch = onLoop dispatch
-                AfterUpdate = onLoop (defaultArg afterUpdate ignore)
+                AfterUpdate = afterUpdate |> Option.map onLoop |> Option.defaultValue ignore
                 FrameCompleted =
                     onLoop (fun timing ->
                         frameCompleted |> Option.iter (fun observe -> observe timing)
@@ -510,7 +557,7 @@ type UiApp
                         match frameCommitted, presentation.Displayed with
                         | Some observe, Some layout -> observe (timing, layout)
                         | _ -> ())
-                CapabilitiesChanged = onLoop (defaultArg capabilitiesChanged ignore)
+                CapabilitiesChanged = onUpdate (defaultArg capabilitiesChanged ignore)
             }
         )
 
@@ -521,11 +568,15 @@ type UiApp
         loop.NotifyAttention(applicationId, message, forceBell)
 
     member internal _.CompositionSequence = compositionSequence
-    member _.Invalidate() = loop.Invalidate()
-    member _.TryPost(action) = loop.TryPost(onLoop action)
+
+    member _.Invalidate() =
+        invalidateLayout ()
+        loop.Invalidate()
+
+    member _.TryPost(action) = loop.TryPost(onUpdate action)
 
     member _.PostAsync(action, cancellation) =
-        loop.PostAsync(onLoop action, cancellation)
+        loop.PostAsync(onUpdate action, cancellation)
 
     member this.Post(action) =
         if not (this.TryPost action) then
@@ -575,6 +626,8 @@ type UiApp
             focusRequest <- Some choose
         | None -> focusRequest <- Some choose
 
+        invalidateLayout ()
+
     /// The bounds of any element with a key in the last frame.
     member _.Bounds(key: string) =
         presentation.Displayed
@@ -589,7 +642,7 @@ type UiApp
         loop.Suspend(fun token ->
             task {
                 let! resume = work token
-                return onLoop resume
+                return onUpdate resume
             })
 
     member _.RunAsync(cancellation: CancellationToken) : Task = loop.RunAsync cancellation

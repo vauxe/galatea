@@ -9,30 +9,15 @@ open Galatea.Protocol
 /// Shared context for the conversation and fullscreen browsers.
 module ClientChrome =
     let internal hintControl (palette: TerminalPalette) key label action =
-        let label = "[" + label + "]"
+        let style =
+            TerminalTheme.foreground palette.KeycapForeground
+            |> Style.withBackground palette.KeycapBackground
 
-        Ui.spans
-            Clip
-            [
-                [
-                    Ui.span
-                        label
-                        (TerminalTheme.foreground palette.KeycapForeground
-                         |> Style.withBackground palette.KeycapBackground)
-                ]
-            ]
-        |> Ui.fixedWidth (TextWidth.measure label)
-        |> Ui.fixedHeight 1
-        |> Ui.key key
-        |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ()))
+        Ui.inlineClickButton style ("[" + label + "]") action |> Ui.key key
 
     let internal clickChip color key label action =
-        let label = "[" + label + "]"
-
-        Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground color) ] ]
+        Ui.inlineClickButton (TerminalTheme.foreground color) ("[" + label + "]") action
         |> Ui.key key
-        |> Ui.fixedWidth (TextWidth.measure label)
-        |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ()))
 
     let internal fitRow width (controls: Element list) =
         controls
@@ -347,11 +332,12 @@ module ClientChrome =
         else
             $"{(Math.Round(float n / 100_000.0) / 10.0):F1}M"
 
-    let pulseGlyph (pulseFrame: int) =
-        let frames = [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
+    let private pulseFrames = [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
 
-        let index = ((pulseFrame % frames.Length) + frames.Length) % frames.Length
-        frames[index]
+    let pulseGlyph (pulseFrame: int) =
+        let count = pulseFrames.Length
+        let index = ((pulseFrame % count) + count) % count
+        pulseFrames[index]
 
     /// Active direct children, ordered deterministically.
     let childSessions (state: ClientSnapshot) =
@@ -375,9 +361,9 @@ module ClientChrome =
 
         let branch =
             ClientState.gitBranch state
-            |> Option.map (singleLine >> abbreviate (min 16 (max 5 (columns / 6))) >> (+) "⌥ ")
+            |> Option.map (singleLine >> abbreviate (max 5 (columns / 6)) >> (+) "⌥ ")
 
-        abbreviate (min 18 (max 6 (columns / 5))) folder, branch
+        abbreviate (max 6 (columns / 5)) folder, branch
 
     let workspaceLabel columns state =
         let folder, branch = workspaceParts columns state
@@ -393,16 +379,25 @@ module ClientChrome =
     let permissionLabel state =
         (ClientState.permissionMode None state).key
 
-    let newLinesLabel (reader: TranscriptState) =
-        $"↓ {reader.LinesBelow} new lines · End"
+    let internal latestSpins state =
+        match activity state with
+        | Some { state = ActivityState.Shell _ } -> true
+        | Some _ -> state.connected
+        | None -> false
 
     let internal latestLabel pulse (reader: TranscriptState) (state: ClientSnapshot) =
-        let label = newLinesLabel reader
+        let label = $"↓ {reader.LinesBelow} new lines"
 
-        let running =
-            match activity state with
-            | Some { state = ActivityState.Shell _ } -> true
-            | Some _ -> state.connected
-            | None -> false
+        let label =
+            if
+                (ClientState.composerEditor state).Length = 0
+                || state.focusOrigin.region = FocusRegion.Conversation
+            then
+                label + " · End"
+            else
+                label
 
-        if running then pulseGlyph pulse + " " + label else label
+        if latestSpins state then
+            pulseGlyph pulse + " " + label
+        else
+            label

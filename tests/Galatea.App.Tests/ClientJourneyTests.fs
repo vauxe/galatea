@@ -380,8 +380,7 @@ let tests =
                                         cancellation
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
-                                do! presentation.TabToMetric("profiles:button:detail:new", cancellation)
-                                presentation.Push "\r"
+                                presentation.Push "n"
 
                                 do!
                                     presentation.WaitForFocusedMetric(
@@ -630,14 +629,6 @@ let tests =
                                 do! presentation.WaitFor("No models returned by openai", cancellation)
                                 do! presentation.WaitFor("Select model", cancellation) |> waitUnit
                                 do! presentation.WaitForFocusedMetric("model-picker:list", cancellation)
-                                presentation.Push("\u001b[Z")
-
-                                do!
-                                    presentation.WaitForFocusedMetric(
-                                        "model-picker:button:save-as-default",
-                                        cancellation
-                                    )
-
                                 presentation.Push("\u001b[Z")
                                 let! scope = presentation.WaitForPanelScope(cancellation)
                                 do! presentation.WaitForFocusedMetric(scope.key "scroll", cancellation)
@@ -977,7 +968,7 @@ let tests =
                                             do! presentation.ClickText("Hide notice", cancellation)
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
+                                            do! presentation.WaitForAbsent("◇ Alerts", cancellation) |> waitUnit
 
                                             do! presentation.TabToMetric("composer:editor", cancellation)
 
@@ -1006,8 +997,7 @@ let tests =
                                 withClient (fun presentation _ writer _ _ cancellation ->
                                     task {
                                         presentation.Push("\u0010warnings\r")
-                                        do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                        do! presentation.ClickText("Hide notice", cancellation)
+                                        do! presentation.WaitFor("No unresolved notices.", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
 
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -1049,8 +1039,7 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         presentation.Push("\u0010warnings\r")
-                                        do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                        do! presentation.ClickText("Hide notice", cancellation)
+                                        do! presentation.WaitFor("No unresolved notices.", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
 
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -1340,12 +1329,12 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         do! presentation.WaitFor("? keys", cancellation) |> waitUnit
+                                        presentation.Resize(140, 40)
                                         presentation.Push("?")
-                                        do! presentation.WaitFor("shortcuts", cancellation) |> waitUnit
-                                        do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
+                                        do! presentation.WaitFor("Reading & stage", cancellation) |> waitUnit
                                         let helpKey = ComposerTray.shortcutsKey
                                         let! wide = presentation.WaitForBounds(helpKey, cancellation)
-                                        Expect.equal wide.Height 12 "wide shortcuts use a single list"
+                                        Expect.equal wide.Height (ComposerTray.shortcutHeight 140 - 1) "wide grid fits"
                                         do! presentation.WaitFor("[Esc Close]", cancellation) |> waitUnit
 
                                         Expect.isSome
@@ -1361,7 +1350,7 @@ let tests =
                                                 "single-column shortcut tray after resize"
                                                 (fun () ->
                                                     presentation.Bounds helpKey
-                                                    |> Option.exists (fun bounds -> bounds.Height = 12))
+                                                    |> Option.exists (fun bounds -> bounds.Height = 16))
 
                                         presentation.Resize(40, 12)
 
@@ -1374,8 +1363,14 @@ let tests =
                                                     presentation.Bounds helpKey
                                                     |> Option.exists (fun bounds -> bounds.Height = 4))
 
-                                        presentation.Push(String.replicate 8 "\u001b[B")
-                                        do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
+                                        presentation.Push("\u001b[B")
+                                        do! presentation.WaitForAbsent("Commands & modes", cancellation)
+                                        presentation.Push(String.replicate 30 "\u001b[6~")
+                                        do! presentation.WaitFor("Tab (stage)", cancellation) |> waitUnit
+                                        presentation.Push(String.replicate 30 "\u001b[5~")
+                                        do! presentation.WaitFor("Commands & modes", cancellation) |> waitUnit
+                                        presentation.Push(String.replicate 30 "\u001b[6~")
+                                        do! presentation.WaitFor("Tab (stage)", cancellation) |> waitUnit
                                         presentation.Push("x")
 
                                         do!
@@ -1390,7 +1385,7 @@ let tests =
                                         presentation.Push("\u0003")
                                         presentation.Resize(80, 24)
                                         presentation.Push("?")
-                                        do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
+                                        do! presentation.WaitFor("Commands & modes", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
 
@@ -1406,7 +1401,7 @@ let tests =
                                                 presentation.FocusedEditor = Some("Hi?", 3))
 
                                         Expect.isFalse
-                                            (presentation.ScreenContains "Ctrl+G edit in $EDITOR")
+                                            (presentation.ScreenContains "Commands & modes")
                                             "Help stays closed"
 
                                         presentation.Push("\u0003\u001b[200~?\u001b[201~")
@@ -1465,11 +1460,11 @@ let tests =
                                         presentation.Push("\u0010quit\r")
 
                                         do!
-                                            presentation.WaitFor("Background tasks are still running.", cancellation)
+                                            presentation.WaitFor("Background tasks are running.", cancellation)
                                             |> waitUnit
 
                                         do!
-                                            presentation.WaitFor("Stopping tasks also stops the host", cancellation)
+                                            presentation.WaitFor("Stopping tasks stops the host", cancellation)
                                             |> waitUnit
 
                                         do! presentation.WaitFor("Leave running", cancellation) |> waitUnit
@@ -1594,15 +1589,15 @@ let tests =
                                             eventually presentation cancellation "status connected" (fun () ->
                                                 presentation.Screen.Split('\n')
                                                 |> Array.exists (fun r ->
-                                                    r.Contains "Connection" && r.Contains "connected"))
+                                                    r.Contains "◇ Status" && r.Contains "connected"))
 
                                         peer.Disconnect()
 
                                         do!
-                                            eventually presentation cancellation "status disconnected" (fun () ->
+                                            eventually presentation cancellation "status offline" (fun () ->
                                                 presentation.Screen.Split('\n')
                                                 |> Array.exists (fun r ->
-                                                    r.Contains "Connection" && r.Contains "disconnected"))
+                                                    r.Contains "◇ Status" && r.Contains "offline"))
 
                                         let! scope = presentation.WaitForPanelScope(cancellation)
                                         do! presentation.WaitForBounds(scope.key "reconnect", cancellation) |> waitUnit
@@ -1906,7 +1901,7 @@ let tests =
                                                 "notice", "❯ warnings", "Notice details"
                                                 "reconnect", "No matching commands", "❯ Reconnect"
                                                 "hide ui", "No matching commands", "❯ Hide UI"
-                                                "avatar: display", "No matching commands", "❯ Avatar: Display"
+                                                "display", "No matching commands", "❯ Display"
                                             ] do
                                             if query <> "" then
                                                 presentation.Push(query)
@@ -2010,10 +2005,10 @@ let tests =
                                         presentation.Push("\u0010status\r")
 
                                         do!
-                                            eventually presentation cancellation "status disconnected" (fun () ->
+                                            eventually presentation cancellation "status offline" (fun () ->
                                                 presentation.Screen.Split('\n')
                                                 |> Array.exists (fun r ->
-                                                    r.Contains "Connection" && r.Contains "disconnected"))
+                                                    r.Contains "◇ Status" && r.Contains "offline"))
 
                                         do! presentation.WaitFor("◇ Status", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
@@ -2636,12 +2631,12 @@ let tests =
                                             eventually presentation cancellation "slash dismissed" (fun () ->
                                                 presentation.FocusedEditor = Some("", 0))
 
-                                        presentation.Push("\u0010Session: Verifier")
-                                        do! presentation.WaitFor("Session: Verifier worker", cancellation) |> waitUnit
+                                        presentation.Push("\u0010Verifier")
+                                        do! presentation.WaitFor("❯ Verifier worker", cancellation) |> waitUnit
 
                                         Expect.isFalse
-                                            (presentation.ScreenContains "/Session:")
-                                            "session quick actions have no slash prefix"
+                                            (presentation.ScreenContains "Session: Verifier worker")
+                                            "the session title has no category prefix"
 
                                         presentation.Push("\r")
 
@@ -2650,7 +2645,7 @@ let tests =
                                                 presentation.FocusedRegion = Some "composer"
                                                 && (presentation.Bounds OmniControl.Card.key).IsNone)
 
-                                        presentation.Push("\u0010Session: Root\r")
+                                        presentation.Push("\u0010Root\r")
 
                                         do!
                                             presentation.WaitForFrame(
@@ -2720,6 +2715,56 @@ let tests =
                                                 "Right selects the next supported tier"
                                         | other -> failtestf "Expected reasoning effort binding, got %O" other
 
+                                        let bindingId = Request.id requested
+
+                                        do!
+                                            send
+                                                writer
+                                                (ServerFrame.Reply(
+                                                    HostReply.Accepted(
+                                                        AdmissionKind.Control,
+                                                        bindingId,
+                                                        rootSession.session,
+                                                        "control-" + bindingId,
+                                                        0L
+                                                    )
+                                                ))
+                                                cancellation
+
+                                        let! saved = nextUserRequest reader writer cancellation
+
+                                        match saved with
+                                        | Request.Settings(id,
+                                                           SettingsRequest.Update(_,
+                                                                                  [ ConfigurationSection.Model(Some model) ])) ->
+                                            Expect.equal
+                                                model.model
+                                                rootSession.binding.model
+                                                "save uses the active model"
+
+                                            Expect.equal
+                                                model.reasoning_effort
+                                                (Some "xhigh")
+                                                "the next chat uses the selected tier"
+
+                                            let defaults = SettingsFixtures.defaults
+
+                                            let updated =
+                                                { defaults with
+                                                    version = "v2"
+                                                    config =
+                                                        { defaults.config with
+                                                            model = Some model
+                                                        }
+                                                }
+
+                                            do!
+                                                send
+                                                    writer
+                                                    (ServerFrame.Reply(HostReply.Settings(id, updated)))
+                                                    cancellation
+                                        | other -> failtestf "Expected a model default update, got %O" other
+
                                         do!
                                             send
                                                 writer
@@ -2742,11 +2787,7 @@ let tests =
 
                                         presentation.Push("\u001b[A\r")
 
-                                        do!
-                                            presentation.WaitFor(
-                                                "[x] Also save as default for new chats",
-                                                cancellation
-                                            )
+                                        do! presentation.WaitFor("Select model", cancellation)
 
                                         do! presentation.WaitForFocusedMetric("model-picker:list", cancellation)
 
@@ -2929,12 +2970,11 @@ let tests =
 
                                 do! promptVisible "Scrub prompt 08"
                                 presentation.Push "\u001b[A"
-                                do! presentation.WaitFor("1 subsequent turn(s)", cancellation)
+                                do! presentation.WaitFor("1 subsequent turn", cancellation)
                                 do! promptVisible "Scrub prompt 07"
                                 presentation.Push "\u001b[B"
-                                do! presentation.WaitFor("0 subsequent turn(s)", cancellation)
+                                do! presentation.WaitFor("0 subsequent turns", cancellation)
                                 do! promptVisible "Scrub prompt 08"
-                                presentation.Push "l"
                                 let! olderRead = read reader cancellation
 
                                 match olderRead with
@@ -2944,7 +2984,7 @@ let tests =
                                             "cursor"
                                             (body.GetProperty("view").GetProperty("conversation_query")))
                                         "older"
-                                        "Older loads the preceding page"
+                                        "opening Rewind reads the preceding page"
 
                                     let older = HistoryResponseFixtures.user "scrub" "u1" None 1L "Scrub oldest prompt"
 
@@ -2959,15 +2999,15 @@ let tests =
                                                 )
                                             ))
                                             cancellation
-                                | other -> failtestf "Expected Older history, got %O" other
+                                | other -> failtestf "Expected automatic Rewind history, got %O" other
 
-                                do! presentation.WaitForAbsent("l older", cancellation)
+                                do! presentation.WaitFor("Scrub oldest prompt", cancellation)
                                 do! promptVisible "Scrub prompt 08"
 
                                 for _ in 1..7 do
                                     presentation.Push "\u001b[A"
 
-                                do! presentation.WaitFor("7 subsequent turn(s)", cancellation)
+                                do! presentation.WaitFor("7 subsequent turns", cancellation)
                                 do! promptVisible "Scrub oldest prompt"
                                 presentation.Push "\u001b"
                                 do! presentation.WaitForNoBounds(prompts, cancellation)
@@ -3113,12 +3153,7 @@ let tests =
                                         do! presentation.WaitFor("latest answer", cancellation) |> waitUnit
                                         presentation.Push("/Edit previous prompt\r")
 
-                                        do!
-                                            presentation.WaitFor(
-                                                "Restore a prior prompt to the composer",
-                                                cancellation
-                                            )
-                                            |> waitUnit
+                                        do! presentation.WaitFor("0 subsequent turns", cancellation) |> waitUnit
 
                                         let! scope = presentation.WaitForPanelScope(cancellation)
                                         do! presentation.WaitForFocusedMetric(scope.key "prompts", cancellation)
@@ -3132,7 +3167,6 @@ let tests =
                                             "latest prompt"
                                             "latest prompt starts selected"
 
-                                        presentation.Push "l"
                                         let! older = read reader cancellation
 
                                         match older with
@@ -3142,7 +3176,7 @@ let tests =
                                                     "cursor"
                                                     (body.GetProperty("view").GetProperty("conversation_query")))
                                                 "older-page"
-                                                "Older reads the preceding history page"
+                                                "opening Rewind reads the preceding history page"
 
                                             do!
                                                 send
@@ -3159,7 +3193,7 @@ let tests =
                                             "selection keeps its record ID after prepending"
 
                                         presentation.Push "\u001b[A"
-                                        do! presentation.WaitFor("1 subsequent turn(s)", cancellation) |> waitUnit
+                                        do! presentation.WaitFor("1 subsequent turn", cancellation) |> waitUnit
                                         presentation.Push "f"
                                         let! forkReq = read reader cancellation
 

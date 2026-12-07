@@ -295,31 +295,15 @@ module internal ClientState =
     let canSubmitInput (state: ClientSnapshot) =
         state.panel.IsNone
         && state.interaction.omniPalette.IsNone
-        && state.interaction.shortcuts.IsNone
+        && not (state.interaction.shortcutsOpen)
 
-    let canNavigateHub (state: ClientSnapshot) =
-        state.panel.IsNone
-        && state.interaction.omniPalette.IsNone
-        && state.interaction.shortcuts.IsNone
-        && state.interaction.reference.IsNone
+    let private composerClear state =
+        canSubmitInput state && state.interaction.reference.IsNone
 
-    let canReturnFocusToComposer (state: ClientSnapshot) =
-        state.panel.IsNone
-        && state.interaction.omniPalette.IsNone
-        && state.interaction.shortcuts.IsNone
-        && state.interaction.reference.IsNone
-
-    let canAutoOpenQuestion (state: ClientSnapshot) =
-        state.panel.IsNone
-        && state.interaction.omniPalette.IsNone
-        && state.interaction.shortcuts.IsNone
-        && state.interaction.reference.IsNone
-
-    let canChangeComposerSettings (state: ClientSnapshot) =
-        state.panel.IsNone
-        && state.interaction.omniPalette.IsNone
-        && state.interaction.shortcuts.IsNone
-        && state.interaction.reference.IsNone
+    let canNavigateHub state = composerClear state
+    let canReturnFocusToComposer state = composerClear state
+    let canAutoOpenQuestion state = composerClear state
+    let canChangeComposerSettings state = composerClear state
 
     let gitBranch state =
         let view = conversation state
@@ -627,20 +611,27 @@ module internal ClientState =
             (fun panel ->
                 match panel.state with
                 | PanelPage.Rewind local when panel.owner = state.selected ->
+                    let selected = rewindSelection local state
+
                     let input =
                         match pendingRewind state with
                         | Some(_, draft) -> Some draft.input
-                        | None -> rewindSelection local state
+                        | None -> selected
 
                     let target =
                         rewindPrompts state
                         |> List.tryPick (fun (prompt, item) -> if Some prompt = input then Some item.id else None)
 
-                    if target = local.targetItemId then
+                    if target = local.targetItemId && selected = local.selectedPrompt then
                         panel
                     else
                         { panel with
-                            state = PanelPage.Rewind { local with targetItemId = target }
+                            state =
+                                PanelPage.Rewind
+                                    { local with
+                                        selectedPrompt = selected
+                                        targetItemId = target
+                                    }
                         }
                 | _ -> panel)
             state
@@ -1035,6 +1026,35 @@ module internal ClientState =
                 }
                 state
 
+    let loadRewindHistory target (state: ClientSnapshot) =
+        match state.panel, state.conversations[target].cursor with
+        | Some {
+                   owner = owner
+                   state = PanelPage.Rewind local
+               },
+          Some cursor when
+            owner = target
+            && state.active = ActiveSurface.Session target
+            && local.pagesRemaining > 0
+            ->
+            let next, effects = history false target (Some cursor) None state
+
+            if effects.IsEmpty then
+                next, effects
+            else
+                PanelRouter.update
+                    (fun panel ->
+                        { panel with
+                            state =
+                                PanelPage.Rewind
+                                    { local with
+                                        pagesRemaining = local.pagesRemaining - 1
+                                    }
+                        })
+                    next,
+                effects
+        | _ -> state, []
+
     let finishHistory target id state =
         match state.conversations.TryFind target with
         | Some view when view.historyRequest |> Option.exists (fun (request, _) -> request = id) ->
@@ -1282,21 +1302,21 @@ module internal ClientState =
                                 if AvailableModel.matches query item.slug item.display_name then
                                     item.slug,
                                     (if item.display_name = item.slug then
-                                         item.slug
+                                         item.slug, None
                                      else
-                                         item.display_name + " · " + item.slug)
+                                         item.display_name, Some item.slug)
                             for slug in Option.toList activeModel do
                                 if
                                     provider = activeProvider
                                     && AvailableModel.matches query slug slug
                                     && not (listed |> List.exists (fun item -> item.slug = slug))
                                 then
-                                    slug, slug + " · bound, outside account list"
+                                    slug, (slug, Some "bound, outside account list")
                         ]
                     | _ ->
                         SettingFields.modelChoicesFor provider settings
-                        |> List.mapi (fun index slug -> slug, $"{(index + 1)}. {slug}")
-                        |> List.filter (fun (slug, _) -> AvailableModel.matches query slug slug)
+                        |> List.filter (fun slug -> AvailableModel.matches query slug slug)
+                        |> List.map (fun slug -> slug, (slug, None))
 
                 if query = "" || not rows.IsEmpty then
                     yield provider, rows
@@ -1375,12 +1395,14 @@ module internal ClientState =
                         state
 
             match next.panel |> Option.bind (fun panel -> availableModelsTarget panel next) with
-            | Some provider when
-                next.connected
-                && (not (next.availableModels.ContainsKey provider)
-                    || not (PanelRouter.exists (fun old -> old.scope = panel.scope) prior))
-                ->
-                loadAvailableModels provider next
+            | Some provider when next.connected ->
+                match next.availableModels.TryFind provider with
+                | None -> loadAvailableModels provider next
+                | Some {
+                           state = (AvailableModelState.Failed _ | AvailableModelState.Ready [])
+                       } when not (PanelRouter.exists (fun old -> old.scope = panel.scope) prior) ->
+                    loadAvailableModels provider next
+                | _ -> next, []
             | _ -> next, []
         | _ -> state, []
 

@@ -29,75 +29,21 @@ let private quantized =
         Rgb(r, g, b)
     | color -> color
 
-let private readable foreground background =
-    for convert in [ id; quantized ] do
+let private readable depth foreground background =
+    for convert in (if depth = Palette256 then [ id; quantized ] else [ id ]) do
         Expect.isGreaterThanOrEqual
             (TerminalTheme.contrast (convert foreground) (convert background))
             4.5
             (sprintf "%O on %O" foreground background)
 
-let private textRoles (p: TerminalPalette) =
-    [
-        p.Foreground
-        p.ComposerBorder
-        p.Muted
-        p.Accent
-        p.SecondaryAccent
-        p.Attention
-        p.Error
-        p.Keyword
-        p.Literal
-        p.Comment
-        p.Number
-        p.Constant
-        p.TypeName
-        p.Function
-        p.Operator
-        p.Punctuation
-        p.Property
-        p.Heading
-        p.InlineCode
-        p.Quote
-        p.Link
-        p.Added
-        p.Removed
-        p.Hunk
-        p.Placeholder
-        p.Info
-        p.MatchHighlight
-        p.SlashCommand
-        p.EditedFile
-        p.Gauge
-        p.GaugeWarning
-        p.GaugeError
-        p.KeycapForeground
-        p.SectionHeader
-        p.AlertNote
-        p.AlertTip
-        p.AlertImportant
-        p.AlertWarning
-        p.AlertCaution
-        p.ListMarker
-        p.TableBorder
-        p.HeadingPunctuation
-        p.Macro
-        p.Variable
-        p.Section
-        p.Regex
-        yield! p.ChartColors
-        yield! p.GroupColors
-    ]
-
-let private referenceScrim (p: TerminalPalette) amount =
-    let black, white = Rgb(0uy, 0uy, 0uy), Rgb(255uy, 255uy, 255uy)
-
-    let worst =
-        if TerminalTheme.contrast black p.Scrim > TerminalTheme.contrast white p.Scrim then
-            black
-        else
-            white
-
-    ColorPalette.blend worst p.Scrim amount
+let private transparentBackdrop (p: TerminalPalette) =
+    { p with
+        Background = Default
+        KeycapBackground = Default
+        SlashCommandBackground = Default
+        FindMatchBackground = Default
+        FindHighlightBackground = Default
+    }
 
 let private previewWizard (stagePack: CompanionPack) theme =
     let preferences =
@@ -469,29 +415,6 @@ let tests =
                         let p =
                             TerminalTheme.resolveWith catalog (ClientTheme.Custom theme.id) (caps TrueColor None)
 
-                        for surface in
-                            [
-                                p.Background
-                                p.Surface
-                                p.FloatingSurface
-                                p.SelectionTint
-                                p.Hover
-                                p.KeycapBackground
-                                p.FindMatchBackground
-                                p.InactiveSelectionTint
-                            ] do
-                            for role in textRoles p do
-                                readable role surface
-
-                        let lifted = TerminalTheme.overBackdrop p
-
-                        for role in textRoles lifted do
-                            readable role (referenceScrim p 0.72)
-
-                        readable p.SelectedText p.Selection
-                        readable p.Added p.AddedBackground
-                        readable p.Removed p.RemovedBackground
-
                         match theme.id with
                         | "paper" ->
                             Expect.isTrue theme.isLight "inferred light canvas"
@@ -551,7 +474,7 @@ let tests =
                         (resolve "textmate").Keyword
                         "same contrast-adjusted ink from either token format"
 
-                    readable p.Keyword p.SelectionTint)
+                    readable p.ColorDepth p.Keyword p.SelectionTint)
 
             testCase "directory discovery enforces ordinal limit, containment, depth and linked directory boundaries"
             <| fun () ->
@@ -632,7 +555,7 @@ let tests =
                         stage.ConfigureTerminal capabilities
 
                         let frame state =
-                            stage.BeforeFrame state
+                            stage.BeforeFrame(state, DirectorInput.project state) |> ignore
                             let palette, _, _, _, _ = stage.PrepareFrame state
                             palette
 
@@ -1031,8 +954,12 @@ let tests =
                     stage.ConfigureTerminal(caps TrueColor None)
 
                     let frame state =
-                        stage.BeforeFrame state
                         let palette, _, _, _, _ = stage.PrepareFrame state
+
+                        Expect.isFalse
+                            (stage.BeforeFrame(state, DirectorInput.project state))
+                            "preparing layout already resolved the frame's palette"
+
                         palette
 
                     let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) state
@@ -1067,7 +994,7 @@ let tests =
                                     setup = Some wizard
                                 }
 
-                            stage.BeforeFrame preview
+                            stage.BeforeFrame(preview, DirectorInput.project preview) |> ignore
                             stage.PrepareSetup(ignore, preview, wizard)
 
                         Expect.equal
@@ -1092,7 +1019,16 @@ let tests =
                             "return to origin"
 
                         Expect.equal (ClientState.displayedTheme cancelled) ClientTheme.Auto "preview cleared"
-                        Expect.equal (frame cancelled) (palette ClientTheme.Auto) "frame restored immediately")
+                        Expect.equal (frame cancelled) (palette ClientTheme.Auto) "frame restored immediately"
+
+                    let reported = caps TrueColor (Some(240uy, 240uy, 240uy))
+                    stage.ConfigureTerminal reported
+
+                    Expect.isTrue
+                        (stage.BeforeFrame(state, DirectorInput.project state))
+                        "a changed palette invalidates a frame without prior layout preparation"
+
+                    Expect.equal (frame state) (TerminalTheme.createForCapabilities reported) "OSC 11 palette")
 
             testCase "presets own rich-color canvases independently of OSC reports and preserve ANSI fallback"
             <| fun () ->
@@ -1132,135 +1068,153 @@ let tests =
 
                 Expect.equal light.Foreground (Rgb(27uy, 40uy, 46uy)) "neutral Auto ink"
 
-            testCase "text roles are readable on actual surfaces before and after 256-color output"
+            testCase "primary text and local fills are readable before and after 256-color output"
             <| fun () ->
-                let palettes =
-                    [ for theme in List.tail ClientTheme.ordered -> palette theme ]
-                    @ [
-                        for gray in [ 0uy; 100uy; 116uy; 117uy; 118uy; 119uy; 128uy; 150uy; 255uy ] ->
-                            TerminalTheme.createForBackground (Some(gray, gray, gray))
+                for depth in [ TrueColor; Palette256 ] do
+                    let palettes =
+                        [
+                            for theme in List.tail ClientTheme.ordered do
+                                let p = TerminalTheme.resolve theme (caps depth None)
+                                p, p.Background
+                            for gray in [ 0uy; 100uy; 116uy; 117uy; 118uy; 119uy; 128uy; 150uy; 255uy ] do
+                                let native = (gray, gray, gray)
+                                TerminalTheme.createForCapabilities (caps depth (Some native)), Rgb(gray, gray, gray)
+                        ]
+
+                    for p, canvas in palettes do
+                        for convert in (if depth = Palette256 then [ id; quantized ] else [ id ]) do
+                            Expect.isGreaterThanOrEqual
+                                (TerminalTheme.contrast (convert p.Foreground) canvas)
+                                4.5
+                                "foreground on the base canvas"
+
+                        for surface in [ p.RecessedWell; p.Surface ] do
+                            readable depth p.Foreground surface
+
+                        readable depth p.SelectedText p.Selection
+                        readable depth p.Added p.AddedBackground
+                        readable depth p.Removed p.RemovedBackground
+                        readable depth p.MatchHighlight p.FindMatchBackground
+                        readable depth p.MatchHighlight p.FindHighlightBackground
+
+                        let selected = (TerminalTheme.theme p).ListSelected
+                        readable depth selected.Foreground selected.Background
+
+            testCase "Miku themes preserve authored foregrounds on canvas and backdrop"
+            <| fun () ->
+                let authored (palette: TerminalPalette) =
+                    [
+                        palette.Foreground
+                        palette.Placeholder
+                        palette.Accent
+                        palette.SecondaryAccent
+                        palette.AlertCaution
+                        palette.AlertNote
+                        palette.AlertTip
+                        palette.Attention
+                        palette.GroupColors[4]
                     ]
 
-                for p in palettes do
-                    for surface in
+                for theme, data in [ ClientTheme.Dark, BuiltInThemes.dark; ClientTheme.Light, BuiltInThemes.light ] do
+                    let expected =
                         [
-                            p.RecessedWell
-                            p.Surface
-                            p.FloatingSurface
-                            p.SelectionTint
-                            p.Hover
-                            p.KeycapBackground
-                            p.SlashCommandBackground
-                            p.FindMatchBackground
-                            p.FindHighlightBackground
-                            p.InactiveSelectionTint
-                        ] do
-                        for color in textRoles p do
-                            readable color surface
+                            data.colors["editor.foreground"].color
+                            data.colors["input.placeholderForeground"].color
+                            data.scopes["keyword.control"].color
+                            data.colors["editorCursor.foreground"].color
+                            data.colors["markdownAlert.caution.foreground"].color
+                            data.colors["markdownAlert.note.foreground"].color
+                            data.colors["markdownAlert.tip.foreground"].color
+                            data.colors["editorWarning.foreground"].color
+                            data.colors["scmGraph.foreground5"].color
+                        ]
 
-                    readable p.SelectedText p.Selection
-                    readable p.Added p.AddedBackground
-                    readable p.Removed p.RemovedBackground
+                    let resolved = TerminalTheme.resolveWith Map.empty theme (caps TrueColor None)
 
-                    for color in [ p.Error; p.Added; p.Removed ] do
-                        readable color p.Scrim
+                    for palette in [ resolved; TerminalTheme.overBackdrop resolved ] do
+                        Expect.equal (authored palette) expected "authored foreground roles"
 
-            testCase "backdrop lifting covers every text role and preserves normal surfaces"
+            testCase "custom VS Code theme foregrounds survive bright overlays and a transparent backdrop"
             <| fun () ->
-                let palettes =
-                    [ for theme in List.tail ClientTheme.ordered -> palette theme ]
-                    @ [
-                        TerminalTheme.avatarPalette
-                        TerminalTheme.createForBackground (Some(16uy, 24uy, 32uy))
-                        TerminalTheme.createForBackground (Some(245uy, 240uy, 226uy))
-                    ]
+                withThemes (fun root ->
+                    File.WriteAllText(
+                        Path.Combine(root, "custom.json"),
+                        """{
+                            "type": "dark",
+                            "colors": {
+                                "editor.background": "#0D1117",
+                                "editor.foreground": "#8B949E",
+                                "list.hoverBackground": "#FFFFFF",
+                                "editor.selectionBackground": "#FFFFFF",
+                                "editor.findMatchBackground": "#FFFFFF",
+                                "textLink.foreground": "#58A6FF",
+                                "errorForeground": "#F85149"
+                            },
+                            "tokenColors": [{"scope": "keyword.control", "settings": {"foreground": "#BC8CFF"}}]
+                        }"""
+                    )
 
-                for p in palettes do
-                    let lifted = TerminalTheme.overBackdrop p
+                    let themes, warnings = VsCodeTheme.discover (Some root)
+                    Expect.isEmpty warnings "custom theme loads"
 
-                    for wash in
-                        [
-                            lifted.Background
-                            lifted.KeycapBackground
-                            lifted.SlashCommandBackground
-                            lifted.FindMatchBackground
-                            lifted.FindHighlightBackground
-                        ] do
-                        Expect.equal wash Default "backdrop stays transparent"
+                    let p =
+                        TerminalTheme.resolveWith
+                            (VsCodeTheme.catalog themes)
+                            (ClientTheme.Custom "custom")
+                            (caps TrueColor None)
 
-                    Expect.equal (TerminalTheme.overBackdrop lifted) lifted "lifting is idempotent"
+                    let expected =
+                        [ "#8B949E"; "#58A6FF"; "#F85149"; "#BC8CFF" ]
+                        |> List.map (VsCodeTheme.hex >> _.color)
 
-                    readable lifted.SelectedText lifted.Selection
+                    for palette in [ p; TerminalTheme.overBackdrop p ] do
+                        Expect.equal
+                            [ palette.Foreground; palette.Link; palette.Error; palette.Keyword ]
+                            expected
+                            "authored foregrounds"
 
-                    for color in lifted.SelectedText :: textRoles lifted do
-                        for background in [ referenceScrim p 0.72; quantized (referenceScrim p 0.72) ] do
-                            readable color background
+                    Expect.equal (TerminalTheme.overBackdrop p) (transparentBackdrop p) "only chrome changes")
 
-                        for surface in
-                            [
-                                p.RecessedWell
-                                p.Surface
-                                p.FloatingSurface
-                                p.SelectionTint
-                                p.Hover
-                                p.AddedBackground
-                                p.RemovedBackground
-                            ] do
-                            readable color surface
-
-                    if p.Background <> Default then
-                        for color in textRoles lifted do
-                            readable color p.Background
-
-                Expect.equal
-                    TerminalTheme.avatarPalette
-                    (palette ClientTheme.Dark |> TerminalTheme.overBackdrop)
-                    "shared avatar palette"
-
-                let snow = palette ClientTheme.Light
-
-                for color in textRoles (TerminalTheme.overBackdrop snow) do
-                    Expect.isGreaterThanOrEqual
-                        (TerminalTheme.contrast color (referenceScrim snow 0.60))
-                        3.0
-                        "default dimming on black sprite pixels"
-
-            testCase "backdrop lifting preserves native tokens and mid-gray polarity"
+            testCase "all reasoning efforts use distinct Miku and ANSI styles"
             <| fun () ->
-                for gray in 116uy .. 128uy do
-                    let p = TerminalTheme.createForBackground (Some(gray, gray, gray))
-                    let lifted = TerminalTheme.overBackdrop p
+                let efforts =
+                    [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ]
+
+                for p in
+                    [
+                        palette ClientTheme.Dark
+                        palette ClientTheme.Light
+                        palette ClientTheme.Auto
+                    ] do
+                    let styles = efforts |> List.map (TerminalTheme.reasoningEffortStyle p)
+
+                    Expect.hasLength (List.distinct styles) efforts.Length "every effort is distinct"
+                    Expect.all styles (fun style -> style.Foreground <> p.Foreground) "every effort uses semantic ink"
+
+                    Expect.all
+                        styles
+                        (fun style -> style.Attributes &&& TextAttributes.Dim = TextAttributes.None)
+                        "palette colors avoid dim text"
 
                     Expect.equal
-                        lifted
-                        { p with
-                            Background = Default
-                            KeycapBackground = Default
-                            SlashCommandBackground = Default
-                            FindHighlightBackground = Default
-                            FindMatchBackground = Default
+                        (TerminalTheme.reasoningEffortStyle { p with GroupColors = [||] } "xhigh")
+                        (Style.foreground p.Attention |> Style.withAttributes TextAttributes.Bold)
+                        "extra-high falls back to bold attention"
+
+                let ansi = palette ClientTheme.Auto
+                let none = TerminalTheme.reasoningEffortStyle ansi "none"
+                Expect.equal none.Foreground ansi.Placeholder "ANSI none uses the fallback placeholder"
+
+                let noInk =
+                    TerminalTheme.reasoningEffortStyle
+                        { ansi with
+                            Placeholder = Color.Default
                         }
-                        "insufficient reference contrast leaves ink unchanged"
+                        "none"
 
-                    Expect.equal (TerminalTheme.overBackdrop lifted) lifted "mid-gray idempotence"
+                Expect.equal noInk.Attributes TextAttributes.Dim "the default foreground uses terminal dim"
 
-                for background in [ None; Some(0uy, 0uy, 0uy); Some(255uy, 255uy, 255uy) ] do
-                    let p = TerminalTheme.resolve ClientTheme.Light (caps Palette16 background)
-                    Expect.equal (TerminalTheme.overBackdrop p) p "ANSI tokens and non-RGB scrims are untouched"
-
-                let p = palette ClientTheme.Dark
-
-                let mixed =
-                    { p with
-                        Foreground = Default
-                        Accent = Indexed 6uy
-                    }
-
-                let lifted = TerminalTheme.overBackdrop mixed
-                Expect.equal lifted.Foreground Default "native foreground"
-                Expect.equal lifted.Accent (Indexed 6uy) "individual ANSI token"
-
-            testCaseTask "stage palettes lift active backdrops and preserve setup handoff for every theme"
+            testCaseTask "stage palettes keep authored colors over transparent backdrops and preserve setup handoff"
             <| fun () ->
                 withStage (fun stage ->
                     let avatarOptions =
@@ -1295,9 +1249,9 @@ let tests =
                                 stage.ConfigureTerminal capabilities
                                 let original = TerminalTheme.resolve theme capabilities
                                 let setupState = { preview with setup = Some wizard }
-                                stage.BeforeFrame setupState
+                                stage.BeforeFrame(setupState, DirectorInput.project setupState) |> ignore
                                 let setup, _ = stage.PrepareSetup(ignore, setupState, wizard)
-                                stage.BeforeFrame workspace
+                                stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                                 let frame, _, _, _, _ = stage.PrepareFrame workspace
 
                                 Expect.equal
@@ -1311,8 +1265,8 @@ let tests =
                                 if original.RecessedWell <> Default then
                                     Expect.equal
                                         frame
-                                        (TerminalTheme.overBackdrop original)
-                                        "explicit and OSC palettes are lifted"
+                                        (transparentBackdrop original)
+                                        "only chrome changes on explicit and OSC backdrops"
 
                                 let inactive =
                                     { workspace with
@@ -1322,7 +1276,7 @@ let tests =
                                             }
                                     }
 
-                                stage.BeforeFrame inactive
+                                stage.BeforeFrame(inactive, DirectorInput.project inactive) |> ignore
                                 let inactivePalette, _, _, _, _ = stage.PrepareFrame inactive
                                 Expect.equal inactivePalette original "no backdrop leaves palette unchanged")
 
@@ -1335,41 +1289,42 @@ let tests =
                         (192uy, 64uy, 160uy)
                         (192uy, 64uy, 128uy)
                     ] do
-                    let p = TerminalTheme.createForBackground (Some(r, g, b))
+                    let p = TerminalTheme.createForCapabilities (caps Palette256 (Some(r, g, b)))
 
-                    for color in [ p.Foreground; p.Error; p.Added; p.Removed ] do
-                        for convert in [ id; quantized ] do
-                            Expect.isGreaterThanOrEqual
-                                (TerminalTheme.contrast (convert color) (Rgb(r, g, b)))
-                                4.5
-                                "OSC canvas itself is never quantized"
+                    for convert in [ id; quantized ] do
+                        Expect.isGreaterThanOrEqual
+                            (TerminalTheme.contrast (convert p.Foreground) (Rgb(r, g, b)))
+                            4.5
+                            "OSC canvas itself is never quantized"
 
-                    readable p.Added p.AddedBackground
-                    readable p.Removed p.RemovedBackground
+                    readable p.ColorDepth p.Added p.AddedBackground
+                    readable p.ColorDepth p.Removed p.RemovedBackground
 
             testCase "selection always keeps one tint, hyperlink and emphasis even for low-contrast ink"
             <| fun () ->
-                for theme in List.tail ClientTheme.ordered do
-                    let p = palette theme
+                for depth in [ TrueColor; Palette256 ] do
+                    for theme in List.tail ClientTheme.ordered do
+                        let p = TerminalTheme.resolve theme (caps depth None)
 
-                    for foreground in [ Default; p.SelectionTint; p.Keyword; p.Comment; p.Added; p.Removed ] do
-                        let original =
-                            { Style.Default with
-                                Foreground = foreground
-                                Link = "https://example.org"
-                                Attributes = TextAttributes.Reverse ||| TextAttributes.Underline ||| TextAttributes.Bold
-                            }
+                        for foreground in [ Default; p.SelectionTint; p.Keyword; p.Comment; p.Added; p.Removed ] do
+                            let original =
+                                { Style.Default with
+                                    Foreground = foreground
+                                    Link = "https://example.org"
+                                    Attributes =
+                                        TextAttributes.Reverse ||| TextAttributes.Underline ||| TextAttributes.Bold
+                                }
 
-                        let selected = TerminalTheme.selectionStyle p original
-                        Expect.equal selected.Background p.SelectionTint "uniform background"
-                        Expect.equal selected.Link original.Link "OSC 8 preserved"
+                            let selected = TerminalTheme.selectionStyle p original
+                            Expect.equal selected.Background p.SelectionTint "uniform background"
+                            Expect.equal selected.Link original.Link "OSC 8 preserved"
 
-                        Expect.equal
-                            selected.Attributes
-                            (TextAttributes.Underline ||| TextAttributes.Bold)
-                            "only Reverse removed"
+                            Expect.equal
+                                selected.Attributes
+                                (TextAttributes.Underline ||| TextAttributes.Bold)
+                                "only Reverse removed"
 
-                        readable selected.Foreground selected.Background
+                            readable p.ColorDepth selected.Foreground selected.Background
 
                 let ansi = TerminalTheme.selectionStyle (palette ClientTheme.Auto) Style.Default
 
@@ -1399,7 +1354,7 @@ let tests =
 
                             let selected = TerminalTheme.selectionStyle p (TerminalTheme.theme p).Selected
                             Expect.equal selected.Background (VsCodeTheme.hex tint).color "configured tint retained"
-                            readable selected.Foreground selected.Background)
+                            readable p.ColorDepth selected.Foreground selected.Background)
 
             testCase "unattainable selection contrast falls back to the stronger ink"
             <| fun () ->
@@ -1408,6 +1363,7 @@ let tests =
                 let p =
                     { palette ClientTheme.Dark with
                         SelectionTint = tint
+                        ColorDepth = Palette256
                     }
 
                 let black, white = Rgb(0uy, 0uy, 0uy), Rgb(255uy, 255uy, 255uy)
@@ -1420,6 +1376,11 @@ let tests =
                 let selected = TerminalTheme.selectionStyle p (Style.foreground white)
                 Expect.equal selected.Foreground black "strongest minimum contrast"
                 Expect.equal selected.Background tint "requested selection color retained"
+
+                let trueColor = { p with ColorDepth = TrueColor }
+                let selected = TerminalTheme.selectionStyle trueColor (Style.foreground white)
+                Expect.equal selected.Foreground white "TrueColor preserves ink that only fails after quantization"
+                readable TrueColor selected.Foreground selected.Background
 
             testCase "lexical roles preserve UTF-16 positions and reject lookalikes"
             <| fun () ->
@@ -1963,10 +1924,12 @@ let tests =
                         render (panel.listViewKey PanelList.Hub) ValueNone, p.SelectionTint
                         render "" (ValueSome(struct (x, y))), p.Hover
                     ] do
-                    Expect.equal buffer[x + 3, y].Style.Background tint "child label has the row background"
+                    let rowStyle = buffer[x + 3, y].Style
+                    Expect.equal rowStyle.Background tint "child label has the row background"
+                    let ink = ColorPalette.ensureReadable tint rowStyle.Foreground p.TreeGuide
 
                     for column in x .. x + 1 do
-                        Expect.equal buffer[column, y].Style.Foreground p.TreeGuide "guide retains its ink"
+                        Expect.equal buffer[column, y].Style.Foreground ink "guide ink is adjusted to the row tint"
 
                         Expect.equal
                             buffer[column, y].Style.Background
@@ -2001,7 +1964,7 @@ let tests =
                     "bold heading"
 
                 Expect.equal buffer[2, 1].Style.Background p.InactiveSelectionTint "unfocused selection"
-                readable buffer[2, 1].Style.Foreground buffer[2, 1].Style.Background
+                readable p.ColorDepth buffer[2, 1].Style.Foreground buffer[2, 1].Style.Background
 
             testCase "context segments and legend symbols use the same four chart colors"
             <| fun () ->

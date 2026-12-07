@@ -13,29 +13,26 @@ type ChoicePickerState =
         colorEffortLevels: bool
         options: ChoiceValue list
         selected: string option
-        saveDefault: bool option
     }
 
 [<RequireQualifiedAccess>]
 type ChoicePickerAction =
     | Select of string
-    | ToggleDefault
     | Confirm of string
     | Cancel
 
 [<RequireQualifiedAccess>]
 type ChoiceOutcome =
-    | Confirmed of ChoiceValue * saveDefault: bool option
+    | Confirmed of ChoiceValue
     | Cancelled
 
 module internal ChoicePicker =
-    let init title options selected saveDefault colorEffortLevels =
+    let init title options selected colorEffortLevels =
         {
             title = title
             colorEffortLevels = colorEffortLevels
             options = options
             selected = selected
-            saveDefault = saveDefault
         }
 
     let update action picker =
@@ -44,14 +41,6 @@ module internal ChoicePicker =
 
         match action with
         | ChoicePickerAction.Select key when (find key).IsSome -> { picker with selected = Some key }, None
-        | ChoicePickerAction.ToggleDefault ->
-            { picker with
-                saveDefault = Option.map not picker.saveDefault
-            },
-            None
-        | ChoicePickerAction.Confirm key ->
-            picker,
-            (find key
-             |> Option.map (fun value -> ChoiceOutcome.Confirmed(value, picker.saveDefault)))
+        | ChoicePickerAction.Confirm key -> picker, (find key |> Option.map ChoiceOutcome.Confirmed)
         | ChoicePickerAction.Cancel -> picker, Some ChoiceOutcome.Cancelled
         | _ -> picker, None

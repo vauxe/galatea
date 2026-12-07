@@ -271,7 +271,12 @@ module private TranscriptSnapshot =
                             if found && old.entry.kind = entry.kind && old.entry.text = entry.text then
                                 old.prepared
                             else
-                                let previous = if found then Some(old.entry, old.prepared.Value) else None
+                                let previous =
+                                    if found && old.prepared.IsValueCreated then
+                                        Some(old.entry, old.prepared.Value)
+                                    else
+                                        None
+
                                 TranscriptLayout.prepareCached previous entry
 
                         let previous =
@@ -739,6 +744,17 @@ module private TranscriptSnapshot =
                 cursor = snapshot.cursor |> Option.filter valid
             }
 
+    let private topAtHeight lines snapshot =
+        let last = latestTop snapshot.rows lines
+
+        if snapshot.follow then
+            last
+        else
+            snapshot.anchor
+            |> Option.bind (findAnchor snapshot)
+            |> Option.defaultValue snapshot.top
+            |> min last
+
     let layout columns lines snapshot =
         let columns = max 1 columns
         let lines = max 1 lines
@@ -754,18 +770,9 @@ module private TranscriptSnapshot =
 
         let positioned =
             if heightChanged && sized.layoutChange = Unchanged then
-                let last = latestTop sized.rows lines
-
-                let top =
-                    if sized.follow then
-                        last
-                    else
-                        sized.anchor
-                        |> Option.bind (findAnchor sized)
-                        |> Option.defaultValue sized.top
-                        |> min last
-
-                { sized with top = top }
+                { sized with
+                    top = topAtHeight lines sized
+                }
             else
                 relayout sized
 
@@ -826,7 +833,7 @@ module private TranscriptSnapshot =
                 anchor = Some anchor
             }
 
-    let previousUser snapshot =
+    let private previousUserAt top snapshot =
         if snapshot.follow then
             None
         else
@@ -837,12 +844,23 @@ module private TranscriptSnapshot =
                     let row = snapshot.rows[line]
                     let rows = entryRows snapshot row.entryId
 
-                    if row.kind = UserMessage && userStart rows < snapshot.top then
+                    if row.kind = UserMessage && userStart rows < top then
                         Some(snapshot.entryIndex[row.entryId], userStart rows)
                     else
                         previous (rows.Offset - 1)
 
-            previous (min snapshot.top (snapshot.rows.Length - 1))
+            previous (min top (snapshot.rows.Length - 1))
+
+    let previousUser snapshot = previousUserAt snapshot.top snapshot
+
+    let previousUserAtHeight height snapshot =
+        let top =
+            if height = snapshot.height then
+                snapshot.top
+            else
+                topAtHeight height snapshot
+
+        previousUserAt top snapshot
 
     let jumpToPreviousUser id snapshot =
         let snapshot = relayout snapshot
@@ -1512,7 +1530,7 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
         max 0 (this.Read.rows.Length - this.Read.top - this.Read.height)
 
     member this.Selection =
-        this.Read.selection |> Option.map (fun saved -> saved.anchor, saved.active)
+        this.Basis.selection |> Option.map (fun saved -> saved.anchor, saved.active)
 
     member internal this.SelectedEntryIds =
         this.Basis.selection
@@ -1520,7 +1538,7 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
         |> Option.defaultValue Set.empty
 
     member this.SelectionRegionRanges = TranscriptSnapshot.selectionRegionRanges this.Read
-    member this.Cursor = this.Read.cursor
+    member this.Cursor = this.Basis.cursor
     member internal this.KeyboardSelecting = this.Current.keyboardSelecting
     member this.HorizontalOffset = this.Read.horizontal
     member this.FocusedEntryId = TranscriptSnapshot.focusedEntryId this.Read
@@ -1649,8 +1667,10 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
     member this.ScrollToEntry(entryId) =
         this.Change(TranscriptSnapshot.scrollToEntry entryId)
 
-    member internal this.PreviousUser =
-        TranscriptSnapshot.previousUser this.Read |> Option.map fst
+    member internal this.LayoutWidth(columns) = this.Layout(columns, this.Basis.height)
+
+    member internal this.PreviousUserAtHeight(height) =
+        TranscriptSnapshot.previousUserAtHeight height this.Read |> Option.map fst
 
     member internal this.JumpToPreviousUser(id) =
         this.Change(TranscriptSnapshot.jumpToPreviousUser id)

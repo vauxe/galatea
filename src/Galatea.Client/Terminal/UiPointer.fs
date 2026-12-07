@@ -191,23 +191,8 @@ type internal UiPointer
                 |> Option.bind (fun key -> target (Some(row, Some key, "")))
             | _ -> target None)
 
-    let sameOwner (owner: Arranged) (candidate: Arranged) =
-        let original, current = owner.Element, candidate.Element
-
-        original.Key = current.Key
-        && (original.Key <> ""
-            || (owner.Bounds.X, owner.Bounds.Y) = (candidate.Bounds.X, candidate.Bounds.Y))
-        && (match original.Node, current.Node with
-            | Button before, Button after -> before.Label = after.Label && before.Framed = after.Framed
-            | ListBox before, ListBox after -> before.StateKey original.Key = after.StateKey current.Key
-            | Label(before, _), Label(after, _) -> before = after
-            | Canvas _, Canvas _ -> original.Key <> "" || obj.ReferenceEquals(original, current)
-            | Edit(_, before), Edit(_, after) ->
-                before = after && (original.Key <> "" || obj.ReferenceEquals(original, current))
-            | _ -> obj.ReferenceEquals(original, current))
-
     let activeClickOwner root event target =
-        UiLayout.tryFind (sameOwner target.Owner) (UiFocus.scopeOf root)
+        UiLayout.tryFind (fun candidate -> UiPointer.SameOwner(target.Owner, candidate)) (UiFocus.scopeOf root)
         |> Option.filter (fun owner -> pointerHit event owner = target.Hit)
         |> Option.filter (fun owner ->
             match target.Row, owner.Element.Node with
@@ -232,7 +217,7 @@ type internal UiPointer
 
         let sameIdentity prior =
             match prior, identity with
-            | Control a, Control b -> sameOwner a.Owner b.Owner && a.Row = b.Row && a.Hit = b.Hit
+            | Control a, Control b -> UiPointer.SameOwner(a.Owner, b.Owner) && a.Row = b.Row && a.Hit = b.Hit
             | Word(a, b, text), Word(c, d, next) -> a = c && b = d && text = next
             | _ -> false
 
@@ -263,7 +248,7 @@ type internal UiPointer
             let resolve (binding: Bindings -> _) (target: ClickTarget) =
                 clickTarget bindingsFor event displayed.View binding path
                 |> Option.filter (fun candidate ->
-                    sameOwner target.Owner candidate.Owner
+                    UiPointer.SameOwner(target.Owner, candidate.Owner)
                     && target.Row = candidate.Row
                     && target.Hit = candidate.Hit)
                 |> Option.bind (fun _ -> activeClickOwner current event target)
@@ -461,15 +446,20 @@ type internal UiPointer
                         | _ -> false
 
                     if event.Button = Left && outside.IsNone && not divider then
-                        path
-                        |> List.tryFind (fun node -> UiLayout.isFocusable node.Element)
-                        |> Option.filter (fun node ->
-                            displayed.Targets |> List.exists (fun target -> target.Key = node.Element.Key))
-                        |> Option.iter (fun node ->
-                            updateFocus (fun state ->
-                                { state with
-                                    FocusedKey = node.Element.Key
-                                }))
+                        match path with
+                        | {
+                              Element = { Node = Button { Focusable = false } }
+                          } :: _ -> ()
+                        | _ ->
+                            path
+                            |> List.tryFind (fun node -> UiLayout.isFocusable node.Element)
+                            |> Option.filter (fun node ->
+                                displayed.Targets |> List.exists (fun target -> target.Key = node.Element.Key))
+                            |> Option.iter (fun node ->
+                                updateFocus (fun state ->
+                                    { state with
+                                        FocusedKey = node.Element.Key
+                                    }))
 
                     let click, double, drag =
                         match event.Button, outside with
@@ -520,17 +510,39 @@ type internal UiPointer
     let mutable hovered: (PointerScope * string) option = None
 
     let movePointer (mouse: MouseEvent) =
-        let layout = presentation.Displayed
+        let layout =
+            presentation.Displayed
+            |> Option.filter (fun displayed -> displayed.Scope.Surface = pointerScope ())
+
         let previous = (interaction ()).Hover
         let hover = ValueSome(struct (mouse.Column, mouse.Row))
-
         updateInteraction (fun state -> { state with Hover = hover })
+
+        let mutable changed = false
 
         let target =
             layout
-            |> Option.filter (fun displayed -> displayed.Scope.Surface = pointerScope ())
             |> Option.bind (fun displayed ->
-                hitPath mouse displayed
+                let path column row =
+                    UiLayout.pathAt column row displayed.PointerRoot
+                    |> Option.defaultValue []
+                    |> List.rev
+
+                let current = path mouse.Column mouse.Row
+
+                let hit column row nodes =
+                    nodes
+                    |> List.tryPick (UiLayout.hoverTarget displayed.View column row >> ValueOption.toOption)
+
+                if previous <> hover then
+                    let prior =
+                        previous
+                        |> ValueOption.toOption
+                        |> Option.bind (fun struct (column, row) -> hit column row (path column row))
+
+                    changed <- prior <> hit mouse.Column mouse.Row current
+
+                current
                 |> List.tryPick (fun node ->
                     (bind displayed.View node).HoverEnter
                     |> Option.map (fun enter -> (displayed.Scope, node.Element.Key), enter)))
@@ -542,15 +554,25 @@ type internal UiPointer
         if entered then
             target |> Option.iter (fun (_, enter) -> enter ())
 
-        let hitsHoverTarget position =
-            layout
-            |> Option.exists (fun displayed ->
-                position
-                |> ValueOption.exists (fun struct (column, row) ->
-                    UiLayout.hitsHoverTarget column row displayed.PointerRoot))
+        entered || changed
 
-        entered
-        || previous <> hover && (hitsHoverTarget previous || hitsHoverTarget hover)
+    static member SameOwner(owner: Arranged, candidate: Arranged) =
+        let original, current = owner.Element, candidate.Element
+
+        original.Key = current.Key
+        && (original.Key <> ""
+            || (owner.Bounds.X, owner.Bounds.Y) = (candidate.Bounds.X, candidate.Bounds.Y))
+        && (match original.Node, current.Node with
+            | Button before, Button after ->
+                before.Label = after.Label
+                && before.Framed = after.Framed
+                && before.Focusable = after.Focusable
+            | ListBox before, ListBox after -> before.StateKey original.Key = after.StateKey current.Key
+            | Label(before, _), Label(after, _) -> before = after
+            | Canvas _, Canvas _ -> original.Key <> "" || obj.ReferenceEquals(original, current)
+            | Edit(_, before), Edit(_, after) ->
+                before = after && (original.Key <> "" || obj.ReferenceEquals(original, current))
+            | _ -> obj.ReferenceEquals(original, current))
 
     member _.ScopeOf root = scopeOf root
     member _.ClearSelection() = clearFrameSelection ()

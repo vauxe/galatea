@@ -1570,6 +1570,13 @@ let private unitTests =
                     act (ClientAction.UpdatePanel(PanelAction.SetFieldText(dim, value))) editing
                     |> fst
 
+                let stepped, effects = ClientPanelTestFixture.routeFocused "Left" editing
+                Expect.isEmpty effects "stepping in the form waits for save"
+                Expect.equal (ClientState.pageText dim "" stepped) "55" "Left changes the draft"
+
+                let clamped, _ = ClientPanelTestFixture.routeFocused "Right" (set "98")
+                Expect.equal (ClientState.pageText dim "" clamped) "100" "Right clamps the draft"
+
                 for invalid in [ ""; "-1"; "101"; "34.5" ] do
                     let refused, effects = set invalid |> act ClientAction.SubmitBackdropDim
                     Expect.isEmpty effects "invalid input has no effect"
@@ -1786,15 +1793,21 @@ let private unitTests =
 
                 let picker, _ = act ClientAction.OpenModelSettings loaded
 
-                let unchecked, _ =
-                    act (ClientAction.ModelPicker ModelPickerAction.ToggleDefault) picker
-
                 let selected, effects =
                     act
                         (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "gateway", "gateway-model")))
-                        unchecked
+                        picker
 
-                Expect.isEmpty effects "draft selection remains local"
+                Expect.isTrue
+                    (effects
+                     |> List.exists (function
+                         | ClientEffect.Send(Request.Settings(_,
+                                                              SettingsRequest.Update(_,
+                                                                                     [ ConfigurationSection.Model(Some model) ]))) ->
+                             model.provider = "gateway" && model.model = "gateway-model"
+                         | _ -> false))
+                    "draft selection saves the global provider and model"
+
                 let view = ClientState.conversation selected
 
                 Expect.equal

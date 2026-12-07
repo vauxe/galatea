@@ -14,7 +14,6 @@ module internal CallPanel =
             PanelWidgets.reader state panel palette width height dismiss dispatch selectedCall
 
         let grid = kvGrid palette width
-        let section = sectionHeader palette width
 
         let call =
             view.session
@@ -72,37 +71,41 @@ module internal CallPanel =
                         | None -> ()
                     ])
 
-            yield (section "Details")
-
-            let facts =
-                [
-                    match
-                        call
-                        |> Option.bind _.arguments
-                        |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
-                    with
-                    | Some arguments -> yield "Arguments: " + arguments
-                    | None -> ()
-                    for facts in call |> Option.bind _.facts |> Option.toList do
-                        for key, value in RecordProjection.factRows facts do
-                            yield key + ": " + value
-                    match call |> Option.bind _.problem with
-                    | Some problem -> yield "Problem: " + problem
-                    | None -> ()
-                    yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable")
-                ]
-
-            let retainedText =
-                retained
-                |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
-
-            yield (display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
-
             if call.IsNone && retained.IsEmpty then
-                yield (text "Waiting for task details.")
+                yield PanelWidgets.note palette "Waiting for task details."
+            else
+                let arguments =
+                    call
+                    |> Option.bind _.arguments
+                    |> Option.orElseWith (fun () ->
+                        retained
+                        |> List.tryPick (fun item ->
+                            item.fullText.TryFind RecordField.Arguments |> Option.orElse item.arguments))
+
+                let details =
+                    [
+                        yield
+                            ToolPresentation.detailText
+                                arguments
+                                (call |> Option.bind _.result)
+                                (call |> Option.bind _.problem)
+                                None
+                        for facts in call |> Option.bind _.facts |> Option.toList do
+                            yield
+                                RecordProjection.factRows facts
+                                |> List.map (fun (key, value) -> key + ": " + value)
+                                |> String.concat "\n"
+                        for item in retained do
+                            yield item.label + " · " + item.state.key + "\n" + item.text
+                    ]
+
+                yield display ReaderSlot.Call "" (details |> List.filter ((<>) "") |> String.concat "\n\n")
 
             if unknown then
-                yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.")
+                yield
+                    PanelWidgets.attentionNote
+                        palette
+                        "The task outcome is unknown. Tell the agent what you observed or ask it to check again."
 
         }
         |> PanelWidgets.sheet "Tool call" "↑↓ scroll"

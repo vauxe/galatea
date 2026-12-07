@@ -89,7 +89,7 @@ module internal StageController =
 
         let mutable paletteKey = ValueNone
 
-        let mutable lifted =
+        let mutable backdropPalette =
             lazy
                 ({ TerminalTheme.avatarPalette with
                     CursorColor = palette.CursorColor
@@ -104,7 +104,15 @@ module internal StageController =
             | ClientTheme.Custom id -> catalog.TryFind id |> Option.map _.data
             | _ -> None
 
-        let refreshPalette catalog theme =
+        let refreshPalette (state: ClientSnapshot) =
+            let catalog = state.customThemes
+
+            let theme =
+                if state.setup.IsSome then
+                    state.preferences.theme
+                else
+                    ClientState.displayedTheme state
+
             match terminalCapabilities, paletteKey with
             | Some caps, ValueSome(struct (cachedTheme, cachedCaps, data)) when
                 theme = cachedTheme
@@ -112,24 +120,32 @@ module internal StageController =
                 && (obj.ReferenceEquals(catalog, lastCatalog) || activeData catalog theme = data)
                 ->
                 lastCatalog <- catalog
+                false
             | Some caps, _ ->
-                palette <- TerminalTheme.resolveWith catalog theme caps
+                let resolved = TerminalTheme.resolveWith catalog theme caps
+                let changed = resolved <> palette
+                palette <- resolved
                 lastCatalog <- catalog
                 paletteKey <- ValueSome(struct (theme, caps, activeData catalog theme))
 
-                lifted <-
+                backdropPalette <-
                     lazy
                         (if palette.RecessedWell <> Color.Default then
                              TerminalTheme.overBackdrop palette
                          elif caps.Output.ColorDepth = Palette16 then
                              TerminalTheme.ansi16WithBackdrop TerminalTheme.avatarPalette
                          else
-                             { TerminalTheme.avatarPalette with
+                             let avatarPalette =
+                                 TerminalTheme.resolve ClientTheme.Dark caps |> TerminalTheme.overBackdrop
+
+                             { avatarPalette with
                                  CursorColor = palette.CursorColor
                                  SelectionTint = palette.SelectionTint
                                  Surface = palette.Surface
                              })
-            | _ -> ()
+
+                changed
+            | _ -> false
 
         let framePalette (state: ClientSnapshot) =
             let struct (columns, lines) = device.Size
@@ -141,7 +157,7 @@ module internal StageController =
                 else
                     companion.CanRenderBackdrop(columns, lines)
 
-            if backdropActive then lifted.Value else palette
+            if backdropActive then backdropPalette.Value else palette
 
         let takeAvatar () =
             let current = avatar
@@ -174,7 +190,15 @@ module internal StageController =
             | _, Some _, None, _ ->
                 let pack = DirectorInput.resolveCompanion state |> Option.filter companion.IsHealthy
 
-                companion.Publish(columns, lines, state.preferences.companion, pack, lifted.Value, false, performance)
+                companion.Publish(
+                    columns,
+                    lines,
+                    state.preferences.companion,
+                    pack,
+                    backdropPalette.Value,
+                    false,
+                    performance
+                )
             | _ -> companion.Suspend()
 
             companion.RequestGallery []
@@ -235,7 +259,7 @@ module internal StageController =
                     | _ -> false
 
             if active then
-                { lifted.Value with
+                { backdropPalette.Value with
                     Background = palette.Background
                 }
             else
@@ -267,6 +291,7 @@ module internal StageController =
             current, SetupWizardRunner.view columns rows current companion dispatch state wizard
 
         member _.PrepareFrame(state: ClientSnapshot) =
+            refreshPalette state |> ignore
             let struct (columns, lines) = device.Size
             let stagePalette = framePalette state
 
@@ -274,7 +299,8 @@ module internal StageController =
                 match state.preferences.avatar, state.interaction.avatar with
                 | None, Some interaction ->
                     companion.RenderBackdrop(columns, lines, interaction, act, poke, stagePalette)
-                    |> Option.map (fun backdrop -> backdrop, companion.RenderDiagnostics(interaction, stagePalette))
+                    |> Option.map (fun backdrop ->
+                        backdrop, companion.RenderDiagnostics(columns, interaction, stagePalette))
                 | _ -> None
 
             let framePalette =
@@ -288,7 +314,7 @@ module internal StageController =
                 |> Option.map (fun view width height interaction ->
                     Some(
                         view.RenderBackdrop(width, height, interaction, act, director.NotifyUserActivity, framePalette),
-                        view.RenderDiagnostics(interaction, framePalette)
+                        view.RenderDiagnostics(width, interaction, framePalette)
                     ))
                 |> Option.orElseWith (fun () -> companionBackdrop |> Option.map (fun backdrop _ _ _ -> Some backdrop))
 
@@ -325,15 +351,9 @@ module internal StageController =
         member _.FrameCompleted(timing) =
             avatar |> Option.iter (fun view -> view.FrameCompleted timing)
 
-        member _.BeforeFrame(state) =
-            let theme =
-                if state.setup.IsSome then
-                    state.preferences.theme
-                else
-                    ClientState.displayedTheme state
-
-            refreshPalette state.customThemes theme
-            let performance = director.Publish(DirectorInput.project state)
+        member _.BeforeFrame(state, directorInput) =
+            let paletteChanged = refreshPalette state
+            let performance = director.Publish directorInput
             let companionNotice = companion.BeforeFrame()
 
             match state.setup with
@@ -355,6 +375,8 @@ module internal StageController =
                     post (ClientEvent.Setup(SetupWizard.Msg.OperationNotice notice))
                 else
                     act (ClientAction.AvatarNotice notice))
+
+            paletteChanged
 
         member _.UpdateFeedback(feedback) =
             match companion.TakeDiscoveryWarningChange() with

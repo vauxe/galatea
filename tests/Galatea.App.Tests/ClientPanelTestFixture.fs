@@ -1,7 +1,6 @@
 module internal Galatea.App.ClientPanelTestFixture
 
 open System
-open System.Collections.Generic
 open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
@@ -47,68 +46,23 @@ let panelState value state =
             })
         state
 
-let render width height dispatch state =
-    let palette = TerminalTheme.createForBackground None
+let renderWithPalette palette width height dispatch (state: ClientSnapshot) =
+    ClientViewTestFixture.renderClient palette width height dispatch state.interaction.avatar.IsSome state
 
-    TerminalClientView.render
-        {
-            columns = width
-            lines = height
-            palette = palette
-            pulse = 0
-            dispatch = dispatch
+let render = renderWithPalette (TerminalTheme.createForBackground None)
 
-
-            terminalLink = None
-            nextCompanionDisplay = fun display -> display.Next
-            nextCompanionCharacter = None
-            renderAvatar =
-                state.interaction.avatar
-                |> Option.map (fun _ -> fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
-        }
+let frame width height dispatch (state: ClientSnapshot) =
+    ClientViewTestFixture.drawClient
+        (TerminalTheme.createForBackground None)
+        width
+        height
+        dispatch
+        state.interaction.avatar.IsSome
         state
+    |> ClientViewTestFixture.screen
 
-let frame width height dispatch state =
-    let palette = TerminalTheme.createForBackground None
-    let element = render width height dispatch state
-
-    let bounds =
-        {
-            X = 0
-            Y = 0
-            Width = width
-            Height = height
-        }
-
-    let tree =
-        UiLayout.arrange state.interaction.terminal.View state.interaction.terminal.FocusedKey element bounds bounds
-
-    let buffer = CellBuffer(width, height)
-
-    UiDraw.draw
-        (TerminalTheme.theme palette)
-        (UiPrepare.update state.interaction.terminal.View tree)
-        state.interaction.terminal.FocusedKey
-        (HashSet<Arranged>(HashIdentity.Reference))
-        ValueNone
-        Style.Default
-        buffer
-        tree
-    |> ignore
-
-    String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ], tree
-
-let find key tree =
-    UiLayout.tryFind (fun node -> matchesMetric key node.Element.Key) tree
-    |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
-
-let rec nodes (node: Arranged) =
-    seq {
-        yield node
-
-        for child in node.Children do
-            yield! nodes child
-    }
+let find = ClientPanelScreenTestFixture.find
+let nodes = ClientConfigTestFixture.nodes
 
 let configure (node: Arranged) =
     let focus =
@@ -207,7 +161,8 @@ let routeFocused key state =
         let bindings = Bindings(focus, node.Bounds)
 
         UiDefaults.bind
-            (fun () -> render 110 40 dispatch current)
+            (fun () -> tree)
+            ignore
             (fun () -> current.interaction.terminal)
             current.interaction.terminal.View
             updateInteraction
@@ -273,7 +228,7 @@ let clickAt column row tree state =
             View = UiPrepare.update state.interaction.terminal.View tree
         }
 
-    UiDefaults.bind (fun () -> tree.Element) (fun () -> interaction) interaction.View ignore node bindings
+    UiDefaults.bind (fun () -> tree) ignore (fun () -> interaction) interaction.View ignore node bindings
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
 
     let args =

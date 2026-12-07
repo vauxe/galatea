@@ -654,6 +654,154 @@ let tests =
             testList
                 "unit"
                 [
+                    testCaseTask "keypress arranges once and same-button hover reuses the committed frame"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(24, 5)
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            use updated = new SemaphoreSlim(0)
+                            let commitFrame, waitForFrame = observeScreen device
+                            let mutable label = "Before"
+                            let mutable layouts = 0
+
+                            let observed =
+                                TaskCompletionSource<int * int64>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let mutable composition = fun () -> 0L
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        Interlocked.Increment(&layouts) |> ignore
+
+                                        Ui.vertical
+                                            [
+                                                Ui.button label ignore |> Ui.key "button"
+                                                Ui.button "Second" ignore |> Ui.key "second"
+                                            ]
+                                        |> Ui.bind (fun bindings ->
+                                            bindings.Bind("F2", fun () -> label <- "After")
+                                            bindings.Bind("F3", fun () -> observed.SetResult(layouts, composition ())))
+                                        |> UiFrame.Plain),
+                                    afterUpdate = (fun () -> updated.Release() |> ignore),
+                                    frameInterval = TimeSpan.Zero,
+                                    frameCommitted = commitFrame
+                                )
+
+                            composition <- fun () -> app.CompositionSequence
+                            let running = app.RunAsync cancellation.Token
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "Before"
+                                        let initial = Volatile.Read(&layouts)
+                                        device.Push "OQ"
+                                        let! _ = waitForFrame "After"
+
+                                        Expect.equal
+                                            (Volatile.Read(&layouts) - initial)
+                                            1
+                                            "input and render share one layout"
+
+                                        do! updated.WaitAsync cancellation.Token
+
+                                        let move x y =
+                                            task {
+                                                device.Push(sprintf "[<35;%d;%dM" x y)
+                                                do! updated.WaitAsync cancellation.Token
+                                            }
+
+                                        let beforeHover = app.CompositionSequence
+                                        do! move 1 1
+
+                                        do!
+                                            waitUntil "first hover frame" (fun () ->
+                                                app.CompositionSequence > beforeHover)
+
+                                        let entered = app.CompositionSequence
+                                        let hoveredLayouts = Volatile.Read(&layouts)
+                                        do! move 2 1
+                                        device.Push "\u001bOR"
+                                        let! layoutsAtKey, within = observed.Task.WaitAsync cancellation.Token
+                                        Expect.equal within entered "moving inside the button did not compose a frame"
+
+                                        Expect.equal
+                                            layoutsAtKey
+                                            hoveredLayouts
+                                            "the next key reused the cached layout"
+
+                                        do! updated.WaitAsync cancellation.Token
+                                        let beforeSecond = app.CompositionSequence
+                                        do! move 2 2
+
+                                        do!
+                                            waitUntil "second hover frame" (fun () ->
+                                                app.CompositionSequence > beforeSecond)
+                                    })
+                        }
+
+                    testCase "pointer selection uses the current prompt with a retained editor binding"
+                    <| fun () ->
+                        let bounds = { X = 0; Y = 0; Width = 20; Height = 1 }
+                        let mutable editor = TextEditor "one two"
+
+                        let arrange prompt =
+                            Ui.editor
+                                {
+                                    Editor = editor
+                                    OnChange = fun next -> editor <- next
+                                    Prompt = prompt
+                                    PromptStyle = Style.Default
+                                    ShowPlaceholderWhenFocused = false
+                                    Placeholder = ""
+                                    Wrap = false
+                                    Multiline = false
+                                    MinimumRows = 1
+                                    MaximumRows = 1
+                                }
+                            |> Ui.key "editor"
+                            |> fun element -> UiLayout.arrange UiViewState.Empty "editor" element bounds bounds
+
+                        let focus =
+                            { new IFocusControl with
+                                member _.FocusNext() = ()
+                                member _.FocusPrevious() = ()
+                                member _.FocusVertical _ = ()
+                                member _.FocusHorizontal _ = ()
+                                member _.Focus _ = ()
+                            }
+
+                        let bindings = Bindings(focus, bounds)
+                        let interaction = UiInteractionState.Empty
+
+                        UiDefaults.bind
+                            (fun () -> arrange ">>> ")
+                            ignore
+                            (fun () -> interaction)
+                            interaction.View
+                            ignore
+                            (arrange "")
+                            bindings
+
+                        let mouse =
+                            {
+                                Column = 4
+                                Row = 0
+                                LocalColumn = 4
+                                LocalRow = 0
+                                Bounds = bounds
+                                Button = MouseButton.Left
+                                Modifiers = Modifiers.None
+                                ClickCount = 1
+                            }
+
+                        Expect.isSome (bindings.Drag.Value mouse) "the current editor accepts the press"
+                        Expect.equal editor.Cursor 0 "drag starts at the first character after the live prompt"
+                        bindings.DoubleClick.Value { mouse with ClickCount = 2 }
+                        Expect.equal editor.SelectedText "one" "double-click selects the word under the live prompt"
+
                     testCase "a wide cell straddling a zero-width clip leaves both columns untouched"
                     <| fun () ->
                         let buffer = CellBuffer(4, 1)
@@ -1092,7 +1240,10 @@ let tests =
                                     (fun () ->
                                         layouts <- layouts + 1
                                         UiFrame.Plain(tree ())),
-                                    beforeFrame = beforeFrame,
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true),
                                     frameDrawn = (fun _ -> frames <- frames + 1),
                                     frameCommitted = commitFrame
                                 )
@@ -1215,7 +1366,10 @@ let tests =
                                     (fun () ->
                                         UiFrame.Plain(((fun () -> Ui.text (string published) |> Ui.key "value")) ())),
                                     afterUpdate = afterUpdate,
-                                    beforeFrame = beforeFrame,
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true),
                                     frameCommitted = frameCommitted
                                 )
 
@@ -1308,7 +1462,10 @@ let tests =
                                     (fun () ->
                                         UiFrame.Plain(((fun () -> Ui.text (string consumed) |> Ui.key "value")) ())),
                                     frameInterval = TimeSpan.FromMilliseconds 100.,
-                                    beforeFrame = beforeFrame
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true)
                                 )
 
                             use posted = new ManualResetEventSlim(false)
@@ -1405,7 +1562,10 @@ let tests =
                                     device,
                                     (fun () -> UiFrame.Plain(((fun () -> Ui.text label)) ())),
                                     frameInterval = TimeSpan.Zero,
-                                    beforeFrame = beforeFrame
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true)
                                 )
 
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -1819,6 +1979,172 @@ let tests =
                                         do! waitUntil "list activation" (fun () -> sample.Activated.Contains "item 2")
                                         device.Push "\u001b[Z\u001b[Z"
                                         do! waitUntil "reverse traversal" (fun () -> app.FocusedKey = "editor")
+                                    })
+                        }
+
+                    testCaseTask "pointer-only buttons highlight and activate without taking keyboard focus"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(24, 5)
+                            let mutable activated = 0
+                            let hover = Indexed 4uy
+                            let commitFrame, waitForFrame = observeScreen device
+
+                            let root =
+                                Ui.vertical
+                                    [
+                                        Ui.button "First" ignore |> Ui.key "first"
+                                        Ui.vertical
+                                            [
+                                                Ui.inlineClickButton Style.Default "[Help]" (fun () ->
+                                                    Interlocked.Increment(&activated) |> ignore)
+                                                |> Ui.key "help"
+                                            ]
+                                        |> Ui.focusable
+                                        |> Ui.skipVertical
+                                        |> Ui.key "container"
+                                        Ui.button "Last" ignore |> Ui.key "last"
+                                    ]
+                                |> Ui.region "controls"
+                                |> Ui.bind (fun bindings ->
+                                    bindings.Bind("Tab", bindings.Focus.FocusNext)
+                                    bindings.Bind("Shift+Tab", bindings.Focus.FocusPrevious))
+
+                            let bounds = { X = 0; Y = 0; Width = 24; Height = 5 }
+                            let tree = UiLayout.arrange UiViewState.Empty "" root bounds bounds
+                            let keys = UiLayout.focusables tree "" |> List.map _.Key
+                            Expect.equal keys [ "first"; "container"; "last" ] "focus order"
+
+                            let help =
+                                UiLayout.tryFind (fun node -> node.Element.Key = "help") tree |> Option.get
+
+                            Expect.isTrue
+                                (UiLayout.hoverTarget UiViewState.Empty 0 1 help |> ValueOption.isSome)
+                                "pointer-only hover target"
+
+                            let theme =
+                                { Theme.Plain with
+                                    Hover = Style.Default |> Style.withBackground hover
+                                }
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    (fun () ->
+                                        { UiFrame.Plain root with
+                                            Theme = theme
+                                        }),
+                                    frameCommitted = commitFrame
+                                )
+
+                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                            let running = app.RunAsync cancellation.Token
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "[Help]"
+                                        Expect.equal app.FocusedKey "first" "initial focus"
+                                        device.Push "\u001b[<35;1;2M"
+
+                                        do!
+                                            waitUntil "pointer-only hover painted" (fun () ->
+                                                let style = device.Cell(0, 1).Style
+
+                                                style.Background = hover
+                                                && style.Attributes &&& TextAttributes.Underline =
+                                                    TextAttributes.Underline)
+
+                                        device.Push "\u001b[<0;1;2M\u001b[<0;1;2m"
+                                        do! waitUntil "click activates Help" (fun () -> Volatile.Read(&activated) = 1)
+                                        Expect.equal app.FocusedKey "first" "click leaves focus outside the container"
+
+                                        device.Push "\t"
+                                        do! waitUntil "Tab reaches container" (fun () -> app.FocusedKey = "container")
+                                        device.Push "\t"
+                                        do! waitUntil "Tab skips Help" (fun () -> app.FocusedKey = "last")
+                                        device.Push "\u001b[Z"
+                                        do! waitUntil "Shift+Tab skips Help" (fun () -> app.FocusedKey = "container")
+                                        device.Push "\u001b[Z"
+                                        do! waitUntil "Shift+Tab returns to First" (fun () -> app.FocusedKey = "first")
+                                        device.Push "\u001b[B"
+                                        do! waitUntil "Down skips Help" (fun () -> app.FocusedKey = "last")
+                                    })
+                        }
+
+                    testCaseTask "ListBox Down stops at the last selectable row while Up exits upward"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(40, 10)
+                            use checkpoint = new InputCheckpoint(device)
+                            let mutable selected = 1
+
+                            let view () =
+                                Ui.vertical
+                                    [
+                                        Ui.button "Top" ignore |> Ui.key "top"
+                                        Ui.listBox
+                                            {
+                                                Items =
+                                                    [ "HEADER"; "alpha"; "beta"; "FOOTER" ]
+                                                    |> ImmutableArray.CreateRange
+                                                StyledRanges = Map.empty
+                                                ValueColumns = ImmutableArray.Empty
+                                                SectionHeaders = set [ 0; 3 ]
+                                                Dividers = Set.empty
+                                                ActivateOnClick = false
+                                                ActiveWhenUnfocused = false
+                                                ViewKey = None
+                                                Selected = selected
+                                                OnFocus = fun index -> selected <- index
+                                                OnActivate = ignore
+                                            }
+                                        |> Ui.key "list"
+                                        |> Ui.fixedHeight 4
+                                        Ui.button "Bottom" ignore |> Ui.key "bottom"
+                                    ]
+                                |> Ui.region "panel"
+                                |> Ui.bind (fun bindings ->
+                                    bindings.Bind(KeyPress.Of Key.Tab, bindings.Focus.FocusNext)
+                                    bindings.Bind(KeyPress.Of(Key.Tab, Modifiers.Shift), bindings.Focus.FocusPrevious))
+                                |> checkpoint.Bind
+
+                            let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                            let running = app.RunAsync cancellation.Token
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "[Bottom]"
+                                        app.Focus "list"
+                                        do! waitUntil "list focused" (fun () -> app.FocusedKey = "list")
+                                        do! checkpoint.Push "\u001b[B"
+                                        Expect.equal (app.FocusedKey, selected) ("list", 2) "Down selects last item"
+                                        do! checkpoint.Push "\u001b[B\u001b[B"
+
+                                        Expect.equal
+                                            (app.FocusedKey, selected)
+                                            ("list", 2)
+                                            "Down at the last selectable item stops instead of escaping downward"
+
+                                        do! checkpoint.Push "\t"
+
+                                        Expect.equal
+                                            (app.FocusedKey, selected)
+                                            ("bottom", 2)
+                                            "Tab reaches lower control while preserving selection"
+
+                                        do! checkpoint.Push "\u001b[Z"
+                                        Expect.equal app.FocusedKey "list" "Shift+Tab returns to list"
+                                        do! checkpoint.Push "\u001b[A"
+                                        Expect.equal (app.FocusedKey, selected) ("list", 1) "Up selects first item"
+                                        do! checkpoint.Push "\u001b[A"
+
+                                        Expect.equal
+                                            app.FocusedKey
+                                            "top"
+                                            "Up at the first selectable item moves focus upward"
                                     })
                         }
 
@@ -2393,7 +2719,10 @@ let tests =
                                                     ])) ()
                                         )),
                                     frameInterval = TimeSpan.Zero,
-                                    beforeFrame = beforeFrame,
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true),
                                     frameCompleted = frameCompleted
                                 )
 
@@ -3299,7 +3628,14 @@ let tests =
                             let beforeFrame = fun () -> prepared <- true
 
                             let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view sample ())), beforeFrame = beforeFrame)
+                                UiApp(
+                                    device,
+                                    (fun () -> UiFrame.Plain(view sample ())),
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true)
+                                )
 
                             let sawPrepared =
                                 TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -4865,7 +5201,10 @@ let tests =
                                     device,
                                     (fun () -> UiFrame.Plain(view ())),
                                     frameInterval = interval,
-                                    beforeFrame = beforeFrame,
+                                    beforeFrame =
+                                        (fun () ->
+                                            beforeFrame ()
+                                            true),
                                     frameCompleted = frameCompleted,
                                     afterUpdate = afterUpdate
                                 )

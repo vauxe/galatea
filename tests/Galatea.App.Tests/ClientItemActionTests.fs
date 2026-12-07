@@ -135,7 +135,7 @@ let private withItemMenu source selected contextText code check =
             }
 
         try
-            do! presentation.WaitFor("Add to message", cancellation.Token)
+            do! presentation.WaitFor("Message actions", cancellation.Token)
             return! check presentation seen effects current cancellation.Token
         finally
             ()
@@ -356,6 +356,15 @@ let tests =
                                     None
                                     (fun presentation _ effects current cancellation ->
                                         task {
+                                            Expect.isFalse
+                                                (presentation.ScreenContains "Add to message")
+                                                "partial messages cannot be quoted"
+
+                                            Expect.equal
+                                                (current ()).panel.Value.state.surface
+                                                (PanelSurface.Dock None)
+                                                "compact action menu"
+
                                             do! activateAction presentation cancellation 0
 
                                             do!

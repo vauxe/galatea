@@ -7,7 +7,6 @@ open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
 type ModelPickerAction =
-    | ToggleDefault
     | StepEffort of int
     | EditCustom of provider: string option
     | ApplyProvider of provider: string option * model: string
@@ -118,7 +117,6 @@ type ModelPickerModel =
     {
         effort: string option
         customModel: (string option * TextEditor) option
-        saveDefault: bool
         selected: ModelSelection option
         filter: TextEditor
     }
@@ -127,7 +125,6 @@ type ModelPickerModel =
         {
             effort = None
             customModel = None
-            saveDefault = true
             selected = None
             filter = EmptyEditor.value
         }
@@ -135,10 +132,10 @@ type ModelPickerModel =
 module internal ModelPickerModel =
     let select value model =
         { model with
-            selected = Some value
+            selected = value
             customModel =
                 model.customModel
-                |> Option.filter (fun (provider, _) -> value = ModelSelection.Custom provider)
+                |> Option.filter (fun (provider, _) -> value = Some(ModelSelection.Custom provider))
         }
 
     let highlighted (settings: SettingsSnapshot option) activeProvider activeModel (model: ModelPickerModel) =

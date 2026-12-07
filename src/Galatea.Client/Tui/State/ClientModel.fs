@@ -223,9 +223,10 @@ type PanelPage =
         | PanelPage.Rewind _ -> RewindState.surface
         | PanelPage.Context _
         | PanelPage.Call _
-        | PanelPage.Item _
+        | PanelPage.Item { mode = ItemMode.Diagnostics }
         | PanelPage.Alerts
         | PanelPage.Search _ -> PanelSurface.Sheet
+        | PanelPage.Item { mode = ItemMode.Actions } -> PanelSurface.Dock None
 
     member this.meta =
         match this with
@@ -233,7 +234,7 @@ type PanelPage =
         | PanelPage.Rewind local -> RewindState.meta local
         | PanelPage.Context _
         | PanelPage.Call _
-        | PanelPage.Item _
+        | PanelPage.Item { mode = ItemMode.Diagnostics }
         | PanelPage.Alerts
         | PanelPage.Search _ ->
             { PanelMeta.standard with
@@ -292,7 +293,7 @@ type PanelMsg =
     | Config of ListInput<SettingsMsg>
     | ConfigDetail of ListInput<DetailAction>
     | BackdropDim of BackdropDimMsg
-    | SelectModel of ModelSelection
+    | SelectModel of ModelSelection option
     | ModelPicker of ModelPickerMsg
     | Profiles of ListInput<DetailAction>
     | Tools of ListInput<ToolsMsg>
@@ -1182,7 +1183,7 @@ type ClientAction =
     | ToggleOmniPalette
     | ToggleTodo of session: string
     | SetOmniEditor of TextEditor
-    | MoveOmni of int
+    | MoveOmni of delta: int * visibleRows: int
     | AcceptOmni of ClientAction option
     | AcceptSlash of ClientAction
     | SearchPromptHistory
@@ -1218,7 +1219,6 @@ type ClientAction =
     /// Replaces the `@query` being typed with `@path `.
     | OpenShortcuts
     | CloseComposerTray
-    | SelectShortcut of index: int
     | SelectReference of queryId: string * path: string
     | CompleteReference of queryId: string * path: string
     | CopyLatest
@@ -1242,6 +1242,7 @@ type OmniPaletteState =
     {
         editor: TextEditor
         selectedAction: ClientAction option
+        top: int
     }
 
 module internal OmniPaletteState =
@@ -1249,6 +1250,7 @@ module internal OmniPaletteState =
         {
             editor = TextEditor()
             selectedAction = None
+            top = 0
         }
 
 [<NoComparison>]
@@ -1269,6 +1271,7 @@ type ReferenceState =
         queryId: string
         query: string
         paths: string list option
+        searching: bool
         selected: string option
     }
 
@@ -1279,7 +1282,7 @@ type ComposerTray =
     | Slash of index: int
     | HistorySearch of PromptSearchState
     | Reference of ReferenceState
-    | Shortcuts of selected: int
+    | Shortcuts
 
 [<NoComparison>]
 type TerminalInteractionState =
@@ -1312,10 +1315,7 @@ type TerminalInteractionState =
         | ComposerTray.Reference reference -> Some reference
         | _ -> None
 
-    member this.shortcuts =
-        match this.composerTray with
-        | ComposerTray.Shortcuts selected -> Some selected
-        | _ -> None
+    member this.shortcutsOpen = this.composerTray = ComposerTray.Shortcuts
 
     /// The stored reader, or an empty reader that has not been presented.
     member this.reader key =

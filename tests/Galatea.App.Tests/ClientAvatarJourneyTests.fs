@@ -65,7 +65,7 @@ let private parkedPmx display =
                 }
 
             let diagnosticsParked () =
-                let overlay = view.RenderDiagnostics(avatar, palette) |> Option.get
+                let overlay = view.RenderDiagnostics(80, avatar, palette) |> Option.get
                 let cells = draw 80 24 overlay
 
                 [

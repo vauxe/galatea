@@ -8,19 +8,20 @@ open PanelWidgets
 
 module internal ModelPicker =
     open ClientState
-    open ClientRequests
     open ClientConversations
 
     let update action (state: ClientSnapshot) =
         match state.panel with
         | Some { state = PanelPage.ModelPicker local } ->
-            let alsoSaveDefault = local.saveDefault
             let activeModel, _ = modelPickerBinding state
             let activeProvider = modelPickerProvider state
 
             let apply (provider: string option) (model: string) =
                 let model = model.Trim()
-                let _, effort = pickerEffort local provider (Some model) state
+
+                let _, effort =
+                    pickerEffort local (provider |> Option.orElse activeProvider) (Some model) state
+
                 let view = conversation state
                 let snapshot = state.conversationDefaults
 
@@ -34,27 +35,8 @@ module internal ModelPicker =
                             config.config.providers |> Option.forall (Map.containsKey name >> not)))
                 then
                     validationFailed ClientOperation.Binding "Choose a configured provider." state
-                elif alsoSaveDefault && (snapshot.IsNone || provider.IsNone) then
-                    validationFailed ClientOperation.Binding "Load configuration and choose a provider first." state
                 else
-                    let replacement =
-                        snapshot
-                        |> Option.bind _.config.model
-                        |> Option.filter (fun dto -> Some dto.provider = provider)
-                        |> Option.defaultValue
-                            {
-                                provider = defaultArg provider ""
-                                model = model
-                                reasoning_effort = None
-                                reasoning_summary = None
-                                max_tokens = None
-                                context_window = None
-                            }
-                        |> fun dto ->
-                            { dto with
-                                model = model
-                                reasoning_effort = effort
-                            }
+                    let defaults = SettingsActions.modelDefault provider (Some model) effort state
 
                     let next, effects =
                         match view.session with
@@ -66,18 +48,7 @@ module internal ModelPicker =
                                     reasoning_effort = Change.replace effort
                                 }
 
-                            let id, next = requestId state
-
-                            let context =
-                                match alsoSaveDefault, snapshot with
-                                | true, Some config ->
-                                    RequestContext.SaveDefaultAfterBind(
-                                        config.version,
-                                        ConfigurationSection.Model(Some replacement)
-                                    )
-                                | _ -> RequestContext.Default
-
-                            sendRequest context (Request.Control(id, ControlRequest.Bind(session, binding))) next
+                            SettingsActions.bindWithDefault session binding defaults state
                         | None ->
                             change
                                 state.selected
@@ -93,14 +64,8 @@ module internal ModelPicker =
                         next, effects
                     else
                         let next, saves =
-                            match alsoSaveDefault, view.session, snapshot with
-                            | true, None, Some config ->
-                                saveChatDefault
-                                    state.selected
-                                    true
-                                    config.version
-                                    (ConfigurationSection.Model(Some replacement))
-                                    next
+                            match view.session, defaults with
+                            | None, Some(version, section) -> saveChatDefault state.selected true version section next
                             | _ -> next, []
 
                         let closed, cleanup = closePanel next
@@ -108,12 +73,12 @@ module internal ModelPicker =
                         let feedback =
                             if not effects.IsEmpty || not saves.IsEmpty then
                                 ClientFeedback.progress
-                                    (if alsoSaveDefault then
+                                    (if defaults.IsSome then
                                          "Saving default model…"
                                      else
                                          "Updating model…")
                                     closed.feedback
-                            elif not alsoSaveDefault then
+                            elif defaults.IsNone then
                                 ClientFeedback.confirm ("Draft model: " + model + ".") closed.feedback
                             else
                                 closed.feedback
@@ -139,7 +104,7 @@ module internal ModelPicker =
                 | _ -> state, []
             | ModelPickerAction.EditCustom provider ->
                 let value =
-                    if provider = activeProvider then
+                    if provider.IsNone || provider = activeProvider then
                         defaultArg activeModel ""
                     else
                         ""
@@ -162,20 +127,26 @@ module internal ModelPicker =
                     next,
                 []
             | ModelPickerAction.ApplyProvider(provider, model) -> apply provider model
-            | ModelPickerAction.ToggleDefault ->
-                PanelRouter.update
-                    (fun panel ->
-                        { panel with
-                            state =
-                                PanelPage.ModelPicker
-                                    { local with
-                                        saveDefault = not alsoSaveDefault
-                                    }
-                        })
-                    state,
-                []
         | _ -> state, []
 
+
+    let private discovery panel (state: ClientSnapshot) =
+        availableModelsTarget panel state
+        |> Option.bind (fun target ->
+            state.availableModels.TryFind target
+            |> Option.map (fun entry -> defaultArg target "provider", entry.state))
+
+    let discoveryActivity panel state =
+        match discovery panel state with
+        | Some(label, AvailableModelState.Loading(_, previous)) ->
+            let activity =
+                if previous.IsSome then
+                    "Refreshing models from "
+                else
+                    "Loading models from "
+
+            Some(safeDisplay (activity + label + "…"))
+        | _ -> None
 
     let view (frame: PanelRenderFrame) (local: ModelPickerModel) =
         let panel = frame.panel
@@ -186,6 +157,9 @@ module internal ModelPicker =
 
         let act action =
             send frame (PanelMsg.ModelPicker(ModelPickerMsg.Edit action))
+
+        let select selection =
+            send frame (PanelMsg.SelectModel selection)
 
         let noProviders =
             settings
@@ -199,7 +173,11 @@ module internal ModelPicker =
             |> Option.orElseWith (fun () ->
                 activeModel
                 |> Option.map (fun model ->
-                    if SettingFields.modelChoicesFor activeProvider settings |> List.contains model then
+                    if
+                        rows
+                        |> List.exists (fun (provider, models) ->
+                            provider = activeProvider && models |> List.exists (fst >> (=) model))
+                    then
                         ModelSelection.Model(activeProvider, model)
                     else
                         ModelSelection.Custom activeProvider))
@@ -209,200 +187,193 @@ module internal ModelPicker =
                 for provider, models in rows do
                     defaultArg provider "Current provider",
                     [
-                        for model, label in models do
-                            let marker =
-                                if provider = activeProvider && Some model = activeModel then
-                                    " · ✓"
-                                else
-                                    ""
-
+                        for model, (label, secondary) in models do
                             ModelSelection.Model(provider, model),
-                            label + marker,
+                            PanelRowText.Styled
+                                [
+                                    label, None
+                                    for text in Option.toList secondary do
+                                        " · " + text, Some frame.palette.Muted
+                                    if provider = activeProvider && Some model = activeModel then
+                                        " · ✓", Some frame.palette.Accent
+                                ],
                             fun () -> act (ModelPickerAction.ApplyProvider(provider, model))
                         if not filtering then
                             ModelSelection.Custom provider,
-                            "Custom model…",
+                            PanelRowText.Plain "Custom model…",
                             fun () -> act (ModelPickerAction.EditCustom provider)
                     ]
                 if not filtering then
                     "",
                     [
                         ModelSelection.Advanced,
-                        "Model limits & advanced…",
+                        PanelRowText.Plain "Model limits & advanced…",
                         fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
                     ]
             ]
 
-        let discovery =
-            availableModelsTarget panel frame.state
-            |> Option.bind frame.state.availableModels.TryFind
-            |> Option.map _.state
+        let discovery = discovery panel frame.state
 
         let hasModels =
             match discovery with
-            | Some(AvailableModelState.Ready(_ :: _)) -> true
+            | Some(_, AvailableModelState.Ready(_ :: _)) -> true
             | _ -> false
 
-        let listHeight =
-            let extra = if hasModels then 1 else 0
-            max 1 (min (7 + extra) (frame.height + extra - (if panel.settingField.IsSome then 6 else 4)))
+        let provider, model = pickerHighlight local frame.state
+        let showEffortRow = settings.IsSome && not noProviders && not rows.IsEmpty
 
-        let choices =
-            groups
-            |> List.collect snd
-            |> List.mapi (fun index (choice, _, _) -> string<int> index, choice)
-            |> Map.ofList
+        let effort =
+            match selected, model, pickerEffort local provider model frame.state with
+            | Some(ModelSelection.Custom _), _, _ -> None
+            | _, Some slug, (ReasoningSupport.Supported _, Some value) when showEffortRow -> Some(slug, value)
+            | _ -> None
 
-        let keys =
-            choices |> Map.toSeq |> Seq.map (fun (id, choice) -> choice, id) |> Map.ofSeq
+        let details =
+            [
+                if showEffortRow then
+                    match effort with
+                    | Some(slug, value) ->
+                        yield
+                            Ui.inlineButton
+                                (TerminalTheme.reasoningEffortStyle frame.palette value)
+                                ("Reasoning effort  ‹ " + value + " ›  (←/→)")
+                                (fun () -> act (ModelPickerAction.StepEffort 1))
+                            |> Ui.key (buttonKey panel "reasoning")
+                            |> Ui.bind (fun bindings ->
+                                bindings.Bind("Left", fun () -> act (ModelPickerAction.StepEffort -1))
+                                bindings.Bind("Right", fun () -> act (ModelPickerAction.StepEffort 1))
 
-        let select id =
-            send frame (PanelMsg.SelectModel choices[id])
+                                bindings.Bind(
+                                    KeyPress.Of Key.Enter,
+                                    fun () -> act (ModelPickerAction.ApplyProvider(provider, slug))
+                                ))
+                            |> Ui.fixedHeight 1
+                    | None -> yield Ui.empty |> Ui.fixedHeight 1
 
-        let modelList =
-            groups
-            |> List.map (fun (title, rows) ->
-                title, List.map (fun (choice, label, activate) -> keys[choice], label, activate) rows)
-            |> flattenMenuGroups
-            |> renderGroupedList frame PanelList.Models (selected |> Option.bind keys.TryFind) select listHeight None
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
-                    act (ModelPickerAction.StepEffort -1))
-
-                TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
-                    act (ModelPickerAction.StepEffort 1))
-
-                bindings.Bind(KeyPress.Of Key.Space, fun () -> act ModelPickerAction.ToggleDefault))
-
-        PanelContent.build {
-            if settings.IsSome && not noProviders then
-                yield saveDefaultToggle frame local.saveDefault (fun () -> act ModelPickerAction.ToggleDefault)
-
-            let provider, model = pickerHighlight local frame.state
-
-            let opensCustom = not editing && selected = Some(ModelSelection.Custom provider)
-
-            let support = pickerEffort local provider model frame.state
-
-            let effort =
-                match model, support with
-                | Some slug, (ReasoningSupport.Supported _, Some value) when settings.IsSome && not rows.IsEmpty ->
-                    Some(slug, value)
-                | _ -> None
-
-            match effort with
-            | Some(slug, value) ->
-                yield
-                    Ui.inlineButton
-                        (TerminalTheme.reasoningEffortStyle frame.palette value)
-                        ("Reasoning effort  ‹ " + value + " ›  (←/→)")
-                        (fun () -> act (ModelPickerAction.StepEffort 1))
-                    |> Ui.key (buttonKey panel "reasoning")
-                    |> Ui.bind (fun bindings ->
-                        bindings.Bind("Left", fun () -> act (ModelPickerAction.StepEffort -1))
-                        bindings.Bind("Right", fun () -> act (ModelPickerAction.StepEffort 1))
-
-                        bindings.Bind(
-                            KeyPress.Of Key.Enter,
-                            fun () ->
-                                if opensCustom then
-                                    act (ModelPickerAction.EditCustom provider)
-                                else
-                                    act (ModelPickerAction.ApplyProvider(provider, slug))
-                        ))
-                    |> Ui.fixedHeight 1
-            | _ ->
-                match support with
-                | ReasoningSupport.Unknown, Some value when not rows.IsEmpty ->
-                    yield renderInlineHint frame ("Reasoning effort  " + value + "  (custom · edit in /config)")
+                match discovery with
+                | Some(label, AvailableModelState.Failed(reason, _)) ->
+                    yield PanelWidgets.attentionNote frame.palette (label + ": " + reason + " · R refresh")
+                | Some(label, AvailableModelState.Ready []) ->
+                    yield mutedNote frame ("No models returned by " + label + " · R refresh")
                 | _ -> ()
 
-            let target = availableModelsTarget panel frame.state
-            let label = target |> Option.flatten |> Option.defaultValue "provider"
+                let settingsHint =
+                    match settings with
+                    | Some _ when noProviders -> Some "No providers configured. Run Setup to add a provider."
+                    | None when panel.request.IsSome -> Some "Loading model settings…"
+                    | None -> Some "Model settings unavailable."
+                    | _ -> None
 
-            match discovery with
-            | Some(AvailableModelState.Loading(_, previous)) ->
-                yield
-                    renderInlineHint
-                        frame
-                        ((if previous.IsSome then
-                              "Refreshing models from "
-                          else
-                              "Loading models from ")
-                         + label
-                         + "…")
-            | Some(AvailableModelState.Failed(reason, _)) ->
-                yield
-                    Ui.styled
-                        (TerminalTheme.foreground frame.palette.Attention)
-                        (safeDisplay (label + ": " + reason + " · R refresh"))
-            | Some(AvailableModelState.Ready []) ->
-                yield renderInlineHint frame ("No models returned by " + label + " · R refresh")
-            | _ -> ()
+                for hint in Option.toList settingsHint do
+                    yield
+                        Ui.spans Ellipsis [ [ Ui.span hint (TerminalTheme.foreground frame.palette.Muted) ] ]
+                        |> Ui.fixedHeight 1
 
-            if settings.IsNone then
-                yield
-                    renderInlineHint
-                        frame
-                        (if panel.request.IsSome then
-                             "Loading model settings…"
-                         else
-                             "Model settings unavailable.")
-            elif noProviders then
-                yield renderInlineHint frame "No providers configured. Run Setup to add a provider."
+                if editing && not noProviders then
+                    let custom = ClientEditors.pageText panel FormField.CustomModel ""
 
-                yield
-                    renderList
+                    yield
+                        renderPanelEntry
+                            false
+                            frame
+                            "Custom model ID"
+                            FormField.CustomModel
+                            ""
+                            (Some(fun () ->
+                                act (ModelPickerAction.ApplyProvider(local.customModel |> Option.bind fst, custom))))
+            ]
+
+        let listHeight =
+            let nonListRows =
+                details |> List.sumBy (fun element -> UiMeasure.height element frame.width)
+
+            max 1 (frame.height - nonListRows)
+
+        let body =
+            if settings.IsNone || noProviders then
+                [
+                    yield
+                        renderList
+                            frame
+                            PanelList.Models
+                            (match local.selected with
+                             | Some ModelSelection.Advanced when noProviders -> Some "advanced"
+                             | _ -> None)
+                            (fun id ->
+                                let selection =
+                                    match id with
+                                    | "advanced" -> Some ModelSelection.Advanced
+                                    | _ -> None
+
+                                select selection)
+                            listHeight
+                            None
+                            [
+                                if noProviders then
+                                    yield
+                                        "setup",
+                                        "Setup…",
+                                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
+
+                                    yield
+                                        "advanced",
+                                        "Model limits & advanced…",
+                                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                                else
+                                    yield "custom", "Custom model…", fun () -> act (ModelPickerAction.EditCustom None)
+                            ]
+                    yield! details
+                ]
+            else
+                let choices =
+                    groups
+                    |> List.collect snd
+                    |> List.mapi (fun index (choice, _, _) -> string<int> index, choice)
+                    |> Map.ofList
+
+                let keys =
+                    choices |> Map.toSeq |> Seq.map (fun (id, choice) -> choice, id) |> Map.ofSeq
+
+                let modelList =
+                    groups
+                    |> List.map (fun (title, rows) ->
+                        title, List.map (fun (choice, label, activate) -> keys[choice], label, activate) rows)
+                    |> flattenMenuGroups
+                    |> renderRows
                         frame
                         PanelList.Models
-                        (if selected = Some ModelSelection.Advanced then
-                             Some "advanced"
-                         else
-                             None)
-                        (fun id ->
-                            if id = "advanced" then
-                                send frame (PanelMsg.SelectModel ModelSelection.Advanced))
+                        (selected |> Option.bind keys.TryFind)
+                        (fun id -> select (Some choices[id]))
                         listHeight
                         None
-                        [
-                            "setup", "Setup…", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
-                            "advanced",
-                            "Model limits & advanced…",
-                            fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
-                        ]
-            else
-                yield modelList
+                        id
+                    |> Ui.bind (fun bindings ->
+                        if effort.IsSome then
+                            TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
+                                act (ModelPickerAction.StepEffort -1))
 
-            if editing && not noProviders then
-                let custom = ClientEditors.pageText panel FormField.CustomModel ""
+                            TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
+                                act (ModelPickerAction.StepEffort 1)))
 
-                yield
-                    renderPanelEntry
-                        false
-                        frame
-                        "Custom model ID"
-                        FormField.CustomModel
-                        ""
-                        (Some(fun () ->
-                            act (ModelPickerAction.ApplyProvider(local.customModel |> Option.bind fst, custom))))
+                modelList :: details
+
+        PanelContent.build {
+            yield! body
 
             let hint =
-                if settings.IsNone then
-                    "Esc close"
-                elif noProviders then
-                    "Enter open · Esc close"
+                if settings.IsNone || noProviders then
+                    "Enter open"
                 elif filtering then
-                    "↓ list · Enter select · Esc clear filter"
+                    "↓ list · Enter select"
                 elif
                     effort.IsSome
                     && frame.state.interaction.terminal.FocusedKey = buttonKey panel "reasoning"
                 then
-                    (if opensCustom then "Enter edit model" else "Enter apply")
-                    + " · ←→ effort · Space cycle"
+                    "Enter apply · ←→ effort · Space cycle"
                 elif effort.IsSome then
-                    "Enter apply · ←→ effort · Space default"
+                    "Enter apply · ←→ effort"
                 else
-                    "↑↓ model · Enter apply · Space default"
+                    "↑↓ model · Enter apply"
 
             let refresh = " · R refresh"
 
@@ -417,12 +388,20 @@ module internal ModelPicker =
 
     let presentation (frame: PanelRenderFrame) (local: ModelPickerModel) =
         let provider = ClientState.modelPickerProvider frame.state
-        let model, _ = ClientState.modelPickerBinding frame.state
+        let model, effort = ClientState.modelPickerBinding frame.state
 
         let current =
             match provider, model with
             | Some provider, Some model -> provider + " / " + model
             | _, value -> defaultArg value "Not set"
+
+        let current =
+            match effort with
+            | Some value when
+                reasoningSupport frame.state.conversationDefaults provider model frame.state = ReasoningSupport.Unknown
+                ->
+                current + " · " + value + " (custom · /config)"
+            | _ -> current
 
         let configured =
             frame.state.conversationDefaults
@@ -465,4 +444,4 @@ module internal ModelPicker =
                 | _ -> ()
 
         view frame local
-        |> PanelWidgets.present (PanelSurface.Dock None) header "↑↓ select · Enter open" shortcuts
+        |> PanelWidgets.present (PanelSurface.Dock None) header "" shortcuts

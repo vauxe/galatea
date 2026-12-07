@@ -375,8 +375,15 @@ let tests =
                                                 (ordinary.Attributes.HasFlag TextAttributes.Underline)
                                                 "ordinary context button"
 
+                                            let rgb =
+                                                function
+                                                | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
+                                                | color -> failtestf "Expected an RGB palette color, got %O" color
+
                                             let hovered =
                                                 { ordinary with
+                                                    Foreground = rgb palette.Foreground
+                                                    Background = rgb palette.Hover
                                                     Attributes = ordinary.Attributes ||| TextAttributes.Underline
                                                 }
 

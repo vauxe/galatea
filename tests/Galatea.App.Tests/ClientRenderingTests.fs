@@ -155,71 +155,42 @@ let tests =
             testList
                 "unit"
                 [
-                    testCase
-                        "reasoning efforts have eight distinct readable styles on reported backgrounds and ANSI palettes"
+                    testCase "reported backgrounds use the corresponding authored reasoning styles"
                     <| fun () ->
-                        for background in
+                        for theme, background in
                             [
-                                Some(13uy, 17uy, 23uy)
-                                Some(18uy, 20uy, 26uy)
-                                Some(104uy, 104uy, 104uy)
-                                Some(192uy, 192uy, 192uy)
-                                Some(250uy, 250uy, 250uy)
-                                Some(255uy, 255uy, 255uy)
-                                None
+                                ClientTheme.Dark, (13uy, 17uy, 23uy)
+                                ClientTheme.Dark, (104uy, 104uy, 104uy)
+                                ClientTheme.Light, (192uy, 192uy, 192uy)
+                                ClientTheme.Light, (250uy, 250uy, 250uy)
                             ] do
-                            let palette = TerminalTheme.createForBackground background
+                            let palette = TerminalTheme.createForBackground (Some background)
+                            let authored = TerminalTheme.resolve theme TerminalCapabilities.Unknown
 
-                            let efforts =
-                                [
-                                    "none", palette.Muted, false
-                                    "minimal", palette.Accent, false
-                                    "low", palette.Literal, false
-                                    "medium", palette.Function, false
-                                    "high", palette.Attention, false
-                                    "xhigh", palette.Number, background.IsNone
-                                    "max", palette.SecondaryAccent, false
-                                    "ultra", palette.Keyword, true
-                                ]
-
-                            let styles =
-                                [
-                                    for effort, color, bold in efforts do
-                                        let style = TerminalTheme.reasoningEffortStyle palette effort
-                                        let expected = Style.foreground color
-
-                                        Expect.equal
-                                            style
-                                            (if bold then
-                                                 Style.withAttributes TextAttributes.Bold expected
-                                             else
-                                                 expected)
-                                            effort
-
-                                        for r, g, b in Option.toList background do
-                                            Expect.isGreaterThanOrEqual
-                                                (TerminalTheme.contrast style.Foreground (Rgb(r, g, b)))
-                                                4.5
-                                                effort
-
-                                        yield style
-                                ]
-
-                            Expect.equal (List.distinct styles).Length 8 "every tier is distinguishable"
+                            for effort in [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ] do
+                                Expect.equal
+                                    (TerminalTheme.reasoningEffortStyle palette effort)
+                                    (TerminalTheme.reasoningEffortStyle authored effort)
+                                    effort
 
                             Expect.equal
                                 (TerminalTheme.reasoningEffortStyle palette " XHIGH ")
-                                styles[5]
+                                (TerminalTheme.reasoningEffortStyle palette "xhigh")
                                 "normalized provider value"
 
                             Expect.equal
                                 (TerminalTheme.reasoningEffortStyle palette "custom")
                                 (Style.foreground palette.Foreground)
                                 "provider-defined tier"
+
                     testCase "ANSI-16 output preserves all eight effort tiers regardless of OSC 11"
                     <| fun () ->
                         let tiers = [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ]
-                        let ansi = TerminalTheme.createForBackground None
+
+                        let ansi =
+                            { TerminalTheme.createForBackground None with
+                                ColorDepth = Palette16
+                            }
 
                         for background in [ None; Some(18uy, 20uy, 26uy); Some(250uy, 250uy, 250uy) ] do
                             let caps =
@@ -363,10 +334,24 @@ let tests =
                                 Expect.equal buffer[0, 2].Text (string tier[0]) "inline button under pointer"
                                 Expect.equal buffer[2, 1].Style style "leaving restores the tier"
 
+                                let inlineHover = buffer[0, 2].Style
+                                Expect.equal inlineHover.Background theme.Hover.Background "inline hover background"
+
                                 Expect.equal
-                                    buffer[0, 2].Style
-                                    (Style.withAttributes TextAttributes.Underline style)
-                                    "inline hover"
+                                    inlineHover.Attributes
+                                    (style.Attributes ||| TextAttributes.Underline)
+                                    "inline hover keeps the tier attributes and adds an underline"
+
+                                if inlineHover.Background = Default then
+                                    Expect.equal
+                                        inlineHover.Foreground
+                                        style.Foreground
+                                        "unpainted hover retains tier ink"
+                                else
+                                    Expect.isGreaterThanOrEqual
+                                        (TerminalTheme.contrast inlineHover.Foreground inlineHover.Background)
+                                        4.5
+                                        "inline hover remains legible"
 
                             if background = Some(18uy, 20uy, 26uy) || background = Some(250uy, 250uy, 250uy) then
                                 for foreground in [ fst; snd ] do
@@ -544,6 +529,7 @@ let tests =
                                     ""
                                     ((TextEditor "Draft").MoveDocumentEnd().MoveLeft(extend = true))
                                     ignore
+                                    ignore
 
                             let grid =
                                 PanelWidgets.kvGrid palette frame.width [ "State", PanelWidgets.plain "Ready" ]
@@ -558,6 +544,7 @@ let tests =
                                     ""
                                     "Enter a value"
                                     (TextEditor "")
+                                    ignore
                                     ignore
 
                             let bounds =
@@ -603,7 +590,7 @@ let tests =
                                     (foreground, background, dim)
                                     text
 
-                            check 0 "Title" palette.Muted Color.Default true
+                            check 0 "Title" palette.Muted Color.Default (palette.Muted = Color.Default)
                             check 0 "▸" palette.Accent palette.Surface false
                             check 0 "Draft" palette.Foreground palette.Surface false
                             let selectedX = (buffer.RowText 0).IndexOf("Draft", StringComparison.Ordinal) + 4
@@ -613,7 +600,7 @@ let tests =
                                 (TerminalTheme.theme palette).Selected
                                 "selection remains visible inside the input"
 
-                            check 1 "State" palette.Muted Color.Default true
+                            check 1 "State" palette.Muted Color.Default (palette.Muted = Color.Default)
                             check 1 "Ready" palette.Foreground Color.Default false
 
                             check
@@ -677,8 +664,8 @@ let tests =
                             1
                             "one of two active blocks animates"
 
-                        Expect.stringContains live[5] "⠙ Run" "the latest active block owns the pulse"
-                        let noFollow = draw (reader.Scroll(-1))
+                        Expect.stringContains live[2] "⠙ Run" "the latest active block owns the pulse"
+                        let noFollow = draw (reader.PauseFollowing())
 
                         Expect.all
                             noFollow
@@ -697,11 +684,11 @@ let tests =
                         let complete = draw settled
 
                         Expect.equal
-                            (complete[5].TrimEnd())
-                            (live[5].Replace("⠙", "▸").TrimEnd() + " ✓")
+                            (complete[2].TrimEnd())
+                            (live[2].Replace("⠙", "▸").TrimEnd() + " ✓")
                             "the completed title replaces the spinner and shows success"
 
-                        Expect.equal complete[6..8] live[6..8] "the tail stays in the same viewport rows"
+                        Expect.isTrue (complete[3].Trim() = "") "settlement adds no output rows"
 
                     testCase "expanded tool previews render highlighted unified diff lines"
                     <| fun () ->
@@ -1333,11 +1320,6 @@ let tests =
                             Expect.notEqual canvasBg palette.Surface (sprintf "%s has distinct Surface" label)
 
                             Expect.notEqual
-                                palette.Surface
-                                palette.FloatingSurface
-                                (sprintf "%s has distinct FloatingSurface" label)
-
-                            Expect.notEqual
                                 palette.Accent
                                 palette.Foreground
                                 (sprintf "%s distinguishes Accent from Foreground" label)
@@ -1463,7 +1445,7 @@ let tests =
 
                         Expect.stringContains
                             meteredHorizon
-                            "  1.2k/   50k tok"
+                            " · 1.2k/50k tok"
                             "horizon still surfaces the configured budget"
 
                         Expect.isFalse
@@ -1689,8 +1671,25 @@ let tests =
                                         ))
                             }
 
-                        let render stage dim hidden =
+                        let render stage dim hidden occupied =
                             let initial = ClientState.create "/project" "main"
+
+                            let initial =
+                                if occupied then
+                                    let state, _ =
+                                        ClientTransition.update
+                                            0L
+                                            (ClientEvent.Act ClientAction.ToggleOmniPalette)
+                                            initial
+
+                                    let reader =
+                                        TranscriptState().SetEntries [ toolEntry "trace" "Read" "" "" "detail" ]
+
+                                    ClientTransition.commitReaders
+                                        (state.interaction.readers.Add(state.readerKey, reader))
+                                        state
+                                else
+                                    initial
 
                             let state =
                                 { initial with
@@ -1722,7 +1721,7 @@ let tests =
                             buffer
 
                         for stage in [ AvatarInteraction.initial; AvatarInteraction.initial ] do
-                            let visible = render stage 37 false
+                            let visible = render stage 37 false false
 
                             Expect.exists
                                 visible.GraphicsScrims
@@ -1736,7 +1735,7 @@ let tests =
 
                             Expect.equal visible[79, 1].Style.Background bright "the empty landing area stays bright"
 
-                            let hidden = render stage 37 true
+                            let hidden = render stage 37 true false
                             let hint = List.exactlyOne hidden.GraphicsScrims
 
                             Expect.equal
@@ -1747,13 +1746,57 @@ let tests =
                             Expect.equal hidden[79, 1].Style.Background bright "the stage stays bright"
 
                             for hidden in [ false; true ] do
-                                let clear = render stage 0 hidden
+                                let clear = render stage 0 hidden false
                                 Expect.isEmpty clear.GraphicsScrims "0% skips every scrim"
 
                                 Expect.equal
                                     clear[79, 23].Style.Background
                                     bright
                                     "no dimming behind the hint or composer"
+
+                            let covered = render stage 60 false true
+                            Expect.stringContains (covered.RowText 1) "Diagnostics" "diagnostics draw above the palette"
+
+                            Expect.equal
+                                covered[2, 1].Style.Foreground
+                                palette.Foreground
+                                "diagnostic ink stays unfrosted"
+
+                    testCase "unhovered reasoning keeps active and failed status ink undimmed"
+                    <| fun () ->
+                        let palette =
+                            { TerminalTheme.createForBackground None with
+                                Placeholder = Default
+                                Muted = Default
+                            }
+
+                        let bounds = { X = 0; Y = 0; Width = 80; Height = 5 }
+
+                        for state, expected in [ ItemState.Running, palette.Accent; ItemState.Failed, palette.Error ] do
+                            let entry =
+                                { toolEntry "reasoning" "Thinking" "" "" "" with
+                                    kind = Reasoning
+                                    state = state
+                                    summary =
+                                        {
+                                            parts = [ ActionPart, "Thinking"; StatusPart, state.key ]
+                                        }
+                                }
+
+                            let reader = TranscriptState().SetEntries [ entry ]
+                            let view = ConversationView.element "reader" palette reader ignore ignore
+                            let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                            match view.Node with
+                            | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
+                            | _ -> failtest "Expected a conversation canvas"
+
+                            let _, _, label = TranscriptSummaryLayout.summaryStatus entry |> Option.get
+                            let text = buffer.RowText 0
+                            let column = text.IndexOf(label, StringComparison.Ordinal)
+                            Expect.isGreaterThanOrEqual column 0 label
+                            Expect.equal buffer[column, 0].Style.Foreground expected "status keeps its semantic color"
+                            Expect.equal buffer[column, 0].Style.Attributes TextAttributes.Bold "status clears Dim"
 
                     testCase "each detail has a separate non-selectable rail and blank separator"
                     <| fun () ->
@@ -1765,9 +1808,10 @@ let tests =
                                 }
                                 toolEntry "t3" "Edit" "src/B.fs" "ok" "gamma"
                             ]
+                            |> List.map (fun item -> { item with expanded = true })
 
                         let rows = TranscriptState().SetEntries(entries).Layout(80, 20).Rows
-                        Expect.equal rows.Length 9 "headers and preview rows with two blank separators"
+                        Expect.equal rows.Length 9 "headers and bodies with two blank separators"
                         Expect.all [ rows[2]; rows[6] ] _.IsEmpty "between any pair of details"
 
                         Expect.all
@@ -1817,11 +1861,26 @@ let tests =
                         let hovered = CellBuffer(80, 20)
                         draw hovered (Some(struct (5, 5)))
                         Expect.equal hovered[0, 3].Style.Foreground palette.Accent "body hover brightens disclosure"
-                        Expect.equal hovered[2, 3].Style.Foreground palette.Accent "body hover brightens title"
-                        Expect.equal hovered[0, 4].Style.Foreground palette.Accent "other preview rail lights too"
+                        Expect.equal hovered[0, 4].Style.Foreground palette.Accent "other body rail lights too"
                         Expect.equal hovered[0, 5].Style.Foreground palette.Accent "hovered line rail lights"
-                        Expect.equal buffer[2, 4].Style.Foreground palette.Muted "ordinary reasoning is muted"
-                        Expect.equal hovered[2, 4].Style.Foreground palette.Foreground "body text brightens"
+
+                        for line in [ 3; 4; 5 ] do
+                            let quiet = buffer[2, line].Style
+                            let active = hovered[2, line].Style
+                            Expect.equal quiet.Foreground palette.Placeholder "reasoning uses the subtle theme ink"
+
+                            Expect.equal
+                                (quiet.Attributes &&& TextAttributes.Dim)
+                                TextAttributes.None
+                                "explicit placeholder ink needs no dim attribute"
+
+                            Expect.equal active.Foreground palette.Foreground "hover lifts reasoning text"
+
+                            Expect.equal
+                                (active.Attributes &&& TextAttributes.Dim)
+                                TextAttributes.None
+                                "hover removes dim"
+
                         Expect.equal hovered[0, 8].Style.Foreground palette.Hairline "adjacent block stays independent"
 
                         Expect.equal
@@ -1829,7 +1888,45 @@ let tests =
                             buffer[2, 4].Style.Background
                             "hover preserves backdrop"
 
-                    testCase "collapsed Tool hover brightens plain output and leaves code and links styled"
+                    testCase "conversation hover distinguishes detail blocks and the code Copy region"
+                    <| fun () ->
+                        let palette = TerminalTheme.createForBackground None
+
+                        let bounds =
+                            {
+                                X = 0
+                                Y = 0
+                                Width = 64
+                                Height = 12
+                            }
+
+                        let entries =
+                            [
+                                { toolEntry "one" "Read" "" "" "first" with
+                                    expanded = true
+                                }
+                                { toolEntry "two" "Read" "" "" "```text\nsecond\n```" with
+                                    expanded = true
+                                }
+                            ]
+
+                        let reader =
+                            TranscriptState().SetEntries(entries).Layout(bounds.Width, bounds.Height)
+
+                        let view = ConversationView.element "conversation" palette reader ignore ignore
+                        let hit = view.HoverHit.Value bounds
+
+                        let header =
+                            reader.VisibleRows |> Array.findIndex (fun row -> row.style = CodeHeader)
+
+                        let copy = bounds.Width - ReaderInteraction.copyCodeLabel.Length
+
+                        Expect.equal (hit 3 0) (hit 4 1) "header and body share one block target"
+                        Expect.notEqual (hit 3 0) (hit 3 header) "a different block changes the target"
+                        Expect.notEqual (hit (copy - 1) header) (hit copy header) "entering Copy changes the target"
+                        Expect.equal (hit copy header) (hit (copy + 1) header) "movement within Copy keeps its target"
+
+                    testCase "folded Tool hover brightens its header and expanded hover preserves code and link styles"
                     <| fun () ->
                         let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
                         let tool = toolEntry "tool" "Run" "" "ok" "plain `code` [site](https://example.com)"
@@ -1847,16 +1944,21 @@ let tests =
                             buffer
 
                         let ordinary = draw false None
-                        let hovered = draw false (Some(struct (3, 1)))
+                        let hovered = draw false (Some(struct (3, 0)))
                         let expanded = draw true None
+                        let expandedHover = draw true (Some(struct (3, 1)))
+
+                        Expect.equal (ordinary.RowText(1).Trim()) "" "the folded body is absent"
+
+                        Expect.notEqual
+                            hovered[0, 0].Style.Foreground
+                            ordinary[0, 0].Style.Foreground
+                            "header brightens"
 
                         let foreground (word: string) (buffer: CellBuffer) =
                             let column = buffer.RowText(1).IndexOf(word, StringComparison.Ordinal)
-                            Expect.isGreaterThanOrEqual column 0 ("preview contains " + word)
+                            Expect.isGreaterThanOrEqual column 0 ("body contains " + word)
                             buffer[column, 1].Style.Foreground
-
-                        Expect.equal (foreground "plain" ordinary) palette.Muted "idle collapsed preview is muted"
-                        Expect.equal (foreground "plain" hovered) palette.Foreground "hover brightens the plain preview"
 
                         Expect.equal
                             (foreground "plain" expanded)
@@ -1864,9 +1966,8 @@ let tests =
                             "expanded output stays at normal foreground"
 
                         for word, color in [ "code", palette.InlineCode; "site", palette.Link ] do
-                            Expect.equal (foreground word ordinary) color "collapsed output keeps the explicit style"
-                            Expect.equal (foreground word hovered) color "hover keeps the explicit style"
                             Expect.equal (foreground word expanded) color "expanded output keeps the explicit style"
+                            Expect.equal (foreground word expandedHover) color "hover keeps the explicit style"
 
                     testCase "fuzzy command ranking and Ctrl+P omni-palette preserve composer draft"
                     <| fun () ->
@@ -1952,9 +2053,9 @@ let tests =
                                  | _ -> false))
                             "leading slash and trailing backslash submit literal message text"
 
-                    testCase "74ch vocal lane dynamic envelope spine compacted seam and rewind scrub"
+                    testCase "full-width prose, dynamic envelope, compacted seam and rewind scrub"
                     <| fun () ->
-                        let longProse = String.replicate 25 "word "
+                        let longProse = String.replicate 22 "word "
                         let longCode = "```text\n" + String.replicate 22 "code " + "\n```"
 
                         let assistantEntry =
@@ -1969,58 +2070,16 @@ let tests =
                                 expanded = false
                             }
 
-                        let laneRows = TranscriptState().SetEntries([ assistantEntry ]).Layout(110, 20).Rows
+                        let laneRows = TranscriptState().SetEntries([ assistantEntry ]).Layout(120, 20).Rows
 
                         let proseRows =
                             laneRows |> Array.filter (fun r -> r.style = Prose && r.text.Trim() <> "")
 
                         let codeRows = laneRows |> Array.filter (fun r -> r.style = Code)
 
-                        Expect.all
-                            proseRows
-                            (fun r -> r.DisplayWidth <= 76)
-                            "AssistantMessage prose wraps within 74ch Vocal Lane (+2 indent)"
-
-                        Expect.exists
-                            codeRows
-                            (fun r -> r.DisplayWidth > 80)
-                            "Code blocks retain full viewport width beyond the 74ch prose lane"
-
-                        let sixLines = [ 1..6 ] |> List.map (sprintf "trace line %d") |> String.concat "\n"
-
-                        let activeReasoning =
-                            {
-                                id = "r-live"
-                                kind = TranscriptKind.Reasoning
-                                summary = TranscriptSummary.plain "Thinking"
-                                text = sixLines
-                                readFailed = false
-                                state = ItemState.Streaming
-                                complete = false
-                                expanded = false
-                            }
-
-                        let liveRows =
-                            TranscriptState().SetEntries([ activeReasoning ]).Layout(80, 20).Rows
-                            |> Array.map (rowText 80)
-
-                        Expect.equal liveRows.Length 4 "active reasoning has one title and three body lines"
-                        Expect.stringContains liveRows[0] "… 3" "title counts the earlier rows"
-                        Expect.stringContains liveRows[1] "┆ trace line 4" "preview follows the latest source"
-                        Expect.stringContains liveRows[3] "┆ trace line 6" "preview ends with the latest line"
-
-                        let completedReasoning =
-                            { activeReasoning with
-                                complete = true
-                                state = ItemState.Complete
-                            }
-
-                        let foldedRows =
-                            TranscriptState().SetEntries([ completedReasoning ]).Layout(80, 20).Rows
-                            |> Array.map (rowText 80)
-
-                        Expect.equal foldedRows[1..] liveRows[1..] "completion leaves the collapsed preview in place"
-                        Expect.stringContains foldedRows[0] "▸ Thinking" "folded Reasoning displays disclosure marker"
+                        Expect.hasLength proseRows 1 "prose longer than 74 cells fits in the wide viewport"
+                        Expect.isGreaterThan proseRows[0].DisplayWidth 100 "the line uses the available measure"
+                        Expect.exists codeRows (fun r -> r.DisplayWidth > 100) "code uses the same viewport"
 
                         let compacted =
                             {

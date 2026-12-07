@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open Galatea.Protocol
 open Galatea.Terminal
 
 module internal PanelRouter =
@@ -56,7 +57,7 @@ module internal PanelRouter =
     let focusCandidates (panel: ClientPanel) =
         let keys =
             match panel.state with
-            | PanelPage.Status state -> StatusPanelState.focusCandidates state
+            | PanelPage.Status _ -> StatusPanelState.focusCandidates
             | PanelPage.Rename _ -> Dialogs.Rename.focusCandidates
             | PanelPage.Close -> Dialogs.Close.focusCandidates
             | PanelPage.Leave -> Dialogs.Leave.focusCandidates
@@ -554,45 +555,18 @@ module internal PanelRouter =
                 request = None
             })
 
-    let acceptHostStatus pending id append status (state: ClientSnapshot) =
-        let accept focused (panel: ClientPanel) =
+    let acceptHostStatus pending id append (status: HostStatusSnapshot) (state: ClientSnapshot) =
+        { state with
+            sessions = state.sessions.recordParents status.sessions
+        }
+        |> reply pending id (fun panel ->
             match panel.state with
-            | PanelPage.Status local when matchesRequest pending id panel ->
-                let next, outcome =
-                    StatusPanelState.accept panel.keyScope focused append status local
-
+            | PanelPage.Status local ->
                 { panel with
-                    state = PanelPage.Status next
+                    state = PanelPage.Status(StatusPanelState.accept append status local)
                     request = None
-                },
-                outcome
-            | _ -> panel, PanelOutcome.Stay
-
-        let active = state.panel |> Option.map (accept state.focusOrigin.key)
-
-        let covered =
-            state.coveredPanels
-            |> List.map (fun (panel, focus) ->
-                let page, outcome = accept focus.key panel
-
-                match outcome with
-                | PanelOutcome.Focus request ->
-                    { page with
-                        view = page.view.ClearManualScrolls()
-                    },
-                    { focus with
-                        key = Some(request.scope.key request.local)
-                    }
-                | _ -> page, focus)
-
-        let next =
-            { state with
-                sessions = state.sessions.recordParents status.sessions
-                panelStack = PanelStack.create (Option.map fst active) covered
-            }
-
-        active
-        |> Option.fold (fun current (_, outcome) -> applyFocus outcome current) next
+                }
+            | _ -> panel)
 
     let mapStatus transform =
         map (fun panel ->

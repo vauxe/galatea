@@ -84,9 +84,9 @@ module internal ConfigFormView =
                 renderMenuHint
                     frame
                     (if multiline.IsEmpty then
-                         "↑↓ field · Enter/Ctrl+S save · Esc back"
+                         "↑↓ field · Enter/Ctrl+S save"
                      else
-                         "Enter newline · Ctrl+S save · Ctrl+G $EDITOR · Esc back")
+                         "Enter newline · Ctrl+S save · Ctrl+G $EDITOR")
         }
 
     let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =

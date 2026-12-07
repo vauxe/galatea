@@ -22,9 +22,10 @@ type internal PanelTone =
 type internal PanelValue = { text: string; tone: PanelTone }
 
 [<RequireQualifiedAccess>]
-type private PanelRowText =
+type internal PanelRowText =
     | Plain of string
     | WithValue of label: string * value: PanelValue
+    | Styled of (string * Color option) list
 
 [<RequireQualifiedAccess>]
 type internal PanelListRow<'item> =
@@ -40,6 +41,26 @@ module internal PanelWidgets =
         panel.ControlKey(PanelKeys.button panel.name control)
 
     let safeDisplay = DisplayText.sanitize true (Some '�')
+
+    let styledLabel parts =
+        let mutable offset = 0
+
+        let spans =
+            [
+                for text, color in parts do
+                    let text = safeDisplay text
+                    let start = offset
+                    offset <- offset + text.Length
+
+                    yield
+                        text,
+                        (color
+                         |> Option.map (fun color ->
+                             start, text.Length, ListRangeStyle.Styled(TerminalTheme.foreground color))
+                         |> Option.filter (fun (_, length, _) -> length > 0))
+            ]
+
+        spans |> List.map fst |> String.concat "", spans |> List.choose snd
 
     let renderDispatchMany (frame: PanelRenderFrame) commands =
         let dispatch = frame.dispatch
@@ -72,26 +93,21 @@ module internal PanelWidgets =
         | PanelTone.Accent
         | PanelTone.Foreground -> ListValueTone.Accent
 
-    let private menuLabelWidth width =
-        let rowColumns = max 1 (width - 2)
-        min 36 (max 28 (rowColumns / 3)) |> min (max 1 (rowColumns / 2))
+    let menuLabelWidth width labels =
+        labels
+        |> Seq.fold (fun widest label -> max widest (TextWidth.measure (safeDisplay label) + 2)) 1
+        |> min (min 36 (max 1 ((width - 2) / 2)))
 
-    let menuValueWidth width =
-        max 1 (width - 2 - menuLabelWidth width)
+    let menuValueWidth width labelWidth = max 1 (width - 2 - labelWidth)
 
-    let private formatListRow width =
-        function
-        | PanelRowText.Plain label -> safeDisplay label, None
-        | PanelRowText.WithValue(label, value) ->
-            let labelWidth = menuLabelWidth width
-            let label = ClientChrome.abbreviate (max 1 (labelWidth - 2)) (safeDisplay label)
-            let maxValCols = menuValueWidth width
-            let text = ClientChrome.abbreviate maxValCols (safeDisplay value.text)
-            let gap = max 2 (labelWidth - TextWidth.measure label)
-            label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
+    let formatMenuRow width labelWidth label value =
+        let label = ClientChrome.abbreviate (max 1 (labelWidth - 2)) (safeDisplay label)
 
-    let formatMenuRow width label value =
-        formatListRow width (PanelRowText.WithValue(label, value))
+        let text =
+            ClientChrome.abbreviate (menuValueWidth width labelWidth) (safeDisplay value.text)
+
+        let gap = max 0 (labelWidth - TextWidth.measure label)
+        label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
 
     let renderConfigurePanelEditor (frame: PanelRenderFrame) editor onChange (bindings: Bindings) =
         let stepBack () =
@@ -113,22 +129,18 @@ module internal PanelWidgets =
 
     let text value = Ui.text (safeDisplay value)
 
-    let mutedNote (frame: PanelRenderFrame) (value: string) =
-        Ui.spans Wrap [ [ TerminalTheme.secondary frame.palette (safeDisplay value) ] ]
+    let note palette value =
+        Ui.spans Wrap [ [ TerminalTheme.secondary palette (safeDisplay value) ] ]
+
+    let attentionNote (palette: TerminalPalette) value =
+        Ui.spans Wrap [ [ Ui.span (safeDisplay value) (TerminalTheme.foreground palette.Attention) ] ]
+
+    let mutedNote (frame: PanelRenderFrame) = note frame.palette
 
     let renderButton (frame: PanelRenderFrame) control label action =
         Ui.button (safeDisplay label) action
         |> Ui.key (buttonKey frame.panel control)
         |> Ui.bind TerminalKeys.configureControl
-
-    let saveDefaultToggle (frame: PanelRenderFrame) checkedValue activate =
-        let label =
-            (if checkedValue then "[x] " else "[ ] ") + "Also save as default for new chats"
-
-        Ui.inlineButton (TerminalTheme.foreground frame.palette.Accent) label activate
-        |> Ui.key (buttonKey frame.panel "save-as-default")
-        |> Ui.bind TerminalKeys.configureControl
-        |> Ui.fixedHeight 1
 
     let buttons values = Ui.flow values
 
@@ -158,6 +170,7 @@ module internal PanelWidgets =
         (placeholder: string)
         editor
         onChange
+        configure
         =
         let width = frame.width
         let palette = frame.palette
@@ -197,7 +210,8 @@ module internal PanelWidgets =
                 |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings)
 
                 bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
+                bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)
+                configure bindings)
 
         let labelWidth =
             if compact then min 28 (max 14 (width / 3))
@@ -226,6 +240,7 @@ module internal PanelWidgets =
             ""
             editor
             (fun next -> change (PanelAction.SetField(field, next)))
+            ignore
 
     let renderMultilineEditor (frame: PanelRenderFrame) label field value =
         let editor = ClientEditors.pageEditor frame.panel field value
@@ -308,7 +323,7 @@ module internal PanelWidgets =
     let list (scope: PanelKeyScope) key height selected select rows =
         listWithKey (scope.key key) height selected select rows
 
-    let private renderRows
+    let renderRows
         (frame: PanelRenderFrame)
         (slot: PanelList)
         selectedOption
@@ -343,15 +358,31 @@ module internal PanelWidgets =
                         | PanelListRow.Item _ -> headers, dividers)
                     (Set.empty, Set.empty)
 
-            let displayItems, columns, actions =
+            let items =
                 values
                 |> List.map (function
                     | PanelListRow.Item item ->
                         let id, text, activate = describe item
-                        let label, column = formatListRow frame.width text
-                        label, column, Some(id, activate)
-                    | PanelListRow.Heading title -> safeDisplay title, None, None
-                    | PanelListRow.Divider -> "", None, None)
+                        text, Some(id, activate)
+                    | PanelListRow.Heading title -> PanelRowText.Plain title, None
+                    | PanelListRow.Divider -> PanelRowText.Plain "", None)
+
+            let labelWidth =
+                items
+                |> Seq.choose (function
+                    | PanelRowText.WithValue(label, _), _ -> Some label
+                    | _ -> None)
+                |> menuLabelWidth frame.width
+
+            let labels, columns, actions =
+                items
+                |> List.map (fun (text, action) ->
+                    match text with
+                    | PanelRowText.Plain label -> (safeDisplay label, []), None, action
+                    | PanelRowText.Styled parts -> styledLabel parts, None, action
+                    | PanelRowText.WithValue(label, value) ->
+                        let label, column = formatMenuRow frame.width labelWidth label value
+                        (label, []), column, action)
                 |> List.unzip3
 
             let initial = actions |> List.findIndex Option.isSome
@@ -369,8 +400,12 @@ module internal PanelWidgets =
             let widget =
                 Ui.listBox
                     {
-                        Items = displayItems |> ImmutableArray.CreateRange
-                        StyledRanges = Map.empty
+                        Items = labels |> Seq.map fst |> ImmutableArray.CreateRange
+                        StyledRanges =
+                            labels
+                            |> List.mapi (fun index (_, ranges) -> index, ranges)
+                            |> List.filter (snd >> List.isEmpty >> not)
+                            |> Map.ofList
                         ValueColumns = valueColumns |> ImmutableArray.CreateRange
                         SectionHeaders = headers
                         Dividers = dividers
@@ -408,7 +443,7 @@ module internal PanelWidgets =
         |> List.map PanelListRow.Item
         |> renderGroupedList frame slot selected select height emptyFocus
 
-    let standardListHeight (frame: PanelRenderFrame) = min 10 (frame.height - 6)
+    let standardListHeight (frame: PanelRenderFrame) = max 1 (frame.height - 4)
 
     let private describeMenuRow (id, (label, value), activate) =
         id, PanelRowText.WithValue(label, value), activate
@@ -546,6 +581,53 @@ module internal PanelWidgets =
 
     let renderRule (frame: PanelRenderFrame) = rule frame.palette frame.width
 
+    let keybarRule palette width hint footerStatus =
+        match footerStatus with
+        | [] -> rule palette width hint ""
+        | _ ->
+            let textWidth = UiLayout.lineWidth footerStatus
+            let padding = min 2 (max 0 (width - textWidth))
+
+            let spans =
+                [
+                    if padding = 2 then
+                        yield Ui.decoration " " Style.Default
+                    yield! footerStatus
+                    if padding > 0 then
+                        yield Ui.decoration " " Style.Default
+                ]
+
+            let statusWidth = min width (textWidth + padding)
+            let hintWidth = width - statusWidth
+            let hint = (safeDisplay hint).Trim()
+            let hintBudget = hintWidth - 5
+
+            Ui.horizontal
+                [
+                    if hintWidth > 0 then
+                        if
+                            hintWidth >= 6
+                            && hint <> ""
+                            && (hintBudget >= 3 || TextWidth.measure hint <= hintBudget)
+                        then
+                            yield
+                                rule palette hintWidth (ClientChrome.abbreviate hintBudget hint) ""
+                                |> Ui.fillWidth
+                        else
+                            yield
+                                Ui.spans
+                                    Clip
+                                    [
+                                        [
+                                            Ui.decoration
+                                                (String.replicate hintWidth "─")
+                                                (TerminalTheme.foreground palette.Hairline)
+                                        ]
+                                    ]
+                                |> Ui.fillWidth
+                    yield Ui.spans Ellipsis [ spans ] |> Ui.fixedWidth statusWidth
+                ]
+
     let renderFilterHeading
         (frame: PanelRenderFrame)
         title
@@ -662,7 +744,16 @@ module internal PanelWidgets =
         | Some(Request.Settings(_, SettingsRequest.Reload)) -> "Reloading…"
         | _ -> "Loading…"
 
-    let headingFeedback (palette: TerminalPalette) (state: ClientSnapshot) showCondition (notice: PanelNotice option) =
+    let separateStatus palette spans =
+        [
+            for index, span in List.indexed spans do
+                if index > 0 then
+                    yield TerminalTheme.secondary palette " · "
+
+                yield span
+        ]
+
+    let statusFeedback (palette: TerminalPalette) (state: ClientSnapshot) showCondition (notice: PanelNotice option) =
         let visible text =
             notice |> Option.forall (fun notice -> notice.text <> text)
 
@@ -675,27 +766,38 @@ module internal PanelWidgets =
                 && (c.target.IsNone || c.target = Some state.active.target)
                 && visible c.text)
 
-        [
-            for item in Option.toList condition do
-                yield
-                    Ui.span
-                        ("! " + safeDisplay item.text)
-                        (TerminalTheme.foreground palette.Attention
-                         |> Style.withAttributes TextAttributes.Bold)
-            for item in Option.toList state.feedback.progress do
-                if
-                    ClientFeedback.actionTransient state.feedback = Some item.text
-                    && visible item.text
-                    && condition |> Option.forall (fun c -> c.text <> item.text)
-                then
-                    let prefix, tone =
-                        match item.severity with
-                        | NoticeSeverity.InProgress -> "", palette.Muted
-                        | NoticeSeverity.Confirmation _ -> "✓ ", palette.Accent
-                        | NoticeSeverity.Attention -> "! ", palette.Attention
+        let progress =
+            state.feedback.progress
+            |> Option.filter (fun item ->
+                ClientFeedback.actionTransient state.feedback = Some item.text
+                && visible item.text
+                && (condition |> Option.forall (fun c -> c.text <> item.text)))
 
-                    yield Ui.span (prefix + safeDisplay item.text) (TerminalTheme.foreground tone)
-        ]
+        let alert text =
+            Ui.span
+                ("! " + safeDisplay text)
+                (TerminalTheme.foreground palette.Attention
+                 |> Style.withAttributes TextAttributes.Bold)
+
+        let alerts =
+            [
+                for item in Option.toList condition do
+                    yield alert item.text
+                for item in Option.toList progress do
+                    if item.severity = NoticeSeverity.Attention then
+                        yield alert item.text
+            ]
+
+        let transient =
+            progress
+            |> Option.bind (fun item ->
+                match item.severity with
+                | NoticeSeverity.InProgress -> Some(TerminalTheme.secondary palette (safeDisplay item.text))
+                | NoticeSeverity.Confirmation _ ->
+                    Some(Ui.span ("✓ " + safeDisplay item.text) (TerminalTheme.foreground palette.Accent))
+                | NoticeSeverity.Attention -> None)
+
+        alerts, transient
 
     let sectionHeader (palette: TerminalPalette) width (title: string) =
         let width = max 1 width
@@ -727,17 +829,22 @@ module internal PanelWidgets =
         | PanelTone.Foreground -> TerminalTheme.foreground palette.Foreground
 
     let kvGridWithLabels (palette: TerminalPalette) width labelSpans (pairs: (string * PanelValue) list) =
-        let width = max 1 width
-        let labelWidth = min 36 (max 28 (width / 3)) |> min (max 1 (width - 12))
+        let rows =
+            pairs
+            |> List.map (fun (key, value) -> Ui.spans Clip [ labelSpans ((safeDisplay key).TrimEnd(':')) ], value)
+
+        let labelWidth =
+            rows
+            |> List.fold (fun widest (label, _) -> max widest (UiMeasure.width label + 2)) 1
+            |> min (min 36 (max 1 (width - 12)))
 
         Ui.vertical
             [
-                for key, value in pairs do
+                for label, value in rows do
                     yield
                         Ui.horizontal
                             [
-                                Ui.spans Clip [ labelSpans ((safeDisplay key).TrimEnd(':')) ]
-                                |> Ui.fixedWidth labelWidth
+                                label |> Ui.fixedWidth labelWidth
                                 Ui.spans Wrap [ [ Ui.span (safeDisplay value.text) (valueStyle palette value.tone) ] ]
                                 |> Ui.fillWidth
                             ]
@@ -747,14 +854,6 @@ module internal PanelWidgets =
         kvGridWithLabels palette width (fun key -> [ TerminalTheme.fieldLabelSpan palette ("  " + key) ])
 
     let renderSectionHeader (frame: PanelRenderFrame) = sectionHeader frame.palette frame.width
-
-    let renderInlineHint (frame: PanelRenderFrame) hint =
-        Ui.spans
-            Ellipsis
-            [
-                [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ]
-            ]
-        |> Ui.fixedHeight 1
 
     let renderMenuHint (_frame: PanelRenderFrame) hint =
         { PanelContent.empty with

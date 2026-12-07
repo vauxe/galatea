@@ -4,6 +4,7 @@ open System
 open System.Buffers.Text
 open System.Globalization
 open System.Text
+open System.Text.Json
 open Galatea.Protocol
 open Galatea.Agent
 open Galatea.App
@@ -35,6 +36,7 @@ type internal ProjectionContext =
         worktree: WorktreeRecord option
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
+        inlineToolFacts: StoredMessage -> string -> TaskFacts option
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: Session * string option -> string -> string -> string list option
@@ -43,22 +45,39 @@ type internal ProjectionContext =
     }
 
 module internal CallArguments =
-    /// The command or path exactly as the call wrote it, when its arguments name one.
+    /// The target exactly as the call wrote it, when its arguments name one.
     let displaySubject (arguments: string) =
         try
-            use document = System.Text.Json.JsonDocument.Parse arguments
+            use document = JsonDocument.Parse arguments
 
             match document.RootElement.ValueKind with
-            | System.Text.Json.JsonValueKind.Object ->
-                [ "command"; "path"; "file_path"; "url"; "pattern"; "prompt" ]
+            | JsonValueKind.Object ->
+                [
+                    "command"
+                    "path"
+                    "file_path"
+                    "url"
+                    "pattern"
+                    "prompt"
+                    "query"
+                    "skill"
+                    "name"
+                    "title"
+                    "role"
+                    "selector"
+                    "session"
+                    "group_id"
+                ]
                 |> List.tryPick (fun name ->
                     match document.RootElement.TryGetProperty name with
-                    | true, value when value.ValueKind = System.Text.Json.JsonValueKind.String ->
-                        value.GetString() |> Option.ofObj
+                    | true, value when value.ValueKind = JsonValueKind.String ->
+                        value.GetString()
+                        |> Option.ofObj
+                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
                     | _ -> None)
             | _ -> None
         // Arguments are model output; text that is not JSON simply has no subject.
-        with :? System.Text.Json.JsonException ->
+        with :? JsonException ->
             None
 
 module internal BackendProjection =
@@ -240,20 +259,88 @@ module internal BackendProjection =
             )
         | _ -> None
 
-    let private summary (context: ProjectionContext) name arguments (outcome: Outcome option) =
-        {
-            action = name
-            subject =
-                context.subject name arguments
-                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
-            outcome =
-                outcome
-                |> Option.map (fun value ->
-                    let line = (outcomeText value).ReplaceLineEndings " "
-                    fst (capped 512L line))
-        }
+    let private subject (context: ProjectionContext) name arguments =
+        context.subject name arguments
+        |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
 
-    let private outcomeRecord (outcome: Outcome) : OutcomeRecord =
+    let private returnedSummary complete (text: string) =
+        let body = text.Trim()
+
+        let shortLine (value: string) =
+            value.Length <= 80 && not (value.Contains('\n') || value.Contains('\r'))
+
+        let count size unit =
+            let plural = if size = 1 then "" else "s"
+            $"%d{size} %s{unit}%s{plural}"
+
+        let textSummary () =
+            let mutable lines = 0
+            let mutable lastEmpty = false
+
+            for line in text.AsSpan().EnumerateLines() do
+                lines <- lines + 1
+                lastEmpty <- line.IsEmpty
+
+            let lines = if lastEmpty then lines - 1 else lines
+
+            if lines > 1 then
+                count lines "line"
+            elif complete && shortLine body && body[0] <> '{' && body[0] <> '[' then
+                body
+            else
+                count text.Length "char"
+
+        if body = "" then
+            None
+        else
+            let summary =
+                if body[0] = '{' || body[0] = '[' then
+                    try
+                        use document = JsonDocument.Parse body
+                        let root = document.RootElement
+
+                        if root.ValueKind = JsonValueKind.Array then
+                            count (root.GetArrayLength()) "item"
+                        else
+                            [ "message"; "status" ]
+                            |> List.tryPick (fun name ->
+                                match root.TryGetProperty name with
+                                | true, value ->
+                                    let scalar =
+                                        match value.ValueKind with
+                                        | JsonValueKind.String -> (value.GetString() |> nonNull).Trim()
+                                        | JsonValueKind.Number
+                                        | JsonValueKind.True
+                                        | JsonValueKind.False -> value.GetRawText()
+                                        | _ -> ""
+
+                                    if scalar <> "" && shortLine scalar then
+                                        Some scalar
+                                    else
+                                        None
+                                | _ -> None)
+                            |> Option.defaultWith (fun () -> count (root.GetPropertyCount()) "field")
+                    with :? JsonException ->
+                        if complete then textSummary ()
+                        elif body[0] = '{' then "JSON object"
+                        else "JSON array"
+                else
+                    textSummary ()
+
+            Some(summary + (if complete then "" else " (partial)"))
+
+    let private failureSummary (reason: string) =
+        let text = reason.AsSpan().TrimStart()
+
+        if text.IsEmpty then
+            None
+        else
+            // Preserve StringReader's CR/LF boundaries for embedded Unicode separators.
+            let ending = text.IndexOfAny('\r', '\n')
+            let line = if ending < 0 then text else text.Slice(0, ending)
+            Some(fst (capped 512L (line.TrimEnd().ToString())))
+
+    let private outcomeRecord facts (outcome: Outcome) : OutcomeRecord =
         let kind =
             match outcome with
             | Outcome.Returned _ -> OutcomeKind.Returned
@@ -272,12 +359,24 @@ module internal BackendProjection =
             | _ -> false
 
         let text, cut = capped partTextBytes (outcomeText outcome)
+        let complete = not hasSaved && not cut
+
+        let summary =
+            match facts, outcome with
+            | Some(TaskFacts.Shell(Some code, timedOut)), _ ->
+                Some($"exit %d{code}" + (if timedOut then " · timed out" else ""))
+            | Some(TaskFacts.Shell(None, true)), _ -> Some "timed out"
+            | _, Outcome.Returned _ ->
+                todoSummary outcome
+                |> Option.orElseWith (fun () -> returnedSummary complete text)
+            | _, (Outcome.Failed reason | Outcome.Denied reason | Outcome.Unknown reason) -> failureSummary reason
+            | _, Outcome.Cancelled -> Some text
 
         {
             kind = kind
             text = text
-            complete = not hasSaved && not cut
-            summary = todoSummary outcome
+            complete = complete
+            summary = summary
             diff =
                 outcomeDiff outcome
                 |> Option.map (fun (preview, saved) ->
@@ -336,16 +435,15 @@ module internal BackendProjection =
                             name = call.name
                             arguments = arguments
                             arguments_complete = not cut
-                            subject =
-                                context.subject call.name call.arguments
-                                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
+                            subject = subject context call.name call.arguments
                         })
 
                 MessageContent.Assistant(content, reasoning |> Option.map fst, calls)
             | MessageBody.Result(callId, reply) ->
                 let projected =
                     match reply with
-                    | TaskReply.Finished outcome -> ToolReply.Finished(outcomeRecord outcome)
+                    | TaskReply.Finished outcome ->
+                        ToolReply.Finished(outcomeRecord (context.inlineToolFacts stored callId) outcome)
                     | TaskReply.Started(id, _) -> ToolReply.Started(taskText id)
 
                 MessageContent.Result(callId, projected)
@@ -369,7 +467,9 @@ module internal BackendProjection =
             | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
             | (TaskState.Active ActiveTaskState.WaitingForAnswer) -> TaskRunState.Waiting, None
             | (TaskState.Active ActiveTaskState.Running) -> TaskRunState.Running, None
-            | TaskState.Done outcome -> TaskRunState.Done(outcomeRecord outcome), Some outcome
+            | TaskState.Done outcome ->
+                let outcome = outcomeRecord task.facts outcome
+                TaskRunState.Done outcome, outcome.summary
 
         {
             session = sessionText task.session
@@ -383,7 +483,12 @@ module internal BackendProjection =
                 |> Option.map (function
                     | TaskFacts.Shell(code, timeout) -> TaskFactsSnapshot.Shell(code, timeout))
             started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
-            summary = summary context task.name task.arguments outcome
+            summary =
+                {
+                    action = task.name
+                    subject = subject context task.name task.arguments
+                    outcome = outcome
+                }
         }
 
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
@@ -838,7 +943,17 @@ module internal BackendProjection =
                     query.around |> Option.map (fun record -> MessageId record.value),
                     query.pageSize,
                     query.query |> Option.map matchesSearch,
-                    projectPage tag context fileLength session query,
+                    (fun window tasks inlineToolFacts ->
+                        projectPage
+                            tag
+                            { context with
+                                inlineToolFacts = inlineToolFacts
+                            }
+                            fileLength
+                            session
+                            query
+                            window
+                            tasks),
                     issuedCursor = (decoded |> Option.exists snd)
                 )
                 |> Result.mapError (fun reason -> ProblemCode.Refused, reason)

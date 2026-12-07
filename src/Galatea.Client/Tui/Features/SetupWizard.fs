@@ -138,15 +138,35 @@ module SetupWizard =
 
     type ModelSave =
         | Editing
-        | WritingKey of Guid
-        | SavingConfig of Guid * pendingKey: string option
+        | WritingKey of Guid * model: string
+        | SavingConfig of Guid * model: string * pendingKey: string option
+
+    [<RequireQualifiedAccess>]
+    type ModelChoice =
+        | Catalog of slug: string
+        | Custom
+
+    [<RequireQualifiedAccess>]
+    type ModelCandidate =
+        | Catalog of slug: string * displayName: string
+        | Custom of slug: string
+
+        member this.slug =
+            match this with
+            | Catalog(slug, _)
+            | Custom slug -> slug
+
+        member this.choice =
+            match this with
+            | Catalog(slug, _) -> ModelChoice.Catalog slug
+            | Custom _ -> ModelChoice.Custom
 
     [<NoComparison>]
     type ModelForm =
         {
             credential: Credential<Registration>
-            model: TextEditor
-            filterText: string option
+            query: TextEditor
+            selected: ModelChoice option
             modelEdited: bool
             reasoningEffort: string option
             reasoningEdited: bool
@@ -260,7 +280,7 @@ module SetupWizard =
             feedback: Feedback option
             sandbox: string option
             restart: bool
-            retryModel: TextEditor option
+            retryModel: string option
         }
 
         member this.baselineError =
@@ -336,7 +356,7 @@ module SetupWizard =
         | Edit of Field * TextEditor
         | SelectCredential of CredentialChoice
         | CycleReasoning of int
-        | AcceptModelId
+        | MoveModel of int
         | SelectModel of int
         | RefreshModels
         | Login
@@ -433,6 +453,12 @@ module SetupWizard =
                 activity = activity
             }
 
+    let installed (data: Data) (release: PackReleaseSpec) =
+        data.packs |> List.tryFind (fun pack -> pack.Id = release.Id)
+
+    let hasRelease data =
+        CompanionReleaseCatalog.all |> List.exists (installed data >> Option.isSome)
+
     let private initial mode attached (data: Data) choice =
         let preferences = data.preferences
         let baseline = data.settings
@@ -455,7 +481,7 @@ module SetupWizard =
                 if preferences.avatar.IsSome then
                     Provider form
                 else
-                    roster OfferDownload preferences.companion
+                    roster (if hasRelease data then Idle else OfferDownload) preferences.companion
             copyAttempt = None
             feedback = None
             sandbox = None
@@ -656,25 +682,84 @@ module SetupWizard =
     let private suggestions data state credential =
         List.distinct (configuredModels data state credential @ Option.toList (presetModel credential))
 
-    let modelChoices (data: Data) state (form: ModelForm) =
+    let private catalogModels (data: Data) state credential =
         [
             for item in Option.defaultValue [] data.models do
                 item.slug, item.display_name
-            for slug in suggestions data state form.credential do
+            for slug in suggestions data state credential do
                 slug, slug
         ]
         |> List.distinctBy fst
-        |> List.filter (fun (slug, name) ->
-            form.filterText
-            |> Option.forall (fun query -> AvailableModel.matches query slug name))
 
-    let selectedModel options (form: ModelForm) =
-        options
-        |> List.tryFindIndex (fst >> (=) (text form.model))
-        |> Option.defaultValue -1
+    let hasCatalogModels (data: Data) state credential =
+        not (catalogModels data state credential).IsEmpty
 
-    let reasoning (data: Data) (form: ModelForm) =
-        let slug = text form.model
+    let modelCandidates (data: Data) state (form: ModelForm) =
+        let catalog = catalogModels data state form.credential
+
+        if catalog.IsEmpty then
+            []
+        else
+            let query = text form.query
+
+            let matching =
+                catalog
+                |> List.filter (fun (slug, name) -> query = "" || AvailableModel.matches query slug name)
+                |> List.map ModelCandidate.Catalog
+
+            let exactCatalogMatch =
+                query <> ""
+                && catalog
+                   |> List.exists (fun (slug, _) -> String.Equals(slug, query, StringComparison.Ordinal))
+
+            if query <> "" && not exactCatalogMatch then
+                matching @ [ ModelCandidate.Custom query ]
+            else
+                matching
+
+    let selectedModelIndex (candidates: ModelCandidate list) (form: ModelForm) =
+        if candidates.IsEmpty then
+            -1
+        else
+            form.selected
+            |> Option.bind (fun choice -> candidates |> List.tryFindIndex (fun candidate -> candidate.choice = choice))
+            |> Option.defaultValue 0
+
+    let private selectionForQuery (candidates: ModelCandidate list) (query: string) (previous: ModelChoice option) =
+        let find choice =
+            candidates |> List.tryFind (fun candidate -> candidate.choice = choice)
+
+        let exact =
+            if query = "" then
+                None
+            else
+                find (ModelChoice.Catalog query)
+
+        exact
+        |> Option.orElseWith (fun () ->
+            match previous with
+            | Some(ModelChoice.Catalog _ as choice) -> find choice
+            | _ -> None)
+        |> Option.orElseWith (fun () -> List.tryHead candidates)
+        |> Option.map _.choice
+
+    let resolvedModel (data: Data) state (form: ModelForm) =
+        match form.save with
+        | WritingKey(_, model)
+        | SavingConfig(_, model, _) -> model
+        | Editing ->
+            let candidates = modelCandidates data state form
+
+            if candidates.IsEmpty then
+                text form.query
+            else
+                candidates
+                |> List.tryItem (selectedModelIndex candidates form)
+                |> Option.map _.slug
+                |> Option.defaultValue ""
+
+    let reasoning (data: Data) state (form: ModelForm) =
+        let slug = resolvedModel data state form
 
         let kind, endpoint =
             match form.credential with
@@ -687,16 +772,17 @@ module SetupWizard =
         AvailableModel.reasoning live kind endpoint slug
 
     let private selectReasoning data state form =
+        let slug = resolvedModel data state form
+
         let saved =
             (baseline data state)
             |> Option.bind _.config.model
-            |> Option.filter (fun model ->
-                model.provider = providerName form.credential && model.model = text form.model)
+            |> Option.filter (fun model -> model.provider = providerName form.credential && model.model = slug)
             |> Option.bind _.reasoning_effort
             |> Option.filter ModelReasoning.isEffort
 
         let effort =
-            match reasoning data form with
+            match reasoning data state form with
             | ReasoningSupport.Supported(levels, preferred) ->
                 (if form.reasoningEdited then form.reasoningEffort else saved)
                 |> Option.filter (fun value -> List.contains value levels)
@@ -720,31 +806,68 @@ module SetupWizard =
         else
             ""
 
+    let private restoreModel data state model (form: ModelForm) =
+        let catalog = catalogModels data state form.credential
+        let filter = text form.query
+
+        let query, selected =
+            match
+                catalog
+                |> List.tryFind (fun (slug, _) -> String.Equals(slug, model, StringComparison.Ordinal))
+            with
+            | Some(slug, name) ->
+                let query =
+                    if AvailableModel.matches filter slug name then
+                        form.query
+                    else
+                        editor ""
+
+                query, Some(ModelChoice.Catalog slug)
+            | None ->
+                let query = if filter = model then form.query else editor model
+                query, (if catalog.IsEmpty then None else Some ModelChoice.Custom)
+
+        { form with
+            query = query
+            selected = selected
+            save = Editing
+        }
+
     let private modelEntry data (state: Model) credential =
-        let initial =
-            suggestions data state credential
-            |> List.tryHead
-            |> Option.orElseWith (fun () ->
-                match credential, state.providerHint with
-                | ChatGpt({ existing = false }, _), ProviderHint.Character _ -> ProviderPresets.chatGpt.model
-                | _ -> None)
-            |> Option.defaultValue ""
+        let query, selected =
+            match suggestions data state credential with
+            | first :: _ -> editor "", Some(ModelChoice.Catalog first)
+            | [] ->
+                let starter =
+                    match credential, state.providerHint with
+                    | ChatGpt({ existing = false }, _), ProviderHint.Character _ -> ProviderPresets.chatGpt.model
+                    | _ -> None
+
+                editor (defaultArg starter ""), None
+
+        let form =
+            {
+                credential = credential
+                query = query
+                selected = selected
+                modelEdited = state.retryModel.IsSome
+                reasoningEffort = None
+                reasoningEdited = false
+                discovery = Unrequested
+                save = Editing
+            }
+
+        let form =
+            match state.retryModel with
+            | Some model -> restoreModel data state model form
+            | None -> form
 
         discover
             { state with
                 feedback = None
                 retryModel = None
             }
-            {
-                credential = credential
-                model = defaultArg state.retryModel (editor initial)
-                modelEdited = state.retryModel.IsSome
-                reasoningEffort = None
-                reasoningEdited = false
-                discovery = Unrequested
-                filterText = None
-                save = Editing
-            }
+            form
 
     let credentialReference =
         function
@@ -756,12 +879,6 @@ module SetupWizard =
     let tiles =
         let releases = CompanionReleaseCatalog.all |> List.map Some
         List.take 4 releases @ [ None ] @ List.skip 4 releases
-
-    let installed (data: Data) (release: PackReleaseSpec) =
-        data.packs |> List.tryFind (fun pack -> pack.Id = release.Id)
-
-    let hasRelease data =
-        CompanionReleaseCatalog.all |> List.exists (installed data >> Option.isSome)
 
     let tileName (release: PackReleaseSpec) = release.DisplayName.Split(' ')[0]
 
@@ -859,7 +976,7 @@ module SetupWizard =
                 resolve model (text form.name) None)
             |> Option.map withOptions
         | Credential credential -> credentialPreview (presetModel credential) credential
-        | Model form -> credentialPreview (optional (text form.model)) form.credential
+        | Model form -> credentialPreview (optional (resolvedModel data state form)) form.credential
 
     let reaction (state: Model) =
         let waiting =
@@ -895,7 +1012,6 @@ module SetupWizard =
         | Credential(ChatGpt(_, Checking _)) -> "setup:back"
         | Credential(ChatGpt(_, SigningIn _)) -> "setup:cancel-login"
         | Credential _ -> "setup:advance"
-        | Model { save = Editing } when data.models |> Option.exists (List.isEmpty >> not) -> "setup:models"
         | Model { save = Editing } -> "setup:ModelId"
         | Model _ -> "setup:advance"
         | Companion { activity = Downloading _ } -> "setup:cancel-download"
@@ -926,17 +1042,33 @@ module SetupWizard =
             previous |> Option.forall (fun prior -> stepNumber prior <> stepNumber next)
 
         let changedControls =
-            match message with
-            | Some(Msg.SettingsLoaded _) -> stepNumber next = 2
-            | Some(Msg.PacksDiscovered _) -> stepNumber next = 1
-            | Some(Msg.Back | Msg.Escape) when stepNumber next = 1 -> true
-            | Some(Msg.SelectCredential _)
-            | Some(Msg.RegistrationFailed _)
-            | Some(Msg.RegistrationChecked _)
-            | Some(Msg.LoginFinished _)
-            | Some(Msg.PickTile _)
-            | Some Msg.Download
-            | Some(Msg.DownloadFinished _) -> true
+            match message, next.step with
+            | Some Msg.Escape, Model { save = Editing } -> true
+            | _, Model { save = Editing } when
+                previous
+                |> Option.exists (fun prior ->
+                    match prior.step with
+                    | Model { save = WritingKey _ | SavingConfig _ } -> true
+                    | _ -> false)
+                ->
+                true
+            | Some(Msg.SettingsLoaded _), _ -> stepNumber next = 2
+            | Some(Msg.PacksDiscovered _ | Msg.PackScanFailed _), _ ->
+                previous
+                |> Option.exists (fun prior ->
+                    match prior.step, next.step with
+                    | Companion { activity = OfferDownload }, Companion _ ->
+                        prior.packScan.IsSome && next.packScan.IsNone
+                    | Companion { activity = Idle }, Companion { activity = OfferDownload } -> true
+                    | _ -> false)
+            | Some(Msg.Back | Msg.Escape), _ when stepNumber next = 1 -> true
+            | Some(Msg.SelectCredential _), _
+            | Some(Msg.RegistrationFailed _), _
+            | Some(Msg.RegistrationChecked _), _
+            | Some(Msg.LoginFinished _), _
+            | Some(Msg.PickTile _), _
+            | Some Msg.Download, _
+            | Some(Msg.DownloadFinished _), _ -> true
             | _ -> false
 
         match message, next.step with
@@ -954,8 +1086,7 @@ module SetupWizard =
             Some(focusKey data next)
         | _ -> None
 
-    let private prepareSave (baseline: SettingsSnapshot) (form: ModelForm) =
-        let model = text form.model
+    let private prepareSave (baseline: SettingsSnapshot) (model: string) (form: ModelForm) =
         let name = providerName form.credential
         let existing = providers (Some baseline)
 
@@ -1025,9 +1156,11 @@ module SetupWizard =
                 | ChatGpt(provider, _) -> setProvider (ProviderDto.ChatGpt provider.path))
 
     let private startSave data pendingKey state form =
+        let model = resolvedModel data state form
+
         let plan =
             match baseline data state with
-            | Some baseline -> prepareSave baseline form
+            | Some baseline -> prepareSave baseline model form
             | _ -> Error "Load settings before saving a model."
 
         match plan with
@@ -1041,7 +1174,11 @@ module SetupWizard =
             let id = Guid.NewGuid()
 
             { state with
-                step = Model { form with save = WritingKey id }
+                step =
+                    Model
+                        { form with
+                            save = WritingKey(id, model)
+                        }
                 feedback = None
             },
             [ Effect.WriteKey(id, provider, secret) ]
@@ -1052,7 +1189,7 @@ module SetupWizard =
                 step =
                     Model
                         { form with
-                            save = SavingConfig(id, pendingKey)
+                            save = SavingConfig(id, model, pendingKey)
                         }
                 feedback = None
             },
@@ -1086,6 +1223,18 @@ module SetupWizard =
     let private transition (data: Data) message (state: Model) setData =
         let stay next = next, [], Continue
         let effects (next, commands) = next, commands, Continue
+
+        let selectCandidate (form: ModelForm) (candidate: ModelCandidate) =
+            stay
+                { state with
+                    step =
+                        Model
+                            { form with
+                                selected = Some candidate.choice
+                                modelEdited = true
+                            }
+                    feedback = None
+                }
 
         let error message =
             stay
@@ -1237,6 +1386,11 @@ module SetupWizard =
                 stay
                     { next with
                         step = Companion { form with activity = Idle }
+                    }
+            | Companion({ activity = Idle } as form) when not (hasRelease data) ->
+                stay
+                    { next with
+                        step = Companion { form with activity = OfferDownload }
                     }
             | _ -> stay next
         | Msg.SelectProvider choice, Provider form when
@@ -1465,6 +1619,23 @@ module SetupWizard =
                     retryModel = None
                     feedback = None
                 }
+        | Msg.Escape, Model form when
+            form.save = Editing
+            && form.query.Text <> ""
+            && hasCatalogModels data state form.credential
+            ->
+            let cleared = { form with query = editor "" }
+            let candidates = modelCandidates data state cleared
+
+            stay
+                { state with
+                    step =
+                        Model
+                            { cleared with
+                                selected = selectionForQuery candidates "" form.selected
+                            }
+                    feedback = None
+                }
         | (Msg.Back | Msg.Escape), Model form when form.save = Editing ->
             let credential =
                 match form.credential with
@@ -1479,7 +1650,7 @@ module SetupWizard =
                 cancelModelDiscovery form
             )
         | Msg.CycleReasoning delta, Model form when form.save = Editing ->
-            match reasoning data form with
+            match reasoning data state form with
             | ReasoningSupport.Supported(levels, preferred) ->
                 let index =
                     levels |> List.findIndex ((=) (defaultArg form.reasoningEffort preferred))
@@ -1497,35 +1668,42 @@ module SetupWizard =
                     }
             | _ -> stay state
         | Msg.Edit(Field.ModelId, value), Model form when form.save = Editing ->
+            let textChanged = form.query.Text <> value.Text
+            let updated = { form with query = value }
+
+            let selected =
+                if textChanged then
+                    let candidates = modelCandidates data state updated
+                    selectionForQuery candidates (text value) form.selected
+                else
+                    form.selected
+
             stay
                 { state with
                     step =
                         Model
-                            { form with
-                                model = value
-                                filterText =
-                                    if form.model.Text = value.Text then
-                                        form.filterText
-                                    else
-                                        optional (text value)
-                                modelEdited = form.modelEdited || form.model.Text <> value.Text
+                            { updated with
+                                selected = selected
+                                modelEdited = form.modelEdited || textChanged
                             }
                     feedback = None
                 }
-        | Msg.SelectModel index, Model form when form.save = Editing ->
-            match modelChoices data state form |> List.tryItem index with
-            | Some(slug, _) ->
-                let next =
-                    { form with
-                        modelEdited = true
-                        model = editor slug
-                    }
+        | Msg.MoveModel delta, Model form when form.save = Editing ->
+            let candidates = modelCandidates data state form
 
-                stay
-                    { state with
-                        step = Model next
-                        feedback = None
-                    }
+            if candidates.IsEmpty then
+                stay state
+            else
+                let current = selectedModelIndex candidates form
+                let target = max 0 (min (candidates.Length - 1) (current + delta))
+
+                match List.tryItem target candidates with
+                | Some candidate when target <> current || form.selected <> Some candidate.choice ->
+                    selectCandidate form candidate
+                | _ -> stay state
+        | Msg.SelectModel index, Model form when form.save = Editing ->
+            match modelCandidates data state form |> List.tryItem index with
+            | Some candidate -> selectCandidate form candidate
             | None -> stay state
         | Msg.RefreshModels, Model form when form.save = Editing ->
             discover { state with feedback = None } form |> effects
@@ -1535,51 +1713,50 @@ module SetupWizard =
                 | Ok _ -> Discovered
                 | Error reason -> DiscoveryFailed reason
 
-            let model =
-                match result with
-                | Ok(first :: _ as models) when
-                    form.save = Editing
-                    && (not form.modelEdited || text form.model = "")
-                    && not (models |> List.exists (fun item -> item.slug = text form.model))
-                    ->
-                    editor first.slug
-                | _ -> form.model
-
-            setData
+            let updatedData =
                 { data with
                     models = result |> Result.toOption |> Option.orElse data.models
                 }
 
-            stay
-                { state with
-                    step =
-                        Model
-                            { form with
-                                discovery = discovery
-                                model = model
-                            }
-                }
-        | Msg.AcceptModelId, Model form when form.save = Editing ->
-            let choices = modelChoices data state form
+            setData updatedData
 
-            match form.filterText, choices with
-            | Some _, (slug, _) :: _ when selectedModel choices form < 0 ->
-                stay
-                    { state with
-                        step =
-                            Model
-                                { form with
-                                    model = editor slug
-                                    modelEdited = true
-                                    filterText = None
-                                }
-                        feedback = None
+            let nextForm =
+                match result, form.save with
+                | Ok(first :: _ as models), Editing when
+                    not form.modelEdited && form.selected <> Some ModelChoice.Custom
+                    ->
+                    let starter = resolvedModel data state form
+
+                    let preferred =
+                        if starter <> "" && models |> List.exists (fun item -> item.slug = starter) then
+                            starter
+                        else
+                            first.slug
+
+                    { form with
+                        discovery = discovery
+                        query = editor ""
+                        selected = Some(ModelChoice.Catalog preferred)
                     }
-            | _ -> startSave data None state form |> effects
+                | Ok _, Editing ->
+                    let candidates = modelCandidates updatedData state form
+
+                    let selected =
+                        match form.selected, List.tryLast candidates with
+                        | Some ModelChoice.Custom, Some(ModelCandidate.Custom _) -> form.selected
+                        | _ -> selectionForQuery candidates (text form.query) form.selected
+
+                    { form with
+                        discovery = discovery
+                        selected = selected
+                    }
+                | _ -> { form with discovery = discovery }
+
+            stay { state with step = Model nextForm }
         | Msg.Advance, Model form when form.save = Editing -> startSave data None state form |> effects
         | Msg.KeyWritten(id, result),
           Model({
-                    save = WritingKey pending
+                    save = WritingKey(pending, model)
                     credential = ApiKey(provider, Paste _)
                 } as form) when id = pending ->
             match result with
@@ -1595,12 +1772,12 @@ module SetupWizard =
             | Error reason ->
                 stay
                     { state with
-                        step = Model { form with save = Editing }
+                        step = Model(restoreModel data state model form)
                         feedback = Some(Problem reason)
                     }
         | Msg.Saved(id, result, cleanupNote),
           Model({
-                    save = SavingConfig(pending, pendingKey)
+                    save = SavingConfig(pending, model, pendingKey)
                 } as form) when id = pending ->
             match result with
             | Error(SaveFailure.Uncertain reason) ->
@@ -1630,7 +1807,8 @@ module SetupWizard =
                     | Some note -> message + " " + note
                     | None -> message
 
-                setData { data with settings = latest }
+                let updatedData = { data with settings = latest }
+                setData updatedData
 
                 let choice = (providerForReturn state).choice
 
@@ -1673,7 +1851,7 @@ module SetupWizard =
                         stay
                             { state with
                                 settings = ReadySettings
-                                retryModel = Some form.model
+                                retryModel = Some model
                                 step = Credential(ApiKey(provider, Paste(editor "")))
                                 feedback = Some(Problem(withCleanup (reason + " Paste the API key again.")))
                             }
@@ -1681,12 +1859,11 @@ module SetupWizard =
                         stay
                             { state with
                                 settings = ReadySettings
-                                step = Model { form with save = Editing }
+                                step = Model(restoreModel updatedData state model form)
                                 feedback = Some(Problem(withCleanup (reason + " Review your edits and retry.")))
                             }
             | Ok settings ->
                 let provider = providerName form.credential
-                let model = text form.model
 
                 setData { data with settings = Some settings }
 

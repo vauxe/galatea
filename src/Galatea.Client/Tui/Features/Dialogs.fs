@@ -118,28 +118,12 @@ module internal Dialogs =
                     bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
                     bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
 
-            let width = context.width
-
-            let labelWidth =
-                if width < 40 then
-                    max 1 (width / 3)
-                else
-                    min 28 (max 24 (width / 3))
+            let labelWidth = min 10 (max 6 (context.width / 6))
 
             { presentation
                   "Rename"
                   "Enter rename"
                   [
-                      Ui.spans
-                          Clip
-                          [
-                              [
-                                  TerminalTheme.fieldLabelSpan context.palette "Current Session: "
-                                  Ui.span
-                                      (DisplayText.sanitize true (Some '�') session)
-                                      (TerminalTheme.foreground context.palette.Foreground)
-                              ]
-                          ]
                       Ui.horizontal
                           [
                               Ui.styled (TerminalTheme.fieldLabel context.palette) "Title"
@@ -155,6 +139,7 @@ module internal Dialogs =
                               $"Showing up to {SessionDetail.maxTitleBytes} title bytes. Editing replaces the full title."
                       button context "rename" "Rename" RenameMsg.Submit
                   ] with
+                header = PanelHeader.Title("Rename", session)
                 bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit
             }
 
@@ -170,8 +155,7 @@ module internal Dialogs =
             PanelOutcome.Route HostIntent.CloseSession
 
         let view (context: PanelRenderContext<CloseMsg>) session =
-            let labelWidth =
-                min 36 (max 28 (context.width / 3)) |> min (max 1 (context.width - 12))
+            let labelWidth = min 12 (max 11 (context.width / 6))
 
             presentation
                 "Close session"
@@ -220,9 +204,8 @@ module internal Dialogs =
                 "Leave"
                 "Enter confirm"
                 [
-                    Ui.wrapped "Background tasks are still running."
-                    Ui.wrapped "Reattach later with galatea attach."
-                    Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
+                    Ui.wrapped
+                        "Background tasks are running. Rejoin with galatea attach. Stopping tasks stops the host and disconnects other windows."
                     Ui.flow
                         [
                             button context "keep" "Leave running" (LeaveMsg.Leave false)

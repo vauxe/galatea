@@ -434,7 +434,7 @@ let tests =
                                             "opening does not authorize the command"
 
                                         do! terminal.TabToMetric("question:list", token)
-                                        terminal.Push "\u001b[F\r"
+                                        terminal.Push "2"
 
                                         let! received =
                                             TestWait.Until(
@@ -449,7 +449,7 @@ let tests =
                                             Expect.equal
                                                 answer
                                                 QuestionSnapshot.approveAnswer
-                                                "last choice approves once"
+                                                "the approval digit selects Approve once"
                                         | _ -> failtest "Expected answer"
                                     })
                         }
@@ -487,7 +487,7 @@ let tests =
                                         })
 
                         }
-                    testCaseTask "keyboard enters free text without changing the ordinary composer"
+                    testCaseTask "a digit on prompt choices starts a typed answer without changing the composer"
                     <| fun () ->
                         task {
                             let state = initial ()
@@ -497,8 +497,16 @@ let tests =
                             do!
                                 inspect 80 24 state (fun terminal token current ->
                                     task {
-                                        do! terminal.TabToMetric("question:entry:answer:question-1", token)
-                                        terminal.Push "My own choice\r"
+                                        do! terminal.TabToMetric("question:list", token)
+                                        terminal.Push "2"
+                                        do! terminal.WaitForFocusedMetric("question:entry:answer:question-1", token)
+                                        do! terminal.WaitForEditorCursor(1, token)
+
+                                        Expect.isEmpty
+                                            (current () |> snd |> answers)
+                                            "digits cannot immediately submit choices"
+
+                                        terminal.Push "nd choice\r"
 
                                         let! awaited6 =
                                             Galatea.TestSupport.TestWait.Until(
@@ -510,7 +518,7 @@ let tests =
 
                                         match current () |> snd |> answers |> List.exactlyOne with
                                         | Request.Answer(_, _, _, text) ->
-                                            Expect.equal text "My own choice" "free text is preserved"
+                                            Expect.equal text "2nd choice" "free text is preserved"
                                         | _ -> failtest "Expected answer"
 
                                         return
@@ -520,6 +528,44 @@ let tests =
                                                 "ordinary composer is separate"
                                     })
 
+                        }
+                    testCaseTask "Down at the last option moves focus into the custom answer input"
+                    <| fun () ->
+                        task {
+                            do!
+                                inspect 80 24 (initial ()) (fun terminal token current ->
+                                    task {
+                                        do! terminal.TabToMetric("question:list", token)
+                                        terminal.Push "\u001b[B\u001b[B"
+
+                                        let! _ =
+                                            terminal.WaitForFrame(
+                                                "Your answer focused",
+                                                (fun frame ->
+                                                    frame.FocusedNode
+                                                    |> Option.filter (fun node ->
+                                                        node.MetricName.EndsWith(
+                                                            "question:entry:answer:question-1",
+                                                            StringComparison.Ordinal
+                                                        ))),
+                                                token
+                                            )
+
+                                        terminal.Push "Custom reply\r"
+
+                                        let! sent =
+                                            TestWait.Until(
+                                                (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                                TimeSpan.FromSeconds 3.
+                                            )
+
+                                        Expect.isTrue sent "Enter submits the custom reply"
+
+                                        match current () |> snd |> answers |> List.exactlyOne with
+                                        | Request.Answer(_, _, _, text) ->
+                                            return Expect.equal text "Custom reply" "typed reply submitted"
+                                        | _ -> return failtest "Expected answer"
+                                    })
                         }
                 ]
         ]

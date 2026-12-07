@@ -8,6 +8,9 @@ open Galatea.Terminal
 module ConversationView =
     let private copyCodeLabel = ReaderInteraction.copyCodeLabel
 
+    let private onCopyLabel width column =
+        width >= 12 && column >= width - copyCodeLabel.Length && column < width
+
     let private selected
         (ranges: ((string * TranscriptRegion) * (int * int)) list)
         (row: TranscriptRow)
@@ -138,50 +141,53 @@ module ConversationView =
             bottomTip: bool
         }
 
+    let internal spins (reader: TranscriptState) (row: TranscriptRow) =
+        row.style = DetailHeader
+        && (reader.Entry row.entryId |> Option.exists TranscriptPresentation.isSpinning)
+        && (row.cells
+            |> Array.exists (fun cell -> cell.role = CellRole.Disclosure && cell.text <> " "))
+
     let internal layout showPreviousUser hasTip width height (reader: TranscriptState) =
-        let stickyLayout =
-            if showPreviousUser && not reader.Follow && height > 1 then
-                let shown = reader.Layout(width, height - 1)
-                shown.PreviousUser |> Option.map (fun entry -> shown, entry)
+        let shown = reader.LayoutWidth width
+
+        let previousUser =
+            if showPreviousUser && not shown.Follow && height > 1 then
+                shown.PreviousUserAtHeight(height - 1)
             else
                 None
 
-        match stickyLayout with
-        | Some(shown, entry) ->
-            {
-                reader = shown
-                active = None
-                previousUser = Some entry
-                height = height - 1
-                topInset = 1
-                bottomTip = false
-            }
-        | None ->
-            let laidOut = reader.Layout(width, height)
+        let active =
+            if shown.Follow then
+                let rows = shown.Rows
+                let first = max 0 (rows.Length - max 1 height)
 
-            let active =
-                if laidOut.Follow then
-                    laidOut.VisibleRows
-                    |> Array.tryFindBack (fun row ->
-                        row.style = DetailHeader
-                        && (laidOut.Entry row.entryId |> Option.exists TranscriptPresentation.isSpinning)
-                        && (row.cells
-                            |> Array.exists (fun cell -> cell.role = CellRole.Disclosure && cell.text <> " ")))
-                    |> Option.map _.entryId
-                else
-                    None
+                let mutable index = rows.Length - 1
+                let mutable active = None
 
-            let bottomTip = hasTip && laidOut.Follow && active.IsNone && height > 1
-            let lines = if bottomTip then height - 1 else height
+                while index >= first && active.IsNone do
+                    let row = rows[index]
 
-            {
-                reader = laidOut.Layout(width, lines)
-                active = active
-                previousUser = None
-                height = lines
-                topInset = 0
-                bottomTip = bottomTip
-            }
+                    if spins shown row then
+                        active <- Some row.entryId
+
+                    index <- index - 1
+
+                active
+            else
+                None
+
+        let topInset = if previousUser.IsSome then 1 else 0
+        let bottomTip = hasTip && shown.Follow && active.IsNone && height > 1
+        let lines = height - topInset - (if bottomTip then 1 else 0)
+
+        {
+            reader = shown.Layout(width, lines)
+            active = active
+            previousUser = previousUser
+            height = lines
+            topInset = topInset
+            bottomTip = bottomTip
+        }
 
     let private draw
         (palette: TerminalPalette)
@@ -257,10 +263,11 @@ module ConversationView =
 
             let blockHovered = secondary && hovered = Some row.entryId
 
-            let toolPreview =
-                row.kind = TranscriptKind.Tool
-                && row.style <> DetailHeader
-                && (entry |> Option.exists (fun entry -> not entry.expanded))
+            let reasoningInk =
+                if palette.Placeholder = Color.Default then
+                    palette.Muted
+                else
+                    palette.Placeholder
 
             let rowColor =
                 if isRewindGhosted then
@@ -387,6 +394,25 @@ module ConversationView =
                                 { normal with
                                     Foreground = palette.Added
                                 }
+                            | _ when
+                                row.kind = Reasoning
+                                && cell.token = TokenKind.Plain
+                                && cell.link = ""
+                                && cell.sourceStart >= 0
+                                ->
+                                if blockHovered then
+                                    { normal with
+                                        Foreground = palette.Foreground
+                                    }
+                                else
+                                    { normal with
+                                        Foreground = reasoningInk
+                                        Attributes =
+                                            if reasoningInk = Color.Default then
+                                                normal.Attributes ||| TextAttributes.Dim
+                                            else
+                                                normal.Attributes
+                                    }
                             | DetailHeader, _ when blockHovered || (isActive && cell.role = CellRole.Disclosure) ->
                                 { normal with
                                     Foreground = palette.Accent
@@ -398,33 +424,6 @@ module ConversationView =
                             | _ when cell.role = CellRole.DetailRail ->
                                 { normal with
                                     Foreground = if blockHovered then palette.Accent else palette.Hairline
-                                }
-                            | _ when
-                                row.kind = Reasoning
-                                && cell.token = TokenKind.Plain
-                                && cell.link = ""
-                                && cell.sourceStart >= 0
-                                ->
-                                { normal with
-                                    Foreground = if blockHovered then palette.Foreground else palette.Muted
-                                }
-                            | _ when
-                                toolPreview
-                                && not blockHovered
-                                && (match row.style with
-                                    | Prose
-                                    | AlertBody _ -> true
-                                    | _ -> false)
-                                && cell.token = TokenKind.Plain
-                                && cell.sourceStart >= 0
-                                && not (cell.emphasis.HasFlag InlineStyle.Code)
-                                && not (cell.emphasis.HasFlag InlineStyle.Link)
-                                && not (cell.emphasis.HasFlag InlineStyle.Math)
-                                && not (cell.emphasis.HasFlag InlineStyle.TaskChecked)
-                                && not (cell.emphasis.HasFlag InlineStyle.TaskUnchecked)
-                                ->
-                                { normal with
-                                    Foreground = palette.Muted
                                 }
                             | DetailHeader, _ when row.kind = Message && cell.sourceStart < 0 ->
                                 { normal with
@@ -456,11 +455,9 @@ module ConversationView =
                                 }
                             | _ when
                                 blockHovered
-                                && not toolPreview
                                 && cell.token = TokenKind.Plain
                                 && cell.link = ""
-                                && (row.kind = Reasoning
-                                    || row.kind = Compacted
+                                && (row.kind = Compacted
                                     || row.style = CodeHeader
                                     || row.style = Omission
                                     || row.style = ReadFailure)
@@ -482,7 +479,7 @@ module ConversationView =
                                         palette.Accent
                                     else
                                         normal.Foreground
-                                Attributes = normal.Attributes ||| TextAttributes.Bold
+                                Attributes = (normal.Attributes &&& ~~~TextAttributes.Dim) ||| TextAttributes.Bold
                             }
                         | _ -> normal
 
@@ -563,15 +560,21 @@ module ConversationView =
                 && painter.Width >= 12
                 && state.CodeHeaderSource(line).IsSome
             then
-                painter.Write(
-                    painter.Width - copyCodeLabel.Length,
-                    y,
-                    copyCodeLabel,
+                let style =
                     { rowStyle with
                         Foreground = palette.Accent
-                    },
-                    noSelect = true
-                )
+                    }
+
+                let style =
+                    if
+                        painter.Hover
+                        |> Option.exists (fun struct (column, row) -> row = y && onCopyLabel painter.Width column)
+                    then
+                        UiDraw.inlineHoverStyle palette.Foreground palette.Hover style
+                    else
+                        style
+
+                painter.Write(painter.Width - copyCodeLabel.Length, y, copyCodeLabel, style, noSelect = true)
                 |> ignore
 
             let x = row.DisplayWidth - left
@@ -677,8 +680,15 @@ module ConversationView =
         rewindScrub
         showPreviousUser
         =
+        let mutable cached = ValueNone
+
         let layout width height =
-            layout showPreviousUser spineTip.IsSome width height snapshot
+            match cached with
+            | ValueSome(struct (w, h, viewport)) when w = width && h = height -> viewport
+            | _ ->
+                let viewport = layout showPreviousUser spineTip.IsSome width height snapshot
+                cached <- ValueSome(struct (width, height, viewport))
+                viewport
 
         let hit (bounds: Rect) column row =
             let viewport = layout bounds.Width bounds.Height
@@ -689,7 +699,7 @@ module ConversationView =
             | Some entry when row = 0 -> PointerHit.Action(entry.id, "", 0)
             | _ ->
                 let code =
-                    if bounds.Width >= 12 && column >= bounds.Width - copyCodeLabel.Length && line >= 0 then
+                    if onCopyLabel bounds.Width column then
                         shown.CodeHeaderSource line
                     else
                         None
@@ -723,10 +733,23 @@ module ConversationView =
         |> Ui.pointerHit hit
         |> Ui.hoverHit (fun bounds column row ->
             let viewport = layout bounds.Width bounds.Height
+            let line = row - viewport.topInset
 
-            (row = 0 && viewport.previousUser.IsSome)
-            || (row >= viewport.topInset
-                && viewport.reader.HitFoldBlock(column, row - viewport.topInset).IsSome))
+            match viewport.previousUser with
+            | Some entry when row = 0 -> ValueSome(struct (entry.id, -2))
+            | _ ->
+                let copy =
+                    if onCopyLabel bounds.Width column then
+                        viewport.reader.CodeHeaderSource line
+                    else
+                        None
+
+                match copy with
+                | Some source -> ValueSome(struct (source.entryId, source.offset))
+                | None ->
+                    viewport.reader.HitFoldBlock(column, line)
+                    |> Option.map (fun id -> struct (id, -1))
+                    |> ValueOption.ofOption)
         |> Ui.bind (fun bindings ->
             let viewport = layout bindings.Bounds.Width bindings.Bounds.Height
             let displayed = viewport.reader

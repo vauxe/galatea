@@ -209,16 +209,7 @@ module internal GroupEditor =
 
             if picking then
                 if not frame.state.connected then
-                    yield
-                        Ui.spans
-                            Wrap
-                            [
-                                [
-                                    Ui.span
-                                        "Reconnect to load sessions."
-                                        (TerminalTheme.foreground frame.palette.Attention)
-                                ]
-                            ]
+                    yield PanelWidgets.attentionNote frame.palette "Reconnect to load sessions."
                 elif editor.candidates.Entries.IsEmpty then
                     let label =
                         if frame.panel.request.IsSome then
@@ -301,7 +292,7 @@ module internal GroupEditor =
                                 command "detail:delete" "Delete group…" GroupAction.ConfirmDelete
                         ]
 
-                yield renderMenuHint frame "Tab field · Ctrl+S save · Esc back"
+                yield renderMenuHint frame "Tab field · Ctrl+S save"
         }
 
     let view frame =

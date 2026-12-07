@@ -49,6 +49,28 @@ let tests =
             testList
                 "unit"
                 [
+                    testCase "a button whose focusability changes has a different pointer owner"
+                    <| fun () ->
+                        let bounds =
+                            { Rect.Empty with
+                                Width = 20
+                                Height = 1
+                            }
+
+                        let arrange button =
+                            UiLayout.arrange UiViewState.Empty "" (button |> Ui.key "button") bounds bounds
+
+                        let focusable () =
+                            Ui.inlineButton Style.Default "Choose" ignore |> arrange
+
+                        let passive = Ui.inlineClickButton Style.Default "Choose" ignore |> arrange
+                        let owner = focusable ()
+                        Expect.isTrue (UiPointer.SameOwner(owner, focusable ())) "the same button survives a redraw"
+
+                        Expect.isFalse
+                            (UiPointer.SameOwner(owner, passive))
+                            "changing only focusability invalidates capture"
+
                     testCase "pruning removes only the keys rejected by its predicate across all view fields"
                     <| fun () ->
                         let keep key = key = "keep"
@@ -152,6 +174,74 @@ let tests =
                             Expect.equal focused[7, 1].Style custom "entire unselected label"
                             let unfocused = draw theme 12 2 "" list
                             Expect.equal unfocused[2, 0].Style custom "unfocused selection keeps its custom style"
+
+                    testCase "styled list ranges preserve RGB selection and hover and ANSI reverse"
+                    <| fun () ->
+                        let segment =
+                            Style.foreground (Rgb(24uy, 26uy, 28uy))
+                            |> Style.withAttributes TextAttributes.Italic
+
+                        let list =
+                            Ui.listBox
+                                {
+                                    Items = [ "first"; "second"; "third" ] |> ImmutableArray.CreateRange
+                                    StyledRanges =
+                                        Map.ofList [ for row in 0..2 -> row, [ 1, 1, ListRangeStyle.Styled segment ] ]
+                                    ValueColumns = ImmutableArray.Empty
+                                    SectionHeaders = Set.empty
+                                    Dividers = Set.empty
+                                    ActivateOnClick = true
+                                    ActiveWhenUnfocused = false
+                                    ViewKey = None
+                                    Selected = 0
+                                    OnFocus = ignore
+                                    OnActivate = ignore
+                                }
+                            |> Ui.key "list"
+
+                        let highlight background attributes =
+                            Style.foreground (Rgb(240uy, 240uy, 240uy))
+                            |> Style.withBackground background
+                            |> Style.withAttributes attributes
+
+                        let theme =
+                            { Theme.Plain with
+                                ListSelected = highlight (Rgb(20uy, 22uy, 24uy)) TextAttributes.Bold
+                                Hover = highlight (Rgb(30uy, 32uy, 34uy)) TextAttributes.Underline
+                            }
+
+                        let bounds = { X = 0; Y = 0; Width = 12; Height = 3 }
+                        let arranged = UiLayout.arrange UiViewState.Empty "list" list bounds bounds
+                        let state = UiPrepare.update UiViewState.Empty arranged
+                        let buffer = CellBuffer(12, 3)
+                        let focus = HashSet<Arranged>(HashIdentity.Reference)
+
+                        UiDraw.draw theme state "list" focus (ValueSome(struct (4, 1))) Style.Default buffer arranged
+                        |> ignore
+
+                        for y, row in [ 0, theme.ListSelected; 1, theme.Hover ] do
+                            let style = buffer[3, y].Style
+                            Expect.equal style.Background row.Background "the range keeps the row fill"
+
+                            Expect.equal
+                                style.Attributes
+                                (row.Attributes ||| segment.Attributes)
+                                "both sets of attributes survive"
+
+                            Expect.isGreaterThanOrEqual
+                                (ColorPalette.contrast style.Foreground style.Background)
+                                4.5
+                                "the range text is readable"
+
+                        Expect.equal buffer[3, 2].Style segment "the unhighlighted range keeps its original style"
+
+                        let reverse = draw Theme.Plain 12 3 "list" list
+                        let expected = Theme.Plain.ListSelected |> Style.withAttributes segment.Attributes
+
+                        Expect.equal
+                            reverse[3, 0].Style
+                            expected
+                            "the ANSI range uses the reverse row's colors and attributes"
 
                     testCase "empty multiline editors reserve their minimum rows and align placeholders"
                     <| fun () ->
@@ -285,6 +375,11 @@ let tests =
                         let buffer = CellBuffer(bounds.Width, bounds.Height)
                         let focus = HashSet<Arranged>(HashIdentity.Reference)
                         let hover = ValueSome(struct (4, 2))
+
+                        let identity x y = UiLayout.hoverTarget state x y arranged
+                        Expect.equal (identity 4 1) (identity 5 1) "a row keeps its hover identity across columns"
+                        Expect.notEqual (identity 4 1) (identity 4 4) "another row changes the target"
+                        Expect.equal (identity 4 2) ValueNone "divider has no hover styling"
 
                         UiDraw.draw theme state "list" focus hover inherited buffer arranged |> ignore
 

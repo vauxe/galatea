@@ -1255,7 +1255,7 @@ let private admissionAndPagingTests =
                     stored.message.body = user "old match"
 
                 let read position =
-                    store.ReadConversation(session.id, 0L, position, None, 16, Some select, fun window _ -> window)
+                    store.ReadConversation(session.id, 0L, position, None, 16, Some select, fun window _ _ -> window)
                     |> Result.defaultWith failtest
 
                 let first = read None
@@ -1323,7 +1323,7 @@ let private admissionAndPagingTests =
                         None,
                         2,
                         None,
-                        fun window tasks -> window, tasks (window.newestFirst |> List.take 2 |> List.map fst)
+                        fun window tasks _ -> window, tasks (window.newestFirst |> List.take 2 |> List.map fst)
                     )
                     |> Result.defaultWith failtest
 
@@ -1346,7 +1346,7 @@ let private admissionAndPagingTests =
                 let first = store.Append(session.id, user "visible", now)
 
                 let read after =
-                    store.ReadConversation(session.id, after, None, None, 1, None, fun window _ -> window)
+                    store.ReadConversation(session.id, after, None, None, 1, None, fun window _ _ -> window)
                     |> Result.defaultWith failtest
 
                 let page = read 0L
@@ -1396,7 +1396,7 @@ let private admissionAndPagingTests =
                     store.Queue(session.id, user "queued late", now) |> Result.defaultWith failtest
 
                 let read after position =
-                    store.ReadConversation(session.id, after, position, None, 3, None, fun window _ -> window)
+                    store.ReadConversation(session.id, after, position, None, 3, None, fun window _ _ -> window)
                     |> Result.defaultWith failtest
 
                 let page = read 0L None
@@ -1441,7 +1441,7 @@ let private admissionAndPagingTests =
                 store.AttachQueued session.id |> ignore
 
                 Expect.isError
-                    (store.ReadConversation(session.id, 0L, Some position, None, 3, None, fun window _ -> window))
+                    (store.ReadConversation(session.id, 0L, Some position, None, 3, None, fun window _ _ -> window))
                     "a queued boundary cannot continue after attachment")
     ]
 

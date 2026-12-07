@@ -5,13 +5,13 @@ type RewindMsg =
     | Select of string
     | Confirm of string
     | Fork of string
-    | Older of string
 
 type RewindState =
     {
         originScroll: TranscriptScrollState option
         selectedPrompt: string option
         targetItemId: string option
+        pagesRemaining: int
     }
 
 module internal RewindState =
@@ -20,6 +20,7 @@ module internal RewindState =
             originScroll = None
             selectedPrompt = None
             targetItemId = None
+            pagesRemaining = 32
         }
 
     let surface = PanelSurface.Dock None
@@ -47,4 +48,3 @@ module internal RewindState =
             PanelOutcome.Stay
         | RewindMsg.Confirm input -> state, PanelOutcome.Route(HostIntent.Rewind input)
         | RewindMsg.Fork input -> state, PanelOutcome.Route(HostIntent.ForkBefore(input, true))
-        | RewindMsg.Older cursor -> state, PanelOutcome.Route(HostIntent.LoadOlder cursor)

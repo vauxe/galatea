@@ -187,6 +187,6 @@ module internal DirectorInput =
             browsing =
                 (snapshot.panel |> Option.exists (fun panel -> panel.state.meta.browsing))
                 || ClientState.omniPaletteVisible snapshot
-                || snapshot.interaction.shortcuts.IsSome
+                || snapshot.interaction.shortcutsOpen
                 || snapshot.interaction.reference.IsSome
         }

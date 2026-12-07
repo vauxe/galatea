@@ -24,6 +24,74 @@ let private multilineTargets =
         SettingsDetail.Mount None, ConfigFieldId.Mount MountField.Environment, ".txt"
     ]
 
+let private sessionAndDraft model effort =
+    let original = QueryResponseFixtures.snapshot "root"
+
+    let active =
+        { original with
+            binding =
+                { original.binding with
+                    provider = Some "openai"
+                    model = model
+                    reasoning_effort = Some effort
+                }
+        }
+
+    let session =
+        withSession active
+        |> apply (ClientAction.OpenPanel PanelKind.Settings)
+        |> QueryResponseFixtures.configured settings
+
+    let draft =
+        config ()
+        |> ClientConversations.change "draft" (fun view ->
+            view
+            |> ConversationState.modelChoice (BindingChoice.Explicit model)
+            |> ConversationState.effortChoice (BindingChoice.Explicit effort))
+
+    [ session; draft ]
+
+let private expectEffortSave model expected initial updated effects =
+    let saves =
+        match (ClientState.conversation initial).session with
+        | Some session ->
+            match requests effects with
+            | [ Request.Control(id, ControlRequest.Bind(target, patch)) ] ->
+                Expect.equal
+                    (target, patch)
+                    (session,
+                     { BindingRequest.empty with
+                         reasoning_effort = Change.replace expected
+                     })
+                    "Bind changes only Session effort before saving defaults"
+
+                receive
+                    (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, session, "control-" + id, 0L)))
+                    updated
+                |> snd
+            | other -> failtestf "Expected an effort Bind, got %O" other
+        | None ->
+            let draft = ClientState.conversation updated
+            Expect.equal draft.effortChoice.patch (Some expected) "draft effort patch"
+            Expect.equal (draft.Effort(updated.sessions)) expected "effective draft effort"
+            effects
+
+    let _, version, sections = defaultSave saves
+    Expect.equal version settings.version "uses the loaded configuration version"
+
+    Expect.equal
+        sections
+        [
+            ConfigurationSection.Model(
+                Some
+                    { settings.config.model.Value with
+                        model = model
+                        reasoning_effort = expected
+                    }
+            )
+        ]
+        "writes the current model and effort, retaining the other model options"
+
 let private formTests =
     testList
         "forms"
@@ -363,7 +431,7 @@ let private formTests =
                         (Some model.slug, Some "high")
                         "Enter applies the highlighted model and chosen tier"
 
-            testCase "Enter on focused effort opens the highlighted custom model editor"
+            testCase "Enter on the Custom model row opens its editor without showing the bound model's effort"
             <| fun () ->
                 let model: AvailableModel =
                     {
@@ -392,19 +460,17 @@ let private formTests =
                 | ListBox list -> list.OnFocus(list.Items |> Seq.findIndex ((=) "Custom model…"))
                 | _ -> failtest "Expected the model list"
 
-                let key = PanelWidgets.buttonKey current.panel.Value "reasoning"
-
-                current <-
-                    ClientTransition.commitTerminal
-                        { current.interaction.terminal with
-                            FocusedKey = key
-                        }
-                        current
-
                 let before = ClientState.conversation current
-                let _, tree = frame 120 48 dispatch current
-                Expect.isTrue (tryPressFocused "Enter" key tree) "focused effort handles Enter"
+                let screen, tree = frame 120 48 dispatch current
+                Expect.isFalse (screen.Contains "Reasoning effort") "Custom model has no reasoning control"
+                press "Enter" (find pickerKey tree)
                 Expect.equal current.panel.Value.settingField (Some FormField.CustomModel) "custom editor is open"
+
+                let screen, tree = frame 120 48 ignore current
+                Expect.isFalse (screen.Contains "Reasoning effort") "the custom editor keeps the slot blank"
+                let editor = find (PanelKeys.entry PanelKind.ModelPicker FormField.CustomModel) tree
+                let models = (find pickerKey tree).Bounds
+                Expect.isGreaterThanOrEqual editor.Bounds.Y models.Bottom "the editor is below the list"
 
                 Expect.equal
                     (ClientState.conversation current).modelChoice
@@ -476,32 +542,31 @@ let private formTests =
                     for i in 0 .. label.Length - 1 do
                         Expect.equal buffer[x + i, y].Style expected label
 
-            testCase "Unknown model effort editor submits and clears only the selected Session or draft binding"
+            testCase "Config effort steps and confirms both chat and default, including the currently bound tier"
             <| fun () ->
-                let active = QueryResponseFixtures.snapshot "root"
+                let field = FormField.Session SettingField.ReasoningEffort
+                let model = "gpt-5.4"
 
-                let bound =
-                    { active with
-                        binding =
-                            { active.binding with
-                                model = "team/private"
-                                reasoning_effort = Some "prior"
-                            }
-                    }
+                for initial in sessionAndDraft model "low" do
+                    let step = act (ClientAction.StepSetting(field, 1)) initial
+                    let picker = apply (ClientAction.OpenSettingChoice field) initial
 
-                let sessionState =
-                    withSession bound
-                    |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                    |> QueryResponseFixtures.configured settings
+                    let confirm =
+                        act
+                            (ClientAction.PanelMessage(
+                                picker.panel.Value.scope,
+                                PanelMsg.ChoicePicker(ChoicePickerAction.Confirm "low")
+                            ))
+                            picker
 
-                let draft =
-                    config ()
-                    |> ClientConversations.change "draft" (fun view ->
-                        view
-                        |> ConversationState.modelChoice (BindingChoice.Explicit "team/private")
-                        |> ConversationState.effortChoice (BindingChoice.Explicit "prior"))
+                    for (updated, effects), expected in [ step, "medium"; confirm, "low" ] do
+                        expectEffortSave model (Some expected) initial updated effects
 
-                for initial in [ draft; sessionState ] do
+            testCase "Unknown model effort editor persists a custom or cleared effort for the Session and new chats"
+            <| fun () ->
+                let model = "team/private"
+
+                for initial in sessionAndDraft model "prior" do
                     let selected = select (FormField.Session SettingField.ReasoningEffort).key initial
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 110 40 actions.Add selected
@@ -514,26 +579,7 @@ let private formTests =
                         let updated, effects =
                             editing |> set entry text |> act (ClientAction.Detail DetailAction.Save)
 
-                        Expect.equal
-                            updated.conversationDefaults
-                            initial.conversationDefaults
-                            "global settings stay intact"
-
-                        match (ClientState.conversation initial).session, requests effects with
-                        | Some session, [ Request.Control(_, ControlRequest.Bind(target, patch)) ] ->
-                            Expect.equal
-                                (target, patch)
-                                (session,
-                                 { BindingRequest.empty with
-                                     reasoning_effort = Galatea.Protocol.Change.ofOverride (Some expected)
-                                 })
-                                "only Session effort changes"
-                        | None, [] ->
-                            Expect.equal
-                                (ClientState.conversation updated).effortChoice.patch
-                                (Some expected)
-                                "draft effort patch"
-                        | other -> failtestf "Unexpected save %O" other
+                        expectEffortSave model expected initial updated effects
 
             testCase "Omni model selection reconciles the active Session effort with the target tiers"
             <| fun () ->
@@ -578,18 +624,40 @@ let private formTests =
                         "team/private", None
                         "proxy-limited", Some "tiny"
                     ] do
-                    let _, effects =
+                    let pending, effects =
                         state
                         |> apply ClientAction.OpenOmniPalette
-                        |> apply (ClientAction.SetOmniEditor(TextEditor("Model: " + model)))
+                        |> apply (ClientAction.SetOmniEditor(TextEditor model))
                         |> act (ClientAction.AcceptOmni None)
 
-                    let _, patch = binding effects
+                    let id, patch = binding effects
 
                     Expect.equal
                         (patch.model, patch.reasoning_effort)
                         (Some model, Galatea.Protocol.Change.ofOverride (Some expected))
                         "Session receives an explicit reconciled effort"
+
+                    let _, saves =
+                        receive
+                            (ServerFrame.Reply(
+                                HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                            ))
+                            pending
+
+                    let _, _, sections = defaultSave saves
+
+                    Expect.equal
+                        sections
+                        [
+                            ConfigurationSection.Model(
+                                Some
+                                    { configured.config.model.Value with
+                                        model = model
+                                        reasoning_effort = expected
+                                    }
+                            )
+                        ]
+                        "Omni writes the same model and reconciled effort"
             for label, create in
                 [
                     "Providers",
@@ -660,6 +728,7 @@ let private formTests =
                         "Enter directly saves once"
 
                     Expect.stringContains screen "↑↓ field · Enter/Ctrl+S save" "scalar keybar"
+                    Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
             for key, expected in
                 [
                     "Left", "chatgpt"
@@ -768,6 +837,7 @@ let private formTests =
                     Expect.stringContains screen editLabel "external action visible"
 
                     Expect.stringContains screen "Enter newline · Ctrl+S save · Ctrl+G $EDITOR" "accurate keybar"
+                    Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
             testCase "MCP actions stay visible above the keybar at 40x12"
             <| fun () ->
                 let state = config () |> detail (SettingsDetail.Mount None)

@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open System.Collections.Immutable
 open System.Globalization
 open Galatea.App.Common
 open Galatea.Protocol
@@ -33,14 +32,6 @@ module internal StatusPanel =
                     float bytes / 1024., "KiB"
 
             amount.ToString("0.#", CultureInfo.InvariantCulture) + " " + unit
-
-    let private formatContextTokens tokens =
-        if tokens < 1000L then
-            string<int64> tokens
-        elif tokens < 1_000_000L then
-            (float tokens / 1000.).ToString("0.#", CultureInfo.InvariantCulture) + "k"
-        else
-            ClientChrome.formatTokens tokens
 
     let private draftContext (settings: SettingsSnapshot) workdir name slug (state: ClientSnapshot) =
         settings.config.providers
@@ -137,11 +128,6 @@ module internal StatusPanel =
                      plain (conversation.Workdir(state.sessions)))
                 for branch in ClientState.gitBranch state |> Option.toList do
                     "Git branch", emphasized branch
-                "Connection",
-                (if state.connected then
-                     emphasized "connected"
-                 else
-                     attention "disconnected")
                 for _, label, _ in ClientChrome.historyProgress state |> Option.toList do
                     "History", attention label
                 if
@@ -241,11 +227,11 @@ module internal StatusPanel =
                          attention readiness.status)
 
                 for value in Option.toList context do
-                    let window = formatContextTokens value.window_tokens
+                    let window = ClientChrome.formatTokens value.window_tokens
 
                     let usage =
                         match value.estimated_tokens with
-                        | Some estimate -> formatContextTokens estimate + " / " + window
+                        | Some estimate -> ClientChrome.formatTokens estimate + " / " + window
                         | None -> window
 
                     "Context window", plain (usage + " tokens")
@@ -258,7 +244,7 @@ module internal StatusPanel =
                     let limit = root |> Option.bind _.budget_limit
 
                     if snapshot.parent.IsSome && (snapshot.tokens_charged > 0L || limit.IsSome) then
-                        "Child charged tokens", plain (string<int64> snapshot.tokens_charged)
+                        "Child charged tokens", plain (ClientChrome.formatTokens snapshot.tokens_charged)
 
                     for owner in Option.toList root do
                         if owner.tokens_charged > 0L || limit.IsSome then
@@ -268,11 +254,15 @@ module internal StatusPanel =
                                 else
                                     "Charged tokens"
 
-                            label, plain (string<int64> owner.tokens_charged)
+                            label, plain (ClientChrome.formatTokens owner.tokens_charged)
 
                         for budget in Option.toList limit do
                             let remaining = max 0L (budget - owner.tokens_charged)
-                            "Budget", plain ($"{budget} tokens ({remaining} left)")
+
+                            "Budget",
+                            plain (
+                                $"{ClientChrome.formatTokens budget} tokens ({ClientChrome.formatTokens remaining} left)"
+                            )
             ]
 
         let calls =
@@ -309,38 +299,25 @@ module internal StatusPanel =
         |> List.filter (fun (_, rows) -> not rows.IsEmpty)
 
     let private menu (context: PanelRenderContext<StatusMsg>) (local: StatusPanelState) slot rows =
-        let labels, columns, actions =
+        let labelWidth =
+            rows
+            |> Seq.map (fun (_, (label, _), _) -> label)
+            |> menuLabelWidth context.width
+
+        let items, columns =
             rows
             |> List.map (fun (key, (label, value), message) ->
-                let label, column = formatMenuRow context.width label value
-                label, column, (key, message))
-            |> List.unzip3
+                let label, column = formatMenuRow context.width labelWidth label value
+                (key, label, fun () -> context.dispatch message), column)
+            |> List.unzip
 
-        let actions = List.toArray actions
-
-        let selected =
-            local.selected.TryFind slot
-            |> Option.bind (fun key -> actions |> Array.tryFindIndex (fst >> (=) key))
-            |> Option.defaultValue 0
-
-        Ui.listBox
-            {
-                Items = labels |> ImmutableArray.CreateRange
-                StyledRanges = Map.empty
-                ValueColumns = columns |> ImmutableArray.CreateRange
-                SectionHeaders = Set.empty
-                Dividers = Set.empty
-                ActivateOnClick = true
-                ActiveWhenUnfocused = false
-                ViewKey = None
-                Selected = selected
-                OnFocus = fun index -> context.dispatch (StatusMsg.Select(slot, fst actions[index]))
-                OnActivate = fun index -> context.dispatch (snd actions[index])
-            }
-        |> Ui.pointerRows (actions |> Array.map (fst >> Some) |> Array.toList)
-        |> Ui.key (context.scope.key (StatusPanelState.listKey slot))
-        |> Ui.bind TerminalKeys.configureControl
-        |> Ui.fixedHeight (max 1 (min 10 (min actions.Length (context.height - 6))))
+        PanelWidgets.listWithColumns
+            (context.scope.key (StatusPanelState.listKey slot))
+            (context.height - 6)
+            (local.selected.TryFind slot)
+            (fun key -> context.dispatch (StatusMsg.Select(slot, key)))
+            columns
+            items
 
     let private host
         (context: PanelRenderContext<StatusMsg>)
@@ -354,14 +331,22 @@ module internal StatusPanel =
                     session.session,
                     (SessionDisplay.name session.title session.selector,
                      plain (
-                         $"{session.state.key} · {session.turn_steps} turn steps · {session.consecutive_tool_failures} consecutive tool failures"
+                         session.state.key
+                         + (if session.turn_steps > 0 then
+                                $" · {session.turn_steps} turn steps"
+                            else
+                                "")
+                         + (if session.consecutive_tool_failures > 0 then
+                                $" · {session.consecutive_tool_failures} consecutive tool failures"
+                            else
+                                "")
                      )),
                     StatusMsg.VisitSession session.session
 
                     for task in session.tasks do
                         let elapsed =
                             task.elapsed_ms
-                            |> Option.map ((fun value1 -> $" · {value1} ms"))
+                            |> Option.map (fun ms -> if ms < 1000L then " · <1s" else " · " + duration ms)
                             |> Option.defaultValue ""
 
                         session.session + ":" + task.task_id,
@@ -394,14 +379,9 @@ module internal StatusPanel =
                     ]
             yield sectionHeader context.palette context.width "Active sessions and unfinished tasks"
             if status.cursor.IsSome && pending then
-                yield
-                    Ui.spans
-                        Wrap
-                        [
-                            [ TerminalTheme.secondary context.palette "Loading more sessions and tasks…" ]
-                        ]
+                yield PanelWidgets.note context.palette "Loading more sessions and tasks…"
             if rows.IsEmpty then
-                yield Ui.spans Wrap [ [ TerminalTheme.secondary context.palette "No active sessions." ] ]
+                yield PanelWidgets.note context.palette "No active sessions."
             else
                 yield menu context local StatusList.Sessions rows
         ]
@@ -452,14 +432,7 @@ module internal StatusPanel =
                             ClientState.metadataFailure state.selected state
                             |> Option.defaultValue "Session details are unavailable."
 
-                    yield
-                        Ui.spans
-                            Wrap
-                            [
-                                [
-                                    Ui.span (safeDisplay detail) (TerminalTheme.foreground context.palette.Attention)
-                                ]
-                            ]
+                    yield PanelWidgets.attentionNote context.palette detail
 
                     if not loading then
                         yield button "refresh-metadata" "Refresh Session details" StatusMsg.RefreshSessionMetadata
@@ -478,12 +451,12 @@ module internal StatusPanel =
                         yield sectionHeader context.palette context.width "Host"
 
                         yield
-                            Ui.text (
-                                if pending then
-                                    "Loading host status…"
-                                else
-                                    "Host status unavailable."
-                            )
+                            PanelWidgets.note
+                                context.palette
+                                (if pending then
+                                     "Loading host status…"
+                                 else
+                                     "Host status unavailable.")
 
                 if not blocked.IsEmpty then
                     yield sectionHeader context.palette context.width "Blocked calls"
@@ -501,6 +474,16 @@ module internal StatusPanel =
             body = body
             pinnedActions = []
             readers = Map.empty
-            hint = "↑↓ select · Enter open"
+            hint =
+                if
+                    not blocked.IsEmpty
+                    || (state.connected
+                        && (local.snapshot |> Option.exists (fun s -> not s.sessions.IsEmpty)))
+                then
+                    "↑↓ scroll · Tab lists"
+                elif not actions.IsEmpty then
+                    "↑↓ scroll · Tab actions"
+                else
+                    "↑↓ scroll"
             bindShortcuts = ignore
         }

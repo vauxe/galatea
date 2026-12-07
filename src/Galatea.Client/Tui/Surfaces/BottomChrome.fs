@@ -59,7 +59,7 @@ module BottomChrome =
             | Some _ -> TerminalTheme.foreground palette.Gauge
             | _ -> secondary
 
-        let pctText = ratioOpt |> Option.map (fun r -> $"{(r * 100.0), 3:F0}%%")
+        let pctText = ratioOpt |> Option.map (fun r -> $"{(r * 100.0):F0}%%")
 
         let contextTokens =
             session
@@ -83,9 +83,8 @@ module BottomChrome =
 
                 match budget with
                 | Some(spent, limit) ->
-                    Some($"{(ClientChrome.formatTokens spent), 6}/{(ClientChrome.formatTokens limit), 6} tok")
-                | None when value.tokens_charged > 0L ->
-                    Some($"{(ClientChrome.formatTokens value.tokens_charged), 6} tok")
+                    Some($"{ClientChrome.formatTokens spent}/{ClientChrome.formatTokens limit} tok")
+                | None when value.tokens_charged > 0L -> Some($"{ClientChrome.formatTokens value.tokens_charged} tok")
                 | None -> None)
 
         let modelText =
@@ -93,7 +92,7 @@ module BottomChrome =
             | Some value -> Some value.binding.model
             | None -> (conversation.Model(state.sessions))
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
-            |> Option.map (singleLine >> ClientChrome.abbreviate (min 18 (max 8 (columns / 4))))
+            |> Option.map (singleLine >> ClientChrome.abbreviate (max 8 (columns / 4)))
 
         let effort =
             match session with
@@ -119,7 +118,6 @@ module BottomChrome =
             |> Option.bind _.title
             |> Option.map (singleLine >> fun value -> value.Trim())
             |> Option.filter (fun value -> value <> "" && value <> "New session" && value <> "New conversation")
-            |> Option.map (ClientChrome.abbreviate 16)
 
         let badgeParts =
             [
@@ -183,11 +181,6 @@ module BottomChrome =
                     yield!
                         supportingParts
                         |> List.mapi (fun index (style, text) -> index + 8, style, [ text ], None)
-                    if columns >= 60 then
-                        yield!
-                            title
-                            |> Option.map (fun text -> 11, TerminalTheme.foreground palette.Foreground, [ text ], None)
-                            |> Option.toList
                 ]
 
             let available =
@@ -209,11 +202,25 @@ module BottomChrome =
                     | Some(label, width) -> (index, (style, label, action)) :: parts, width
                     | None -> parts, used)
 
-            if fitted.IsEmpty then
+            let ordered = fitted |> List.sortBy fst |> List.map snd
+
+            let ordered, width =
+                match title with
+                | Some text when columns >= 60 ->
+                    let overhead = if width = 0 then 2 else TextWidth.measure sep
+                    let budget = available - width - overhead
+
+                    if budget >= 8 || TextWidth.measure text <= budget then
+                        let label = ClientChrome.abbreviate budget text
+                        let part = TerminalTheme.foreground palette.Foreground, label, None
+                        ordered @ [ part ], width + overhead + TextWidth.measure label
+                    else
+                        ordered, width
+                | _ -> ordered, width
+
+            if ordered.IsEmpty then
                 [], 0
             else
-                let ordered = fitted |> List.sortBy fst |> List.map snd
-
                 [
                     yield secondary, " ", None
                     for index, part in List.indexed ordered do
@@ -389,7 +396,7 @@ module BottomChrome =
                 false
             | None when not shell && not state.connected ->
                 "Offline", FooterTone.Attention, Some FooterAction.Reconnect, false
-            | None when state.interaction.shortcuts.IsSome -> "shortcuts", FooterTone.Quiet, None, false
+            | None when state.interaction.shortcutsOpen -> "shortcuts", FooterTone.Quiet, None, false
             | None ->
                 match
                     (if typing && not shell then
@@ -416,7 +423,7 @@ module BottomChrome =
                 [ "Ctrl+P reconnect" ]
             elif state.interaction.backtrackPrimed then
                 [ "Esc Esc rewind" ]
-            elif state.interaction.shortcuts.IsSome then
+            elif state.interaction.shortcutsOpen then
                 []
             elif state.interaction.reference.IsSome then
                 [ "Enter insert"; "Tab insert"; "Esc back" ]
@@ -651,23 +658,20 @@ module BottomChrome =
                     let width = spans |> List.sumBy (fun span -> TextWidth.measure span.Text)
 
                     if width > 0 then
-                        let label = Ui.spans Clip [ spans ] |> Ui.fixedWidth width
-
                         yield
                             match control with
-                            | Some(key, action) when key = "horizon.model" || key = "horizon.context" ->
+                            | None -> Ui.spans Clip [ spans ] |> Ui.fixedWidth width
+                            | Some(key, action) ->
                                 let style = spans.Head.Style
                                 let text = spans |> List.map _.Text |> String.concat ""
+                                let activate () = dispatch action
 
-                                Ui.inlineButton style text (fun () -> dispatch action)
+                                (if key = "horizon.model" || key = "horizon.context" then
+                                     Ui.inlineButton style text activate |> Ui.bind TerminalKeys.configureNavigation
+                                 else
+                                     Ui.inlineClickButton style text activate)
                                 |> Ui.key key
                                 |> Ui.fixedWidth width
-                                |> Ui.bind TerminalKeys.configureNavigation
-                            | Some(key, action) ->
-                                label
-                                |> Ui.key key
-                                |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dispatch action))
-                            | None -> label
             ]
 
     let private todoStrip (palette: TerminalPalette) columns rows session items dispatch =
@@ -906,25 +910,21 @@ module BottomChrome =
                     yield! groupControls
                     yield! continueGroup
                     if sharingWidth > 0 then
-                        Ui.canvas
-                            {
-                                Focusable = true
-                                Measure = fun _ -> 1
-                                Draw =
-                                    fun painter ->
-                                        painter.Write(1, 0, sharing, TerminalTheme.foreground palette.Attention)
-                                        |> ignore
-                            }
-                        |> Ui.key ComposerControl.Sharing.key
-                        |> Ui.fixedWidth sharingWidth
-                        |> Ui.bind (fun bindings ->
-                            let toggle () =
-                                dispatch (ClientAction.SetShellSharing(not conversation.shareShell))
+                        let toggle () =
+                            dispatch (ClientAction.SetShellSharing(not conversation.shareShell))
 
+                        Ui.text " " |> Ui.fixedWidth 1
+
+                        Ui.inlineButton (TerminalTheme.foreground palette.Attention) sharing toggle
+                        |> Ui.key ComposerControl.Sharing.key
+                        |> Ui.fixedWidth (sharingWidth - 1)
+                        |> Ui.bind (fun bindings ->
                             TerminalKeys.configureControl bindings
-                            bindings.Bind(KeyPress.Of Key.Enter, toggle)
-                            bindings.Bind(KeyPress.Of Key.Space, toggle)
-                            bindings.Click <- Some(fun _ -> toggle ()))
+
+                            for arrow in [ Key.Left; Key.Right; Key.Up; Key.Down ] do
+                                bindings.Remove(KeyPress.Of arrow)
+
+                            bindings.Bind(KeyPress.Of Key.Space, toggle))
                     for label in Option.toList back do
                         button "group:back" label (fun () -> dispatch ClientAction.ReturnToGroupOrParent)
                         |> Ui.fixedWidth backWidth
@@ -938,7 +938,7 @@ module BottomChrome =
             |> Ui.key "composer:horizon"
             |> Ui.fixedHeight layout.composerGapRows
 
-        if TerminalLayout.hasDrawer snapshot.panel then
+        if TerminalLayout.hasDrawer (ComposerTray.visiblePanel snapshot) then
             Ui.vertical [ content |> Ui.fillHeight ]
         else
             Ui.vertical
@@ -984,15 +984,7 @@ module BottomChrome =
                                         yield! copyControls
                                     for label, action in Composer.controls columns snapshot do
                                         let key = "composer:" + label.ToLowerInvariant()
-                                        let caption = "[" + label + "]"
-
-                                        ruleSegments
-                                            dispatch
-                                            [
-                                                [ Ui.span caption (TerminalTheme.foreground palette.Accent) ],
-                                                Some(key, action)
-                                            ]
-                                        |> Ui.fixedWidth (TextWidth.measure caption)
+                                        ClientChrome.clickChip palette.Accent key label (fun () -> dispatch action)
                                 ]
                             |> Ui.fixedHeight layout.composerRows
                             |> Ui.inRegion FocusRegion.Composer

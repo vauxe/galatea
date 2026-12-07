@@ -13,12 +13,50 @@ module internal SettingsActions =
 
     let private reportValidation operation reason state = validationFailed operation reason state
 
-    let private setBinding workdir model effort (state: ClientSnapshot) =
+    let modelDefault provider model effort (state: ClientSnapshot) =
+        match state.conversationDefaults, provider, model with
+        | Some snapshot, Some provider, Some model when
+            not (String.IsNullOrWhiteSpace model)
+            && (providerDefinition state.conversationDefaults provider).IsSome
+            ->
+            let existing =
+                snapshot.config.model
+                |> Option.filter (fun value -> value.provider = provider)
+                |> Option.defaultValue
+                    {
+                        provider = provider
+                        model = model
+                        reasoning_effort = None
+                        reasoning_summary = None
+                        max_tokens = None
+                        context_window = None
+                    }
+
+            let updated =
+                { existing with
+                    model = model
+                    reasoning_effort = effort
+                }
+
+            Some(snapshot.version, ConfigurationSection.Model(Some updated))
+        | _ -> None
+
+    let bindWithDefault session binding defaults state =
+        let control = ControlRequest.Bind(session, binding)
+
+        match defaults with
+        | Some(version, section) ->
+            let id, next = requestId (resolveLocal ClientOperation.Binding state)
+            sendRequest (RequestContext.SaveDefaultAfterBind(version, section)) (Request.Control(id, control)) next
+        | None -> sendControlRequest control state
+
+    let private setBinding workdir model effort defaults (state: ClientSnapshot) =
         let state = resolveLocal ClientOperation.Binding state
 
         let view = conversation state
 
-        if view.session.IsNone then
+        match view.session with
+        | None ->
             let directoryChanged =
                 workdir |> Option.exists ((<>) (view.Workdir(state.sessions)))
 
@@ -63,13 +101,12 @@ module internal SettingsActions =
                     }
                 | None -> next
 
-            if directoryChanged then
-                queryConfiguration next
-            else
-                next, []
-        else if workdir.IsNone && model.IsNone && effort.IsNone then
-            state, []
-        else
+            match defaults with
+            | Some(version, section) -> saveChatDefault state.selected true version section next
+            | None when directoryChanged -> queryConfiguration next
+            | None -> next, []
+        | Some _ when workdir.IsNone && model.IsNone && effort.IsNone -> state, []
+        | Some session ->
             match Galatea.App.Common.ResultWorkflow.traverseOption AbsolutePath.tryCreate workdir with
             | Error reason -> reportValidation ClientOperation.Binding ("Working directory " + reason) state
             | Ok path ->
@@ -80,13 +117,22 @@ module internal SettingsActions =
                         reasoning_effort = Change.ofOverride effort
                     }
 
-                sendControl (fun session -> ControlRequest.Bind(session, change)) state
+                bindWithDefault session change defaults state
 
     let actSetBinding workdir model effort state =
         if workdir |> Option.exists String.IsNullOrWhiteSpace then
             reportValidation ClientOperation.Binding "Enter a working directory." state
         else
-            setBinding workdir model (Option.map Some effort) state
+            setBinding workdir model (Option.map Some effort) None state
+
+    let private effortDefault effort (state: ClientSnapshot) =
+        let settings = state.conversationDefaults
+        let provider = bindingProvider settings state
+        let model, _ = modelBinding settings state
+        modelDefault provider model effort state
+
+    let private setEffort effort state =
+        setBinding None None (Some effort) (effortDefault effort state) state
 
     let setManualEffort (text: string) state =
         let effort =
@@ -95,7 +141,7 @@ module internal SettingsActions =
             else
                 Some(text.Trim())
 
-        setBinding None None (Some effort) state
+        setEffort effort state
 
     let switchModel model (state: ClientSnapshot) =
         let settings = state.conversationDefaults
@@ -103,7 +149,8 @@ module internal SettingsActions =
         let activeModel, current = modelBinding settings state
         let support = reasoningSupport settings provider (Some model) state
         let effort = reconcileEffort support (activeModel = Some model) current
-        setBinding None (Some model) (Some effort) state
+        let defaults = modelDefault provider (Some model) effort state
+        setBinding None (Some model) (Some effort) defaults state
 
     let private savePreferences origin retryAvatar updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
@@ -368,15 +415,11 @@ module internal SettingsActions =
         | _ -> state, []
 
 
-    let private sessionPermission
-        (mode: SessionPermissionMode)
-        (saveDefault: SettingsSnapshot option)
-        (state: ClientSnapshot)
-        =
+    let sessionPermission (mode: SessionPermissionMode) (defaults: SettingsSnapshot option) (state: ClientSnapshot) =
         let current = permissionMode (state.conversationDefaults) state
 
         let section =
-            saveDefault
+            defaults
             |> Option.map (fun snapshot ->
                 let permissions =
                     defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
@@ -431,18 +474,7 @@ module internal SettingsActions =
                         permission_mode = Some mode
                     }
 
-                let control = ControlRequest.Bind(session, binding)
-
-                let next, effects =
-                    match section with
-                    | Some(version, section) ->
-                        let id, next = requestId (resolveLocal ClientOperation.Binding state)
-
-                        sendRequest
-                            (RequestContext.SaveDefaultAfterBind(version, section))
-                            (Request.Control(id, control))
-                            next
-                    | None -> sendControlRequest control state
+                let next, effects = bindWithDefault session binding section state
 
                 if effects.IsEmpty then
                     next, effects
@@ -538,7 +570,7 @@ module internal SettingsActions =
             | CompanionSettingField.Emotes -> options companion.Emotes SettingChoice.CompanionEmotes [ false; true ]
         | _ -> None
 
-    let private applyChoice field value saveDefault (state: ClientSnapshot) =
+    let private applyChoice field value (state: ClientSnapshot) =
         let save updated =
             if state.preferencesPending.IsSome then
                 ClientState.savingPreferences state
@@ -554,16 +586,12 @@ module internal SettingsActions =
                 }
 
         match field, value with
-        | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
-            actSetBinding None None (Some value) state
+        | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value -> setEffort (Some value) state
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
         | FormField.SettingsRow SettingsRowId.SessionPermissionMode, SettingChoice.Permission mode ->
-            match saveDefault, state.conversationDefaults with
-            | true, None -> reportValidation ClientOperation.Binding "Load configuration before saving a default." state
-            | true, Some snapshot -> sessionPermission mode (Some snapshot) state
-            | false, _ -> setSessionPermission mode state
+            sessionPermission mode state.conversationDefaults state
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed, SettingChoice.AllowUnsandboxed enabled ->
             match state.conversationDefaults with
             | Some snapshot ->
@@ -677,7 +705,7 @@ module internal SettingsActions =
             match settingChoices field state with
             | Some(current, values) ->
                 match SettingFields.cycleChoice values current delta with
-                | Some value when value <> current -> applyChoice field value false state
+                | Some value when value <> current -> applyChoice field value state
                 | _ -> state, []
             | None -> state, []
 
@@ -764,11 +792,6 @@ module internal SettingsActions =
         match settingChoices field state with
         | None -> state, []
         | Some(current, choices) ->
-            let saveDefault =
-                match field with
-                | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> Some false
-                | _ -> None
-
             let title =
                 match field with
                 | FormField.Session SettingField.ReasoningEffort -> "Reasoning effort"
@@ -799,12 +822,7 @@ module internal SettingsActions =
                 else choices |> List.tryHead |> Option.map _.key
 
             let picker =
-                ChoicePicker.init
-                    title
-                    options
-                    selected
-                    saveDefault
-                    (field = FormField.Session SettingField.ReasoningEffort)
+                ChoicePicker.init title options selected (field = FormField.Session SettingField.ReasoningEffort)
 
             show picker,
             (if field = FormField.Theme then
@@ -897,7 +915,7 @@ module internal SettingsActions =
 
         match outcome with
         | ChoiceOutcome.Cancelled -> close state
-        | ChoiceOutcome.Confirmed(selection, saveDefault) ->
+        | ChoiceOutcome.Confirmed selection ->
             match
                 choiceTarget state
                 |> Option.bind (fun field ->
@@ -908,8 +926,17 @@ module internal SettingsActions =
                 match values |> List.tryFind (fun value -> value.key = selection.key) with
                 | None -> rejected "This value is no longer available."
                 | Some value ->
-                    let saveDefault = defaultArg saveDefault false
                     let view = conversation state
+
+                    let defaultDiffers =
+                        match value, state.conversationDefaults with
+                        | SettingChoice.Permission mode, Some snapshot ->
+                            snapshot.config.permissions |> Option.bind _.mode |> (<>) (Some mode)
+                        | SettingChoice.Effort effort, Some snapshot ->
+                            match effortDefault (Some effort) state with
+                            | Some(_, ConfigurationSection.Model model) -> snapshot.config.model <> model
+                            | _ -> false
+                        | _ -> false
 
                     let pinPermission =
                         field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
@@ -918,10 +945,18 @@ module internal SettingsActions =
 
                     let busyTheme = field = FormField.Theme && state.preferencesPending.IsSome
 
-                    if value = current && not saveDefault && not pinPermission && not busyTheme then
+                    if value = current && not defaultDiffers && not pinPermission && not busyTheme then
                         close state
                     else
-                        let next, effects = applyChoice field value saveDefault state
+                        let next, effects = applyChoice field value state
+
+                        let refusal =
+                            next.feedback.actionOwner
+                            |> Option.bind (fun owner ->
+                                match next.feedback.conditions.TryFind owner with
+                                | Some current when state.feedback.conditions.TryFind owner <> Some current ->
+                                    Some current.text
+                                | _ -> None)
 
                         if
                             effects.IsEmpty
@@ -938,22 +973,12 @@ module internal SettingsActions =
                                 next
                         elif effects.IsEmpty && obj.ReferenceEquals(next, state) then
                             rejected "This setting cannot be updated right now."
-                        elif effects.IsEmpty && next.feedback.conditions <> state.feedback.conditions then
-                            let notice =
-                                next.feedback.actionOwner
-                                |> Option.bind next.feedback.conditions.TryFind
-                                |> Option.map _.text
-
-                            PanelRouter.update
-                                (fun panel ->
-                                    { panel with
-                                        notice = Option.map PanelNotice.Attention notice
-                                    })
-                                next,
-                            []
                         else
-                            let closed, cleanup = close next
-                            closed, effects @ cleanup
+                            match effects, refusal with
+                            | [], Some text -> PanelRouter.notify (PanelNotice.Attention text) next
+                            | _ ->
+                                let closed, cleanup = close next
+                                closed, effects @ cleanup
             | None -> rejected "This setting is no longer available."
 
     let actChoicePicker action (state: ClientSnapshot) =

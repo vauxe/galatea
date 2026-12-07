@@ -36,7 +36,7 @@ module internal SetupWizardRunner =
                 data.preferences.companion.Mode,
                 SetupWizardView.viewport columns rows stageLayout
             with
-            | Provider _, None, (CompanionMode.Auto | CompanionMode.Character _), Some(width, height) ->
+            | (Provider _ | Model _), None, (CompanionMode.Auto | CompanionMode.Character _), Some(width, height) ->
                 data.packs
                 |> List.exists (fun pack -> companion.CanPreview(width, height, data.preferences.companion, pack))
             | _ -> preview.IsSome
@@ -457,7 +457,8 @@ module internal SetupWizardRunner =
                             let performance =
                                 director.Publish(DirectorInput.project { snapshot with setup = Some wizard })
 
-                            prepare columns rows palette companion performance snapshot wizard),
+                            prepare columns rows palette companion performance snapshot wizard
+                            true),
                     frameCommitted = snd attach
                 )
 

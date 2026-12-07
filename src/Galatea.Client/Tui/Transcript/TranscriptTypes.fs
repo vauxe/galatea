@@ -139,7 +139,7 @@ module TranscriptPresentation =
         | None when policy.needsAttention -> Some state.key
         | None -> None
 
-    let private excerpt limit (value: string) =
+    let internal excerpt limit (value: string) =
         let normalized = System.Text.StringBuilder()
         let mutable space = false
 
@@ -192,7 +192,13 @@ module TranscriptPresentation =
             |> Option.map (excerpt limit)
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-        let subject = summary |> Option.bind (fun value -> present value.subject 72)
+        let subject =
+            summary
+            |> Option.bind (fun value ->
+                match value.subject with
+                | Some text when text.Contains('/') || text.Contains('\\') -> present value.subject Int32.MaxValue
+                | _ -> present value.subject 72)
+
         let outcome = summary |> Option.bind (fun value -> present value.outcome 100)
 
         {

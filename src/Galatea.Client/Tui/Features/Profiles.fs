@@ -15,7 +15,7 @@ module internal Profiles =
     let private command frame key label value =
         renderButton frame key label (fun () -> action frame value)
 
-    let profiles frame (local: ProfilesModel) =
+    let listPresentation (frame: PanelRenderFrame) width (local: ProfilesModel) =
         let names = ClientState.filteredProfiles frame.panel local.names
 
         let empty =
@@ -30,6 +30,39 @@ module internal Profiles =
             else
                 "No matching profiles."
 
+        let header =
+            renderFilterHeading
+                { frame with width = width }
+                "Profiles"
+                (if frame.panel.request.IsSome || not frame.state.connected then
+                     None
+                 else
+                     Some($"{local.names.Length} items"))
+                (Some(names.Length, local.names.Length))
+                FormField.ProfileFilter
+                "/ filter"
+                (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelList.Profiles))
+                PanelList.Profiles
+
+        let shortcuts (bindings: Bindings) =
+            bindings.Bind("N", fun () -> action frame DetailAction.NewProfile)
+            bindings.Bind("/", fun () -> renderDispatch frame (ClientAction.FocusPanelFilter FormField.ProfileFilter))
+
+            for name in
+                local.selected
+                |> Option.filter (fun name -> List.contains name names)
+                |> Option.orElseWith (fun () -> List.tryHead names)
+                |> Option.toList do
+                bindings.Bind("S", fun () -> action frame (DetailAction.StartProfileNamed(name, false)))
+                bindings.Bind("W", fun () -> action frame (DetailAction.StartProfileNamed(name, true)))
+                bindings.Bind("D", fun () -> action frame (DetailAction.ConfirmProfileDeleteNamed name))
+
+        let hint =
+            if names.IsEmpty then
+                "n new"
+            else
+                "↑↓ · Enter edit · n new · s start · w folder · d del"
+
         PanelContent.build {
 
             yield
@@ -38,43 +71,16 @@ module internal Profiles =
                     PanelList.Profiles
                     local.selected
                     (ListInput.Select >> PanelMsg.Profiles >> send frame)
-                    (standardListHeight frame)
+                    frame.height
                     (Some empty)
                     [
                         for name in names -> name, name, fun () -> action frame (DetailAction.OpenProfile name)
                     ]
-                |> Ui.bind (fun bindings ->
-                    bindListFilter frame FormField.ProfileFilter bindings
-
-                    let selected action () =
-                        bindings.SelectedListIndex()
-                        |> Option.bind (fun index -> List.tryItem index names)
-                        |> Option.iter (action >> send frame)
-
-                    bindings.Bind("N", fun () -> action frame DetailAction.NewProfile)
-
-                    bindings.Bind(
-                        "S",
-                        selected (fun name ->
-                            PanelMsg.Profiles(ListInput.Invoke(DetailAction.StartProfileNamed(name, false))))
-                    )
-
-                    bindings.Bind(
-                        "W",
-                        selected (fun name ->
-                            PanelMsg.Profiles(ListInput.Invoke(DetailAction.StartProfileNamed(name, true))))
-                    )
-
-                    bindings.Bind(
-                        "D",
-                        selected (DetailAction.ConfirmProfileDeleteNamed >> ListInput.Invoke >> PanelMsg.Profiles)
-                    ))
-
-            yield buttons [ command frame "detail:new" "New profile" DetailAction.NewProfile ]
-            yield renderMenuHint frame "↑↓ · Enter edit · n new · s start · w folder · d del · / filter · Esc close"
+                |> Ui.bind (bindListFilter frame FormField.ProfileFilter)
         }
+        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) hint shortcuts
 
-    let profile frame detail =
+    let private profile frame detail =
         match detail with
         | ProfileDetail.Loading _ ->
             PanelContent.build {
@@ -85,16 +91,16 @@ module internal Profiles =
             PanelContent.build { yield mutedNote frame "Deleting…" }
         | ProfileDetail.ConfirmDelete name ->
             PanelContent.build {
-                mutedNote frame ("Delete profile " + name + "?")
+                renderBlastRadiusBanner frame ("Delete " + name + "?") ""
 
                 buttons
                     [
-                        command frame "detail:confirm-delete" "Delete profile" DetailAction.DeleteProfile
                         renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
                             renderDispatch frame ClientAction.Escape)
+                        command frame "detail:confirm-delete" "Delete profile" DetailAction.DeleteProfile
                     ]
 
-                renderMenuHint frame "Tab switch · Enter confirm focused · Esc cancel"
+                renderMenuHint frame "Tab switch · Enter confirm focused"
             }
         | (ProfileDetail.New | ProfileDetail.Edit _) ->
             let isNew = detail = ProfileDetail.New
@@ -113,33 +119,12 @@ module internal Profiles =
                 (DetailForms.profileFields isNew)
                 actions
 
-    let listPresentation (frame: PanelRenderFrame) width (local: ProfilesModel) =
-        let names = local.names
-        let shown = ClientState.filteredProfiles frame.panel names |> List.length
-
-        let header =
-            renderFilterHeading
-                { frame with width = width }
-                "Profiles"
-                (if frame.panel.request.IsSome || not frame.state.connected then
-                     None
-                 else
-                     Some($"{names.Length} items"))
-                (Some(shown, names.Length))
-                FormField.ProfileFilter
-                "/ filter"
-                (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelList.Profiles))
-                PanelList.Profiles
-
-        profiles frame local
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "↑↓ select · Enter open" ignore
-
     let detailPresentation frame detail =
         let title =
             match detail with
             | ProfileDetail.New -> "New profile"
+            | ProfileDetail.ConfirmDelete _ -> "Delete profile"
             | ProfileDetail.Loading name
-            | ProfileDetail.ConfirmDelete name
             | ProfileDetail.Edit(name, _) -> name
 
         let shortcuts bindings =

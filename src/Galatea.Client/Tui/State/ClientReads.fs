@@ -251,7 +251,7 @@ module internal ClientReads =
                 state
         | _ -> state
 
-    let fillConversationBodies (before: ClientSnapshot) (state: ClientSnapshot) =
+    let fillConversationBodies (before: ClientSnapshot) presented (state: ClientSnapshot) =
         if not state.connected then
             state, []
         else
@@ -274,7 +274,7 @@ module internal ClientReads =
             let restart =
                 before.active <> state.active
                 || not before.connected
-                || state.presentationUpdates.Contains state.selected
+                || Set.contains state.selected presented
                 || (not (obj.ReferenceEquals(before.pending, state.pending))
                     && (before.pending
                         |> Map.exists (fun id pending -> automatic pending && not (state.pending.ContainsKey id))))
@@ -306,40 +306,31 @@ module internal ClientReads =
 
                     items
                     |> Seq.collect (fun item ->
-                        if
-                            item.kind = ItemKind.Tool
-                            && state.conversations[target].expanded.Contains item.id
-                        then
-                            ClientItem.missingToolFields item
-                            |> Seq.choose (fun field ->
-                                match item.retained with
-                                | Some source when
-                                    not (loading.Contains(source, field))
-                                    && ClientItem.fieldAvailability field item = Some ContentAvailability.Chunked
-                                    ->
-                                    Some
-                                        {
-                                            source = source
-                                            field = field
-                                            offset = 0L
-                                        }
-                                | _ -> None)
-                        else
-                            seq {
-                                if
-                                    ClientItem.hasConversationBody item
-                                    && item.availability = Some ContentAvailability.Chunked
-                                then
-                                    match item.retained, ClientItem.missingBodyField item with
-                                    | Some source, Some field when not (loading.Contains(source, field)) ->
-                                        yield
-                                            {
-                                                source = source
-                                                field = field
-                                                offset = 0L
-                                            }
-                                    | _ -> ()
-                            })
+                        let fields =
+                            match item.kind with
+                            | ItemKind.Tool when view.expanded.Contains item.id -> ClientItem.missingToolFields item
+                            | ItemKind.Reasoning when view.expanded.Contains item.id -> [ RecordField.Reasoning ]
+                            | _ when
+                                ClientItem.hasConversationBody item
+                                && item.availability = Some ContentAvailability.Chunked
+                                ->
+                                ClientItem.missingBodyField item |> Option.toList
+                            | _ -> []
+
+                        fields
+                        |> Seq.choose (fun field ->
+                            match item.retained with
+                            | Some source when
+                                not (loading.Contains(source, field))
+                                && ClientItem.fieldAvailability field item = Some ContentAvailability.Chunked
+                                ->
+                                Some
+                                    {
+                                        source = source
+                                        field = field
+                                        offset = 0L
+                                    }
+                            | _ -> None))
                     |> Seq.truncate (capacity - active)
                     |> Seq.fold
                         (fun (next, effects) read ->

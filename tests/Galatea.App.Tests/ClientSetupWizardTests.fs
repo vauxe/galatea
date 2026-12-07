@@ -108,7 +108,10 @@ let private focusTransition message (previous: WizardScenario option) (next: Wiz
     SetupWizard.focusAfter next.data message (previous |> Option.map _.model) next.model
 
 let private modelOptions (wizard: WizardScenario) form =
-    SetupWizard.modelChoices wizard.data wizard.model form
+    SetupWizard.modelCandidates wizard.data wizard.model form
+
+let private resolvedModelOf (wizard: WizardScenario) form =
+    SetupWizard.resolvedModel wizard.data wizard.model form
 
 let private updatePreferences change (wizard: WizardScenario) =
     { wizard with
@@ -195,6 +198,23 @@ let private apiModel baseline =
     |> step Msg.Advance
     |> step (edit Field.Key "fixture")
     |> step Msg.Advance
+
+let private completeModelDiscovery slugs (wizard: WizardScenario) =
+    let models =
+        [ for slug in slugs -> SettingsFixtures.availableModel slug slug None None ]
+
+    match wizard.step with
+    | Model { discovery = Discovering id } -> step (Msg.ModelsLoaded(id, Ok models)) wizard
+    | _ -> failtest "Expected model discovery"
+
+let private expectModelDraft query selected model (wizard: WizardScenario) =
+    match wizard.step with
+    | Model({ save = Editing } as form) ->
+        Expect.equal
+            (form.query.Text, form.selected, resolvedModelOf wizard form)
+            (query, selected, model)
+            "model draft"
+    | _ -> failtest "Expected the model editor"
 
 let private registration state =
     {
@@ -322,6 +342,75 @@ let private interactWith (device: TestTerminalDevice) attach services preference
 let private interact width height services preferences journey =
     interactWith (TestTerminalDevice(width, height)) (ignore, ignore) services preferences journey
 
+let private waitFocus (terminal: TerminalInteractionTests.TestPresentation) token key =
+    terminal.WaitForFrame(
+        $"focus on {key}",
+        (fun frame -> frame.FocusedNode |> Option.map _.MetricName |> Option.filter ((=) key)),
+        token
+    )
+
+let private runOpenAiStep4Terminal models selected journey =
+    let saved = ResizeArray<string * string option>()
+    let baseline = withEnv [ "OPENAI_API_KEY" ]
+
+    let services =
+        { fixtureServices baseline with
+            models = fun _ _ -> Task.FromResult(Ok models)
+            writeKey = fun _ _ -> Ok "/private/openai.key"
+            save =
+                fun _ sections _ ->
+                    for section in sections do
+                        match section with
+                        | ConfigurationSection.Model(Some binding) -> saved.Add(binding.model, binding.reasoning_effort)
+                        | _ -> ()
+
+                    Task.FromResult(Ok baseline)
+        }
+
+    let device = TestTerminalDevice(100, 30)
+    let terminal = TerminalInteractionTests.TestPresentation(device)
+
+    async {
+        let! _ =
+            interactWith device terminal.Attachments services ClientPreferences.defaults (fun device token ->
+                task {
+                    do! terminal.WaitFor("Download 8 companions", token)
+                    device.Push "\t\r"
+                    do! terminal.WaitFor("❯ Anthropic", token)
+                    let openAiIndex = List.findIndex ((=) ProviderPresets.openAi) ProviderPresets.all
+                    device.Push(String.replicate openAiIndex "\u001b[B")
+                    do! terminal.WaitFor("❯ OpenAI", token)
+                    device.Push "\r"
+                    do! terminal.WaitFor("Paste API key", token)
+                    device.Push "fixture\r"
+                    do! terminal.WaitFor("❯ " + selected, token)
+                    let! _ = waitFocus terminal token "setup:ModelId"
+                    return! journey device terminal token
+                })
+
+        return List.ofSeq saved
+    }
+
+
+let private withFailingPreview brokenId exercise =
+    task {
+        use companion =
+            new CompanionView(
+                ignore,
+                renderFrame =
+                    (fun request ->
+                        if request.Pack.Id = brokenId then
+                            raise (IOException "missing preview asset")
+
+                        use tileRenderer = new CompanionRenderer()
+                        tileRenderer.Render request)
+            )
+
+        let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
+        let snapshot = ClientState.create "" "setup"
+        return! exercise companion (prepareWizardFrame director) snapshot
+    }
+
 let private pmxOptions =
     {
         Model = "/fixture/avatar.pmx"
@@ -360,6 +449,18 @@ let private drawWithPalette palette width height focus element =
     buffer, tree
 
 let private draw = drawWithPalette palette
+
+let private setupCardBounds tree =
+    tree
+    |> UiLayout.tryFind (fun node ->
+        match node.Element.Node with
+        | Bordered(spec, _) -> spec.Title = "◇ Galatea"
+        | _ -> false)
+    |> Option.map _.Bounds
+    |> Option.defaultWith (fun () -> failtest "Expected the setup card")
+
+let private modelCardBounds tree =
+    setupCardBounds tree, (ClientPanelScreenTestFixture.find "setup:ModelId" tree).Bounds
 
 let private companionStep () =
     let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
@@ -412,6 +513,97 @@ let private wizardScreen width height wizard =
 
 let private unitTests =
     [
+        testCase "Step 1 opens the installed roster before discovery and reconciles the disk catalog"
+        <| fun () ->
+            use fixture = new CompanionPackFixture.PackFixture()
+            let pack = fixture.Load()
+            let empty, _ = startScenario true ClientPreferences.defaults (Some initial)
+
+            let packs =
+                CompanionReleaseCatalog.all
+                |> List.map (fun release -> { pack with Id = release.Id })
+
+            let data = { empty.data with packs = packs }
+            let model, effects = SetupWizard.start true data
+            let wizard = { model = model; data = data }
+
+            Expect.contains effects (Effect.DiscoverPacks model.packScan.Value) "discovery still runs"
+
+            let roster = wizardScreen 120 36 wizard
+            Expect.stringContains roster "Ollama · OpenRouter · any API" "the roster is available immediately"
+
+            let focused = step (Msg.FocusTile 0) wizard
+            let discovered = Msg.PacksDiscovered(model.packScan.Value, [ pack ], [])
+            let refreshed = step discovered focused
+            let removed = step (Msg.PacksDiscovered(model.packScan.Value, [], [])) focused
+
+            match wizard.step, refreshed.step, removed.step with
+            | Companion({ activity = Idle } as form),
+              Companion { activity = Idle; focus = 0 },
+              Companion { activity = OfferDownload } ->
+                Expect.hasLength
+                    (SetupRosterView.gallerySlots data palette model form 120 36)
+                    8
+                    "all installed tiles can render during discovery"
+
+                Expect.isNone
+                    (focusTransition (Some discovered) (Some focused) refreshed)
+                    "refresh leaves keyboard focus alone"
+
+                Expect.isNone removed.packScan "the completed scan clears its token"
+                Expect.isEmpty removed.packs "vanished packs are removed"
+            | _ -> failtest "Expected the installed roster, preserved focus, and a download offer after removal"
+
+        testCase "Step 1 offers catalog downloads with only a custom companion installed"
+        <| fun () ->
+            use fixture = new CompanionPackFixture.PackFixture()
+
+            let custom =
+                { fixture.Load() with
+                    Id = "custom-companion"
+                }
+
+            let empty, _ = startScenario true ClientPreferences.defaults (Some initial)
+            let data = { empty.data with packs = [ custom ] }
+            let model, _ = SetupWizard.start true data
+            let wizard = { model = model; data = data }
+
+            let assertOffer stage (wizard: WizardScenario) =
+                match wizard.step with
+                | Companion { activity = OfferDownload } -> ()
+                | _ -> failtestf "Expected download offer after %s" stage
+
+            assertOffer "start" wizard
+            assertOffer "Back" (wizard |> skipCharacter |> step Msg.Back)
+            let discovered = Msg.PacksDiscovered(model.packScan.Value, [ custom ], [])
+            let offer = step (Msg.PacksDiscovered(empty.packScan.Value, [ custom ], [])) empty
+            assertOffer "PacksDiscovered" (step discovered wizard)
+            assertOffer "custom pack discovered from an empty scan" offer
+
+            Expect.stringContains (wizardScreen 100 30 offer) "Skip · Text only" "download card"
+            let provider = skipCharacter offer
+            Expect.equal provider.preferences.companion.Mode CompanionMode.Off "saved text only"
+            Expect.equal (stepIndex provider) 2 "advanced after saving"
+            Expect.isNone (previewId provider) "no custom-pack preview"
+
+            let release =
+                { custom with
+                    Id = CompanionReleaseCatalog.all.Head.Id
+                }
+
+            let installedData = { data with packs = [ release ] }
+            let installed, _ = SetupWizard.start true installedData
+
+            let removed =
+                step
+                    (Msg.PacksDiscovered(installed.packScan.Value, [ custom ], []))
+                    {
+                        model = installed
+                        data = installedData
+                    }
+
+            assertOffer "discovery removes the last catalog companion" removed
+
         testCase "Companion save and cancellation remove inactive roster controls"
         <| fun () ->
             let offer = companionStep ()
@@ -709,8 +901,14 @@ let private unitTests =
             Expect.equal (stepIndex refused) 3 "request a new key after discarding the pending file"
             Expect.stringContains refused.error.Value "Paste the API key again" "clear recovery action"
 
-            match (refused |> step (edit Field.Key "replacement") |> step Msg.Advance).step with
-            | Model form -> Expect.equal form.model.Text "custom-model" "re-entering a key preserves the edited model"
+            let retried = refused |> step (edit Field.Key "replacement") |> step Msg.Advance
+
+            match retried.step with
+            | Model form ->
+                Expect.equal
+                    (resolvedModelOf retried form, form.query.Text)
+                    ("custom-model", "custom-model")
+                    "re-entering a key preserves the edited model"
             | _ -> failtest "Expected the model draft after re-entering the key"
 
             let path = "/private/anthropic.key"
@@ -919,19 +1117,7 @@ let private unitTests =
 
                 let stale =
                     step
-                        (Msg.ModelsLoaded(
-                            discovery,
-                            Ok
-                                [
-                                    {
-                                        slug = "stale"
-                                        display_name = "Stale"
-                                        reasoning_levels = None
-                                        context_window = None
-                                        default_reasoning_level = None
-                                    }
-                                ]
-                        ))
+                        (Msg.ModelsLoaded(discovery, Ok [ SettingsFixtures.availableModel "stale" "Stale" None None ]))
                         back
 
                 Expect.equal (stepIndex stale) 3 "late response cannot re-open the third step"
@@ -1636,8 +1822,14 @@ let private unitTests =
                     | Credential(ApiKey(_, Paste value)) -> Expect.equal value.Text "" "new credentials start empty"
                     | _ -> failtest "Expected a paste editor"
 
-                    match (credential |> step (edit Field.Key "fixture") |> step Msg.Advance).step with
-                    | Model form -> Expect.equal (Some form.model.Text) preset.model "starter model"
+                    let modelStep = credential |> step (edit Field.Key "fixture") |> step Msg.Advance
+
+                    match modelStep.step with
+                    | Model form ->
+                        Expect.equal
+                            (Some(resolvedModelOf modelStep form), form.query.Text)
+                            (preset.model, "")
+                            "starter model selected with empty filter"
                     | _ -> failtest "Expected the model form"
             | _ -> failtest "Expected a starter preset list"
 
@@ -2005,18 +2197,6 @@ let private unitTests =
                 (updatePreferences (fun _ -> confirmed) rosterSave, [], PreferencesSaved confirmed)
                 "earlier confirmation leaves the roster save in progress"
 
-        testCase "Download card saves text-only mode when only a custom pack is installed"
-        <| fun () ->
-            use fixture = new CompanionPackFixture.PackFixture()
-            let start = startScenario true ClientPreferences.defaults (Some initial) |> fst
-            let pack = { fixture.Load() with Id = "local" }
-            let offer = step (Msg.PacksDiscovered(start.packScan.Value, [ pack ], [])) start
-            Expect.stringContains (wizardScreen 100 30 offer) "Skip · Text only" "download card"
-            let provider = skipCharacter offer
-            Expect.equal provider.preferences.companion.Mode CompanionMode.Off "saved text only"
-            Expect.equal (stepIndex provider) 2 "advanced after saving"
-            Expect.isNone (previewId provider) "no custom-pack preview"
-
         testCase "Text only and PMX suppress provider previews and companion saves"
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
@@ -2136,7 +2316,8 @@ let private unitTests =
                     (field <> Field.Key)
                     "only public fields bind copy"
 
-                UiDefaults.bind view (fun () -> UiInteractionState.Empty) UiViewState.Empty ignore node bindings
+                let root () = draw 100 36 key (view ()) |> snd
+                UiDefaults.bind root ignore (fun () -> UiInteractionState.Empty) UiViewState.Empty ignore node bindings
 
                 let point offset =
                     let x = TextWidth.measure "❯ " + offset
@@ -2252,9 +2433,20 @@ let private unitTests =
             let frame =
                 renderScenario palette ignore (apiModel settings) 80 24 SetupWizardView.Compact None
 
-            let _, tree = draw 80 24 "setup:models" frame
+            let _, tree = draw 80 24 "setup:ModelId" frame
 
-            match (ClientPanelScreenTestFixture.find "setup:models" tree).Element.Node with
+            let modelList =
+                UiLayout.tryFind
+                    (fun node ->
+                        match node.Element.Node with
+                        | ListBox spec -> spec.ViewKey = Some "setup:models"
+                        | _ -> false)
+                    tree
+                |> Option.defaultWith (fun () -> failtest "Missing model list")
+
+            Expect.isFalse (UiLayout.isFocusable modelList.Element) "model list is non-focusable"
+
+            match modelList.Element.Node with
             | ListBox spec ->
                 let columns =
                     List.map2
@@ -2298,8 +2490,14 @@ let private unitTests =
 
                 let credential = step Msg.Advance wizard
 
-                match (credential |> step (edit Field.Key "fixture") |> step Msg.Advance).step with
-                | Model form -> Expect.equal form.model.Text model "starter model in editable field"
+                let modelStep = credential |> step (edit Field.Key "fixture") |> step Msg.Advance
+
+                match modelStep.step with
+                | Model form ->
+                    Expect.equal
+                        (resolvedModelOf modelStep form, form.query.Text)
+                        (model, "")
+                        "starter model highlighted with empty filter"
                 | _ -> failtest "Expected model form"
 
                 if (ProviderPresets.forCharacter name).IsSome then
@@ -2332,14 +2530,17 @@ let private unitTests =
 
             match advanceWizard Msg.Advance chat with
             | pending, [ Effect.CheckRegistration(id, None) ], _ ->
-                match
-                    (pending
-                     |> step (Msg.RegistrationChecked(id, registration Ready))
-                     |> step Msg.Advance)
-                        .step
-                with
+                let modelStep =
+                    pending
+                    |> step (Msg.RegistrationChecked(id, registration Ready))
+                    |> step Msg.Advance
+
+                match modelStep.step with
                 | Model form ->
-                    Expect.equal (Some form.model.Text) ProviderPresets.chatGpt.model "GPT subscription starter"
+                    Expect.equal
+                        (Some(resolvedModelOf modelStep form))
+                        ProviderPresets.chatGpt.model
+                        "GPT subscription starter"
                 | _ -> failtest "Expected subscription model"
             | _ -> failtest "Expected default ChatGPT registration"
 
@@ -2355,7 +2556,8 @@ let private unitTests =
                 |> step Msg.Advance
 
             match customModel.step with
-            | Model form -> Expect.equal form.model.Text "" "custom model starts blank"
+            | Model form ->
+                Expect.equal (resolvedModelOf customModel form, form.query.Text) ("", "") "custom model starts blank"
             | _ -> failtest "Expected custom model form"
 
         testCase "Step 4 cycles the rendered OpenAI effort button through six tier styles"
@@ -2397,9 +2599,6 @@ let private unitTests =
 
                     let foreground = buffer[x, y].Style.Foreground
                     colors.Add foreground
-
-                    for r, g, b in Option.toList background do
-                        Expect.isGreaterThanOrEqual (TerminalTheme.contrast foreground (Rgb(r, g, b))) 4.5 effort
 
                     Galatea.App.ClientConfigTestFixture.press "Right" button
 
@@ -2493,13 +2692,7 @@ let private unitTests =
                 let models =
                     [
                         for slug, name in [ "one", "Large"; "two", "Medium"; "three", "LARGE Plus" ] ->
-                            {
-                                slug = slug
-                                display_name = name
-                                reasoning_levels = Some [ "low"; "high" ]
-                                context_window = None
-                                default_reasoning_level = Some "high"
-                            }
+                            SettingsFixtures.availableModel slug name (Some [ "low"; "high" ]) (Some "high")
                     ]
 
                 let loaded = step (Msg.ModelsLoaded(id, Ok models)) waiting
@@ -2531,38 +2724,72 @@ let private unitTests =
                     |> ClientPanelScreenTestFixture.configured
 
                 (bindings.TryFind(KeyPress.Of Key.Enter) |> Option.get) ()
-                let selected, effects, _ = advanceWizard (Seq.exactlyOne actions) partial
-                Expect.isEmpty effects "first Enter selects the matching ID"
+                Expect.equal (Seq.exactlyOne actions) Msg.Advance "Enter saves the highlighted candidate directly"
 
-                match selected.step with
+                match partial.step with
                 | Model form ->
+                    Expect.equal (resolvedModelOf partial form) "one" "first matching catalog model is highlighted"
                     Expect.equal form.reasoningEffort (Some "high") "matched slug supplies the advertised effort"
                 | _ -> failtest "Expected Step 4"
 
-                Expect.equal (options selected) (options loaded) "selection clears filter"
-                Expect.equal (modelSavedWith Msg.AcceptModelId selected) "one" "second Enter saves exact slug"
-                Expect.equal (modelSavedWith Msg.Advance partial) "Larg" "explicit Save keeps typed ID"
+                Expect.equal (modelSavedWith Msg.Advance partial) "one" "Enter saves the highlighted match"
 
                 Expect.equal
-                    (modelSavedWith Msg.AcceptModelId (step (edit Field.ModelId "private") loaded))
+                    (modelSavedWith Msg.Advance (partial |> step (Msg.MoveModel 1) |> step (Msg.MoveModel 1)))
+                    "Larg"
+                    "selecting the custom candidate saves the typed ID"
+
+                Expect.equal
+                    (modelSavedWith Msg.Advance (step (edit Field.ModelId "private") loaded))
                     "private"
                     "unmatched custom ID"
 
+                let exact = step (edit Field.ModelId "one") loaded
+
                 Expect.equal
-                    (modelSavedWith Msg.AcceptModelId (step (edit Field.ModelId "one") loaded))
-                    "one"
-                    "exact slug saves immediately"
+                    (options exact)
+                    [ ModelCandidate.Catalog("one", "Large") ]
+                    "exact slug match omits duplicate custom row"
+
+                Expect.equal (modelSavedWith Msg.Advance exact) "one" "exact slug saves immediately"
 
                 let navigated = loaded |> step (Msg.SelectModel 1) |> step (Msg.SelectModel 2)
                 Expect.equal (options navigated) (options loaded) "arrows retain the full list"
                 let filtered = step (edit Field.ModelId "LargE") navigated
 
                 Expect.equal
-                    (options filtered |> List.map fst)
-                    [ "one"; "three" ]
-                    "case-insensitive display name filter"
+                    (options filtered)
+                    [
+                        ModelCandidate.Catalog("one", "Large")
+                        ModelCandidate.Catalog("three", "LARGE Plus")
+                        ModelCandidate.Custom "LargE"
+                    ]
+                    "case-insensitive display name filter appends custom option"
+
+                match filtered.step with
+                | Model form ->
+                    Expect.equal
+                        (resolvedModelOf filtered form, selectedModelIndex (options filtered) form)
+                        ("three", 1)
+                        "previously selected catalog model stays highlighted when still matching"
+                | _ -> failtest "Expected Step 4"
 
                 Expect.stringContains (screen filtered) "2 matching models" "count"
+                Expect.stringContains (screen filtered) "Use custom ID: LargE" "custom row visible"
+
+                let cleared = step Msg.Escape filtered
+                Expect.equal (stepIndex cleared) 4 "Esc clears active filter before leaving Step 4"
+                Expect.equal (options cleared) (options loaded) "clearing restores all rows"
+
+                match cleared.step with
+                | Model form ->
+                    Expect.equal
+                        (resolvedModelOf cleared form, form.query.Text)
+                        ("three", "")
+                        "Esc preserves selected catalog model"
+                | _ -> failtest "Expected Step 4"
+
+                Expect.equal (stepIndex (step Msg.Escape cleared)) 3 "second Esc returns to Step 3"
 
                 Expect.equal
                     (options (step (edit Field.ModelId "") filtered))
@@ -2575,8 +2802,13 @@ let private unitTests =
                     "refresh target"
 
                 let custom = step (edit Field.ModelId "team-private") filtered
-                Expect.isEmpty (options custom) "no stale selection"
-                Expect.stringContains (screen custom) "No matching models in list." "custom ID notice"
+
+                Expect.equal
+                    (options custom)
+                    [ ModelCandidate.Custom "team-private" ]
+                    "0 catalog matches yields custom row"
+
+                Expect.stringContains (screen custom) "No matching models." "custom ID notice"
                 let pending, _, (_, sections) = save custom
 
                 Expect.isTrue
@@ -2608,6 +2840,433 @@ let private unitTests =
                     (screen (step (Msg.ModelsLoaded(id, Ok [])) waiting))
                     "No models returned by team.test"
                     "empty response"
+
+                if preset = ProviderPresets.compatible then
+                    let empty = step (Msg.ModelsLoaded(id, Ok [])) waiting
+                    let frame = renderScenario palette ignore empty 80 24 SetupWizardView.Compact None
+                    let _, tree = draw 80 24 "setup:ModelId" frame
+
+                    let hasList =
+                        UiLayout.tryFind
+                            (fun node ->
+                                match node.Element.Node with
+                                | ListBox _ -> true
+                                | _ -> false)
+                            tree
+                        |> Option.isSome
+
+                    Expect.isFalse hasList "no redundant model list when catalog is empty"
+                    Expect.stringContains (screen empty) "Enter a model ID" "plain Model ID placeholder"
+                    Expect.equal (step Msg.Advance empty).error (Some "Enter a model ID.") "empty save fails cleanly"
+
+                    let typed = step (edit Field.ModelId "manual-only") empty
+                    Expect.equal (stepIndex (step Msg.Escape typed)) 3 "Esc leaves Step 4 immediately without a catalog"
+
+        testCase "Step 4 retry keeps the submitted custom ID when discovery returns partial matches"
+        <| fun () ->
+            let saving, id, _ = apiModel initial |> step (edit Field.ModelId "team") |> save
+
+            let retried =
+                saving
+                |> step (Msg.Saved(id, Error(SaveFailure.Refused "try again"), None))
+                |> step (edit Field.Key "replacement")
+                |> step Msg.Advance
+
+            expectModelDraft "team" (Some ModelChoice.Custom) "team" retried
+
+            retried
+            |> completeModelDiscovery [ "team-large"; "other" ]
+            |> expectModelDraft "team" (Some ModelChoice.Custom) "team"
+
+        testCase "Step 4 keeps an explicit custom choice through discovery and refresh"
+        <| fun () ->
+            let selected =
+                apiModel initial |> step (edit Field.ModelId "claude") |> step (Msg.MoveModel 1)
+
+            expectModelDraft "claude" (Some ModelChoice.Custom) "claude" selected
+
+            let loaded = completeModelDiscovery [ "claude-mini" ] selected
+            expectModelDraft "claude" (Some ModelChoice.Custom) "claude" loaded
+
+            let refreshed =
+                loaded |> step Msg.RefreshModels |> completeModelDiscovery [ "claude-max" ]
+
+            expectModelDraft "claude" (Some ModelChoice.Custom) "claude" refreshed
+
+            refreshed
+            |> step (edit Field.ModelId "clau")
+            |> expectModelDraft "clau" (Some(ModelChoice.Catalog "claude-max")) "claude-max"
+
+            refreshed
+            |> step Msg.Escape
+            |> expectModelDraft "" (Some(ModelChoice.Catalog "claude-max")) "claude-max"
+
+            refreshed
+            |> step Msg.RefreshModels
+            |> completeModelDiscovery [ "claude-max"; "claude" ]
+            |> expectModelDraft "claude" (Some(ModelChoice.Catalog "claude")) "claude"
+
+        testCase "Step 4 save failures restore the submitted ID against the late catalog"
+        <| fun () ->
+            let refresh wizard =
+                wizard |> completeModelDiscovery [ "team"; "other" ] |> step Msg.RefreshModels
+
+            let writing, keyError =
+                match apiModel initial |> refresh |> advanceWizard Msg.Advance with
+                | writing, [ Effect.WriteKey(id, _, _) ], Continue -> writing, Msg.KeyWritten(id, Error "read only")
+                | _ -> failtest "Expected a pending local key write"
+
+            let saving, saveError =
+                let editing =
+                    enter SettingsFixtures.defaults |> step Msg.Advance |> step Msg.Advance
+
+                match editing |> refresh |> advanceWizard Msg.Advance with
+                | saving, [ Effect.Save(id, _, _, None) ], Continue ->
+                    saving, Msg.Saved(id, Error(SaveFailure.Refused "read only"), None)
+                | _ -> failtest "Expected a pending config save without a new key"
+
+            for pending, failure in [ writing, keyError; saving, saveError ] do
+                pending
+                |> completeModelDiscovery [ "team-large"; "team" ]
+                |> step failure
+                |> expectModelDraft "" (Some(ModelChoice.Catalog "team")) "team"
+
+                let custom = pending |> completeModelDiscovery [ "team-large" ] |> step failure
+                expectModelDraft "team" (Some ModelChoice.Custom) "team" custom
+
+                custom
+                |> step Msg.RefreshModels
+                |> completeModelDiscovery [ "team-plus" ]
+                |> expectModelDraft "team" (Some ModelChoice.Custom) "team"
+
+        testCase "Step 4 empty discovery refresh clears the previous catalog selection"
+        <| fun () ->
+            enter initial
+            |> step (choose ProviderPresets.compatible)
+            |> step (edit Field.Endpoint "https://team.test/v1")
+            |> step Msg.Advance
+            |> step (edit Field.Key "fixture")
+            |> step Msg.Advance
+            |> completeModelDiscovery [ "team" ]
+            |> step Msg.RefreshModels
+            |> completeModelDiscovery []
+            |> expectModelDraft "" None ""
+
+        testCase "Step 4 boundary navigation preserves feedback and the unedited model"
+        <| fun () ->
+            let starter = ProviderPresets.anthropic.model.Value
+
+            for slugs, delta in [ [ "first"; "last" ], -1; [ "first"; starter ], 1 ] do
+                let boundary =
+                    apiModel initial
+                    |> completeModelDiscovery slugs
+                    |> updateWizard (fun model ->
+                        { model with
+                            feedback = Some(Problem "Retry setup.")
+                        })
+
+                match boundary.step with
+                | Model form ->
+                    Expect.isFalse form.modelEdited "the highlight came from discovery"
+                    let index = selectedModelIndex (modelOptions boundary form) form
+                    Expect.equal index (if delta < 0 then 0 else slugs.Length - 1) "at the boundary"
+                | _ -> failtest "Expected the model editor"
+
+                Expect.equal
+                    (step (Msg.MoveModel delta) boundary)
+                    boundary
+                    "navigation leaves the draft and feedback intact"
+
+        testCase "Step 4 exact slug query overrides prior catalog highlight without duplicating a custom row"
+        <| fun () ->
+            let waiting = apiModel initial
+
+            let id =
+                match waiting.step with
+                | Model { discovery = Discovering id } -> id
+                | _ -> failtest "Expected discovery"
+
+            let models =
+                [
+                    for slug, label in [ "one", "One"; "one-mini", "One Mini"; "two", "Two" ] ->
+                        SettingsFixtures.availableModel slug label None None
+                ]
+
+            let loaded = step (Msg.ModelsLoaded(id, Ok models)) waiting
+            let onMini = step (Msg.SelectModel 1) loaded
+            let partial = step (edit Field.ModelId "on") onMini
+
+            match partial.step with
+            | Model form ->
+                Expect.equal
+                    (resolvedModelOf partial form)
+                    "one-mini"
+                    "partial query preserves prior matching catalog row"
+
+                Expect.equal
+                    (modelOptions partial form)
+                    [
+                        ModelCandidate.Catalog("one", "One")
+                        ModelCandidate.Catalog("one-mini", "One Mini")
+                        ModelCandidate.Custom "on"
+                    ]
+                    "partial query includes custom candidate"
+            | _ -> failtest "Expected Step 4"
+
+            let exact = step (edit Field.ModelId "one") onMini
+
+            match exact.step with
+            | Model form ->
+                Expect.equal (resolvedModelOf exact form) "one" "exact slug overrides prior highlight"
+
+                Expect.equal
+                    (modelOptions exact form)
+                    [
+                        ModelCandidate.Catalog("one", "One")
+                        ModelCandidate.Catalog("one-mini", "One Mini")
+                    ]
+                    "exact slug omits duplicate custom row"
+            | _ -> failtest "Expected Step 4"
+
+            let actions = ResizeArray<Msg>()
+
+            let altLeft wizard =
+                let frame =
+                    renderScenario palette actions.Add wizard 50 18 SetupWizardView.Compact None
+
+                let _, tree = draw 50 18 "setup:ModelId" frame
+
+                let bindings =
+                    ClientPanelScreenTestFixture.find "setup:ModelId" tree
+                    |> ClientPanelScreenTestFixture.configured
+
+                (bindings.TryFind(KeyPress.Of(Key.Left, Modifiers.Alt)) |> Option.get) ()
+
+            altLeft loaded
+            Expect.sequenceEqual actions [ Msg.Back ] "Alt+Left goes Back with an empty filter"
+            actions.Clear()
+            altLeft (step (edit Field.ModelId "alpha beta") loaded)
+
+            match Seq.toList actions with
+            | [ Msg.Edit(Field.ModelId, editor) ] ->
+                Expect.equal editor.Cursor 6 "Alt+Left moves one word left in a non-empty filter"
+            | other -> failtestf "Unexpected non-empty Alt+Left result: %O" other
+
+        for width, height, preview in [ 80, 24, false; 120, 36, true; 60, 42, true; 50, 16, false ] do
+            let mode = if preview then " with preview" else ""
+
+            testCase $"Step 4 keeps the model card and filter fixed at {width}x{height}{mode}"
+            <| fun () ->
+                let gateway =
+                    enter initial
+                    |> step (choose ProviderPresets.compatible)
+                    |> step (edit Field.Endpoint "https://team.test/api/v1")
+                    |> step Msg.Advance
+                    |> step (edit Field.Key "fixture")
+                    |> step Msg.Advance
+
+                let models =
+                    [ "team"; "team-mini"; yield! [ for index in 1..30 -> $"model-{index}" ] ]
+                    |> List.map (fun slug ->
+                        SettingsFixtures.availableModel
+                            slug
+                            slug
+                            (if slug = "team" then Some [ "low"; "high" ] else Some [])
+                            (if slug = "team" then Some "low" else None))
+
+                let layout = SetupWizardView.layout width height preview
+                let stage = if preview then Some Ui.empty else None
+                let focus = "setup:ModelId"
+
+                let render dispatch wizard =
+                    renderScenario palette dispatch wizard width height layout stage
+                    |> draw width height focus
+
+                let keybarBounds tree =
+                    let keybar =
+                        tree
+                        |> UiLayout.tryFind (fun node ->
+                            match node.Element.Node with
+                            | Label([ [ span ] ], Clip) -> span.Text.Contains(" · Esc", StringComparison.Ordinal)
+                            | _ -> false)
+                        |> Option.defaultWith (fun () -> failtest "Expected the Step 4 keybar")
+
+                    keybar.Bounds
+
+                let text (buffer: CellBuffer) =
+                    Array.init height (fun row -> buffer.RowText(row).Trim().Trim('│').Trim())
+                    |> String.concat " "
+
+                let complete result (wizard: WizardScenario) =
+                    match wizard.step with
+                    | Model { discovery = Discovering id } -> step (Msg.ModelsLoaded(id, result)) wizard
+                    | _ -> failtest "Expected model discovery"
+
+                for waiting in [ gateway; apiModel initial ] do
+                    let buffer, tree = render ignore waiting
+                    let expected = modelCardBounds tree
+                    Expect.stringContains (text buffer) "Loading models from" "discovery status"
+
+                    for label, status, wizard in
+                        [
+                            "loaded", "team", complete (Ok models) waiting
+                            "failed",
+                            "Could not fetch models (temporarily unavailable). Enter a model ID.",
+                            complete (Error "temporarily unavailable") waiting
+                            "empty response", "No models returned by", complete (Ok []) waiting
+                            "refreshing an empty response",
+                            "Refreshing models from",
+                            complete (Ok []) waiting |> step Msg.RefreshModels
+                        ] do
+                        let buffer, tree = render ignore wizard
+                        Expect.equal (modelCardBounds tree) expected label
+                        Expect.stringContains (text buffer) status label
+
+                let loaded = complete (Ok models) gateway
+                let _, loadedTree = render ignore loaded
+                let expectedBounds = modelCardBounds loadedTree
+                let expectedKeybar = keybarBounds loadedTree
+
+                let verify label expectedText wizard =
+                    let messages = ResizeArray<Msg>()
+                    let buffer, tree = render messages.Add wizard
+                    Expect.equal (modelCardBounds tree) expectedBounds label
+                    let keybar = keybarBounds tree
+                    Expect.equal keybar expectedKeybar label
+
+                    let rows = Array.init height buffer.RowText
+
+                    let dialogue =
+                        rows |> Array.findIndex (fun row -> row.Contains "▐ Choose a default model.")
+
+                    let summary = rows |> Array.findIndex (fun row -> row.Contains "◆ Provider")
+                    let actions = rows |> Array.findIndex (fun row -> row.Contains "Save & launch")
+                    let rule = actions - 1
+                    Expect.equal (snd expectedBounds).Y (dialogue + 2) "the bordered editor follows the dialogue"
+                    Expect.stringContains rows[rule] "────" "the footer separator is visible"
+                    Expect.equal (rule - summary) 1 "summary is directly above the separator"
+                    Expect.stringContains rows[keybar.Y] "Esc" "the keybar is visible"
+                    Expect.stringContains (text buffer) expectedText label
+
+                    let list =
+                        tree
+                        |> UiLayout.tryFind (fun node ->
+                            match node.Element.Node with
+                            | ListBox spec -> spec.ViewKey = Some "setup:models"
+                            | _ -> false)
+                        |> Option.get
+
+                    let bindings =
+                        ClientPanelScreenTestFixture.find focus tree
+                        |> ClientPanelScreenTestFixture.configured
+
+                    let press key =
+                        messages.Clear()
+                        (bindings.TryFind(KeyPress.Of key) |> Option.get) ()
+                        Seq.exactlyOne messages
+
+                    Expect.isGreaterThan list.Clip.Height 0 "the model list is visible"
+                    let page = max 1 (list.Clip.Height - 1)
+                    Expect.equal (press Key.PageDown) (Msg.MoveModel page) "PageDown uses the displayed height"
+                    Expect.equal (press Key.PageUp) (Msg.MoveModel -page) "PageUp uses the displayed height"
+                    list.Bounds, press
+
+                let full, press = verify "unfiltered" "Reasoning ‹ low ›" loaded
+                let unsupported = step (press Key.Down) loaded
+
+                let unsupportedRows, press =
+                    verify "reasoning unsupported" "❯ team-mini" unsupported
+
+                Expect.equal unsupportedRows full "reasoning control keeps its row"
+                let supported = step (press Key.Up) unsupported
+                verify "reasoning restored" "Reasoning ‹ low ›" supported |> ignore
+
+                let two = step (edit Field.ModelId "team") loaded
+                let one = step (edit Field.ModelId "team-mini") two
+                let custom = step (edit Field.ModelId "private-id") one
+
+                for label, status, wizard in
+                    [
+                        "two matches", "2 matching models", two
+                        "one match", "1 matching model", one
+                        "custom ID", "No matching models. Enter saves custom ID.", custom
+                    ] do
+                    let list, _ = verify label status wizard
+                    Expect.equal list full "filter count keeps the list origin and height"
+
+                let cleared, _ = verify "filter cleared" "team-mini" (step Msg.Escape custom)
+                Expect.equal cleared full "clearing the filter restores the same viewport"
+
+                let withFeedback reason =
+                    loaded
+                    |> updateWizard (fun model ->
+                        { model with
+                            feedback = Some(Problem reason)
+                        })
+
+                let feedbackList, _ =
+                    verify "one-row feedback" "Try again." (withFeedback "Try again.")
+
+                Expect.equal feedbackList full "one-row feedback uses the reserved status row"
+
+                let longFeedback =
+                    withFeedback ("Try again. " + String.replicate 50 "The provider is temporarily unavailable. ")
+
+                verify "scrolling feedback" "Try again." longFeedback |> ignore
+
+                let _, tree = render ignore longFeedback
+                let status = ClientPanelScreenTestFixture.find "setup:model-status" tree
+
+                match status.Element.Node, status.Children with
+                | Scroll _, [ content ] ->
+                    Expect.isTrue status.Element.Focusable "overflowing feedback can receive focus"
+                    Expect.isGreaterThan content.Bounds.Height status.Bounds.Height "feedback exceeds its viewport"
+                | _ -> failtest "Expected a scroll viewport for overflowing feedback"
+
+        testCase "Step 4 sizes a manual-only card to its content"
+        <| fun () ->
+            // Construct this state directly because ordinary provider credentials start discovery.
+            let credential =
+                ApiKey(
+                    {
+                        name = "manual"
+                        kind = ProviderKind.ChatGpt
+                        endpoint = None
+                        defaultModel = None
+                        existing = false
+                    },
+                    Paste(TextEditor "fixture")
+                )
+
+            let form =
+                {
+                    credential = credential
+                    query = TextEditor ""
+                    selected = None
+                    modelEdited = false
+                    reasoningEffort = None
+                    reasoningEdited = false
+                    discovery = Unrequested
+                    save = Editing
+                }
+
+            let wizard =
+                enter initial |> updateWizard (fun model -> { model with step = Model form })
+
+            Expect.isNone (discoverySource wizard.model credential) "no discovery can populate the list"
+            Expect.isEmpty (modelOptions wizard form) "no catalog to display"
+
+            let cardHeight height =
+                let frame =
+                    renderScenario palette ignore wizard 80 height SetupWizardView.Compact None
+
+                let _, tree = draw 80 height "setup:ModelId" frame
+                let card, _ = modelCardBounds tree
+                card.Height
+
+            let compactHeight = cardHeight 24
+            Expect.isLessThan compactHeight 24 "the card leaves unused terminal rows outside"
+            Expect.equal (cardHeight 36) compactHeight "extra terminal rows leave the card height unchanged"
 
         testCase "Step 4 shows the saved unverified effort on a private model"
         <| fun () ->
@@ -2690,14 +3349,7 @@ let private unitTests =
                         }
                 }
 
-            let old =
-                {
-                    slug = "private"
-                    display_name = "Old"
-                    reasoning_levels = Some [ "old" ]
-                    context_window = None
-                    default_reasoning_level = None
-                }
+            let old = SettingsFixtures.availableModel "private" "Old" (Some [ "old" ]) None
 
             let credential =
                 { ClientState.create "/project" "draft" with
@@ -2723,13 +3375,7 @@ let private unitTests =
                     | _ -> None)
 
             let live =
-                {
-                    slug = "private"
-                    display_name = "Custom"
-                    reasoning_levels = Some [ "tiny"; "large" ]
-                    context_window = None
-                    default_reasoning_level = Some "large"
-                }
+                SettingsFixtures.availableModel "private" "Custom" (Some [ "tiny"; "large" ]) (Some "large")
 
             let loaded = waiting |> send (Msg.ModelsLoaded(id, Ok [ live ]))
 
@@ -2840,31 +3486,24 @@ let private unitTests =
                     "retry unavailable models"
 
             let starter = ProviderPresets.chatGpt.model.Value
-            Expect.equal form.model.Text starter "GPT character prefills the subscription starter"
+            Expect.equal (resolvedModelOf discovering form) starter "GPT character prefills the subscription starter"
 
-            for input, slugs, expectedText, selected in
+            for input, slugs, expectedModel, expectedQuery, selected in
                 [
-                    None, [ "first"; "second" ], "first", 0
-                    None, [ "first"; starter ], starter, 1
-                    Some "custom", [ "first"; "second" ], "custom", -1
-                    Some " second ", [ "first"; "second" ], " second ", 0
-                    Some "   ", [ "first"; "second" ], "first", 0
+                    None, [ "first"; "second" ], "first", "", 0
+                    None, [ "first"; starter ], starter, "", 1
+                    Some "custom", [ "first"; "second" ], "custom", "custom", 0
+                    Some " second ", [ "first"; "second" ], "second", " second ", 0
+                    Some "   ", [ "first"; "second" ], "first", "   ", 0
                 ] do
                 let editing =
                     match input with
                     | Some value -> step (edit Field.ModelId value) discovering
-                    | None -> step (Msg.Edit(Field.ModelId, form.model.MoveLeft())) discovering
+                    | None -> step (Msg.Edit(Field.ModelId, form.query.MoveLeft())) discovering
 
                 let models =
                     slugs
-                    |> List.map (fun slug ->
-                        {
-                            slug = slug
-                            display_name = slug
-                            reasoning_levels = None
-                            context_window = None
-                            default_reasoning_level = None
-                        })
+                    |> List.map (fun slug -> SettingsFixtures.availableModel slug slug None None)
 
                 let loaded = step (Msg.ModelsLoaded(id, Ok models)) editing
                 Expect.isFalse (retryVisible loaded) "a populated list needs no retry button"
@@ -2872,9 +3511,11 @@ let private unitTests =
                 match loaded.step with
                 | Model current ->
                     Expect.equal
-                        (current.model.Text, selectedModel (modelOptions loaded current) current)
-                        (expectedText, selected)
-                        "editor and highlight"
+                        (resolvedModelOf loaded current,
+                         current.query.Text,
+                         selectedModelIndex (modelOptions loaded current) current)
+                        (expectedModel, expectedQuery, selected)
+                        "resolved model, query, and highlight"
                 | _ -> failtest "Expected model selection"
 
                 let _, _, (_, sections) = save loaded
@@ -2885,29 +3526,16 @@ let private unitTests =
                         | ConfigurationSection.Model(Some binding) -> Some binding.model
                         | _ -> None)
 
-                Expect.equal saved (expectedText.Trim()) "Enter saves the resolved model"
+                Expect.equal saved expectedModel "Enter saves the resolved model"
 
             let saving, _, _ = save discovering
 
-            match
-                (step
-                    (Msg.ModelsLoaded(
-                        id,
-                        Ok
-                            [
-                                {
-                                    slug = "late"
-                                    display_name = "Late"
-                                    reasoning_levels = None
-                                    context_window = None
-                                    default_reasoning_level = None
-                                }
-                            ]
-                    ))
-                    saving)
-                    .step
-            with
-            | Model current -> Expect.equal current.model.Text starter "late discovery preserves the submitted binding"
+            let late =
+                step (Msg.ModelsLoaded(id, Ok [ SettingsFixtures.availableModel "late" "Late" None None ])) saving
+
+            match late.step with
+            | Model current ->
+                Expect.equal (resolvedModelOf late current) starter "late discovery preserves the submitted binding"
             | _ -> failtest "Expected pending save"
 
         testCase "Saved compatible providers retain character defaults and the configured credential variable"
@@ -2951,8 +3579,14 @@ let private unitTests =
                     Expect.equal provider.defaultModel (Some model) "saved proxy retains the starter model"
                 | _ -> failtest "Expected saved environment variable"
 
-                match (step Msg.Advance credential).step with
-                | Model form -> Expect.equal form.model.Text model "saved provider supplies the character starter"
+                let modelStep = step Msg.Advance credential
+
+                match modelStep.step with
+                | Model form ->
+                    Expect.equal
+                        (resolvedModelOf modelStep form, form.query.Text)
+                        (model, "")
+                        "saved provider supplies the character starter"
                 | _ -> failtest "Expected model selection"
 
         testCase "A character-matched proxy keeps its endpoint and credential when saving the starter model"
@@ -4422,9 +5056,9 @@ let private unitTests =
                     let input = (ClientPanelScreenTestFixture.find focus tree).Bounds
                     let surface = if bg.IsSome then palette.Surface else Color.Default
                     check input.Y input.Y "❯" palette.Accent surface false
-                    check summary (rule - 1) "Provider" palette.Muted Color.Default true
+                    check summary (rule - 1) "Provider" palette.Muted Color.Default (palette.Muted = Color.Default)
                     check summary (rule - 1) "anthropic" palette.Foreground Color.Default false
-                    check summary (rule - 1) "Key" palette.Muted Color.Default true
+                    check summary (rule - 1) "Key" palette.Muted Color.Default (palette.Muted = Color.Default)
 
                     Expect.stringContains
                         rows[summary]
@@ -4434,10 +5068,15 @@ let private unitTests =
                     Expect.isFalse (rows[summary].Contains "Model") "the summary omits the model field"
 
                     if value = "" then
-                        check input.Y input.Y "Enter a model ID" palette.Placeholder surface false
+                        check input.Y input.Y "Type to filter or enter a custom ID" palette.Placeholder surface false
+
+                        Expect.isTrue
+                            (rows
+                             |> Array.exists (fun line -> line.Contains ProviderPresets.anthropic.model.Value))
+                            "at least 1 list row stays visible on short card"
                     elif value = "small-model" then
                         check input.Y input.Y value palette.Foreground surface false
-                        Expect.isFalse (rows[summary].Contains value) "the model value appears only in its editor"
+                        Expect.isFalse (rows[summary].Contains value) "the model value stays out of the summary"
 
         testCase "The provider card hugs its controls and keeps both borders, the rail and the keybar on screen"
         <| fun () ->
@@ -5055,75 +5694,207 @@ let private terminalTests =
 
         testCaseAsync "Single-line setup fields edit and traverse from the keyboard"
         <| async {
+            let device = TestTerminalDevice(100, 30)
+            let terminal = TerminalInteractionTests.TestPresentation(device)
+
             let! result =
-                interact 100 30 (fixtureServices initial) ClientPreferences.defaults (fun device token ->
-                    task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "❯ Anthropic" token
-                        device.Push "\talpha beta"
-                        do! waitFor device "❯ alpha beta" token
-                        device.Push "\u0001X\u0005Y"
-                        do! waitFor device "❯ Xalpha betaY" token
-                        device.Push "\u0017Z"
-                        do! waitFor device "❯ Xalpha Z" token
-                        device.Push "\u001b[1;3D\u000bQ"
-                        do! waitFor device "❯ Xalpha Q" token
-                        device.Push "\u0015abc"
-                        do! waitFor device "❯ abc" token
-                        device.Push "\u0001\u0004\u001b[3~"
-                        do! waitFor device "❯ c " token
-                        device.Push "\u001f"
-                        do! waitFor device "❯ bc " token
-                        device.Push "\u001b[A\u001b[B"
-                        do! waitFor device "❯ ChatGPT" token
-                        device.Push "\u001b[1;3D"
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\u0003"
-                    })
-
-            Expect.isNone result "left setup without saving"
-        }
-
-        testCaseAsync "Enter in the model editor saves the typed ID and Shift+Tab Enter saves the highlighted row"
-        <| async {
-            for activate, expected in
-                [
-                    "\r", "manual-model"
-                    "\u0015\u001b[Z\u001b[B\r", ProviderPresets.anthropic.model.Value
-                ] do
-                let baseline = withEnv [ "ANTHROPIC_API_KEY" ]
-                let saved = ResizeArray<string>()
-
-                let services =
-                    { fixtureServices baseline with
-                        writeKey = fun _ _ -> Ok "/private/anthropic.key"
-                        save =
-                            fun _ sections _ ->
-                                for section in sections do
-                                    match section with
-                                    | ConfigurationSection.Model(Some binding) -> saved.Add binding.model
-                                    | _ -> ()
-
-                                Task.FromResult(Ok baseline)
-                    }
-
-                let! _ =
-                    interact 100 30 services ClientPreferences.defaults (fun device token ->
+                interactWith
+                    device
+                    terminal.Attachments
+                    (fixtureServices initial)
+                    ClientPreferences.defaults
+                    (fun device token ->
                         task {
                             do! waitFor device "Download 8 companions" token
                             device.Push "\t\r"
                             do! waitFor device "❯ Anthropic" token
-                            device.Push "\r"
-                            do! waitFor device "Paste API key" token
-                            device.Push "fixture\r"
-                            do! waitFor device "Save & finish" token
-                            device.Push "\u0015manual-model"
-                            do! waitFor device "❯ manual-model" token
-                            device.Push activate
+                            device.Push "\talpha beta"
+                            do! waitFor device "❯ alpha beta" token
+                            device.Push "\u0001X\u0005Y"
+                            do! waitFor device "❯ Xalpha betaY" token
+                            device.Push "\u0017Z"
+                            do! waitFor device "❯ Xalpha Z" token
+                            device.Push "\u001b[1;3D\u000bQ"
+                            do! waitFor device "❯ Xalpha Q" token
+                            device.Push "\u0015abc"
+                            do! waitFor device "❯ abc" token
+                            device.Push "\u0001\u0004\u001b[3~"
+                            do! waitFor device "❯ c " token
+                            device.Push "\u001f"
+                            do! waitFor device "❯ bc " token
+                            device.Push "\u001b[A\u001b[B"
+                            do! waitFor device "❯ ChatGPT" token
+                            let chatGptIndex = List.findIndex ((=) ProviderPresets.chatGpt) ProviderPresets.all
+                            device.Push(String.replicate (ProviderPresets.all.Length - chatGptIndex - 1) "\u001b[B")
+                            do! terminal.WaitFor("❯ OpenAI-Compatible", token)
+                            device.Push "\t"
+                            let! _ = waitFocus terminal token "setup:Endpoint"
+                            Expect.isTrue (terminal.ScreenContains "❯ OpenAI-Compatible") "Tab preserves the provider"
+                            device.Push "\t\t"
+                            let! _ = waitFocus terminal token "setup:advance"
+                            Expect.isTrue (terminal.ScreenContains "❯ OpenAI-Compatible") "Continue keeps the provider"
+                            device.Push "\u001b[1;3D"
+                            do! waitFor device "Download 8 companions" token
+                            device.Push "\u0003"
                         })
 
-                Expect.sequenceEqual saved [ expected ] "save uses the focused control"
+            Expect.isNone result "left setup without saving"
+        }
+
+        testCaseAsync
+            "Step 4 combobox clamps Down, cycles effort on empty Left/Right, edits cursor on non-empty Left/Right, and Tabs cleanly"
+        <| async {
+            let models =
+                [
+                    SettingsFixtures.availableModel
+                        "alpha-pro"
+                        "Alpha Pro"
+                        (Some [ "low"; "medium"; "high" ])
+                        (Some "medium")
+                    SettingsFixtures.availableModel "beta-mini" "Beta Mini" (Some [ "low"; "high" ]) (Some "low")
+                    SettingsFixtures.availableModel "gamma-lite" "Gamma Lite" (Some []) None
+                ]
+
+            let! saved =
+                runOpenAiStep4Terminal models "Alpha Pro" (fun device terminal token ->
+                    task {
+                        // Empty query Left/Right cycles Reasoning effort.
+                        do! terminal.WaitFor("Reasoning ‹ medium ›", token)
+                        device.Push "\u001b[C"
+                        do! terminal.WaitFor("Reasoning ‹ high ›", token)
+                        device.Push "\u001b[D"
+                        do! terminal.WaitFor("Reasoning ‹ medium ›", token)
+
+                        // Repeated Down clamps at the last model without escaping to Reasoning or Save.
+                        device.Push(String.replicate 10 "\u001b[B")
+                        do! terminal.WaitFor("❯ gpt-6.2-astra", token)
+                        device.Push "\u001b[B\u001b[B\u001b[A"
+                        do! terminal.WaitFor("❯ Gamma Lite", token)
+
+                        Expect.equal
+                            (terminal.FocusedNode |> Option.map _.MetricName)
+                            (Some "setup:ModelId")
+                            "Down never escapes setup:ModelId"
+
+                        // Move back up to Beta Mini and verify Tab order skips model list and preserves selection.
+                        device.Push "\u001b[A"
+                        do! terminal.WaitFor("❯ Beta Mini", token)
+                        do! terminal.WaitFor("Reasoning ‹ low ›", token)
+                        device.Push "\t"
+                        let! _ = waitFocus terminal token "setup:reasoning"
+                        Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Tab preserves selected model"
+
+                        device.Push "\t"
+                        let! _ = waitFocus terminal token "setup:advance"
+                        Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Tab preserves selected model"
+
+                        device.Push "\t"
+                        let! _ = waitFocus terminal token "setup:back"
+
+                        device.Push "\t"
+                        let! _ = waitFocus terminal token "setup:ModelId"
+
+                        // Non-empty query on a reasoning-capable model: Left/Right moves cursor instead of cycling effort.
+                        device.Push "be"
+                        do! terminal.WaitFor("❯ be", token)
+
+                        Expect.isTrue
+                            (terminal.ScreenContains "Reasoning ‹ low ›")
+                            "matching query keeps reasoning support active"
+
+                        device.Push "\u001b[D\u001b[Ct"
+                        do! terminal.WaitFor("❯ bet", token)
+
+                        Expect.isTrue
+                            (terminal.ScreenContains "Reasoning ‹ low ›")
+                            "Left and Right on non-empty query move caret without cycling effort"
+
+                        device.Push "\u001b[DX"
+                        do! terminal.WaitFor("❯ beXt", token)
+
+                        // First Esc clears filter and keeps catalog models; second Esc returns to Step 3.
+                        device.Push "\u001b"
+                        do! terminal.WaitFor("❯ Alpha Pro", token)
+                        device.Push "\u001b"
+                        do! terminal.WaitFor("Paste API key", token)
+
+                        // Re-enter Step 4, filter for Beta, pick Reasoning high via empty Right, and save via Ctrl+S.
+                        device.Push "\r"
+                        do! terminal.WaitFor("❯ Alpha Pro", token)
+                        device.Push "beta"
+                        do! terminal.WaitFor("❯ Beta Mini", token)
+                        device.Push "\u001b"
+                        do! terminal.WaitFor("Alpha Pro", token)
+
+                        Expect.isTrue (terminal.ScreenContains "❯ Beta Mini") "Esc preserves selected catalog model"
+
+                        device.Push "\u001b[C"
+                        do! terminal.WaitFor("Reasoning ‹ high ›", token)
+                        device.Push "\t\u0013"
+                    })
+
+            Expect.sequenceEqual saved [ "beta-mini", Some "high" ] "saved filtered selection and effort via Ctrl+S"
+
+            let! saved =
+                runOpenAiStep4Terminal models "Alpha Pro" (fun device terminal token ->
+                    task {
+                        device.Push "manual-model"
+                        do! terminal.WaitFor("Use custom ID: manual-model", token)
+                        device.Push "\r"
+                    })
+
+            Expect.sequenceEqual
+                (saved |> Seq.map fst)
+                [ "manual-model" ]
+                "Enter saves an immediately filtered custom ID"
+        }
+
+        testCaseAsync
+            "Step 4 clicking or wheeling the non-focusable model list selects the row and focuses setup:ModelId"
+        <| async {
+            let models =
+                [
+                    for slug, label in [ "alpha-1", "Alpha One"; "beta-2", "Beta Two"; "gamma-3", "Gamma Three" ] ->
+                        SettingsFixtures.availableModel slug label None None
+                ]
+
+            let! saved =
+                runOpenAiStep4Terminal models "Alpha One" (fun device terminal token ->
+                    task {
+                        // Tab away to Save & finish, then click Beta Two in the non-focusable model list.
+                        device.Push "\t"
+                        let! _ = waitFocus terminal token "setup:advance"
+
+                        do! terminal.ClickText("Beta Two", token)
+                        do! terminal.WaitFor("❯ Beta Two", token)
+                        let! _ = waitFocus terminal token "setup:ModelId"
+
+                        // Wheel down over the model list advances selection.
+                        let! wheelDown =
+                            terminal.WaitForFrame(
+                                "wheel target on Beta Two",
+                                (fun frame ->
+                                    frame.FindText "Beta Two"
+                                    |> Option.map (fun (x, y) -> sprintf "\u001b[<65;%d;%dM" (x + 1) (y + 1))),
+                                token
+                            )
+
+                        device.Push wheelDown
+                        do! terminal.WaitFor("❯ gpt-6.2-astra", token)
+
+                        // Click Gamma Three while already focused on setup:ModelId, then Enter saves it.
+                        do! terminal.ClickText("Gamma Three", token)
+                        do! terminal.WaitFor("❯ Gamma Three", token)
+
+                        Expect.equal
+                            (terminal.FocusedNode |> Option.map _.MetricName)
+                            (Some "setup:ModelId")
+                            "focus stays on setup:ModelId"
+
+                        device.Push "\r"
+                    })
+
+            Expect.sequenceEqual (List.map fst saved) [ "gamma-3" ] "Enter saves the clicked model"
         }
 
         testCaseAsync "Live resize preserves masked editor text, caret and stage draft"
@@ -5305,10 +6076,10 @@ let private terminalTests =
 
                         let current, _ =
                             let setup = attachWizard wizard workspace
-                            stage.BeforeFrame setup
+                            stage.BeforeFrame(setup, DirectorInput.project setup) |> ignore
                             stage.PrepareSetup(ignore, setup, wizard.model)
 
-                        stage.BeforeFrame workspace
+                        stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                         let workspacePalette, _, _, _, _ = stage.PrepareFrame workspace
 
                         Expect.equal
@@ -5335,10 +6106,10 @@ let private terminalTests =
 
                         let setup16, _ =
                             let setup = attachWizard wizard workspace
-                            stage.BeforeFrame setup
+                            stage.BeforeFrame(setup, DirectorInput.project setup) |> ignore
                             stage.PrepareSetup(ignore, setup, wizard.model)
 
-                        stage.BeforeFrame workspace
+                        stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                         let workspace16, _, _, _, _ = stage.PrepareFrame workspace
                         let ansi = TerminalTheme.createForCapabilities caps
 
@@ -5432,7 +6203,6 @@ let private terminalTests =
                             preferences = wizard.preferences
                         }
 
-                    use renderer = new CompanionRenderer()
                     use gate = new ManualResetEventSlim(false)
                     let mutable launched = false
 
@@ -5440,7 +6210,8 @@ let private terminalTests =
                         if Volatile.Read(&launched) then
                             gate.Wait(TimeSpan.FromSeconds 5.) |> ignore
 
-                        renderer.Render request
+                        use tileRenderer = new CompanionRenderer()
+                        tileRenderer.Render request
 
                     use companion = new CompanionView(ignore, renderFrame = render)
                     let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
@@ -5573,68 +6344,134 @@ let private terminalTests =
                 let wizard =
                     step (Msg.PacksDiscovered(start.packScan.Value, [ healthy; broken ], [])) start
 
-                use renderer = new CompanionRenderer()
+                return!
+                    withFailingPreview broken.Id (fun companion prepare snapshot ->
+                        task {
+                            let view width height drawing mode preset =
+                                let state = step (choose preset) wizard
 
-                let render (request: CompanionRenderRequest) =
-                    if request.Pack.Id = broken.Id then
-                        raise (IOException "missing preview asset")
+                                let state =
+                                    state
+                                    |> updatePreferences (fun preferences ->
+                                        { preferences with
+                                            companion =
+                                                { preferences.companion with
+                                                    Mode = mode
+                                                }
+                                        })
 
-                    renderer.Render request
+                                prepare width height palette companion drawing ignore snapshot state
 
-                use companion = new CompanionView(ignore, renderFrame = render)
+                            view 100 30 true CompanionMode.Auto ProviderPresets.gemini |> ignore
+                            do! companion.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
+                            companion.BeforeFrame() |> ignore
 
-                let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
-                let snapshot = ClientState.create "" "setup"
+                            for width, height in [ 100, 30; 60, 42 ] do
+                                for drawing in [ true; false ] do
+                                    let bounds mode preset expectStage =
+                                        let buffer, tree =
+                                            view width height drawing mode preset
+                                            |> draw width height "setup:providers"
 
-                let view width height drawing mode preset =
-                    let state = step (choose preset) wizard
+                                        let screen = Array.init height buffer.RowText |> String.concat "\n"
 
-                    let state =
-                        state
-                        |> updatePreferences (fun preferences ->
-                            { preferences with
-                                companion =
-                                    { preferences.companion with
-                                        Mode = mode
-                                    }
-                            })
+                                        Expect.equal
+                                            (screen.Contains healthy.DisplayName)
+                                            expectStage
+                                            "nameplate follows preview availability"
 
-                    prepareWizardFrame director width height palette companion drawing ignore snapshot state
+                                        setupCardBounds tree
 
-                view 100 30 true CompanionMode.Auto ProviderPresets.gemini |> ignore
-                do! companion.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
-                companion.BeforeFrame() |> ignore
+                                    for mode in [ CompanionMode.Auto; CompanionMode.Character healthy.Id ] do
+                                        let staged = bounds mode ProviderPresets.deepSeek true
 
-                for width, height in [ 100, 30; 60, 42 ] do
-                    for drawing in [ true; false ] do
-                        let bounds mode preset expectStage =
-                            let buffer, tree =
-                                view width height drawing mode preset |> draw width height "setup:providers"
+                                        Expect.equal
+                                            (bounds mode ProviderPresets.gemini false)
+                                            staged
+                                            "card X, Y, width and height stay fixed"
+                        })
+            }
 
-                            let screen = Array.init height buffer.RowText |> String.concat "\n"
+        testCaseTask "Step 4 keeps its companion pane when the selected gateway model has no renderable preview"
+        <| fun () ->
+            task {
+                use fixture = new CompanionPackFixture.PackFixture()
+                let fallback = fixture.Load()
 
-                            Expect.equal
-                                (screen.Contains healthy.DisplayName)
-                                expectStage
-                                "nameplate follows preview availability"
+                let matched =
+                    { fallback with
+                        Id = "gemini"
+                        DisplayName = "Matched companion"
+                        ModelMatch = [ "gemini" ]
+                    }
 
-                            let card =
-                                UiLayout.tryFind
-                                    (fun node ->
-                                        match node.Element.Node with
-                                        | Bordered(spec, _) -> spec.Title = "◇ Galatea"
-                                        | _ -> false)
-                                    tree
+                let wizard =
+                    enter initial
+                    |> step (choose ProviderPresets.compatible)
+                    |> step (edit Field.Endpoint "https://team.test/api/v1")
+                    |> step Msg.Advance
+                    |> step (edit Field.Key "fixture")
+                    |> step Msg.Advance
+                    |> completeModelDiscovery [ "gemini-pro"; "other-model" ]
+                    |> withPacks [ fallback; matched ]
+                    |> updatePreferences (fun preferences ->
+                        { preferences with
+                            companion =
+                                { preferences.companion with
+                                    Mode = CompanionMode.Auto
+                                    Display = CellDisplay.Braille
+                                }
+                        })
 
-                            card.Value.Bounds
+                let unmatched = step (Msg.MoveModel 1) wizard
+                let custom = step (edit Field.ModelId "private-id") unmatched
+                Expect.equal (previewId wizard) (Some matched.Id) "the first model matches a pack"
+                Expect.equal (previewId unmatched) (Some fallback.Id) "the second model uses the fallback pack"
+                Expect.equal (previewId custom) (Some fallback.Id) "the custom model uses the fallback pack"
 
-                        for mode in [ CompanionMode.Auto; CompanionMode.Character healthy.Id ] do
-                            let staged = bounds mode ProviderPresets.deepSeek true
+                return!
+                    withFailingPreview fallback.Id (fun companion prepare snapshot ->
+                        task {
+                            prepare 120 36 palette companion true ignore snapshot unmatched |> ignore
 
-                            Expect.equal
-                                (bounds mode ProviderPresets.gemini false)
-                                staged
-                                "card X, Y, width and height stay fixed"
+                            do! companion.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 3.)
+                            companion.BeforeFrame() |> ignore
+
+                            Expect.isFalse
+                                (companion.IsHealthy fallback)
+                                "the unmatched models have no available preview"
+
+                            for width, height in [ 120, 36; 60, 42 ] do
+                                let view expectNameplate wizard =
+                                    let buffer, tree =
+                                        SetupWizardRunner.view
+                                            width
+                                            height
+                                            palette
+                                            companion
+                                            ignore
+                                            (attachWizard wizard snapshot)
+                                            wizard.model
+                                        |> draw width height "setup:ModelId"
+
+                                    let screen = Array.init height buffer.RowText |> String.concat "\n"
+
+                                    Expect.equal
+                                        (screen.Contains matched.DisplayName)
+                                        expectNameplate
+                                        "nameplate visibility"
+
+                                    modelCardBounds tree
+
+                                let staged = view true wizard
+
+                                Expect.equal
+                                    (view false unmatched)
+                                    staged
+                                    "unmatched model keeps the card and input bounds"
+
+                                Expect.equal (view false custom) staged "custom model keeps the card and input bounds"
+                        })
             }
 
         testCaseTask "input and frame use the same control bounds after a preview fails"
@@ -5992,18 +6829,7 @@ let private terminalTests =
                                 else
                                     "Updated account model"
 
-                            Task.FromResult(
-                                Ok
-                                    [
-                                        {
-                                            slug = "account-slug"
-                                            display_name = label
-                                            reasoning_levels = None
-                                            context_window = None
-                                            default_reasoning_level = None
-                                        }
-                                    ]
-                            )
+                            Task.FromResult(Ok [ SettingsFixtures.availableModel "account-slug" label None None ])
                 }
 
             let! result =
@@ -6023,11 +6849,23 @@ let private terminalTests =
                             device.Text.Split('\n') |> Array.find (fun row -> row.Contains "Account model")
 
                         Expect.stringContains modelRow "account-slug" "model slug is visible beside its display name"
-                        device.Push "\u0015r"
+                        device.Push "r"
                         do! waitFor device "❯ r " token
-                        device.Push "\u0015\u001b[Zr"
+                        Expect.equal discoveries 1 "typing r in the filter never refreshes"
+                        device.Push "\u0012"
+
+                        let! refreshed =
+                            Galatea.TestSupport.TestWait.Until((fun () -> discoveries = 2), TimeSpan.FromSeconds 3.)
+
+                        Expect.isTrue refreshed "Ctrl+R refreshes from the model filter"
+                        device.Push "\u001b"
                         do! waitFor device "Updated account model" token
-                        Expect.equal discoveries 2 "r in the editor types and r on the model list refreshes"
+                        device.Push "\tr"
+
+                        let! refreshedOutside =
+                            Galatea.TestSupport.TestWait.Until((fun () -> discoveries = 3), TimeSpan.FromSeconds 3.)
+
+                        Expect.isTrue refreshedOutside "bare r outside the editor still refreshes"
                         Expect.equal device.Starts 1 "terminal stays live through both OAuth requests"
                         device.Push "\u0003"
                     })

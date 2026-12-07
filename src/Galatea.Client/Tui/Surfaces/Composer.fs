@@ -257,12 +257,15 @@ module Composer =
             (EditorLayout.rows current.Text (max 1 (columns - buttons - 2)) true).Length
 
         let extraRows = max 0 (rows - 7)
+        let hasShortcuts = state.interaction.shortcutsOpen
+        let attachmentBudget = if hasShortcuts then max 0 (extraRows - 1) else extraRows
 
-        let attachmentRows = min (min 4 extraRows) (List.length (attachments columns state))
+        let attachmentRows =
+            min (min 4 attachmentBudget) (List.length (attachments columns state))
 
         let shortcutRows =
-            if state.interaction.shortcuts.IsSome then
-                min (TerminalLayout.shortcutRows rows) (extraRows - attachmentRows)
+            if hasShortcuts then
+                min (ComposerTray.shortcutHeight columns) (max 1 (extraRows - attachmentRows))
             else
                 0
 
@@ -313,7 +316,7 @@ module Composer =
         && state.panel.IsNone
         && not (ClientState.omniPaletteVisible state)
         && (CommandRegistry.slash state).IsNone
-        && state.interaction.shortcuts.IsNone
+        && not (state.interaction.shortcutsOpen)
 
     let private toggleTodo (state: ClientSnapshot) =
         { state with
@@ -564,6 +567,7 @@ module Composer =
 
             if
                 ClientState.canChangeComposerSettings snapshot
+                && editor.Length = 0
                 && not (snapshot.interaction.reader snapshot.readerKey).Follow
             then
                 bindings.Bind(KeyPress.Of Key.End, fun () -> dispatch ClientAction.JumpToLatest)
