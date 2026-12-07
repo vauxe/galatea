@@ -965,6 +965,10 @@ type Store
                     match planned with
                     | Error reason -> Error reason
                     | Ok plan ->
+                        if not dryRun && not plan.sessions.IsEmpty then
+                            checkMigrationSidecar (Path.Combine(storeDir, "galatea.sqlite")) "-shm"
+                            |> ignore
+
                         let commit () =
                             if dryRun || plan.sessions.IsEmpty then
                                 Ok()

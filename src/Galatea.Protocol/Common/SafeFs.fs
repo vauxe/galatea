@@ -388,6 +388,8 @@ module internal SafeFs =
                             with
                             | :? IOException
                             | :? UnauthorizedAccessException as error ->
-                                failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                                if failure.IsNone then
+                                    failure <-
+                                        Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
 
                         failure |> Option.iter (fun error -> error.Throw())))
