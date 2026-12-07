@@ -9,6 +9,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 
 let private caps depth background =
     { TerminalCapabilities.Unknown with
@@ -94,20 +95,15 @@ let private drawAt focused hover width height theme element =
         }
 
     let tree = UiLayout.arrange UiViewState.Empty focused element bounds bounds
-    let buffer = CellBuffer(width, height)
 
-    UiDraw.draw
+    ClientViewTestFixture.drawArranged
         (TerminalTheme.theme theme)
         (UiPrepare.update UiViewState.Empty tree)
         focused
-        (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
         hover
-        Style.Default
-        buffer
+        width
+        height
         tree
-    |> ignore
-
-    buffer
 
 let private draw width height theme element =
     drawAt "" ValueNone width height theme element
@@ -148,9 +144,6 @@ let private withStage exercise =
                     do! stage.Completion
                 })
     }
-
-let private act action state =
-    ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private pick action (state: ClientSnapshot) =
     act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.ChoicePicker action)) state

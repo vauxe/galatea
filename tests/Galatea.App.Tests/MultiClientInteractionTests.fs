@@ -92,24 +92,6 @@ let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reade
         return ()
     }
 
-let private waitFor (presentation: TestPresentation) (expected: string) (cancellation: CancellationToken) =
-    task {
-        let mutable lastScreen = presentation.Screen
-
-        while not (presentation.ScreenContains expected) do
-            let current = presentation.Screen
-
-            if not (String.IsNullOrWhiteSpace current) then
-                lastScreen <- current
-
-            if cancellation.IsCancellationRequested then
-                failtestf "Timed out waiting for '%s'. Last active screen: %s" expected lastScreen
-
-            do! Task.Delay(20)
-
-        return ()
-    }
-
 let tests =
     testList
         "multi-client terminal interaction"
@@ -203,39 +185,15 @@ let tests =
 
 
                                     let snapshot =
-                                        {
-                                            group_id = None
-                                            session = (SessionTarget.ofSelector "shared")
+                                        { QueryResponseFixtures.snapshot (SessionTarget.ofSelector "shared") with
                                             selector = "shared"
-                                            title = None
                                             preview = "shared"
-                                            parent = None
                                             state = SessionRunState.Running
                                             stepping = true
-                                            binding =
-                                                {
-                                                    provider = None
-                                                    model = "echo"
-                                                    reasoning_effort = None
-                                                    tools = []
-                                                    permission_mode = SessionPermissionMode.Ask
-                                                }
-                                            todos = None
-                                            question = None
-                                            root = (SessionTarget.ofSelector "shared")
-                                            profile = None
+                                            binding.model = "echo"
                                             workspace =
                                                 WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-                                            head = None
-                                            budget_limit = None
-                                            revision = 0L
-                                            instance = "fixture"
-                                            tokens_charged = 0L
-                                            context =
-                                                {
-                                                    estimated_tokens = None
-                                                    window_tokens = 10000L
-                                                }
+                                            context.window_tokens = 10000L
                                         }
 
                                     for writer in [ firstWriter; secondWriter ] do
@@ -370,7 +328,7 @@ let tests =
                                         (Galatea.TestSupport.withAsyncCleanup
                                             (fun () ->
                                                 task {
-                                                    do! waitFor presentation "❯ " cancellation.Token
+                                                    do! presentation.WaitFor("❯ ", cancellation.Token)
 
                                                     presentation.Push("uncertain-payload\r")
 
@@ -383,7 +341,7 @@ let tests =
                                                         "first peer receives the submitted text"
 
                                                     firstPeer.Disconnect()
-                                                    do! waitFor presentation "Offline" cancellation.Token
+                                                    do! presentation.WaitFor("Offline", cancellation.Token)
 
                                                     do! presentation.TabToMetric("footer.details", cancellation.Token)
 
@@ -391,10 +349,10 @@ let tests =
                                                     do! presentation.WaitFor("Hide notice", cancellation.Token)
 
                                                     do!
-                                                        waitFor
-                                                            presentation
-                                                            "Connection dropped before confirmation. Check or retry your message."
+                                                        presentation.WaitFor(
+                                                            "Connection dropped before confirmation. Check or retry your message.",
                                                             cancellation.Token
+                                                        )
 
                                                     presentation.Push("\u001b")
 
@@ -417,7 +375,7 @@ let tests =
                                                     presentation.Push("\u0010")
                                                     do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
                                                     presentation.Push("reconnect")
-                                                    do! waitFor presentation "❯ Reconnect" cancellation.Token
+                                                    do! presentation.WaitFor("❯ Reconnect", cancellation.Token)
                                                     presentation.Push("\r")
                                                     let secondReader = secondPeer
                                                     let secondWriter = secondPeer
@@ -437,10 +395,10 @@ let tests =
                                                     presentation.Push("\u0010retry message")
 
                                                     do!
-                                                        waitFor
-                                                            presentation
-                                                            "Retry the previous submission"
+                                                        presentation.WaitFor(
+                                                            "Retry the previous submission",
                                                             cancellation.Token
+                                                        )
 
                                                     presentation.Push("\r")
 

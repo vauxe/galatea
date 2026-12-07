@@ -222,16 +222,16 @@ let private chatSettings (state: ClientSnapshot) =
         conversationDefaults = Some initial
     }
 
-let private apply event state =
+let private update event state =
     ClientTransition.update 1500L event state
 
-let private act action = apply (ClientEvent.Act action) >> fst
+let private apply action = update (ClientEvent.Act action) >> fst
 
 let private send message =
-    apply (ClientEvent.Setup message) >> fst
+    update (ClientEvent.Setup message) >> fst
 
 let private skipInClient state =
-    match apply (ClientEvent.Setup Msg.SkipCharacter) state with
+    match update (ClientEvent.Setup Msg.SkipCharacter) state with
     | saving, [ ClientEffect.Setup(Effect.SaveCompanion(id, _, options)) ] ->
         send
             (Msg.CompanionSaved(
@@ -245,7 +245,7 @@ let private skipInClient state =
     | _ -> failtest "Expected a text-only preference save"
 
 let private modelSaved state =
-    let opened = act ClientAction.OpenSetup state
+    let opened = apply ClientAction.OpenSetup state
 
     let editing =
         (if stepNumber opened.setup.Value = 1 then
@@ -257,7 +257,7 @@ let private modelSaved state =
         |> send (edit Field.Key "fixture")
         |> send Msg.Advance
 
-    let writing, effects = apply (ClientEvent.Setup Msg.Advance) editing
+    let writing, effects = update (ClientEvent.Setup Msg.Advance) editing
 
     let keyId =
         effects
@@ -266,7 +266,7 @@ let private modelSaved state =
             | _ -> None)
 
     let pending, effects =
-        apply (ClientEvent.Setup(Msg.KeyWritten(keyId, Ok "/private/anthropic.key"))) writing
+        update (ClientEvent.Setup(Msg.KeyWritten(keyId, Ok "/private/anthropic.key"))) writing
 
     let id =
         effects
@@ -274,7 +274,7 @@ let private modelSaved state =
             | ClientEffect.Setup(Effect.Save(id, _, _, _)) -> Some id
             | _ -> None)
 
-    apply (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) pending
+    update (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) pending
 
 let private fixtureServices baseline : Services =
     {
@@ -571,8 +571,9 @@ let private wizardScreen width height wizard =
     let frame =
         renderScenario palette ignore wizard width height SetupWizardView.Compact None
 
-    let buffer, _ = draw width height (focusScenario wizard) frame
-    Array.init height buffer.RowText |> String.concat "\n"
+    draw width height (focusScenario wizard) frame
+    |> ClientViewTestFixture.screen
+    |> fst
 
 let private unitTests =
     [
@@ -1262,17 +1263,17 @@ let private unitTests =
                     projectDefaults = Some(project.workdir, Ok(Some project))
                 }
 
-            let config = act (ClientAction.OpenPanel PanelKind.Settings) opening
+            let config = apply (ClientAction.OpenPanel PanelKind.Settings) opening
 
             let settings id value =
                 ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(value)))
 
             let loaded =
-                apply (settings (PanelRouter.activeRequest config config.panel.Value).Value baseline) config
+                update (settings (PanelRouter.activeRequest config config.panel.Value).Value baseline) config
                 |> fst
 
             let detail target =
-                act (ClientAction.Detail(DetailAction.Open target))
+                apply (ClientAction.Detail(DetailAction.Open target))
 
             let collection =
                 loaded |> detail (SettingsDetail.Collection SettingsCollection.Providers)
@@ -1325,7 +1326,7 @@ let private unitTests =
                 | other -> failtestf "Expected only a provider update, got %O" other
 
             let refused, _ =
-                apply
+                update
                     (ClientEvent.Received(
                         ServerFrame.Problem
                             {
@@ -1339,7 +1340,7 @@ let private unitTests =
             Expect.isNone refused.setup "conflict cannot start OAuth"
             Expect.equal refused.panel.Value.scope form.panel.Value.scope "preserve draft"
             Expect.stringContains (screen refused) path "field survives the refusal"
-            let managing, effects = apply (settings id saved) saving
+            let managing, effects = update (settings id saved) saving
 
             Expect.isFalse
                 (effects
@@ -1376,7 +1377,7 @@ let private unitTests =
             let signedOut =
                 send (Msg.RegistrationChecked(checking, registration LocalState.SignedOut)) managing
 
-            let pending, login = apply (ClientEvent.Setup Msg.Login) signedOut
+            let pending, login = update (ClientEvent.Setup Msg.Login) signedOut
 
             let operation =
                 match login with
@@ -1425,7 +1426,7 @@ let private unitTests =
                         provider_readiness = saved.provider_readiness.Add("chatgpt", status)
                     }
 
-                let finished = apply (settings read fresh) closed |> fst
+                let finished = update (settings read fresh) closed |> fst
 
                 Expect.equal
                     finished.conversationDefaults
@@ -1444,10 +1445,10 @@ let private unitTests =
 
                 finished
 
-            let cancelling, cancel = apply (ClientEvent.Setup Msg.Escape) pending
+            let cancelling, cancel = update (ClientEvent.Setup Msg.Escape) pending
             Expect.equal cancel [ ClientEffect.Setup(Effect.CancelLogin operation) ] "wait for worker cleanup"
 
-            apply
+            update
                 (ClientEvent.Setup(
                     Msg.LoginFinished(operation, registration LocalState.SignedOut, LoginOutcome.Cancelled)
                 ))
@@ -1456,7 +1457,7 @@ let private unitTests =
             |> ignore
 
             let raced =
-                apply
+                update
                     (ClientEvent.Setup(
                         Msg.LoginFinished(operation, registration LocalState.Ready, LoginOutcome.SignedIn true)
                     ))
@@ -1476,7 +1477,7 @@ let private unitTests =
                 "Choose model…"
                 "ready credentials can choose a model"
 
-            let finished = apply (ClientEvent.Setup Msg.Advance) connected |> verifyClosed true
+            let finished = update (ClientEvent.Setup Msg.Advance) connected |> verifyClosed true
             let existing = finished |> detail (SettingsDetail.Provider(Some "chatgpt"))
             Expect.stringContains (screen existing) "Manage ChatGPT sign-in" "saved ready provider"
             let verifying, verify = click existing
@@ -1490,14 +1491,14 @@ let private unitTests =
                 | other -> failtestf "Expected an active-workdir settings read, got %O" other
 
             let again, _ =
-                apply (settings verifyId finished.conversationDefaults.Value) verifying
+                update (settings verifyId finished.conversationDefaults.Value) verifying
 
             match again.setup.Value.step with
             | Credential(ChatGpt(_, Checking id)) ->
                 let ready =
                     send (Msg.RegistrationChecked(id, registration LocalState.Refreshable)) again
 
-                let picker, effects = apply (ClientEvent.Setup Msg.ChooseChatGptModel) ready
+                let picker, effects = update (ClientEvent.Setup Msg.ChooseChatGptModel) ready
 
                 match picker.panel.Value.state with
                 | PanelPage.ModelPicker model ->
@@ -1538,7 +1539,7 @@ let private unitTests =
                 "the project is still absent"
 
             let _, effects =
-                apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) draft
+                update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) draft
 
             match sends effects with
             | [ Request.HostStatus _ ] -> ()
@@ -1580,7 +1581,7 @@ let private unitTests =
                     | _ -> None)
 
             let refused, _ =
-                apply
+                update
                     (ClientEvent.Received(
                         ServerFrame.Problem
                             {
@@ -1741,8 +1742,9 @@ let private unitTests =
             let frame =
                 renderScenarioGallery tile palette ignore partial 120 36 SetupWizardView.Compact None
 
-            let buffer, _ = draw 120 36 (focusScenario partial) frame
-            let screen = Array.init 36 buffer.RowText |> String.concat "\n"
+            let screen, _ =
+                draw 120 36 (focusScenario partial) frame |> ClientViewTestFixture.screen
+
             Expect.sequenceEqual drawn [ "glm", true ] "newly installed pack requests a silhouette immediately"
 
             for text in [ "Waking 1 / 8"; "! retry"; "↓ 50%"; "waiting…"; "✓"; "Claude · offline" ] do
@@ -2270,7 +2272,7 @@ let private unitTests =
                     }
                     |> PanelRouter.openPanel (PanelPage.Setup current.model)
 
-                let applied, _ = apply (ClientEvent.Setup saved) client
+                let applied, _ = update (ClientEvent.Setup saved) client
                 Expect.equal applied.preferences confirmed "confirmed preferences reach the workspace"
                 Expect.equal applied.setup.Value.step current.step "keeps the current wizard step"
                 Expect.isNone applied.setup.Value.companionSync "settled"
@@ -2285,7 +2287,7 @@ let private unitTests =
                 |> PanelRouter.openPanel (PanelPage.Setup saving.model)
 
             let launched, _ =
-                apply (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) launching
+                update (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) launching
 
             Expect.isNone launched.setup "model save launches immediately"
 
@@ -2521,7 +2523,7 @@ let private unitTests =
             let model =
                 ClientState.create "/project" "draft"
                 |> chatSettings
-                |> act ClientAction.OpenSetup
+                |> apply ClientAction.OpenSetup
                 |> skipInClient
                 |> send Msg.Advance
                 |> send (edit Field.Key "fixture")
@@ -2531,8 +2533,8 @@ let private unitTests =
 
             for number in [ 4; 3; 2 ] do
                 Expect.equal (stepNumber state.setup.Value) number "current step"
-                Expect.isNone (act ClientAction.DismissOrInterrupt state).setup "Ctrl+C exits immediately"
-                state <- act ClientAction.Escape state
+                Expect.isNone (apply ClientAction.DismissOrInterrupt state).setup "Ctrl+C exits immediately"
+                state <- apply ClientAction.Escape state
                 Expect.equal (stepNumber state.setup.Value) (number - 1) "Escape returns one step"
 
                 Expect.equal
@@ -2540,7 +2542,7 @@ let private unitTests =
                     (state.panel.Value.ControlKey(focusScenario (scenario state)))
                     "focus follows the step"
 
-            Expect.isNone (act ClientAction.Escape state).setup "Escape skips at the roster"
+            Expect.isNone (apply ClientAction.Escape state).setup "Escape skips at the roster"
 
             let pmx, _ =
                 startScenario
@@ -3481,14 +3483,14 @@ let private unitTests =
                     conversationDefaults = Some baseline
                 }
                 |> ClientState.cacheModels (Some baseline) "anthropic" [ old ]
-                |> act ClientAction.OpenSetup
+                |> apply ClientAction.OpenSetup
                 |> skipInClient
                 |> send (Msg.SelectProvider(ProviderChoice.Existing "anthropic"))
                 |> send Msg.Advance
                 |> send (Msg.SelectCredential CredentialChoice.Paste)
                 |> send (edit Field.Key "fixture")
 
-            let waiting, effects = apply (ClientEvent.Setup Msg.Advance) credential
+            let waiting, effects = update (ClientEvent.Setup Msg.Advance) credential
 
             let id =
                 effects
@@ -3537,7 +3539,7 @@ let private unitTests =
 
             let committed, effects =
                 attachWizard saving loaded
-                |> apply (ClientEvent.Setup(Msg.Saved(operation, Ok saved, None)))
+                |> update (ClientEvent.Setup(Msg.Saved(operation, Ok saved, None)))
 
             Expect.equal (cached committed) live "successful save publishes the replacement account"
 
@@ -3549,7 +3551,7 @@ let private unitTests =
 
             for providers in [ Some(Map.ofList [ "anthropic", provider ]); None ] do
                 let refreshed, _ =
-                    apply
+                    update
                         (ClientEvent.Received(
                             ServerFrame.Reply(
                                 projectReadId,
@@ -3756,7 +3758,7 @@ let private unitTests =
             let state =
                 ClientState.create "/project" "draft"
                 |> chatSettings
-                |> act ClientAction.OpenSetup
+                |> apply ClientAction.OpenSetup
                 |> skipInClient
 
             let panel = state.panel.Value
@@ -3971,7 +3973,7 @@ let private unitTests =
                 |> List.length
 
             let cancelled = send Msg.Escape state
-            let partial, effects = apply complete cancelled
+            let partial, effects = update complete cancelled
             Expect.equal (count effects) 1 "completion during cancellation publishes the partial installation"
 
             let partial =
@@ -3979,10 +3981,10 @@ let private unitTests =
                 |> Map.fold (fun state key _ -> send (Msg.DownloadFinished(key, Error "cancelled")) state) partial
 
             Expect.isNone (send Msg.Escape partial).setup "the roster can now close"
-            Expect.equal (apply complete (PanelRouter.pop state) |> snd |> count) 1 "late success also reloads"
+            Expect.equal (update complete (PanelRouter.pop state) |> snd |> count) 1 "late success also reloads"
 
             Expect.equal
-                (apply (ClientEvent.Setup(Msg.DownloadFinished(id, Error "cancelled"))) cancelled
+                (update (ClientEvent.Setup(Msg.DownloadFinished(id, Error "cancelled"))) cancelled
                  |> snd
                  |> count)
                 0
@@ -4555,7 +4557,7 @@ let private unitTests =
                 |> PanelRouter.openPanel (PanelPage.Setup original.model)
 
             let copying, effects =
-                apply (ClientEvent.Setup(Msg.CopyFrameText "selected")) client
+                update (ClientEvent.Setup(Msg.CopyFrameText "selected")) client
 
             let id = copying.setup.Value.copyAttempt.Value
             Expect.equal effects [ ClientEffect.Setup(Effect.Copy(id, "selected")) ] "attached copy owns its receipt"
@@ -4743,8 +4745,7 @@ let private unitTests =
 
             let frame = renderScenario palette ignore wizard 80 24 SetupWizardView.Compact None
 
-            let buffer, _ = draw 80 24 "" frame
-            let screen = Array.init 24 buffer.RowText |> String.concat "\n"
+            let screen, _ = draw 80 24 "" frame |> ClientViewTestFixture.screen
             Expect.stringContains screen "Checking local companions…" "local discovery in progress"
             Expect.isFalse (screen.Contains "Download") "no download offer or explanation flashes"
         testCaseTask "Scan diagnostics reach both the download offer and installed roster"
@@ -5303,7 +5304,7 @@ let private unitTests =
         testCase "Initial unconfigured settings open once; project settings and explicit sessions suppress the wizard"
         <| fun () ->
             let start state snapshot =
-                let pending, effects = apply ClientEvent.LoadConfiguration state
+                let pending, effects = update ClientEvent.LoadConfiguration state
 
                 let id =
                     effects
@@ -5311,7 +5312,7 @@ let private unitTests =
                         | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get _)) -> Some id
                         | _ -> None)
 
-                apply (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(snapshot)))) pending
+                update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(snapshot)))) pending
                 |> fst
 
             let initialState =
@@ -5324,7 +5325,7 @@ let private unitTests =
             let skipped = opened |> send Msg.Escape
             Expect.isNone skipped.setup "Escape goes to landing"
             Expect.isNone (start skipped initial).setup "settings refresh cannot re-open setup"
-            Expect.isSome (skipped |> act ClientAction.ComposerEnter).setup "explicit Enter can still open it"
+            Expect.isSome (skipped |> apply ClientAction.ComposerEnter).setup "explicit Enter can still open it"
 
             Expect.isNone
                 (start
@@ -5366,9 +5367,9 @@ let private unitTests =
             let opened =
                 ClientState.create "/project" "draft"
                 |> chatSettings
-                |> act ClientAction.OpenSetup
+                |> apply ClientAction.OpenSetup
 
-            let closed, effects = apply (ClientEvent.Setup Msg.Cancel) opened
+            let closed, effects = update (ClientEvent.Setup Msg.Cancel) opened
 
             let id =
                 effects
@@ -5391,20 +5392,20 @@ let private unitTests =
                     | _ -> None)
 
             let reply id settings =
-                apply (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(settings))))
+                update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(settings))))
                 >> fst
 
             let waiting, reads =
                 { ClientState.create before "main" with
                     setupLaunch = SetupLaunch.WhenUnconfigured
                 }
-                |> apply ClientEvent.LoadConfiguration
+                |> update ClientEvent.LoadConfiguration
 
             let config, globals =
-                apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Settings)) waiting
+                update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Settings)) waiting
 
             let picker, pathReads =
-                apply (ClientEvent.Act(ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))) config
+                update (ClientEvent.Act(ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))) config
 
             let read =
                 pathReads
@@ -5413,7 +5414,7 @@ let private unitTests =
                     | _ -> None)
 
             let moved, projectReads =
-                apply (ClientEvent.PathPickerRead(read, Ok(PathPickerReadResult.Selected after))) picker
+                update (ClientEvent.PathPickerRead(read, Ok(PathPickerReadResult.Selected after))) picker
 
             let stillWaiting =
                 moved
@@ -5444,7 +5445,7 @@ let private unitTests =
             Expect.isSome (finish initial).setup "a confirmed empty project can open setup"
 
             let failed, _ =
-                apply
+                update
                     (ClientEvent.Received(
                         ServerFrame.Problem
                             {
@@ -5457,13 +5458,13 @@ let private unitTests =
 
             Expect.isNone failed.setup "a failed read cannot confirm an empty project"
             Expect.equal failed.setupLaunch SetupLaunch.WhenUnconfigured "a later successful read can still decide"
-            Expect.isSome (act ClientAction.OpenSetup failed).setup "manual setup stays available"
+            Expect.isSome (apply ClientAction.OpenSetup failed).setup "manual setup stays available"
 
-            let disconnected, _ = apply (ClientEvent.Disconnected "lost") stillWaiting
-            let reconnected, _ = apply ClientEvent.Reconnected disconnected
+            let disconnected, _ = update (ClientEvent.Disconnected "lost") stillWaiting
+            let reconnected, _ = update ClientEvent.Reconnected disconnected
             Expect.isNone reconnected.setup "reconnect alone does not resolve the project"
-            let loading, reads = apply ClientEvent.LoadConfiguration reconnected
-            let retry, duplicate = apply ClientEvent.LoadConfiguration loading
+            let loading, reads = update ClientEvent.LoadConfiguration reconnected
+            let retry, duplicate = update ClientEvent.LoadConfiguration loading
             Expect.isEmpty duplicate "an explicit load reuses the active project read"
 
             Expect.isSome
@@ -5473,7 +5474,7 @@ let private unitTests =
         testCase "Director reacts to setup activity and the starter prompt disappears on edit"
         <| fun () ->
             let initial = ClientState.create "/project" "draft"
-            let waiting = initial |> act ClientAction.OpenSetup
+            let waiting = initial |> apply ClientAction.OpenSetup
 
             let pose now state =
                 let input =
@@ -5512,7 +5513,7 @@ let private unitTests =
             | _ -> failtest "Expected clickable starter"
 
             let action = Seq.exactlyOne actions
-            let prompted, effects = apply (ClientEvent.Act action) workspace
+            let prompted, effects = update (ClientEvent.Act action) workspace
 
             Expect.isFalse
                 (effects
@@ -5525,7 +5526,7 @@ let private unitTests =
             Expect.isFalse (Composer.showsStarter prompted) "typing dismisses starter"
 
             Expect.isFalse
-                (Composer.showsStarter (workspace |> act ClientAction.OpenOmniPalette))
+                (Composer.showsStarter (workspace |> apply ClientAction.OpenOmniPalette))
                 "opening a panel dismisses starter"
     ]
 
@@ -6495,7 +6496,7 @@ let private terminalTests =
                     let pending, id, _ = save wizard
 
                     let workspace, _ =
-                        apply (ClientEvent.Setup(Msg.Saved(id, Ok settings, None))) (attachWizard pending snapshot)
+                        update (ClientEvent.Setup(Msg.Saved(id, Ok settings, None))) (attachWizard pending snapshot)
 
                     Expect.isNone workspace.setup "lands immediately"
                     Expect.equal workspace.focusOrigin.region FocusRegion.Composer "composer focused"

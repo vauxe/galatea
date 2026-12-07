@@ -5,6 +5,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientPanelTestFixture
 
 let private palette = TerminalTheme.createForBackground None
@@ -25,9 +26,6 @@ let private stableBody width pending settled =
     Expect.equal (bodyTop pending tree) (bodyTop settled idleTree) "the body stays in place"
     Expect.equal y idleY "the keybar stays on the same row"
     (buffer, tree, y), (idleBuffer, idleTree, idleY)
-
-let private receive notification state =
-    ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
 let private statusRequest effects =
     effects
@@ -97,7 +95,7 @@ let tests =
 
                 let settled =
                     loading
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             (PanelRouter.activeRequest loading loading.panel.Value).Value,
                             HostReply.Settings(SettingsFixtures.defaults)
@@ -288,7 +286,7 @@ let tests =
 
                 let settled =
                     pending
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             (PanelRouter.activeRequest pending pending.panel.Value).Value,
                             HostReply.History("root", HistoryResponseFixtures.page [] [] None)
@@ -724,7 +722,7 @@ let tests =
                 let loading = initial () |> openPanel PanelKind.Settings
 
                 let config =
-                    receive
+                    note
                         (ServerFrame.Reply(
                             (PanelRouter.activeRequest loading loading.panel.Value).Value,
                             HostReply.Settings(SettingsFixtures.defaults)
@@ -817,7 +815,7 @@ let tests =
 
                 let saved =
                     cover
-                    |> receive (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Saved profile)))
+                    |> note (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Saved profile)))
 
                 Expect.equal saved.panel.Value.scope cover.panel.Value.scope "the foreground panel stays open"
 
@@ -937,7 +935,7 @@ let tests =
 
                 let received =
                     opened
-                    |> receive (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(empty)))
+                    |> note (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(empty)))
 
                 Expect.equal received.focusOrigin.key (Some scroll) "empty reply keeps focus on scroll"
                 Expect.equal (statusState received.panel.Value).snapshot (Some empty) "empty reply is retained"
@@ -946,7 +944,7 @@ let tests =
 
                 let received =
                     refreshed
-                    |> receive (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
 
                 Expect.isNone
                     (PanelRouter.activeRequest received received.panel.Value)
@@ -969,7 +967,7 @@ let tests =
 
                 let accepted =
                     covered
-                    |> receive (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
 
                 let parent, _ = accepted.coveredPanels.Head
 
@@ -990,7 +988,7 @@ let tests =
 
                 let restored =
                     covered
-                    |> receive (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(statusRequest effects, HostReply.HostStatus(statusWithSession)))
                     |> apply ClientAction.ClosePanel
 
                 Expect.equal restored.focusOrigin.key (Some(scope.key "scroll")) "focus returns to the scroll area"
@@ -1005,7 +1003,7 @@ let tests =
 
                 let covered =
                     opened
-                    |> receive (ServerFrame.Reply(oldId, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(oldId, HostReply.HostStatus(statusWithSession)))
                     |> openPanel PanelKind.Rename
 
                 let disconnected, _ =
@@ -1030,7 +1028,7 @@ let tests =
 
                 let accepted =
                     restored
-                    |> receive (ServerFrame.Reply(freshId, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(freshId, HostReply.HostStatus(statusWithSession)))
 
                 Expect.equal
                     (statusState accepted.panel.Value).snapshot
@@ -1146,7 +1144,7 @@ let tests =
 
                 let refused =
                     waiting
-                    |> receive (
+                    |> note (
                         ServerFrame.Problem
                             {
                                 owner = ProblemOwner.Request id
@@ -1160,7 +1158,7 @@ let tests =
 
                 let settled =
                     refused
-                    |> receive (ServerFrame.Reply(statusId, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(statusId, HostReply.HostStatus(statusWithSession)))
 
                 Expect.isNone (PanelRouter.activeRequest settled settled.panel.Value) "the read settles"
 
@@ -1181,7 +1179,7 @@ let tests =
 
                 let stale =
                     second
-                    |> receive (ServerFrame.Reply(firstId, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(firstId, HostReply.HostStatus(statusWithSession)))
 
                 Expect.isNone (statusState stale.panel.Value).snapshot "the obsolete reply leaves the new panel empty"
 
@@ -1192,7 +1190,7 @@ let tests =
 
                 let accepted =
                     stale
-                    |> receive (ServerFrame.Reply(secondId, HostReply.HostStatus(statusWithSession)))
+                    |> note (ServerFrame.Reply(secondId, HostReply.HostStatus(statusWithSession)))
 
                 Expect.equal
                     (statusState accepted.panel.Value).snapshot
@@ -1202,7 +1200,7 @@ let tests =
             testCase "Rename tracks late Session titles until the user changes the text"
             <| fun () ->
                 let notify title =
-                    receive (ServerFrame.Event(HostEvent.Session { root with title = Some title }))
+                    note (ServerFrame.Event(HostEvent.Session { root with title = Some title }))
 
                 let opened = initial () |> openPanel PanelKind.Rename
                 let moved, cursorEffects = routeFocused "Left" opened
@@ -1223,7 +1221,7 @@ let tests =
             <| fun () ->
                 let opened =
                     initial ()
-                    |> receive (ServerFrame.Event(HostEvent.Session { root with title = Some "Host title" }))
+                    |> note (ServerFrame.Event(HostEvent.Session { root with title = Some "Host title" }))
                     |> openPanel PanelKind.Rename
 
                 Expect.equal (renameText opened.panel.Value) "Host title" "the previous title was loaded"
@@ -1231,7 +1229,7 @@ let tests =
 
                 let refreshed =
                     covered
-                    |> receive (ServerFrame.Event(HostEvent.Session { root with title = None }))
+                    |> note (ServerFrame.Event(HostEvent.Session { root with title = None }))
 
                 let returned = refreshed |> apply ClientAction.ClosePanel
                 Expect.equal (renameText returned.panel.Value) "" "the untouched editor follows the cleared title"
@@ -1243,8 +1241,8 @@ let tests =
 
                 let opened =
                     initial ()
-                    |> receive (ServerFrame.Event(HostEvent.Message a))
-                    |> receive (ServerFrame.Event(HostEvent.Message b))
+                    |> note (ServerFrame.Event(HostEvent.Message a))
+                    |> note (ServerFrame.Event(HostEvent.Message b))
                     |> openPanel PanelKind.Rewind
 
                 let prepare input (effects: ClientEffect list) =
@@ -1395,7 +1393,7 @@ let tests =
 
                 let received =
                     call
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             request,
                             HostReply.History("root", HistoryReply.Context QueryResponseFixtures.context)
@@ -1467,7 +1465,7 @@ let tests =
 
                 let original =
                     initial ()
-                    |> receive (ServerFrame.Event(HostEvent.Message input))
+                    |> note (ServerFrame.Event(HostEvent.Message input))
                     |> apply (ClientAction.InspectConversationItem "input:item")
 
                 let action = panelMessage (PanelMsg.Item(ItemMsg.Select "details")) original
@@ -1514,14 +1512,14 @@ let tests =
 
                 let initial =
                     initial ()
-                    |> receive (ServerFrame.Event(HostEvent.Message firstHit))
-                    |> receive (ServerFrame.Event(HostEvent.Message secondHit))
+                    |> note (ServerFrame.Event(HostEvent.Message firstHit))
+                    |> note (ServerFrame.Event(HostEvent.Message secondHit))
 
                 let initial =
                     match ClientRequests.historyRead initial.selected initial with
                     | Some(id, _) ->
                         initial
-                        |> receive (
+                        |> note (
                             ServerFrame.Reply(
                                 id,
                                 HostReply.History("root", HistoryResponseFixtures.page [ firstHit; secondHit ] [] None)
@@ -1552,7 +1550,7 @@ let tests =
                         HostReply.History("root", HistoryResponseFixtures.page [ firstHit; secondHit ] [] cursor)
                     )
 
-                let loaded = searching |> receive (reply (Some "older"))
+                let loaded = searching |> note (reply (Some "older"))
                 let paging, nextEffects = invoke "Enter" (panelKey "more-results" loaded) loaded
                 let pageId, next = requested nextEffects
                 Expect.equal next.cursor (Some "older") "More results sends the accepted cursor"
@@ -1599,7 +1597,7 @@ let tests =
 
                 let latePosition =
                     returned
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             aroundId,
                             HostReply.History("root", HistoryResponseFixtures.page [ firstHit; secondHit ] [] None)
@@ -1615,7 +1613,7 @@ let tests =
 
                 let secondPage =
                     latePosition
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             pageId,
                             HostReply.History("root", HistoryResponseFixtures.page [ thirdHit ] [] None)
@@ -1705,7 +1703,7 @@ let tests =
                     ServerFrame.Event(HostEvent.Session { root with question = Some question })
 
                 let idle = initial ()
-                let opened = idle |> receive offered
+                let opened = idle |> note offered
 
                 Expect.equal
                     (opened.panel |> Option.map _.name)
@@ -1713,7 +1711,7 @@ let tests =
                     "an idle composer auto-opens the gate"
 
                 for action in [ ClientAction.OpenShortcuts; ClientAction.TypeComposerText "@" ] do
-                    let state = idle |> apply action |> receive offered
+                    let state = idle |> apply action |> note offered
                     Expect.isNone state.panel "a live tray keeps its focus when a question arrives"
                     Expect.isTrue (ClientState.hasQuestions state) "the question is still available"
 
@@ -1817,8 +1815,7 @@ let tests =
 
                 let answer = "Long side answer. " |> String.replicate 18
 
-                let answered =
-                    opened |> receive (ServerFrame.Reply(id, HostReply.Btw(target, answer)))
+                let answered = opened |> note (ServerFrame.Reply(id, HostReply.Btw(target, answer)))
 
                 match answered.panel.Value.state with
                 | PanelPage.Btw local -> Expect.equal local.answer (Some answer) "side answer is local to the dock"

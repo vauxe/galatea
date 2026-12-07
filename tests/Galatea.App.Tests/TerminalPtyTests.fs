@@ -1452,38 +1452,12 @@ let private runKeyboardWorkflow remoteClipboard () =
                 )
 
             let snapshot =
-                {
-                    group_id = None
-                    session = workflowSession
+                { QueryResponseFixtures.snapshot workflowSession with
                     selector = selector
-                    title = None
-                    preview = ""
-                    parent = None
-                    state = SessionRunState.Idle
-                    stepping = false
-                    binding =
-                        {
-                            provider = None
-                            model = "custom-model"
-                            reasoning_effort = None
-                            tools = []
-                            permission_mode = SessionPermissionMode.Ask
-                        }
-                    todos = None
-                    question = None
-                    root = workflowSession
-                    profile = None
+                    binding.model = "custom-model"
                     workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
-                    head = None
-                    budget_limit = None
-                    revision = 0L
                     instance = "00112233445566778899aabbccddeeff"
-                    tokens_charged = 0L
-                    context =
-                        {
-                            estimated_tokens = None
-                            window_tokens = 10000L
-                        }
+                    context.window_tokens = 10000L
                 }
 
             do!

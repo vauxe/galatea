@@ -8,15 +8,7 @@ open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-
-let ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
-
-let update event state = ClientTransition.update 0L event state
-let act action state = update (ClientEvent.Act action) state
-let apply action state = act action state |> fst
+open Galatea.App.ClientTransitionFixture
 
 let initial () =
     { ClientState.create "/project" "draft" with

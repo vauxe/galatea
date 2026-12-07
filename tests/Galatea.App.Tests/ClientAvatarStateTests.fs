@@ -1,5 +1,6 @@
 module Galatea.App.ClientAvatarStateTests
 
+open Galatea.App.Fixtures
 open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
@@ -14,6 +15,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientAvatarFixture
 
 let private preferencesTests =
@@ -329,7 +331,7 @@ let private bridgeTests =
                     Expect.equal input.CompletedTurnRevision 0 "no success"
             testCase "new completed compaction produces exactly one revision"
             <| fun () ->
-                let compacting = act (ClientAction.CompactContext None) (state false)
+                let compacting = apply (ClientAction.CompactContext None) (state false)
                 let _, tracker = observe 0. compacting AvatarDirectorFixture.initial
 
                 let compacted =
@@ -383,11 +385,11 @@ let private bridgeTests =
                 Expect.equal input.LastTurnDurationSeconds 4. "client monotonic time"
             testCase "omni palette gazes at workspace and setup is detected"
             <| fun () ->
-                let browsing = state false |> act ClientAction.OpenOmniPalette
+                let browsing = state false |> apply ClientAction.OpenOmniPalette
                 let input, _ = observe 0. browsing AvatarDirectorFixture.initial
                 Expect.isTrue input.IsBrowsingPanel "palette"
                 Expect.isFalse input.IsTypingComposer "empty composer"
-                let setup = state false |> act ClientAction.OpenSetup
+                let setup = state false |> apply ClientAction.OpenSetup
                 let input, _ = observe 0. setup AvatarDirectorFixture.initial
                 Expect.isTrue input.HasSetupPrompt "explicit setup"
             testCase "group active member supplies the character hint"
@@ -540,7 +542,7 @@ let private outcomeTests =
                     |> withItems [ item "live" ItemKind.Assistant ItemState.Complete "new reply" None ]
 
                 let _, tracker = observe 2. finished tracker
-                let drafting = finished |> act (ClientAction.InsertComposerText "next")
+                let drafting = finished |> apply (ClientAction.InsertComposerText "next")
                 let cue, tracker = observe 242. drafting tracker
 
                 Expect.equal
@@ -555,14 +557,14 @@ let private outcomeTests =
                     (DirectorEmotion.Sleepy, DirectorGaze.Composer)
                     "cue remains while typing"
 
-                let sending = drafting |> act ClientAction.ComposerEnter
+                let sending = drafting |> apply ClientAction.ComposerEnter
                 let id = sending.pending |> Map.toList |> List.exactlyOne |> fst
                 let admission, sent = observe 243. sending tracker
                 Expect.isNone admission.CacheAgeSeconds "sending clears the cue before the running snapshot"
 
                 let accepted =
                     sending
-                    |> receive (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Message, "main", "next", 1L)))
+                    |> note (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Message, "main", "next", 1L)))
 
                 Expect.isFalse (accepted.sessions.detail "main").Value.stepping "receipt arrives before stepping"
                 Expect.isFalse (accepted.pending.ContainsKey id) "the send is acknowledged"
@@ -574,7 +576,7 @@ let private outcomeTests =
 
                 let refused =
                     sending
-                    |> receive (
+                    |> note (
                         ServerFrame.Problem
                             {
                                 owner = ProblemOwner.Request id
@@ -600,7 +602,7 @@ let private outcomeTests =
 
                 let receivedShare =
                     sharing
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply("share", HostReply.Accepted(AdmissionKind.Message, "main", "shell-input", 1L))
                     )
 
@@ -634,7 +636,7 @@ let private outcomeTests =
 
                 let _, tracker = observe 0. (snapshot true) AvatarDirectorFixture.initial
                 let _, tracker = observe 1. (snapshot false) tracker
-                let idle = snapshot false |> act (ClientAction.InsertComposerText "next")
+                let idle = snapshot false |> apply (ClientAction.InsertComposerText "next")
                 let cue, tracker = observe 242. idle tracker
                 Expect.equal cue.CacheAgeSeconds (Some 241.) "cache age before submission"
 
@@ -647,7 +649,7 @@ let private outcomeTests =
                 let unaffected, _ = observe 242. unrelated tracker
                 Expect.equal unaffected.CacheAgeSeconds (Some 241.) "another selector leaves the cue visible"
 
-                let sending = act ClientAction.ComposerEnter idle
+                let sending = apply ClientAction.ComposerEnter idle
 
                 match sending.pending |> Map.toList |> List.map snd with
                 | [ {
@@ -728,8 +730,8 @@ let private outcomeTests =
 
                 let sending =
                     idle
-                    |> act (ClientAction.InsertComposerText "hello")
-                    |> act ClientAction.ComposerEnter
+                    |> apply (ClientAction.InsertComposerText "hello")
+                    |> apply ClientAction.ComposerEnter
 
                 let id =
                     match sending.pending |> Map.toList |> List.map (snd >> _.request) with
@@ -741,7 +743,7 @@ let private outcomeTests =
 
                 let acknowledged =
                     sending
-                    |> receive (
+                    |> note (
                         ServerFrame.Reply(
                             id,
                             HostReply.Group(
@@ -766,7 +768,7 @@ let private outcomeTests =
             <| fun () ->
                 let idle = state false
                 let _, tracker = observe 0. idle AvatarDirectorFixture.initial
-                let compacting = act (ClientAction.CompactContext None) idle
+                let compacting = apply (ClientAction.CompactContext None) idle
                 let id = compacting.pending |> Map.toList |> List.exactlyOne |> fst
                 let pending, tracker = observe 1. compacting tracker
                 Expect.isTrue pending.IsThinking "pending compaction holds off sleep"
@@ -862,7 +864,7 @@ let private outcomeTests =
 
                 let empty =
                     reconnecting
-                    |> receive (
+                    |> note (
                         ServerFrame.Problem
                             {
                                 owner = ProblemOwner.Request id
@@ -883,7 +885,7 @@ let private outcomeTests =
                 let task id =
                     HistoryResponseFixtures.task "main" id id "read" TaskRunState.Running
 
-                let running = state true |> receive (ServerFrame.Event(HostEvent.Task(task "old")))
+                let running = state true |> note (ServerFrame.Event(HostEvent.Task(task "old")))
                 let _, tracker = observe 1. running AvatarDirectorFixture.initial
 
                 let offline =
@@ -902,7 +904,7 @@ let private outcomeTests =
 
                 let refreshed =
                     reconnecting
-                    |> receive (ServerFrame.Reply(id, HostReply.SessionDetail(session false)))
+                    |> note (ServerFrame.Reply(id, HostReply.SessionDetail(session false)))
 
                 Expect.equal
                     (ClientState.activeCalls "main" refreshed |> List.map _.call)
@@ -916,13 +918,12 @@ let private outcomeTests =
                 let stillIdle, tracker = observe 5. refreshed tracker
                 Expect.equal stillIdle.CacheAgeSeconds (Some 4.) "the retained call also stays stale on later frames"
 
-                let newCall = refreshed |> receive (ServerFrame.Event(HostEvent.Task(task "new")))
+                let newCall = refreshed |> note (ServerFrame.Event(HostEvent.Task(task "new")))
                 let activity, tracker = observe 6. newCall tracker
                 Expect.isTrue activity.IsRunningTool "a new call is live"
                 Expect.equal tracker.LastModelActivityAt (Some 6.) "new work refreshes the clock"
 
-                let nextTurn =
-                    newCall |> receive (ServerFrame.Event(HostEvent.Session(session true)))
+                let nextTurn = newCall |> note (ServerFrame.Event(HostEvent.Session(session true)))
 
                 let input, tracker = observe 7. nextTurn tracker
                 Expect.isTrue tracker.Stepping "a new turn is observed"
@@ -1092,8 +1093,7 @@ let private outcomeTests =
                 let page = HistoryResponseFixtures.page [ historical ] [] None
 
                 let replayed =
-                    loading
-                    |> receive (ServerFrame.Reply(historyId, HostReply.History("main", page)))
+                    loading |> note (ServerFrame.Reply(historyId, HostReply.History("main", page)))
 
                 Expect.isNone (ClientRequests.historyRead "main" replayed) "catch-up finished"
                 Expect.isTrue (replayed.conversations["main"].items.ContainsKey "input:historical") "notice was loaded"
@@ -1114,7 +1114,7 @@ let private outcomeTests =
                     HistoryResponseFixtures.notice "main" "live" (Some "historical") 3L "Live failure."
 
                 let input, tracker =
-                    observe 4. (replayed |> receive (ServerFrame.Event(HostEvent.Message live))) tracker
+                    observe 4. (replayed |> note (ServerFrame.Event(HostEvent.Message live))) tracker
 
                 Expect.isTrue tracker.HasError "a live notice still latches an error"
 
@@ -1232,7 +1232,7 @@ let private outcomeTests =
                         item "tail" ItemKind.Assistant ItemState.Complete "before" None |> ordered 10L
 
                     let snapshot = state false |> withItems [ tail ]
-                    let compacting = act (ClientAction.CompactContext None) snapshot
+                    let compacting = apply (ClientAction.CompactContext None) snapshot
                     let _, tracker = observe 0. compacting AvatarDirectorFixture.initial
                     Expect.isTrue tracker.Compacting "request is active"
 
@@ -1280,7 +1280,7 @@ let private outcomeTests =
                     item "tail" ItemKind.Assistant ItemState.Complete "before" None |> ordered 10L
 
                 let first =
-                    state false |> withItems [ before ] |> act (ClientAction.CompactContext None)
+                    state false |> withItems [ before ] |> apply (ClientAction.CompactContext None)
 
                 let _, tracker = observe 0. first AvatarDirectorFixture.initial
 
@@ -1291,7 +1291,7 @@ let private outcomeTests =
                 let failed = { first with pending = Map.empty } |> withItems [ before; failure ]
                 let input, tracker = observe 1. failed tracker
                 Expect.isTrue input.HasError "first compact failed"
-                let retry = act (ClientAction.CompactContext None) failed
+                let retry = apply (ClientAction.CompactContext None) failed
                 let input, tracker = observe 2. retry tracker
                 Expect.isFalse input.HasError "new operation clears the old error"
                 Expect.isTrue tracker.Compacting "new compact request is tracked"
@@ -1309,7 +1309,7 @@ let private outcomeTests =
                     item "tail" ItemKind.Assistant ItemState.Complete "before" None |> ordered 10L
 
                 let compacting =
-                    state false |> withItems [ tail ] |> act (ClientAction.CompactContext None)
+                    state false |> withItems [ tail ] |> apply (ClientAction.CompactContext None)
 
                 let _, tracker = observe 0. compacting AvatarDirectorFixture.initial
 

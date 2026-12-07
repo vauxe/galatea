@@ -7,9 +7,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-
-let private act action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state
+open Galatea.App.ClientTransitionFixture
 
 let private sentId effects =
     effects
@@ -52,38 +50,11 @@ let private withSession sessionState runningCalls blockedCalls =
     let initial = ClientState.create (absolutePath "/project") "first"
 
     let session =
-        {
-            group_id = None
-            session = "session-1"
+        { QueryResponseFixtures.snapshot "session-1" with
             selector = "first"
-            title = None
-            preview = ""
-            parent = None
             state = sessionState
             stepping = sessionState = SessionRunState.Running
-            binding =
-                {
-                    provider = None
-                    model = "fixture"
-                    reasoning_effort = None
-                    tools = []
-                    permission_mode = SessionPermissionMode.Ask
-                }
-            todos = None
-            question = None
-            root = "session-1"
-            profile = None
-            workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-            head = None
-            budget_limit = None
-            revision = 0L
-            instance = "fixture"
-            tokens_charged = 0L
-            context =
-                {
-                    estimated_tokens = None
-                    window_tokens = 1000L
-                }
+            binding.model = "fixture"
         }
 
     let taskWithState taskState callId =

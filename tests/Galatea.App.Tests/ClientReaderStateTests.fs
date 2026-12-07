@@ -6,6 +6,11 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
+open System.Collections.Generic
+open System.IO
+open Galatea.App
+open Galatea.Terminal
+open Galatea.App.ClientTransitionFixture
 
 let private retainedId (item: ClientItem) =
     let id = item.record.Value
@@ -62,9 +67,6 @@ let private existingTests =
                     let openConversation =
                         ClientEvent.Act(ClientAction.FocusRegion FocusRegion.Conversation)
 
-                    let act action (state: ClientSnapshot) =
-                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
-
                     let initial = ClientTransition.update 0L openConversation initial |> fst
 
                     let entry =
@@ -84,7 +86,8 @@ let private existingTests =
                     let start =
                         ClientTransition.commitPreparedReaders (Map.ofList [ key, reader ]) initial
 
-                    let read action = act (ClientAction.Reader(key, action))
+                    let read action =
+                        apply (ClientAction.Reader(key, action))
 
                     for action in [ ReaderAction.Scroll 3; ReaderAction.Page 1; ReaderAction.JumpToLatest ] do
                         let next = start |> read action
@@ -129,7 +132,7 @@ let private existingTests =
 
                     let shiftedUp =
                         bottom
-                        |> act (ClientAction.FocusRegion FocusRegion.Conversation)
+                        |> apply (ClientAction.FocusRegion FocusRegion.Conversation)
                         |> ClientTransition.commitPreparedReaders (
                             Map.ofList [ key, (bottom.interaction.reader key).Layout(30, 2) ]
                         )
@@ -147,7 +150,7 @@ let private existingTests =
                     Expect.equal latest.focusOrigin.region FocusRegion.Conversation "End preserves reader focus"
                     Expect.equal (latest.interaction.reader key).SelectedText selected "End preserves the selection"
 
-                    let covered = shiftedUp |> act (ClientAction.OpenPanel PanelKind.Close)
+                    let covered = shiftedUp |> apply (ClientAction.OpenPanel PanelKind.Close)
                     let latestBehindPanel = covered |> read ReaderAction.JumpToLatest
                     Expect.equal latestBehindPanel.panel covered.panel "the panel stays open"
                     Expect.equal latestBehindPanel.focusOrigin covered.focusOrigin "the panel retains focus"
@@ -161,10 +164,7 @@ let private existingTests =
                     let key = initial.readerKey
                     let toggle = ClientEvent.Act(ClientAction.Reader(key, ReaderAction.ExpandFocused))
 
-                    let update event state =
-                        ClientTransition.update 0L event state |> fst
-
-                    let opened = update toggle initial
+                    let opened = handle toggle initial
                     let expanded = opened.interaction.reader key
                     Expect.isTrue (expanded.Entry source.id).Value.expanded "Enter expands the block"
 
@@ -173,7 +173,7 @@ let private existingTests =
                     let navigated =
                         ClientTransition.commitPreparedReaders (Map.ofList [ key, expanded.SetCursor cursor ]) opened
 
-                    let collapsed = update toggle navigated
+                    let collapsed = handle toggle navigated
                     let reader = collapsed.interaction.reader key
                     Expect.isFalse (reader.Entry source.id).Value.expanded "Enter collapses the block"
 
@@ -208,8 +208,6 @@ let private existingTests =
                                     false
                                 )
                         }
-
-                    let update event state = ClientTransition.update 0L event state
 
                     let loading, _ =
                         update (ClientEvent.Received(ServerFrame.Event(HostEvent.Message message))) initial
@@ -713,21 +711,16 @@ let private existingTests =
                                                                         })) -> Some(id, record, field, range.offset)
                                 | _ -> None)
 
-                        let step event state = ClientTransition.update 0L event state
-
-                        let act action state =
-                            step (ClientEvent.Act action) state |> fst
-
                         let reader (state: ClientSnapshot) =
                             (state.interaction.reader state.readerKey).Layout(80, 24)
 
                         let search =
                             withItem source
                             |> ClientPresentationFixture.initialize 80 24
-                            |> act (ClientAction.OpenPanel PanelKind.Search)
+                            |> apply (ClientAction.OpenPanel PanelKind.Search)
 
                         let search =
-                            act
+                            apply
                                 (ClientAction.PanelMessage(
                                     search.panel.Value.scope,
                                     PanelMsg.Search(SearchMsg.Edit(Galatea.Terminal.TextEditor "needle"))
@@ -739,7 +732,7 @@ let private existingTests =
                         let target = HistoryTarget.displayed source.record.Value source.id
 
                         let loading, effects =
-                            step (ClientEvent.Act(ClientAction.RevealSearchResult target)) search
+                            update (ClientEvent.Act(ClientAction.RevealSearchResult target)) search
 
                         Expect.isEmpty (recordReads effects) "the detail stays folded during the history request"
 
@@ -750,7 +743,7 @@ let private existingTests =
                                 | _ -> None)
 
                         let revealed, effects =
-                            step
+                            update
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
                                         request,
@@ -775,7 +768,7 @@ let private existingTests =
                         Expect.isTrue (shown.Entry source.id).Value.expanded "search opens the matching block"
                         Expect.equal shown.SelectedText "Needle" "the displayed match is selected"
 
-                        let returned = act ClientAction.ReturnToSearch revealed
+                        let returned = apply ClientAction.ReturnToSearch revealed
                         Expect.isFalse (reader returned).Entries.Head.expanded "return restores the original fold"
                         Expect.equal (returned.panel |> Option.map _.name) (Some PanelKind.Search) "Search is restored"
 
@@ -1203,9 +1196,6 @@ let private existingTests =
                                     []
                                 )
                         }
-
-                    let update = ClientTransition.update 0L
-                    let act action = update (ClientEvent.Act action)
 
                     let request effects =
                         effects
@@ -2282,539 +2272,514 @@ let private existingTests =
     ]
 
 
-module private Presentation =
+open Galatea.App.ClientViewTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+let private presentationTests =
+    testList
+        "reader presentation/unit"
+        [
+            testCase "one line up pins immediately and streaming preserves the anchor"
+            <| fun () ->
+                let body = String.concat "\n" [ for n in 1..25 -> string n ]
+                let reader = TranscriptState().SetEntries([ textEntry body ]).Layout(80, 4)
+                let locked = reader.Scroll(-1)
+                Expect.isFalse locked.Follow "one line breaks follow"
+                let grown = locked.SetEntries([ textEntry (body + "\n26\n27") ]).Layout(80, 4)
+                Expect.equal grown.Top locked.Top "append never yanks a pinned viewport"
+                Expect.equal grown.LinesBelow 3 "horizon counts unread visual lines"
+                Expect.isTrue (grown.JumpToLatest()).Follow "End reattaches"
 
-    open Galatea.App.ClientViewTestFixture
+                let short =
+                    TranscriptState().SetEntries([ textEntry "short" ]).Layout(80, 4).Scroll(-1)
 
-    let tests =
-        testList
-            "reader presentation/unit"
-            [
-                testCase "one line up pins immediately and streaming preserves the anchor"
-                <| fun () ->
-                    let body = String.concat "\n" [ for n in 1..25 -> string n ]
-                    let reader = TranscriptState().SetEntries([ textEntry body ]).Layout(80, 4)
-                    let locked = reader.Scroll(-1)
-                    Expect.isFalse locked.Follow "one line breaks follow"
-                    let grown = locked.SetEntries([ textEntry (body + "\n26\n27") ]).Layout(80, 4)
-                    Expect.equal grown.Top locked.Top "append never yanks a pinned viewport"
-                    Expect.equal grown.LinesBelow 3 "horizon counts unread visual lines"
-                    Expect.isTrue (grown.JumpToLatest()).Follow "End reattaches"
+                Expect.isFalse short.Follow "even a pre-overflow upward gesture locks"
+                let state = running ()
 
-                    let short =
-                        TranscriptState().SetEntries([ textEntry "short" ]).Layout(80, 4).Scroll(-1)
-
-                    Expect.isFalse short.Follow "even a pre-overflow upward gesture locks"
-                    let state = running ()
-
-                    let state =
-                        { state with
-                            interaction =
-                                { state.interaction with
-                                    readers = state.interaction.readers.Add(state.readerKey, grown)
-                                }
-                        }
-
-                    Expect.stringContains
-                        (BottomChrome.horizonSpans palette 100 0 state |> spansText)
-                        "⠋ ↓ 3 new lines · End"
-                        "background work uses the latest landmark while scrolled up"
-                testCase "folded read groups expose combined readable content in Item inspection"
-                <| fun () ->
-                    let state =
-                        ready ()
-                        |> ClientConversations.add
-                            "s"
-                            { tool "read-a" "read" "/src/A.fs" with
-                                textContent = ClientText.ofString "first file"
+                let state =
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                readers = state.interaction.readers.Add(state.readerKey, grown)
                             }
-                        |> ClientConversations.add
-                            "s"
-                            { tool "read-b" "read" "/src/B.fs" with
-                                textContent = ClientText.ofString "second file"
-                            }
-                        |> ClientPresentationFixture.initialize 100 24
+                    }
 
-                    let group = (state.interaction.reader state.readerKey).Entries.Head
-                    let inspected = state |> act (ClientAction.InspectConversationItem group.id)
-
-                    let inspection =
-                        match inspected.panel.Value.state with
-                        | PanelPage.Item local -> local.inspection
-                        | page -> failtestf "Expected Item, got %O" page
-
-                    Expect.equal inspected.panel.Value.name PanelKind.Item "opens Item inspection"
-                    Expect.isFalse inspection.fromSelection "inspects the full group"
-
-                    for content in [ "A.fs"; "first file"; "B.fs"; "second file" ] do
-                        Expect.stringContains inspection.text content "both calls remain readable"
-                testCase "an adjacent read preserves active selection on an existing read header"
-                <| fun () ->
-                    let state =
-                        ready ()
-                        |> ClientConversations.add "s" (tool "read-a" "read" "/src/A.fs")
-                        |> ClientPresentationFixture.initialize 100 24
-
-                    let reader = (state.interaction.reader state.readerKey).Layout(98, 20)
-                    let entry = reader.Entries.Head
-
-                    let selected =
-                        reader
-                            .BeginSelectionAt(TranscriptPosition.Summary { entryId = entry.id; offset = 0 })
-                            .ExtendSelectionAt(
-                                TranscriptPosition.Summary
-                                    {
-                                        entryId = entry.id
-                                        offset = entry.label.Length
-                                    }
-                            )
-
-                    Expect.isNonEmpty selected.SelectedText "the first read header owns an active selection"
-
-                    let state =
-                        state
-                        |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, selected ])
-
-                    let updated =
-                        state
-                        |> ClientConversations.add "s" (tool "read-b" "read" "/src/B.fs")
-                        |> ClientPresentationFixture.refresh state 100 24
-
-                    let reader = updated.interaction.reader updated.readerKey
-                    Expect.equal reader.SelectedText selected.SelectedText "selected header text survives"
-                    Expect.equal reader.Selection selected.Selection "selection endpoints keep their identities"
-                    Expect.equal (reader.Entries |> List.map _.id) [ "read-a"; "read-b" ] "selected call stays unfolded"
-                testCase "End and the horizon landmark both dispatch reattachment"
-                <| fun () ->
-                    let state = running ()
-
-                    let reader =
-                        TranscriptState()
-                            .SetEntries([ textEntry (String.replicate 40 "line\n") ])
-                            .Layout(98, 10)
-                            .Scroll(-1)
-
-                    let state =
-                        { state with
-                            interaction =
-                                { state.interaction with
-                                    readers = state.interaction.readers.Add(state.readerKey, reader)
-                                }
+                Expect.stringContains
+                    (BottomChrome.horizonSpans palette 100 0 state |> spansText)
+                    "⠋ ↓ 3 new lines · End"
+                    "background work uses the latest landmark while scrolled up"
+            testCase "folded read groups expose combined readable content in Item inspection"
+            <| fun () ->
+                let state =
+                    ready ()
+                    |> ClientConversations.add
+                        "s"
+                        { tool "read-a" "read" "/src/A.fs" with
+                            textContent = ClientText.ofString "first file"
                         }
+                    |> ClientConversations.add
+                        "s"
+                        { tool "read-b" "read" "/src/B.fs" with
+                            textContent = ClientText.ofString "second file"
+                        }
+                    |> ClientPresentationFixture.initialize 100 24
 
-                    let actions = ResizeArray<ClientAction>()
-                    let _, tree = renderWith actions.Add 100 24 false state
+                let group = (state.interaction.reader state.readerKey).Entries.Head
+                let inspected = state |> apply (ClientAction.InspectConversationItem group.id)
 
-                    let editor =
-                        UiLayout.tryFind (fun node -> node.Element.Key = ComposerControl.Editor.key) tree
-                        |> Option.get
+                let inspection =
+                    match inspected.panel.Value.state with
+                    | PanelPage.Item local -> local.inspection
+                    | page -> failtestf "Expected Item, got %O" page
 
-                    (configured editor).TryFind(KeyPress.Of Key.End)
-                    |> Option.get
-                    |> fun press -> press ()
+                Expect.equal inspected.panel.Value.name PanelKind.Item "opens Item inspection"
+                Expect.isFalse inspection.fromSelection "inspects the full group"
 
-                    Expect.equal
-                        (List.ofSeq actions)
-                        [ ClientAction.JumpToLatest ]
-                        "End on the composer reattaches without editing"
+                for content in [ "A.fs"; "first file"; "B.fs"; "second file" ] do
+                    Expect.stringContains inspection.text content "both calls remain readable"
+            testCase "an adjacent read preserves active selection on an existing read header"
+            <| fun () ->
+                let state =
+                    ready ()
+                    |> ClientConversations.add "s" (tool "read-a" "read" "/src/A.fs")
+                    |> ClientPresentationFixture.initialize 100 24
 
-                    actions.Clear()
+                let reader = (state.interaction.reader state.readerKey).Layout(98, 20)
+                let entry = reader.Entries.Head
 
-                    let rule =
-                        UiLayout.tryFind (fun node -> node.Element.Key = "horizon.latest") tree
-                        |> Option.get
-
-                    Galatea.App.ClientPanelTestFixture.clickAt rule.Bounds.X rule.Bounds.Y tree state
-                    |> ignore
-
-                    Expect.equal
-                        (List.ofSeq actions)
-                        [ ClientAction.JumpToLatest ]
-                        "landmark click uses the same pure action"
-            ]
-
-
-module private Rewind =
-    open Galatea.Terminal
-    open Galatea.App.ClientViewTestFixture
-
-    let private historyId effects =
-        effects
-        |> List.pick (function
-            | ClientEffect.Send(Request.ReadHistory(id,
-                                                    {
-                                                        view = HistoryReadView.Conversation _
-                                                    })) -> Some id
-            | _ -> None)
-
-    let private initial () =
-        let connected =
-            { ready () with
-                connection = ConnectionState.Connected
-            }
-
-        let created, effects =
-            ClientTransition.update 0L (ClientEvent.Act(ClientAction.LoadHistory(None, None))) connected
-
-        let id = historyId effects
-
-        let messages =
-            [
-                for index in 1L .. 8L do
-                    let input = sprintf "u%d" index
-                    let parent = Some(sprintf "a%d" (index - 1L))
-                    yield HistoryResponseFixtures.user "s" input parent (index * 2L) (sprintf "Prompt %02d" index)
-
-                    yield
-                        HistoryResponseFixtures.assistant
-                            "s"
-                            (sprintf "a%d" index)
-                            (Some input)
-                            (index * 2L + 1L)
-                            (sprintf "Answer %02d\nsecond line\nthird line" index)
-                            []
-            ]
-
-        created
-        |> note (ServerFrame.Reply(id, HostReply.History("s", HistoryResponseFixtures.page messages [] (Some "older"))))
-
-    let private frame width height state =
-        let _, arranged = render width height false state
-
-        let bounds key =
-            UiLayout.tryFind (fun node -> node.Element.Key = key) arranged
-            |> Option.map _.Bounds
-
-        let layout (viewport: Rect) reader =
-            (TranscriptPane.conversationLayout state viewport.Width viewport.Height reader).reader
-
-        let prepared =
-            ClientPresentation.prepareReaderLayouts layout (Set.singleton state.readerKey) bounds state
-
-        let buffer, arranged = render width height false prepared
-        prepared, buffer, ClientViewTestFixture.bounds "conversation" arranged
-
-    let private select input (state: ClientSnapshot) =
-        act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rewind(RewindMsg.Select input))) state
-
-    let private visibleTarget input (state, buffer: CellBuffer, bounds: Rect) =
-        let reader = state.interaction.reader state.readerKey
-
-        let viewport =
-            TranscriptPane.conversationLayout state bounds.Width bounds.Height reader
-
-        let id = "input:" + input
-
-        let body =
-            viewport.reader.VisibleRows
-            |> Array.tryFindIndex (fun row -> row.entryId = id && row.sourceStart >= 0)
-
-        Expect.isSome body "the selected prompt text is inside the docked conversation viewport"
-        let row = bounds.Y + viewport.topInset + body.Value
-        Expect.isLessThan row (bounds.Y + bounds.Height) "the prompt is above the Rewind dock"
-        let text = (reader.Entry id).Value.text
-        let column = (buffer.RowText row).IndexOf(text, StringComparison.Ordinal)
-        Expect.isGreaterThanOrEqual column 0 "the prompt is drawn below the sticky previous-user bar"
-        Expect.equal buffer[column, row].Style.Foreground palette.Accent "the selected prompt is highlighted"
-
-        Expect.isFalse
-            ((buffer[column, row].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
-            "the selected prompt is not dimmed"
-
-        Expect.isNone reader.Cursor "scrubbing leaves no text cursor"
-
-    let tests =
-        testList
-            "rewind/unit"
-            [
-                testCase "opening rewind reanchors the latest prompt at the actual docked height"
-                <| fun () ->
-                    for width, height in [ 80, 24; 110, 36; 60, 40; 160, 16 ] do
-                        let before, _, full = initial () |> frame width height
-                        let reader = before.interaction.reader before.readerKey
-
-                        let targetRow =
-                            reader.Rows
-                            |> Array.findIndex (fun row -> row.entryId = "input:u8" && row.sourceStart >= 0)
-
-                        Expect.isGreaterThan
-                            targetRow
-                            (reader.Rows.Length - full.Height)
-                            "the target exercises full-height bottom clamping"
-
-                        let opened =
-                            before |> act (ClientAction.OpenPanel PanelKind.Rewind) |> frame width height
-
-                        let _, _, docked = opened
-                        Expect.isLessThan docked.Height full.Height "the dock shrinks the conversation in this frame"
-                        visibleTarget "u8" opened
-
-                testCase "rewind selection scrolls earlier and later prompts and dims subsequent turns"
-                <| fun () ->
-                    let opened = initial () |> act (ClientAction.OpenPanel PanelKind.Rewind)
-
-                    let mutable state, _, _ = frame 80 24 opened
-
-                    for input in [ "u2"; "u1"; "u5"; "u8"; "u3" ] do
-                        let prepared, buffer, bounds = state |> select input |> frame 80 24
-                        visibleTarget input (prepared, buffer, bounds)
-                        let reader = prepared.interaction.reader prepared.readerKey
-
-                        Expect.equal
-                            prepared.panel.Value.state.meta.transcriptOverlay
-                            (TranscriptOverlay.GhostAfter("input:" + input))
-                            "scrolling and painting share the same target"
-
-                        let viewport =
-                            TranscriptPane.conversationLayout prepared bounds.Width bounds.Height reader
-
-                        let answerRow =
-                            viewport.reader.VisibleRows
-                            |> Array.findIndex (fun row ->
-                                row.entryId = "stream:" + input && row.text.Contains "Answer")
-
-                        let y = bounds.Y + viewport.topInset + answerRow
-                        let x = (buffer.RowText y).IndexOf("Answer", StringComparison.Ordinal)
-                        Expect.isGreaterThanOrEqual x 0 "the subsequent answer is visible"
-                        Expect.equal buffer[x, y].Style.Foreground palette.Muted "later text uses the muted color"
-
-                        Expect.isTrue
-                            ((buffer[x, y].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
-                            "later text is drawn dimmed"
-
-                        state <- prepared
-
-                testCase "Automatic Rewind paging preserves the selected record and previews a newly loaded prompt"
-                <| fun () ->
-                    let loading, effects =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rewind))
-                            (initial ())
-
-                    let older = HistoryResponseFixtures.user "s" "u0" None 1L "Oldest prompt"
-
-                    let loaded =
-                        loading
-                        |> note (
-                            ServerFrame.Reply(
-                                historyId effects,
-                                HostReply.History("s", HistoryResponseFixtures.page [ older ] [] None)
-                            )
+                let selected =
+                    reader
+                        .BeginSelectionAt(TranscriptPosition.Summary { entryId = entry.id; offset = 0 })
+                        .ExtendSelectionAt(
+                            TranscriptPosition.Summary
+                                {
+                                    entryId = entry.id
+                                    offset = entry.label.Length
+                                }
                         )
 
-                    visibleTarget "u8" (loaded |> frame 80 24)
-                    let selected = loaded |> select "u0" |> frame 80 24
-                    visibleTarget "u0" selected
-                    let state, _, _ = selected
-                    Expect.equal (state.interaction.reader state.readerKey).Top 0 "the oldest prompt anchors at the top"
+                Expect.isNonEmpty selected.SelectedText "the first read header owns an active selection"
 
-                testCase "leaving active or covered rewind restores the source scroll across session switches and forks"
-                <| fun () ->
-                    for covered in [ false; true ] do
-                        for fork in [ false; true ] do
-                            let before, _, _ = initial () |> frame 80 24
-                            let key = before.readerKey
-                            let original = before.interaction.reader key
-                            Expect.isTrue original.Follow "the source starts following"
+                let state =
+                    state
+                    |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, selected ])
 
-                            let preview, _, _ =
-                                before
-                                |> act (ClientAction.OpenPanel PanelKind.Rewind)
-                                |> select "u2"
-                                |> frame 80 24
+                let updated =
+                    state
+                    |> ClientConversations.add "s" (tool "read-b" "read" "/src/B.fs")
+                    |> ClientPresentationFixture.refresh state 100 24
 
-                            Expect.isFalse
-                                (preview.interaction.reader key).Follow
-                                "the preview scrolls away from live follow"
+                let reader = updated.interaction.reader updated.readerKey
+                Expect.equal reader.SelectedText selected.SelectedText "selected header text survives"
+                Expect.equal reader.Selection selected.Selection "selection endpoints keep their identities"
+                Expect.equal (reader.Entries |> List.map _.id) [ "read-a"; "read-b" ] "selected call stays unfolded"
+            testCase "End and the horizon landmark both dispatch reattachment"
+            <| fun () ->
+                let state = running ()
 
-                            let departing, forkRequest =
-                                if fork then
-                                    let next, effects =
-                                        ClientTransition.update
-                                            0L
-                                            (ClientEvent.Act(ClientAction.ForkBeforePrompt "u2"))
-                                            preview
+                let reader =
+                    TranscriptState().SetEntries([ textEntry (String.replicate 40 "line\n") ]).Layout(98, 10).Scroll(-1)
 
-                                    let id =
-                                        effects
-                                        |> List.pick (function
-                                            | ClientEffect.Send(Request.Control(id, ControlRequest.Fork(_, selector, _))) ->
-                                                Some(id, SessionTarget.ofSelector selector)
-                                            | _ -> None)
+                let state =
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                readers = state.interaction.readers.Add(state.readerKey, reader)
+                            }
+                    }
 
-                                    next, Some id
-                                else
-                                    preview, None
+                let actions = ResizeArray<ClientAction>()
+                let _, tree = renderWith actions.Add 100 24 false state
 
-                            let departing =
-                                if covered then
-                                    departing |> act (ClientAction.OpenPanel PanelKind.Settings)
-                                else
-                                    departing
+                let editor =
+                    UiLayout.tryFind (fun node -> node.Element.Key = ComposerControl.Editor.key) tree
+                    |> Option.get
 
-                            let away =
-                                match forkRequest with
-                                | Some(id, forkId) ->
-                                    departing
-                                    |> note (
-                                        ServerFrame.Reply(
-                                            id,
-                                            HostReply.Accepted(AdmissionKind.Control, forkId, "fork-record", 20L)
-                                        )
-                                    )
-                                | None -> departing |> act (ClientAction.SelectSession "other")
+                (configured editor).TryFind(KeyPress.Of Key.End)
+                |> Option.get
+                |> fun press -> press ()
 
-                            Expect.equal
-                                away.selected
-                                (forkRequest |> Option.map snd |> Option.defaultValue "other")
-                                "navigation reaches the other conversation"
+                Expect.equal
+                    (List.ofSeq actions)
+                    [ ClientAction.JumpToLatest ]
+                    "End on the composer reattaches without editing"
 
-                            Expect.isNone away.panel "navigation dismisses active panels"
-                            Expect.isEmpty away.coveredPanels "navigation dismisses covered panels"
+                actions.Clear()
 
-                            Expect.isTrue
-                                (away.interaction.reader key).Follow
-                                "the source bookmark is restored before returning"
+                let rule =
+                    UiLayout.tryFind (fun node -> node.Element.Key = "horizon.latest") tree
+                    |> Option.get
 
-                            let returned, _, _ = away |> act (ClientAction.SelectSession "s") |> frame 80 24
-                            let restored = returned.interaction.reader key
-                            Expect.isTrue restored.Follow "the source follows again after returning"
-                            Expect.equal restored.Top original.Top "the original source scroll returns"
+                Galatea.App.ClientPanelTestFixture.clickAt rule.Bounds.X rule.Bounds.Y tree state
+                |> ignore
 
-                            Expect.equal
-                                restored.VisibleRows
-                                original.VisibleRows
-                                "the original source viewport returns"
+                Expect.equal
+                    (List.ofSeq actions)
+                    [ ClientAction.JumpToLatest ]
+                    "landmark click uses the same pure action"
+        ]
 
-                testCase "accepted rewind retires its active or covered panel without restoring the old scroll"
-                <| fun () ->
-                    for covering in [ None; Some PanelKind.Settings; Some PanelKind.ModelPicker ] do
+
+open Galatea.App.ClientViewTestFixture
+
+let private historyId effects =
+    effects
+    |> List.pick (function
+        | ClientEffect.Send(Request.ReadHistory(id,
+                                                {
+                                                    view = HistoryReadView.Conversation _
+                                                })) -> Some id
+        | _ -> None)
+
+let private initial () =
+    let connected =
+        { ready () with
+            connection = ConnectionState.Connected
+        }
+
+    let created, effects =
+        ClientTransition.update 0L (ClientEvent.Act(ClientAction.LoadHistory(None, None))) connected
+
+    let id = historyId effects
+
+    let messages =
+        [
+            for index in 1L .. 8L do
+                let input = sprintf "u%d" index
+                let parent = Some(sprintf "a%d" (index - 1L))
+                yield HistoryResponseFixtures.user "s" input parent (index * 2L) (sprintf "Prompt %02d" index)
+
+                yield
+                    HistoryResponseFixtures.assistant
+                        "s"
+                        (sprintf "a%d" index)
+                        (Some input)
+                        (index * 2L + 1L)
+                        (sprintf "Answer %02d\nsecond line\nthird line" index)
+                        []
+        ]
+
+    created
+    |> note (ServerFrame.Reply(id, HostReply.History("s", HistoryResponseFixtures.page messages [] (Some "older"))))
+
+let private frame width height state =
+    let _, arranged = render width height false state
+
+    let bounds key =
+        UiLayout.tryFind (fun node -> node.Element.Key = key) arranged
+        |> Option.map _.Bounds
+
+    let layout (viewport: Rect) reader =
+        (TranscriptPane.conversationLayout state viewport.Width viewport.Height reader).reader
+
+    let prepared =
+        ClientPresentation.prepareReaderLayouts layout (Set.singleton state.readerKey) bounds state
+
+    let buffer, arranged = render width height false prepared
+    prepared, buffer, ClientViewTestFixture.bounds "conversation" arranged
+
+let private select input (state: ClientSnapshot) =
+    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rewind(RewindMsg.Select input))) state
+
+let private visibleTarget input (state, buffer: CellBuffer, bounds: Rect) =
+    let reader = state.interaction.reader state.readerKey
+
+    let viewport =
+        TranscriptPane.conversationLayout state bounds.Width bounds.Height reader
+
+    let id = "input:" + input
+
+    let body =
+        viewport.reader.VisibleRows
+        |> Array.tryFindIndex (fun row -> row.entryId = id && row.sourceStart >= 0)
+
+    Expect.isSome body "the selected prompt text is inside the docked conversation viewport"
+    let row = bounds.Y + viewport.topInset + body.Value
+    Expect.isLessThan row (bounds.Y + bounds.Height) "the prompt is above the Rewind dock"
+    let text = (reader.Entry id).Value.text
+    let column = (buffer.RowText row).IndexOf(text, StringComparison.Ordinal)
+    Expect.isGreaterThanOrEqual column 0 "the prompt is drawn below the sticky previous-user bar"
+    Expect.equal buffer[column, row].Style.Foreground palette.Accent "the selected prompt is highlighted"
+
+    Expect.isFalse
+        ((buffer[column, row].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
+        "the selected prompt is not dimmed"
+
+    Expect.isNone reader.Cursor "scrubbing leaves no text cursor"
+
+let private rewindTests =
+    testList
+        "rewind/unit"
+        [
+            testCase "opening rewind reanchors the latest prompt at the actual docked height"
+            <| fun () ->
+                for width, height in [ 80, 24; 110, 36; 60, 40; 160, 16 ] do
+                    let before, _, full = initial () |> frame width height
+                    let reader = before.interaction.reader before.readerKey
+
+                    let targetRow =
+                        reader.Rows
+                        |> Array.findIndex (fun row -> row.entryId = "input:u8" && row.sourceStart >= 0)
+
+                    Expect.isGreaterThan
+                        targetRow
+                        (reader.Rows.Length - full.Height)
+                        "the target exercises full-height bottom clamping"
+
+                    let opened =
+                        before |> apply (ClientAction.OpenPanel PanelKind.Rewind) |> frame width height
+
+                    let _, _, docked = opened
+                    Expect.isLessThan docked.Height full.Height "the dock shrinks the conversation in this frame"
+                    visibleTarget "u8" opened
+
+            testCase "rewind selection scrolls earlier and later prompts and dims subsequent turns"
+            <| fun () ->
+                let opened = initial () |> apply (ClientAction.OpenPanel PanelKind.Rewind)
+
+                let mutable state, _, _ = frame 80 24 opened
+
+                for input in [ "u2"; "u1"; "u5"; "u8"; "u3" ] do
+                    let prepared, buffer, bounds = state |> select input |> frame 80 24
+                    visibleTarget input (prepared, buffer, bounds)
+                    let reader = prepared.interaction.reader prepared.readerKey
+
+                    Expect.equal
+                        prepared.panel.Value.state.meta.transcriptOverlay
+                        (TranscriptOverlay.GhostAfter("input:" + input))
+                        "scrolling and painting share the same target"
+
+                    let viewport =
+                        TranscriptPane.conversationLayout prepared bounds.Width bounds.Height reader
+
+                    let answerRow =
+                        viewport.reader.VisibleRows
+                        |> Array.findIndex (fun row -> row.entryId = "stream:" + input && row.text.Contains "Answer")
+
+                    let y = bounds.Y + viewport.topInset + answerRow
+                    let x = (buffer.RowText y).IndexOf("Answer", StringComparison.Ordinal)
+                    Expect.isGreaterThanOrEqual x 0 "the subsequent answer is visible"
+                    Expect.equal buffer[x, y].Style.Foreground palette.Muted "later text uses the muted color"
+
+                    Expect.isTrue
+                        ((buffer[x, y].Style.Attributes &&& TextAttributes.Dim = TextAttributes.Dim))
+                        "later text is drawn dimmed"
+
+                    state <- prepared
+
+            testCase "Automatic Rewind paging preserves the selected record and previews a newly loaded prompt"
+            <| fun () ->
+                let loading, effects =
+                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rewind)) (initial ())
+
+                let older = HistoryResponseFixtures.user "s" "u0" None 1L "Oldest prompt"
+
+                let loaded =
+                    loading
+                    |> note (
+                        ServerFrame.Reply(
+                            historyId effects,
+                            HostReply.History("s", HistoryResponseFixtures.page [ older ] [] None)
+                        )
+                    )
+
+                visibleTarget "u8" (loaded |> frame 80 24)
+                let selected = loaded |> select "u0" |> frame 80 24
+                visibleTarget "u0" selected
+                let state, _, _ = selected
+                Expect.equal (state.interaction.reader state.readerKey).Top 0 "the oldest prompt anchors at the top"
+
+            testCase "leaving active or covered rewind restores the source scroll across session switches and forks"
+            <| fun () ->
+                for covered in [ false; true ] do
+                    for fork in [ false; true ] do
                         let before, _, _ = initial () |> frame 80 24
                         let key = before.readerKey
-                        Expect.isTrue (before.interaction.reader key).Follow "the saved origin follows"
+                        let original = before.interaction.reader key
+                        Expect.isTrue original.Follow "the source starts following"
 
                         let preview, _, _ =
                             before
-                            |> act (ClientAction.OpenPanel PanelKind.Rewind)
+                            |> apply (ClientAction.OpenPanel PanelKind.Rewind)
                             |> select "u2"
                             |> frame 80 24
 
-                        let preparing, effects =
-                            ClientTransition.update 0L (ClientEvent.Act(ClientAction.RewindPrompt "u2")) preview
+                        Expect.isFalse
+                            (preview.interaction.reader key).Follow
+                            "the preview scrolls away from live follow"
 
-                        let read =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) ->
-                                    Some id
-                                | _ -> None)
+                        let departing, forkRequest =
+                            if fork then
+                                let next, effects =
+                                    ClientTransition.update
+                                        0L
+                                        (ClientEvent.Act(ClientAction.ForkBeforePrompt "u2"))
+                                        preview
 
-                        let draft = { input = "u2"; text = "Prompt 02" }
+                                let id =
+                                    effects
+                                    |> List.pick (function
+                                        | ClientEffect.Send(Request.Control(id, ControlRequest.Fork(_, selector, _))) ->
+                                            Some(id, SessionTarget.ofSelector selector)
+                                        | _ -> None)
 
-                        let submitted, effects =
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.Received(
-                                    ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
-                                ))
-                                preparing
-
-                        let control =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.Control(id, ControlRequest.Rewind _)) -> Some id
-                                | _ -> None)
-
-                        let waiting =
-                            match covering with
-                            | Some kind -> submitted |> act (ClientAction.OpenPanel kind)
-                            | None -> submitted
-
-                        let reader = waiting.interaction.reader key
-
-                        let accepted =
-                            waiting
-                            |> note (
-                                ServerFrame.Reply(
-                                    control,
-                                    HostReply.Accepted(AdmissionKind.Control, "s", "rewind-record", 20L)
-                                )
-                            )
-
-                        Expect.equal
-                            (accepted.panel |> Option.map _.scope)
-                            (if covering.IsSome then
-                                 waiting.panel |> Option.map _.scope
-                             else
-                                 None)
-                            "acceptance preserves the covering panel"
-
-                        Expect.isEmpty accepted.coveredPanels "the completed rewind is removed from the stack"
-
-                        Expect.equal
-                            (ClientState.composerEditor accepted).Text
-                            draft.text
-                            "acceptance restores the prompt"
-
-                        Expect.equal
-                            ((accepted.interaction.reader key).ScrollState())
-                            (reader.ScrollState())
-                            "acceptance consumes the old bookmark"
-
-                        let closed =
-                            if covering.IsSome then
-                                accepted |> act ClientAction.ClosePanel
+                                next, Some id
                             else
-                                accepted
+                                preview, None
 
-                        Expect.isNone closed.panel "closing the covering panel does not revive rewind"
+                        let departing =
+                            if covered then
+                                departing |> apply (ClientAction.OpenPanel PanelKind.Settings)
+                            else
+                                departing
+
+                        let away =
+                            match forkRequest with
+                            | Some(id, forkId) ->
+                                departing
+                                |> note (
+                                    ServerFrame.Reply(
+                                        id,
+                                        HostReply.Accepted(AdmissionKind.Control, forkId, "fork-record", 20L)
+                                    )
+                                )
+                            | None -> departing |> apply (ClientAction.SelectSession "other")
 
                         Expect.equal
-                            ((closed.interaction.reader key).ScrollState())
-                            (reader.ScrollState())
-                            "closing cannot restore the obsolete follow bookmark"
+                            away.selected
+                            (forkRequest |> Option.map snd |> Option.defaultValue "other")
+                            "navigation reaches the other conversation"
 
-                testCase "Escape and ClosePanel restore following or the prior manual scroll without a cursor"
-                <| fun () ->
-                    for manual in [ false; true ] do
-                        for cancel in [ ClientAction.Escape; ClientAction.ClosePanel ] do
-                            let prepared, _, _ = initial () |> frame 80 24
-                            let key = prepared.readerKey
-                            let original = prepared.interaction.reader key
-                            let original = if manual then original.Scroll(-23) else original
+                        Expect.isNone away.panel "navigation dismisses active panels"
+                        Expect.isEmpty away.coveredPanels "navigation dismisses covered panels"
 
-                            let before, _, _ =
-                                prepared
-                                |> ClientTransition.commitPreparedReaders (Map.ofList [ key, original ])
-                                |> frame 80 24
+                        Expect.isTrue
+                            (away.interaction.reader key).Follow
+                            "the source bookmark is restored before returning"
 
-                            let original = before.interaction.reader key
+                        let returned, _, _ = away |> apply (ClientAction.SelectSession "s") |> frame 80 24
+                        let restored = returned.interaction.reader key
+                        Expect.isTrue restored.Follow "the source follows again after returning"
+                        Expect.equal restored.Top original.Top "the original source scroll returns"
 
-                            let opened, _, _ =
-                                before
-                                |> act (ClientAction.OpenPanel PanelKind.Rewind)
-                                |> select "u2"
-                                |> frame 80 24
+                        Expect.equal restored.VisibleRows original.VisibleRows "the original source viewport returns"
 
-                            let reopened = opened |> act (ClientAction.OpenPanel PanelKind.Rewind)
-                            let closed, _, _ = reopened |> act cancel |> frame 80 24
-                            let restored = closed.interaction.reader key
-                            Expect.isNone closed.panel "cancelling closes the panel"
-                            Expect.equal restored.Follow original.Follow "the original follow setting returns"
-                            Expect.equal restored.Top original.Top "the original scroll offset returns at full height"
-                            Expect.equal restored.VisibleRows original.VisibleRows "the exact prior viewport returns"
-                            Expect.isNone restored.Cursor "cancel leaves no stray text cursor"
-            ]
+            testCase "accepted rewind retires its active or covered panel without restoring the old scroll"
+            <| fun () ->
+                for covering in [ None; Some PanelKind.Settings; Some PanelKind.ModelPicker ] do
+                    let before, _, _ = initial () |> frame 80 24
+                    let key = before.readerKey
+                    Expect.isTrue (before.interaction.reader key).Follow "the saved origin follows"
+
+                    let preview, _, _ =
+                        before
+                        |> apply (ClientAction.OpenPanel PanelKind.Rewind)
+                        |> select "u2"
+                        |> frame 80 24
+
+                    let preparing, effects =
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.RewindPrompt "u2")) preview
+
+                    let read =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) ->
+                                Some id
+                            | _ -> None)
+
+                    let draft = { input = "u2"; text = "Prompt 02" }
+
+                    let submitted, effects =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
+                            ))
+                            preparing
+
+                    let control =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Rewind _)) -> Some id
+                            | _ -> None)
+
+                    let waiting =
+                        match covering with
+                        | Some kind -> submitted |> apply (ClientAction.OpenPanel kind)
+                        | None -> submitted
+
+                    let reader = waiting.interaction.reader key
+
+                    let accepted =
+                        waiting
+                        |> note (
+                            ServerFrame.Reply(
+                                control,
+                                HostReply.Accepted(AdmissionKind.Control, "s", "rewind-record", 20L)
+                            )
+                        )
+
+                    Expect.equal
+                        (accepted.panel |> Option.map _.scope)
+                        (if covering.IsSome then
+                             waiting.panel |> Option.map _.scope
+                         else
+                             None)
+                        "acceptance preserves the covering panel"
+
+                    Expect.isEmpty accepted.coveredPanels "the completed rewind is removed from the stack"
+
+                    Expect.equal (ClientState.composerEditor accepted).Text draft.text "acceptance restores the prompt"
+
+                    Expect.equal
+                        ((accepted.interaction.reader key).ScrollState())
+                        (reader.ScrollState())
+                        "acceptance consumes the old bookmark"
+
+                    let closed =
+                        if covering.IsSome then
+                            accepted |> apply ClientAction.ClosePanel
+                        else
+                            accepted
+
+                    Expect.isNone closed.panel "closing the covering panel does not revive rewind"
+
+                    Expect.equal
+                        ((closed.interaction.reader key).ScrollState())
+                        (reader.ScrollState())
+                        "closing cannot restore the obsolete follow bookmark"
+
+            testCase "Escape and ClosePanel restore following or the prior manual scroll without a cursor"
+            <| fun () ->
+                for manual in [ false; true ] do
+                    for cancel in [ ClientAction.Escape; ClientAction.ClosePanel ] do
+                        let prepared, _, _ = initial () |> frame 80 24
+                        let key = prepared.readerKey
+                        let original = prepared.interaction.reader key
+                        let original = if manual then original.Scroll(-23) else original
+
+                        let before, _, _ =
+                            prepared
+                            |> ClientTransition.commitPreparedReaders (Map.ofList [ key, original ])
+                            |> frame 80 24
+
+                        let original = before.interaction.reader key
+
+                        let opened, _, _ =
+                            before
+                            |> apply (ClientAction.OpenPanel PanelKind.Rewind)
+                            |> select "u2"
+                            |> frame 80 24
+
+                        let reopened = opened |> apply (ClientAction.OpenPanel PanelKind.Rewind)
+                        let closed, _, _ = reopened |> apply cancel |> frame 80 24
+                        let restored = closed.interaction.reader key
+                        Expect.isNone closed.panel "cancelling closes the panel"
+                        Expect.equal restored.Follow original.Follow "the original follow setting returns"
+                        Expect.equal restored.Top original.Top "the original scroll offset returns at full height"
+                        Expect.equal restored.VisibleRows original.VisibleRows "the exact prior viewport returns"
+                        Expect.isNone restored.Cursor "cancel leaves no stray text cursor"
+        ]
+
 
 let tests =
-    testList "client reader state" (existingTests @ [ Presentation.tests; Rewind.tests ])
+    testList "client reader state" (existingTests @ [ presentationTests; rewindTests ])

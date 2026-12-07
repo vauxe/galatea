@@ -9,19 +9,6 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Tui
 
-let private temporary action =
-    task {
-        let root =
-            Path.Combine(Path.GetTempPath(), "galatea-user-shell-" + Guid.NewGuid().ToString("N"))
-
-        Directory.CreateDirectory root |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
-
 let private awaitResult (work: Task<'T>) =
     task { return! work.WaitAsync(TimeSpan.FromSeconds 10.) }
 
@@ -49,7 +36,7 @@ let tests =
                 task {
                     if OperatingSystem.IsLinux() then
                         do!
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                                 task {
                                     use shell =
                                         new UserShell(
@@ -77,7 +64,7 @@ let tests =
                 task {
                     if OperatingSystem.IsLinux() then
                         do!
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                                 task {
                                     use shell =
                                         new UserShell(
@@ -107,7 +94,7 @@ let tests =
                 task {
                     if OperatingSystem.IsLinux() then
                         do!
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                                 task {
                                     use ready = new ManualResetEventSlim()
 
@@ -149,7 +136,7 @@ let tests =
                 }
             testCaseTask "a cancelled preview ends capture and stops the live command"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                     task {
                         use shell =
                             new UserShell(
@@ -166,7 +153,7 @@ let tests =
 
             testCaseTask "disposal stops a live run and refuses later launches"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                     task {
                         let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -201,7 +188,7 @@ let tests =
                 task {
                     if OperatingSystem.IsLinux() then
                         do!
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                                 task {
                                     use shell =
                                         new UserShell("sleep 30 & echo child:$!", root, (fun _ -> Task.FromResult()))
@@ -239,7 +226,7 @@ let tests =
                 task {
                     if OperatingSystem.IsLinux() then
                         do!
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-user-shell-" (fun root ->
                                 task {
                                     use shell =
                                         new UserShell(

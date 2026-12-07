@@ -16,24 +16,6 @@ open Galatea.Tui
 
 let private waitUnit (work: Task) = task { return! work }
 
-let private eventually (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
-    task {
-        let timer = Stopwatch.StartNew()
-
-        while not (condition ()) do
-            if timer.Elapsed >= TimeSpan.FromSeconds 5. then
-                failtestf
-                    "Expected %s. Editor=%O. Screen:\n%s"
-                    description
-                    presentation.FocusedEditor
-                    presentation.Screen
-
-            cancellation.ThrowIfCancellationRequested()
-            do! waitUnit (Task.Delay(20, cancellation))
-
-        return ()
-    }
-
 let private read (reader: ClientConnectionFixture) cancellation =
     task { return! reader.ReadRequest(cancellation) }
 
@@ -65,38 +47,14 @@ let private settings =
 let private sessionNotice id selector title state =
     ServerFrame.Event(
         HostEvent.Session
-            {
-                group_id = None
-                session = id
+            { QueryResponseFixtures.snapshot id with
                 selector = selector
                 title = title
-                preview = ""
-                parent = None
                 state = state
                 stepping = state = SessionRunState.Running
-                binding =
-                    {
-                        provider = None
-                        model = "echo"
-                        reasoning_effort = None
-                        tools = []
-                        permission_mode = SessionPermissionMode.Ask
-                    }
-                todos = None
-                question = None
-                root = id
-                profile = None
+                binding.model = "echo"
                 workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-                head = None
-                budget_limit = None
-                revision = 0L
-                instance = "fixture"
-                tokens_charged = 0L
-                context =
-                    {
-                        estimated_tokens = None
-                        window_tokens = 10000L
-                    }
+                context.window_tokens = 10000L
             }
     )
 
@@ -556,8 +514,12 @@ let tests =
                                         cancellation
 
                                 do!
-                                    eventually presentation cancellation "idle worker leaves the strip" (fun () ->
-                                        (presentation.Bounds "strip.child:worker").IsNone)
+                                    presentation.WaitUntil(
+                                        "idle worker leaves the strip",
+                                        (fun () -> (presentation.Bounds "strip.child:worker").IsNone),
+                                        cancellation,
+                                        timeout = TimeSpan.FromSeconds 5.
+                                    )
                             })
 
                     testCaseTask "Shift+Tab cycles Session mode and navigates the Alt+P picker"
@@ -684,8 +646,12 @@ let tests =
                                 presentation.Push("REVIEW")
 
                                 do!
-                                    eventually presentation cancellation "filter text stays focused" (fun () ->
-                                        presentation.FocusedEditor = Some("REVIEW", 6))
+                                    presentation.WaitUntil(
+                                        "filter text stays focused",
+                                        (fun () -> presentation.FocusedEditor = Some("REVIEW", 6)),
+                                        cancellation,
+                                        timeout = TimeSpan.FromSeconds 5.
+                                    )
 
                                 do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
                                 presentation.Push("\u0012")
@@ -696,8 +662,12 @@ let tests =
                                 do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
 
                                 do!
-                                    eventually presentation cancellation "cancel restores draft" (fun () ->
-                                        presentation.FocusedEditor = Some("unfinished", 10))
+                                    presentation.WaitUntil(
+                                        "cancel restores draft",
+                                        (fun () -> presentation.FocusedEditor = Some("unfinished", 10)),
+                                        cancellation,
+                                        timeout = TimeSpan.FromSeconds 5.
+                                    )
 
                                 presentation.Push("\u0012")
                                 do! presentation.WaitFor("Search history…", cancellation) |> waitUnit
@@ -705,14 +675,15 @@ let tests =
                                 presentation.Push("older\r")
 
                                 do!
-                                    eventually
-                                        presentation
-                                        cancellation
-                                        "Enter recalls exact text and restores composer focus"
+                                    presentation.WaitUntil(
+                                        "Enter recalls exact text and restores composer focus",
                                         (fun () ->
                                             presentation.FocusedNode
                                             |> Option.exists (fun node -> node.MetricName = "composer:editor")
-                                            && presentation.FocusedEditor = Some("review older", 12))
+                                            && presentation.FocusedEditor = Some("review older", 12)),
+                                        cancellation,
+                                        timeout = TimeSpan.FromSeconds 5.
+                                    )
 
                                 presentation.Push("\u0012newest")
                                 do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
@@ -731,9 +702,14 @@ let tests =
                                 presentation.ClickAt(tray.X + 3, tray.Y)
 
                                 do!
-                                    eventually presentation cancellation "click loads a history match" (fun () ->
-                                        presentation.FocusedEditor = Some("review newest", 13)
-                                        && (presentation.Bounds "history.tray").IsNone)
+                                    presentation.WaitUntil(
+                                        "click loads a history match",
+                                        (fun () ->
+                                            presentation.FocusedEditor = Some("review newest", 13)
+                                            && (presentation.Bounds "history.tray").IsNone),
+                                        cancellation,
+                                        timeout = TimeSpan.FromSeconds 5.
+                                    )
 
                                 do! expectNoUserRequest reader writer cancellation
                             })
@@ -832,13 +808,14 @@ let tests =
                                             presentation.Push("\r")
 
                                             do!
-                                                eventually
-                                                    presentation
-                                                    token
-                                                    "the completed path in the draft"
+                                                presentation.WaitUntil(
+                                                    "the completed path in the draft",
                                                     (fun () ->
                                                         presentation.FocusedEditor |> Option.map fst =
-                                                            Some "@second.txt ")
+                                                            Some "@second.txt "),
+                                                    token,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
 
                                             do! expectNoUserRequest reader writer token
                                         })
@@ -942,8 +919,12 @@ let tests =
                                             presentation.Push("offline draft")
 
                                             do!
-                                                eventually presentation cancellation "offline draft entered" (fun () ->
-                                                    presentation.FocusedEditor = Some("offline draft", 13))
+                                                presentation.WaitUntil(
+                                                    "offline draft entered",
+                                                    (fun () -> presentation.FocusedEditor = Some("offline draft", 13)),
+                                                    cancellation,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
 
                                             do! presentation.WaitFor("Reconnect", cancellation) |> waitUnit
 
@@ -1121,23 +1102,25 @@ let tests =
                                         do! presentation.WaitFor("keep this draft", cancellation) |> waitUnit
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "attention source focus restored"
+                                            presentation.WaitUntil(
+                                                "attention source focus restored",
                                                 (fun () ->
                                                     presentation.FocusedNode
                                                     |> Option.exists (fun node ->
-                                                        node.MetricName = "status.attention"))
+                                                        node.MetricName = "status.attention")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         do! presentation.TabToMetric("composer:editor", cancellation)
 
                                         return!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "draft restored after attention"
-                                                (fun () -> presentation.FocusedEditor = Some("keep this draft", 15))
+                                            presentation.WaitUntil(
+                                                "draft restored after attention",
+                                                (fun () -> presentation.FocusedEditor = Some("keep this draft", 15)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                     })
 
@@ -1160,13 +1143,14 @@ let tests =
                                             presentation.Push("next command")
 
                                             do!
-                                                eventually
-                                                    presentation
-                                                    cancellation
-                                                    "editable input while command runs"
+                                                presentation.WaitUntil(
+                                                    "editable input while command runs",
                                                     (fun () ->
                                                         presentation.FocusedEditor |> Option.map fst =
-                                                            Some "next command")
+                                                            Some "next command"),
+                                                    cancellation,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
 
                                             presentation.Resize(90, 28)
                                             presentation.Push("\u0003")
@@ -1234,13 +1218,14 @@ let tests =
                                         let draft expected =
                                             task {
                                                 return!
-                                                    eventually
-                                                        presentation
-                                                        cancellation
-                                                        ("draft " + expected)
+                                                    presentation.WaitUntil(
+                                                        ("draft " + expected),
                                                         (fun () ->
                                                             presentation.FocusedEditor |> Option.map fst =
-                                                                Some expected)
+                                                                Some expected),
+                                                        cancellation,
+                                                        timeout = TimeSpan.FromSeconds 5.
+                                                    )
 
                                             }
 
@@ -1249,15 +1234,24 @@ let tests =
                                                 presentation.Push("\u0001!")
 
                                                 return!
-                                                    eventually presentation cancellation "Shell controls" shellVisible
+                                                    presentation.WaitUntil(
+                                                        "Shell controls",
+                                                        shellVisible,
+                                                        cancellation,
+                                                        timeout = TimeSpan.FromSeconds 5.
+                                                    )
 
                                             }
 
                                         let exited () =
                                             task {
                                                 do!
-                                                    eventually presentation cancellation "message mode" (fun () ->
-                                                        not (shellVisible ()))
+                                                    presentation.WaitUntil(
+                                                        "message mode",
+                                                        (fun () -> not (shellVisible ())),
+                                                        cancellation,
+                                                        timeout = TimeSpan.FromSeconds 5.
+                                                    )
 
                                                 do! draft "message draft"
 
@@ -1302,10 +1296,15 @@ let tests =
                                         presentation.Resize(40, 16)
 
                                         do!
-                                            eventually presentation cancellation "compact shell controls" (fun () ->
-                                                presentation.ScreenContains "! Shell"
-                                                && presentation.ScreenContains "Share output: on"
-                                                && presentation.ScreenContains "Esc exit")
+                                            presentation.WaitUntil(
+                                                "compact shell controls",
+                                                (fun () ->
+                                                    presentation.ScreenContains "! Shell"
+                                                    && presentation.ScreenContains "Share output: on"
+                                                    && presentation.ScreenContains "Esc exit"),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         Expect.isNone
                                             (presentation.Bounds "composer:message-mode")
@@ -1344,24 +1343,26 @@ let tests =
                                         presentation.Resize(60, 24)
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "single-column shortcut tray after resize"
+                                            presentation.WaitUntil(
+                                                "single-column shortcut tray after resize",
                                                 (fun () ->
                                                     presentation.Bounds helpKey
-                                                    |> Option.exists (fun bounds -> bounds.Height = 16))
+                                                    |> Option.exists (fun bounds -> bounds.Height = 16)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Resize(40, 12)
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "compact scrollable shortcut tray"
+                                            presentation.WaitUntil(
+                                                "compact scrollable shortcut tray",
                                                 (fun () ->
                                                     presentation.Bounds helpKey
-                                                    |> Option.exists (fun bounds -> bounds.Height = 4))
+                                                    |> Option.exists (fun bounds -> bounds.Height = 4)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u001b[B")
                                         do! presentation.WaitForAbsent("Commands & modes", cancellation)
@@ -1374,13 +1375,14 @@ let tests =
                                         presentation.Push("x")
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "editing dismisses shortcuts"
+                                            presentation.WaitUntil(
+                                                "editing dismisses shortcuts",
                                                 (fun () ->
                                                     presentation.FocusedEditor = Some("x", 1)
-                                                    && (presentation.Bounds helpKey).IsNone)
+                                                    && (presentation.Bounds helpKey).IsNone),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u0003")
                                         presentation.Resize(80, 24)
@@ -1397,8 +1399,12 @@ let tests =
                                         presentation.Push("Hi?")
 
                                         do!
-                                            eventually presentation cancellation "literal question mark" (fun () ->
-                                                presentation.FocusedEditor = Some("Hi?", 3))
+                                            presentation.WaitUntil(
+                                                "literal question mark",
+                                                (fun () -> presentation.FocusedEditor = Some("Hi?", 3)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         Expect.isFalse
                                             (presentation.ScreenContains "Commands & modes")
@@ -1407,22 +1413,24 @@ let tests =
                                         presentation.Push("\u0003\u001b[200~?\u001b[201~")
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "literal question mark in paste"
-                                                (fun () -> presentation.FocusedEditor = Some("?", 1))
+                                            presentation.WaitUntil(
+                                                "literal question mark in paste",
+                                                (fun () -> presentation.FocusedEditor = Some("?", 1)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u0003!?")
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "literal question mark in shell"
+                                            presentation.WaitUntil(
+                                                "literal question mark in shell",
                                                 (fun () ->
                                                     presentation.ScreenContains "! Shell"
-                                                    && presentation.FocusedEditor = Some("?", 1))
+                                                    && presentation.FocusedEditor = Some("?", 1)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         return! expectNoUserRequest reader writer cancellation
                                     })
@@ -1492,11 +1500,12 @@ let tests =
                                             do! send writer (ServerFrame.Reply(id, HostReply.Quitting)) cancellation
 
                                             return!
-                                                eventually
-                                                    presentation
-                                                    cancellation
-                                                    "terminal restored after shutdown reply"
-                                                    restored
+                                                presentation.WaitUntil(
+                                                    "terminal restored after shutdown reply",
+                                                    restored,
+                                                    cancellation,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
                                         | other -> return failtestf "Expected host shutdown, got %O" other
                                     })
                         }
@@ -1586,18 +1595,28 @@ let tests =
                                         presentation.Push("\u0010status\r")
 
                                         do!
-                                            eventually presentation cancellation "status connected" (fun () ->
-                                                presentation.Screen.Split('\n')
-                                                |> Array.exists (fun r ->
-                                                    r.Contains "◇ Status" && r.Contains "connected"))
+                                            presentation.WaitUntil(
+                                                "status connected",
+                                                (fun () ->
+                                                    presentation.Screen.Split('\n')
+                                                    |> Array.exists (fun r ->
+                                                        r.Contains "◇ Status" && r.Contains "connected")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         peer.Disconnect()
 
                                         do!
-                                            eventually presentation cancellation "status offline" (fun () ->
-                                                presentation.Screen.Split('\n')
-                                                |> Array.exists (fun r ->
-                                                    r.Contains "◇ Status" && r.Contains "offline"))
+                                            presentation.WaitUntil(
+                                                "status offline",
+                                                (fun () ->
+                                                    presentation.Screen.Split('\n')
+                                                    |> Array.exists (fun r ->
+                                                        r.Contains "◇ Status" && r.Contains "offline")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         let! scope = presentation.WaitForPanelScope(cancellation)
                                         do! presentation.WaitForBounds(scope.key "reconnect", cancellation) |> waitUnit
@@ -1731,8 +1750,12 @@ let tests =
                                         presentation.Push("draft survives")
 
                                         do!
-                                            eventually presentation cancellation "draft entered" (fun () ->
-                                                presentation.FocusedEditor = Some("draft survives", 14))
+                                            presentation.WaitUntil(
+                                                "draft entered",
+                                                (fun () -> presentation.FocusedEditor = Some("draft survives", 14)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
 
                                         let original =
@@ -1798,11 +1821,12 @@ let tests =
                                         )
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "selected notice text copied"
-                                                (fun () -> copies.Count = 1)
+                                            presentation.WaitUntil(
+                                                "selected notice text copied",
+                                                (fun () -> copies.Count = 1),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         Expect.equal
                                             (copies.ToArray())
@@ -1810,17 +1834,22 @@ let tests =
                                             "selection copies the displayed text"
 
                                         do!
-                                            eventually presentation cancellation "notice selection rendered" (fun () ->
-                                                selectionCell () <> ordinaryCell)
+                                            presentation.WaitUntil(
+                                                "notice selection rendered",
+                                                (fun () -> selectionCell () <> ordinaryCell),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u001b")
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "Escape clears the notice selection"
-                                                (fun () -> selectionCell () = ordinaryCell)
+                                            presentation.WaitUntil(
+                                                "Escape clears the notice selection",
+                                                (fun () -> selectionCell () = ordinaryCell),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u001b")
 
@@ -1852,8 +1881,12 @@ let tests =
                                         presentation.Push("unsent draft")
 
                                         do!
-                                            eventually presentation cancellation "composer draft entered" (fun () ->
-                                                presentation.FocusedEditor = Some("unsent draft", 12))
+                                            presentation.WaitUntil(
+                                                "composer draft entered",
+                                                (fun () -> presentation.FocusedEditor = Some("unsent draft", 12)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u0010copy")
 
@@ -1868,11 +1901,12 @@ let tests =
                                             |> waitUnit
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "composer keeps unsent draft"
-                                                (fun () -> presentation.FocusedEditor = Some("unsent draft", 12))
+                                            presentation.WaitUntil(
+                                                "composer keeps unsent draft",
+                                                (fun () -> presentation.FocusedEditor = Some("unsent draft", 12)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         return! expectNoUserRequest reader writer cancellation
                                     })
@@ -1887,8 +1921,12 @@ let tests =
                                         presentation.Push("\u0010")
 
                                         do!
-                                            eventually presentation cancellation "omni-palette focused" (fun () ->
-                                                presentation.FocusedRegion = Some "omni")
+                                            presentation.WaitUntil(
+                                                "omni-palette focused",
+                                                (fun () -> presentation.FocusedRegion = Some "omni"),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         for query, expected, absent in
                                             [
@@ -1907,12 +1945,13 @@ let tests =
                                                 presentation.Push(query)
 
                                                 do!
-                                                    eventually
-                                                        presentation
-                                                        cancellation
-                                                        "command query entered"
+                                                    presentation.WaitUntil(
+                                                        "command query entered",
                                                         (fun () ->
-                                                            presentation.FocusedEditor = Some(query, query.Length))
+                                                            presentation.FocusedEditor = Some(query, query.Length)),
+                                                        cancellation,
+                                                        timeout = TimeSpan.FromSeconds 5.
+                                                    )
 
                                             do! presentation.WaitFor(expected, cancellation) |> waitUnit
 
@@ -1924,14 +1963,22 @@ let tests =
                                                 presentation.Push("\u0001\u000b")
 
                                                 do!
-                                                    eventually presentation cancellation "query cleared" (fun () ->
-                                                        presentation.FocusedEditor = Some("", 0))
+                                                    presentation.WaitUntil(
+                                                        "query cleared",
+                                                        (fun () -> presentation.FocusedEditor = Some("", 0)),
+                                                        cancellation,
+                                                        timeout = TimeSpan.FromSeconds 5.
+                                                    )
 
                                         presentation.Push("\u001b")
 
                                         do!
-                                            eventually presentation cancellation "omni-palette closed" (fun () ->
-                                                presentation.FocusedRegion = Some "composer")
+                                            presentation.WaitUntil(
+                                                "omni-palette closed",
+                                                (fun () -> presentation.FocusedRegion = Some "composer"),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
 
                                         return! expectNoUserRequest reader writer cancellation
@@ -2005,10 +2052,15 @@ let tests =
                                         presentation.Push("\u0010status\r")
 
                                         do!
-                                            eventually presentation cancellation "status offline" (fun () ->
-                                                presentation.Screen.Split('\n')
-                                                |> Array.exists (fun r ->
-                                                    r.Contains "◇ Status" && r.Contains "offline"))
+                                            presentation.WaitUntil(
+                                                "status offline",
+                                                (fun () ->
+                                                    presentation.Screen.Split('\n')
+                                                    |> Array.exists (fun r ->
+                                                        r.Contains "◇ Status" && r.Contains "offline")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         do! presentation.WaitFor("◇ Status", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
@@ -2036,9 +2088,14 @@ let tests =
                                             presentation.Push("\u0010" + command)
 
                                             do!
-                                                eventually presentation cancellation "omni command entered" (fun () ->
-                                                    presentation.FocusedRegion = Some "omni"
-                                                    && presentation.FocusedEditor = Some(command, command.Length))
+                                                presentation.WaitUntil(
+                                                    "omni command entered",
+                                                    (fun () ->
+                                                        presentation.FocusedRegion = Some "omni"
+                                                        && presentation.FocusedEditor = Some(command, command.Length)),
+                                                    cancellation,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
 
 
                                             do!
@@ -2058,13 +2115,14 @@ let tests =
                                                 |> waitUnit
 
                                             do!
-                                                eventually
-                                                    presentation
-                                                    cancellation
-                                                    "composer restored empty"
+                                                presentation.WaitUntil(
+                                                    "composer restored empty",
                                                     (fun () ->
                                                         presentation.FocusedRegion = Some "composer"
-                                                        && presentation.FocusedEditor = Some("", 0))
+                                                        && presentation.FocusedEditor = Some("", 0)),
+                                                    cancellation,
+                                                    timeout = TimeSpan.FromSeconds 5.
+                                                )
 
 
                                         do!
@@ -2344,24 +2402,12 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         let baseSession =
-                                            {
-                                                group_id = None
-                                                session = "sess-gate"
+                                            { QueryResponseFixtures.snapshot "sess-gate" with
                                                 selector = "main"
                                                 title = Some "Gate check"
-                                                preview = ""
-                                                parent = None
                                                 state = SessionRunState.Waiting
-                                                stepping = false
-                                                binding =
-                                                    {
-                                                        provider = None
-                                                        model = "echo"
-                                                        reasoning_effort = Some "high"
-                                                        tools = []
-                                                        permission_mode = SessionPermissionMode.Ask
-                                                    }
-                                                todos = None
+                                                binding.model = "echo"
+                                                binding.reasoning_effort = Some "high"
                                                 question =
                                                     Some
                                                         {
@@ -2370,20 +2416,10 @@ let tests =
                                                             text = "Execute external command?"
                                                             options = [ "Deny"; "Approve once" ]
                                                         }
-                                                root = "sess-gate"
-                                                profile = None
                                                 workspace =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                 head = Some "a1"
-                                                budget_limit = None
-                                                revision = 0L
-                                                instance = "fixture"
-                                                tokens_charged = 0L
-                                                context =
-                                                    {
-                                                        estimated_tokens = None
-                                                        window_tokens = 10000L
-                                                    }
+                                                context.window_tokens = 10000L
                                             }
 
                                         // The waiting task of the model's call is the approval the question asks for.
@@ -2482,10 +2518,8 @@ let tests =
                                                 cancellation
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "ordinary question or Next question button shown"
+                                            presentation.WaitUntil(
+                                                "ordinary question or Next question button shown",
                                                 (fun () ->
                                                     presentation.Screen.Contains(
                                                         "Pick target?",
@@ -2494,7 +2528,10 @@ let tests =
                                                     || presentation.Screen.Contains(
                                                         "Next question",
                                                         StringComparison.Ordinal
-                                                    ))
+                                                    )),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         if
                                             not (
@@ -2530,39 +2567,18 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         let rootSession =
-                                            {
-                                                group_id = None
-                                                session = "sess-root"
+                                            { QueryResponseFixtures.snapshot "sess-root" with
                                                 selector = "main"
                                                 title = Some "Root session"
-                                                preview = ""
-                                                parent = None
                                                 state = SessionRunState.Running
                                                 stepping = true
-                                                binding =
-                                                    {
-                                                        provider = Some "openai"
-                                                        model = "gpt-5.5"
-                                                        reasoning_effort = Some "high"
-                                                        tools = []
-                                                        permission_mode = SessionPermissionMode.Ask
-                                                    }
-                                                todos = None
-                                                question = None
-                                                root = "sess-root"
-                                                profile = None
+                                                binding.provider = Some "openai"
+                                                binding.model = "gpt-5.5"
+                                                binding.reasoning_effort = Some "high"
                                                 workspace =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-                                                head = None
-                                                budget_limit = None
-                                                revision = 0L
-                                                instance = "fixture"
-                                                tokens_charged = 0L
-                                                context =
-                                                    {
-                                                        estimated_tokens = Some 5000L
-                                                        window_tokens = 10000L
-                                                    }
+                                                context.estimated_tokens = Some 5000L
+                                                context.window_tokens = 10000L
                                             }
 
                                         let childSession =
@@ -2629,8 +2645,12 @@ let tests =
                                         presentation.Push("\u001b")
 
                                         do!
-                                            eventually presentation cancellation "slash dismissed" (fun () ->
-                                                presentation.FocusedEditor = Some("", 0))
+                                            presentation.WaitUntil(
+                                                "slash dismissed",
+                                                (fun () -> presentation.FocusedEditor = Some("", 0)),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u0010Verifier")
                                         do! presentation.WaitFor("❯ Verifier worker", cancellation) |> waitUnit
@@ -2642,9 +2662,14 @@ let tests =
                                         presentation.Push("\r")
 
                                         do!
-                                            eventually presentation cancellation "child Session opened" (fun () ->
-                                                presentation.FocusedRegion = Some "composer"
-                                                && (presentation.Bounds OmniControl.Card.key).IsNone)
+                                            presentation.WaitUntil(
+                                                "child Session opened",
+                                                (fun () ->
+                                                    presentation.FocusedRegion = Some "composer"
+                                                    && (presentation.Bounds OmniControl.Card.key).IsNone),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u0010Root\r")
 
@@ -2680,9 +2705,14 @@ let tests =
                                         presentation.Push("/effort")
 
                                         do!
-                                            eventually presentation cancellation "Config filters inline" (fun () ->
-                                                presentation.ScreenContains "Reasoning effort"
-                                                && not (presentation.ScreenContains "Working directory"))
+                                            presentation.WaitUntil(
+                                                "Config filters inline",
+                                                (fun () ->
+                                                    presentation.ScreenContains "Reasoning effort"
+                                                    && not (presentation.ScreenContains "Working directory")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u001b")
 
@@ -2693,11 +2723,12 @@ let tests =
                                             )
 
                                         do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "Escape restores Config rows"
-                                                (fun () -> presentation.ScreenContains "Working directory")
+                                            presentation.WaitUntil(
+                                                "Escape restores Config rows",
+                                                (fun () -> presentation.ScreenContains "Working directory"),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         Expect.isFalse
                                             (presentation.ScreenContains "Save defaults"
@@ -2781,10 +2812,15 @@ let tests =
                                                 cancellation
 
                                         do!
-                                            eventually presentation cancellation "updated effort in Config" (fun () ->
-                                                presentation.Screen.Split('\n')
-                                                |> Array.exists (fun row ->
-                                                    row.Contains "Reasoning effort" && row.Contains "xhigh"))
+                                            presentation.WaitUntil(
+                                                "updated effort in Config",
+                                                (fun () ->
+                                                    presentation.Screen.Split('\n')
+                                                    |> Array.exists (fun row ->
+                                                        row.Contains "Reasoning effort" && row.Contains "xhigh")),
+                                                cancellation,
+                                                timeout = TimeSpan.FromSeconds 5.
+                                            )
 
                                         presentation.Push("\u001b[A\r")
 
@@ -3054,39 +3090,15 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         let session =
-                                            {
-                                                group_id = None
-                                                session = "sess-rewind"
+                                            { QueryResponseFixtures.snapshot "sess-rewind" with
                                                 selector = "main"
                                                 title = Some "Rewind check"
-                                                preview = ""
-                                                parent = None
-                                                state = SessionRunState.Idle
-                                                stepping = false
-                                                binding =
-                                                    {
-                                                        provider = None
-                                                        model = "echo"
-                                                        reasoning_effort = Some "high"
-                                                        tools = []
-                                                        permission_mode = SessionPermissionMode.Ask
-                                                    }
-                                                todos = None
-                                                question = None
-                                                root = "sess-rewind"
-                                                profile = None
+                                                binding.model = "echo"
+                                                binding.reasoning_effort = Some "high"
                                                 workspace =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                 head = Some "rec-4"
-                                                budget_limit = None
-                                                revision = 0L
-                                                instance = "fixture"
-                                                tokens_charged = 0L
-                                                context =
-                                                    {
-                                                        estimated_tokens = None
-                                                        window_tokens = 10000L
-                                                    }
+                                                context.window_tokens = 10000L
                                             }
 
                                         let historyPage =

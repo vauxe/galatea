@@ -18,17 +18,7 @@ let private recoverHost (store: Store, config: HostConfig) =
 let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    {
-        providerProfile = None
-        instructions = None
-        model = "m"
-        effort = None
-        profile = None
-        rawPrompt = false
-        workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
-        tools = Set.ofList [ "read"; "shell" ]
-        mode = PermissionMode.Ask
-    }
+    ModelFixture.settings "m" [ "read"; "shell" ] PermissionMode.Ask
 
 let private temporaryDirectory () =
     Path.Combine(Path.GetTempPath(), "galatea-agent-" + Guid.NewGuid().ToString("N"))
@@ -67,22 +57,15 @@ let private call id =
     }
 
 let private assistantTurn calls =
-    {
-        model = "m"
-        parts = [ Part.Text "working" ]
-        calls = calls
+    let usage =
+        { Usage.zero with
+            input = 10L
+            output = 2L
+        }
+
+    { ModelFixture.turn "m" "working" calls usage with
         reasoning = Some "thinking"
         native = Some "opaque"
-        usage =
-            { Usage.zero with
-                input = 10L
-                output = 2L
-            }
-        stop =
-            (if List.isEmpty calls then
-                 StopReason.Natural
-             else
-                 StopReason.ToolUse)
     }
 
 let private assistant calls =

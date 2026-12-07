@@ -12,15 +12,11 @@ open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 open Galatea.App.ClientPresentationFixture
 open Galatea.TestSupport
+open Galatea.App.ClientTransitionFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
 let private json value = TestJson.element value
-
-let private transition event state = ClientTransition.update 0L event state
-
-let private act action state =
-    transition (ClientEvent.Act action) state
 
 let private updatePage action (state: ClientSnapshot) =
     act (ClientAction.UpdatePanel(action)) state
@@ -73,7 +69,7 @@ let private referencePicker state =
             | _ -> None)
 
     opened
-    |> transition (ClientEvent.PathsFound(id, [ "first.fs"; "second.fs" ]))
+    |> update (ClientEvent.PathsFound(id, [ "first.fs"; "second.fs" ]))
     |> fst
 
 let private composerText (state: ClientSnapshot) = (ClientState.composerEditor state).Text
@@ -126,7 +122,7 @@ let tests =
                                 cursor
 
                         let receive id data state =
-                            transition (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Sessions(data)))) state
+                            update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Sessions(data)))) state
                             |> fst
 
                         for attentionFirst in [ false; true ] do

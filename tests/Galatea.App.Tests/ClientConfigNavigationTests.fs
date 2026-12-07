@@ -12,6 +12,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
 
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientConfigTestFixture
 
 

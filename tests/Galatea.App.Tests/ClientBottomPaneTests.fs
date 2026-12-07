@@ -5,6 +5,10 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open System
+open System.Collections.Generic
+open Galatea.App
+open Galatea.App.ClientTransitionFixture
 
 let private draft text =
     let state = ClientState.create "/project" "main"
@@ -324,403 +328,13 @@ let private existingTests =
     ]
 
 
-module private Presentation =
-
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-
-    open Galatea.App.ClientViewTestFixture
-
-    let tests =
-        testList
-            "bottom pane presentation/unit"
-            [
-                testCase "datum changes typing and running hints and embeds notices"
-                <| fun () ->
-                    let datum width state =
-                        BottomChrome.datumSpans palette width state |> spansText
-
-                    Expect.stringContains
-                        (datum 100 (ready () |> typeText "hello"))
-                        "Enter send · Shift+Enter newline"
-                        "typing hints"
-
-                    Expect.stringContains (datum 100 (running ())) "Enter queue · Esc interrupt" "type-ahead hints"
-
-                    let initial = ready ()
-
-                    let saved =
-                        { initial with
-                            feedback = ClientFeedback.confirm "Saved" initial.feedback
-                        }
-
-                    Expect.stringContains (datum 100 saved) "✓ Saved" "success illuminates the existing rule"
-
-                    Expect.stringContains
-                        (datum 100 (ready () |> act (ClientAction.Notice "Error")))
-                        "! Error"
-                        "failure illuminates the same rule"
-
-                    let narrow = datum 40 (ready () |> typeText "hello")
-                    Expect.stringContains narrow "Enter send" "primary hint survives"
-                    Expect.isFalse (narrow.Contains "Shift+Enter") "whole low-priority token is dropped"
-                    Expect.equal (TextWidth.measure narrow) 40 "no overrun"
-                testCase "shortcuts reserve responsive rows below the datum and preserve reading"
-                <| fun () ->
-                    let state = ready () |> act ClientAction.OpenShortcuts
-
-                    let check width height columns scrolls =
-                        let layout = Composer.layout width height state
-                        let buffer, tree = render width height false state
-                        let datum = bounds "footer.supporting" tree
-
-                        let tray =
-                            UiLayout.tryFind (fun node -> node.Element.Key = ComposerTray.shortcutsKey) tree
-                            |> Option.get
-
-                        let grid =
-                            match tray.Element.Node with
-                            | Scroll grid when scrolls -> grid
-                            | Stack(Horizontal, _) when not scrolls -> tray.Element
-                            | node -> failtestf "Unexpected shortcuts layout %O" node
-
-                        match grid.Node with
-                        | Stack(Horizontal, lanes) -> Expect.hasLength lanes columns "visible columns"
-                        | _ -> failtest "Expected a shortcuts grid"
-
-                        if not scrolls then
-                            let screen = String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ]
-
-                            for heading, _ in ComposerTray.shortcutEntries do
-                                let count = screen.Split(heading, StringSplitOptions.None).Length - 1
-                                Expect.equal count 1 $"{heading} appears once at width {width}"
-
-                        let area = tray.Bounds
-                        let bodyRows = UiMeasure.height grid width
-                        Expect.equal tray.Bounds.Height (min bodyRows (height - 8)) "actual rendered height, capped"
-                        Expect.equal (bounds "help:escape" tree).Y area.Bottom "close stays pinned"
-                        Expect.equal tray.Bounds.Y (datum.Bottom) "directly below the dock"
-                        Expect.isTrue (UiLayout.isFocusable tray.Element) "grid keeps tray focus"
-                        Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
-                        bodyRows
-
-                    let wide = check 140 70 3 false
-                    let medium = check 90 70 2 false
-                    let narrow = check 60 70 1 false
-                    Expect.isLessThan wide medium "wide terminals need fewer rows than medium terminals"
-                    Expect.isLessThan medium narrow "two columns save rows over one"
-                    check 80 70 2 false |> ignore
-                    check 105 70 3 false |> ignore
-                    check 120 70 3 false |> ignore
-                    check 40 12 1 true |> ignore
-                    check 160 12 3 true |> ignore
-
-                testCase "shortcuts show a scrollable row with Close on 5–7 row terminals"
-                <| fun () ->
-                    let state = ready ()
-                    let width = 60
-
-                    for height in 5..7 do
-                        let actions = ResizeArray<ClientAction>()
-                        let _, tree = renderWith actions.Add width height false state
-
-                        let editor =
-                            UiLayout.tryFind (fun node -> node.Element.Key = ComposerControl.Editor.key) tree
-                            |> Option.get
-
-                        let press =
-                            (configured editor).TryFind(KeyPress.Of(Key.Character "?")) |> Option.get
-
-                        press ()
-                        Expect.sequenceEqual actions [ ClientAction.OpenShortcuts ] "? opens shortcuts"
-
-                        for opened in
-                            [
-                                state |> act actions[0]
-                                state |> typeText "/help" |> act ClientAction.ComposerEnter
-                                state
-                                |> act (ClientAction.OpenPanel PanelKind.Settings)
-                                |> act ClientAction.OpenShortcuts
-                            ] do
-                            let layout = Composer.layout width height opened
-                            let buffer, tree = render width height false opened
-                            let tray = ClientPanelTestFixture.find ComposerTray.shortcutsKey tree
-                            let area = tray.Bounds
-                            let close = bounds "help:escape" tree
-
-                            match tray.Element.Node with
-                            | Scroll _ -> ()
-                            | _ -> failtest "Expected a scrollable shortcut body"
-
-                            Expect.equal layout.minimumRows 5 "minimum terminal height is unchanged"
-                            Expect.equal layout.shortcutRows 1 "shortcut budget"
-                            Expect.equal area.Height 1 "the tray occupies one row"
-                            Expect.equal area.Bottom height "the tray stays within the screen"
-                            Expect.equal close.Y area.Y "Close shares the tray row"
-                            Expect.stringContains (buffer.RowText area.Y) "Commands & modes" "the body is visible"
-                            Expect.stringContains (buffer.RowText area.Y) "[Esc Close]" "Close is visible"
-
-                testCase "command results keep descriptions near short names and clip long names"
-                <| fun () ->
-                    let row width name =
-                        let choice =
-                            {
-                                name = name
-                                description = "Details"
-                                disabledReason = None
-                                action = ClientAction.OpenShortcuts
-                            }
-
-                        let completion = CommandCompletion.ofQuery "" [ choice ]
-                        let view = CommandResults.canvas palette true width 1 completion ignore ignore
-                        (ClientAvatarFixture.draw width 1 view).RowText 0
-
-                    Expect.stringStarts (row 80 "go") "❯ /go  Details" "short names reserve only their measured width"
-
-                    Expect.stringStarts
-                        (row 20 "very-long-command-name")
-                        "❯ /very-l…  Details"
-                        "long names leave space for the description"
-
-                testCase "omni shows enabled matches first and draws disabled names and reasons in muted text"
-                <| fun () ->
-                    let active =
-                        {
-                            name = "Active"
-                            action = ClientAction.OpenShortcuts
-                            description = "Stop operation"
-                            disabledReason = None
-                        }
-
-                    let disabled =
-                        {
-                            name = "Stop"
-                            action = ClientAction.StopAgent
-                            description = "Hidden purpose"
-                            disabledReason = Some "Stop requires work"
-                        }
-
-                    let complete query =
-                        CommandCompletion.ofQuery query [ disabled; active ]
-
-                    let completion = complete "stop"
-
-                    Expect.equal
-                        (CommandCompletion.matches completion)
-                        [ active; disabled ]
-                        "availability outranks an exact name"
-
-                    Expect.equal
-                        (CommandCompletion.matches (complete "requires work"))
-                        [ disabled ]
-                        "matches the displayed refusal"
-
-                    Expect.isEmpty
-                        (CommandCompletion.matches (complete "hidden purpose"))
-                        "the hidden purpose contributes no match"
-
-                    let view = CommandResults.canvas palette false 60 2 completion ignore ignore
-                    let buffer = ClientAvatarFixture.draw 60 2 view
-                    Expect.equal buffer[2, 0].Style.Foreground palette.Foreground "enabled command name"
-                    Expect.equal buffer[2, 1].Style.Foreground palette.Muted "disabled command name"
-
-                    for y, label, expected in
-                        [
-                            0, "Stop operation", palette.MatchHighlight
-                            1, "Stop requires work", palette.Muted
-                        ] do
-                        let description = (buffer.RowText y).LastIndexOf(label, StringComparison.Ordinal)
-                        Expect.isGreaterThanOrEqual description 0 "the description is visible"
-
-                        for x in description .. description + 3 do
-                            Expect.equal buffer[x, y].Style.Foreground expected "style of matching description text"
-
-                testCase "omni scroll treats a nonpositive viewport as one row"
-                <| fun () ->
-                    let opened = ready () |> act ClientAction.OpenOmniPalette
-                    let completion = OmniPalette.completion opened.interaction.omniPalette.Value opened
-                    let matches = CommandCompletion.matches completion
-                    let nextAction = matches[1].action
-
-                    for rows in [ 0; -2; 1 ] do
-                        let moved = opened |> act (ClientAction.MoveOmni(1, rows))
-                        let palette = moved.interaction.omniPalette.Value
-                        Expect.equal palette.selectedAction (Some nextAction) "moving selects the next result"
-                        Expect.equal palette.top 1 "the selected row is visible"
-
-                testCase "slash and history trays use the full width of the composer"
-                <| fun () ->
-                    let state = ready ()
-                    let slash = state |> act (ClientAction.TypeComposerText "/")
-                    let history = state |> act ClientAction.SearchPromptHistory
-
-                    for key, state in [ "slash.tray", slash; "history.tray", history ] do
-                        let _, tree = render 140 24 false state
-                        Expect.equal (bounds key tree).Width 140 key
-                testCase "editing or Escape dismisses the inline shortcut tray"
-                <| fun () ->
-                    let opened = ready () |> act (ClientAction.OpenShortcuts)
-                    let typed = opened |> act (ClientAction.TypeComposerText "x")
-                    Expect.isNone typed.panel "typing leaves the panel stack empty"
-                    Expect.isFalse typed.interaction.shortcutsOpen "typing closes the tray"
-                    Expect.equal (ClientState.composerEditor typed).Text "x" "first editing key is preserved"
-
-                    Expect.isFalse
-                        (opened |> act ClientAction.Escape).interaction.shortcutsOpen
-                        "Escape dismisses without sending"
-                testCase "dismissing shortcuts over Settings preserves the covered sheet and composer"
-                <| fun () ->
-                    let settings =
-                        ready ()
-                        |> typeText "saved draft"
-                        |> act (ClientAction.OpenPanel PanelKind.Settings)
-
-                    let opened =
-                        settings
-                        |> act ClientAction.ToggleOmniPalette
-                        |> act (ClientAction.SetOmniEditor(TextEditor "help"))
-                        |> act (ClientAction.AcceptOmni(Some(ClientAction.OpenShortcuts)))
-
-                    Expect.isTrue opened.interaction.shortcutsOpen "commands open shortcuts"
-                    Expect.equal opened.panel settings.panel "Settings retains its original instance"
-                    Expect.equal opened.coveredPanels settings.coveredPanels "shortcuts do not alter the panel stack"
-
-                    for action in
-                        [
-                            ClientAction.TypeComposerText "x"
-                            ClientAction.InsertComposerBatch "batch"
-                            ClientAction.PasteComposerText "pasted\ntext"
-                            ClientAction.ComposerBackspace
-                            ClientAction.ComposerDelete
-                            ClientAction.ComposerVertical(1, 40)
-                        ] do
-                        let restored = act action opened
-                        Expect.equal (restored.panel |> Option.map _.name) (Some PanelKind.Settings) "Settings returns"
-
-                        Expect.equal
-                            restored.focusOrigin.region
-                            settings.focusOrigin.region
-                            "focus returns to the sheet"
-
-                        Expect.equal
-                            (ClientState.composerEditor restored).Text
-                            "saved draft"
-                            "hidden draft is untouched"
-                testCase "shortcuts and four attachments share the short terminal budget"
-                <| fun () ->
-                    let state =
-                        ready ()
-                        |> ClientConversations.change "s" (fun view ->
-                            { view with
-                                attachments =
-                                    [
-                                        for n in 1..4 ->
-                                            {
-                                                id = string n
-                                                path = sprintf "/project/%d.png" n
-                                                label = sprintf "%d.png" n
-                                            }
-                                    ]
-                            })
-                        |> act (ClientAction.OpenShortcuts)
-
-                    for height in 8..12 do
-                        let layout = Composer.layout 40 height state
-                        let _, tree = render 40 height false state
-                        let tray = bounds ComposerTray.shortcutsKey tree
-
-                        Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
-                        Expect.equal layout.attachmentRows (height - 8) "attachments use the remaining rows"
-                        Expect.equal layout.shortcutRows 1 "the tray keeps one row"
-                        Expect.equal tray.Height 1 "the grid and close control share that row"
-                        Expect.equal (tray.Y + tray.Height) height "the tray fits on screen"
-                testCase "datum action follows the leading rule and remains clickable"
-                <| fun () ->
-                    let actions = ResizeArray<ClientAction>()
-
-                    let state =
-                        ClientState.create "/project" "draft"
-                        |> act (ClientAction.Notice ClientFeedback.unconfiguredModelHint)
-
-                    let buffer, tree = renderWith actions.Add 84 24 false state
-                    let datum = bounds "footer.supporting" tree
-
-                    let details =
-                        UiLayout.tryFind (fun node -> node.Element.Key = "footer.details") tree
-                        |> Option.get
-
-                    let row = buffer.RowText datum.Y
-
-                    Expect.stringStarts
-                        row
-                        "── auto · ! No model configured · Enter or /setup"
-                        "the rule starts symmetrically"
-
-                    Expect.isTrue (row.TrimEnd().EndsWith " [Details] ──") "action is separated on the right"
-
-                    match details.Element.Node with
-                    | Button spec -> spec.Activate()
-                    | _ -> failtest "Details must be an action button"
-
-                    Expect.equal
-                        (List.ofSeq actions)
-                        [ ClientAction.OpenPanel PanelKind.Notice ]
-                        "details remains actionable"
-                testCase "empty landing remains above inline shortcuts with a framed datum"
-                <| fun () ->
-                    let state =
-                        ClientState.create "/project" "draft"
-                        |> act (ClientAction.Notice ClientFeedback.unconfiguredModelHint)
-                        |> act (ClientAction.OpenShortcuts)
-
-                    for state in [ state; state |> act ClientAction.DismissNotice ] do
-                        let buffer, tree = render 84 24 false state
-                        let editor = bounds ComposerControl.Editor.key tree
-
-                        let screen =
-                            [ for y in 0 .. editor.Y - 1 -> buffer.RowText y ] |> String.concat "\n"
-
-                        Expect.stringContains screen "◇ Galatea" "the landing hero stays visible above the composer"
-                        let datum = buffer.RowText (bounds "footer.supporting" tree).Y
-
-                        if state.notice.IsSome then
-                            Expect.stringContains
-                                datum
-                                "! No model configured · Enter or /setup"
-                                "active errors keep priority"
-                        else
-                            Expect.stringStarts datum "── auto · shortcuts " "tray context starts inside the rule"
-                            Expect.stringContains (buffer.RowText 23) "[Esc Close]" "scoped close finishes the tray"
-                            Expect.isFalse (datum.Contains "↑↓ scroll") "the datum keeps the tray framing quiet"
-                testCase "avatar scrims cover both composer and shortcuts"
-                <| fun () ->
-                    let state = ready () |> act (ClientAction.OpenShortcuts)
-                    let buffer, tree = render 100 24 true state
-                    let editor = bounds ComposerControl.Editor.key tree
-
-                    let tray = bounds (ComposerTray.shortcutsKey) tree
-
-                    for row in [ editor.Y; tray.Y ] do
-                        Expect.isTrue
-                            (buffer.GraphicsScrims
-                             |> List.exists (fun scrim -> scrim.Row <= row && row < scrim.Row + scrim.Rows))
-                            "occupied text keeps the frosted backdrop"
-            ]
-
-
 let private todoTests =
     let item title status : TodoItemSnapshot = { title = title; status = status }
     let doneItem = item "Finished" TodoStatus.Done
 
     let stateWith items =
         ClientViewTestFixture.ready ()
-        |> ClientViewTestFixture.note (
+        |> ClientTransitionFixture.note (
             ServerFrame.Event(
                 HostEvent.Session
                     { ClientViewTestFixture.session with
@@ -784,7 +398,7 @@ let private todoTests =
                     ]
 
                 let state =
-                    stateWith items |> ClientViewTestFixture.act (ClientAction.ToggleTodo "s")
+                    stateWith items |> ClientTransitionFixture.apply (ClientAction.ToggleTodo "s")
 
                 let layout = Composer.layout 20 24 state
                 let buffer, tree = ClientViewTestFixture.render 20 24 false state
@@ -811,7 +425,7 @@ let private todoTests =
             testCase "todo hides under trays, docked gates, panels and Group main views"
             <| fun () ->
                 let state = stateWith [ item "Track progress" TodoStatus.Pending ]
-                let active = ClientViewTestFixture.act
+                let active = ClientTransitionFixture.apply
                 let focused = focus FocusRegion.Composer.key state
 
                 for name, covered in
@@ -832,5 +446,379 @@ let private todoTests =
                     Expect.isNone (visible tree) name
         ]
 
+
+open Galatea.App.ClientViewTestFixture
+
+let private presentationTests =
+    testList
+        "bottom pane presentation/unit"
+        [
+            testCase "datum changes typing and running hints and embeds notices"
+            <| fun () ->
+                let datum width state =
+                    BottomChrome.datumSpans palette width state |> spansText
+
+                Expect.stringContains
+                    (datum 100 (ready () |> typeText "hello"))
+                    "Enter send · Shift+Enter newline"
+                    "typing hints"
+
+                Expect.stringContains (datum 100 (running ())) "Enter queue · Esc interrupt" "type-ahead hints"
+
+                let initial = ready ()
+
+                let saved =
+                    { initial with
+                        feedback = ClientFeedback.confirm "Saved" initial.feedback
+                    }
+
+                Expect.stringContains (datum 100 saved) "✓ Saved" "success illuminates the existing rule"
+
+                Expect.stringContains
+                    (datum 100 (ready () |> apply (ClientAction.Notice "Error")))
+                    "! Error"
+                    "failure illuminates the same rule"
+
+                let narrow = datum 40 (ready () |> typeText "hello")
+                Expect.stringContains narrow "Enter send" "primary hint survives"
+                Expect.isFalse (narrow.Contains "Shift+Enter") "whole low-priority token is dropped"
+                Expect.equal (TextWidth.measure narrow) 40 "no overrun"
+            testCase "shortcuts reserve responsive rows below the datum and preserve reading"
+            <| fun () ->
+                let state = ready () |> apply ClientAction.OpenShortcuts
+
+                let check width height columns scrolls =
+                    let layout = Composer.layout width height state
+                    let buffer, tree = render width height false state
+                    let datum = bounds "footer.supporting" tree
+
+                    let tray =
+                        UiLayout.tryFind (fun node -> node.Element.Key = ComposerTray.shortcutsKey) tree
+                        |> Option.get
+
+                    let grid =
+                        match tray.Element.Node with
+                        | Scroll grid when scrolls -> grid
+                        | Stack(Horizontal, _) when not scrolls -> tray.Element
+                        | node -> failtestf "Unexpected shortcuts layout %O" node
+
+                    match grid.Node with
+                    | Stack(Horizontal, lanes) -> Expect.hasLength lanes columns "visible columns"
+                    | _ -> failtest "Expected a shortcuts grid"
+
+                    if not scrolls then
+                        let screen = String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ]
+
+                        for heading, _ in ComposerTray.shortcutEntries do
+                            let count = screen.Split(heading, StringSplitOptions.None).Length - 1
+                            Expect.equal count 1 $"{heading} appears once at width {width}"
+
+                    let area = tray.Bounds
+                    let bodyRows = UiMeasure.height grid width
+                    Expect.equal tray.Bounds.Height (min bodyRows (height - 8)) "actual rendered height, capped"
+                    Expect.equal (bounds "help:escape" tree).Y area.Bottom "close stays pinned"
+                    Expect.equal tray.Bounds.Y (datum.Bottom) "directly below the dock"
+                    Expect.isTrue (UiLayout.isFocusable tray.Element) "grid keeps tray focus"
+                    Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
+                    bodyRows
+
+                let wide = check 140 70 3 false
+                let medium = check 90 70 2 false
+                let narrow = check 60 70 1 false
+                Expect.isLessThan wide medium "wide terminals need fewer rows than medium terminals"
+                Expect.isLessThan medium narrow "two columns save rows over one"
+                check 80 70 2 false |> ignore
+                check 105 70 3 false |> ignore
+                check 120 70 3 false |> ignore
+                check 40 12 1 true |> ignore
+                check 160 12 3 true |> ignore
+
+            testCase "shortcuts show a scrollable row with Close on 5–7 row terminals"
+            <| fun () ->
+                let state = ready ()
+                let width = 60
+
+                for height in 5..7 do
+                    let actions = ResizeArray<ClientAction>()
+                    let _, tree = renderWith actions.Add width height false state
+
+                    let editor =
+                        UiLayout.tryFind (fun node -> node.Element.Key = ComposerControl.Editor.key) tree
+                        |> Option.get
+
+                    let press =
+                        (configured editor).TryFind(KeyPress.Of(Key.Character "?")) |> Option.get
+
+                    press ()
+                    Expect.sequenceEqual actions [ ClientAction.OpenShortcuts ] "? opens shortcuts"
+
+                    for opened in
+                        [
+                            state |> apply actions[0]
+                            state |> typeText "/help" |> apply ClientAction.ComposerEnter
+                            state
+                            |> apply (ClientAction.OpenPanel PanelKind.Settings)
+                            |> apply ClientAction.OpenShortcuts
+                        ] do
+                        let layout = Composer.layout width height opened
+                        let buffer, tree = render width height false opened
+                        let tray = ClientPanelTestFixture.find ComposerTray.shortcutsKey tree
+                        let area = tray.Bounds
+                        let close = bounds "help:escape" tree
+
+                        match tray.Element.Node with
+                        | Scroll _ -> ()
+                        | _ -> failtest "Expected a scrollable shortcut body"
+
+                        Expect.equal layout.minimumRows 5 "minimum terminal height is unchanged"
+                        Expect.equal layout.shortcutRows 1 "shortcut budget"
+                        Expect.equal area.Height 1 "the tray occupies one row"
+                        Expect.equal area.Bottom height "the tray stays within the screen"
+                        Expect.equal close.Y area.Y "Close shares the tray row"
+                        Expect.stringContains (buffer.RowText area.Y) "Commands & modes" "the body is visible"
+                        Expect.stringContains (buffer.RowText area.Y) "[Esc Close]" "Close is visible"
+
+            testCase "command results keep descriptions near short names and clip long names"
+            <| fun () ->
+                let row width name =
+                    let choice =
+                        {
+                            name = name
+                            description = "Details"
+                            disabledReason = None
+                            action = ClientAction.OpenShortcuts
+                        }
+
+                    let completion = CommandCompletion.ofQuery "" [ choice ]
+                    let view = CommandResults.canvas palette true width 1 completion ignore ignore
+                    (ClientAvatarFixture.draw width 1 view).RowText 0
+
+                Expect.stringStarts (row 80 "go") "❯ /go  Details" "short names reserve only their measured width"
+
+                Expect.stringStarts
+                    (row 20 "very-long-command-name")
+                    "❯ /very-l…  Details"
+                    "long names leave space for the description"
+
+            testCase "omni shows enabled matches first and draws disabled names and reasons in muted text"
+            <| fun () ->
+                let active =
+                    {
+                        name = "Active"
+                        action = ClientAction.OpenShortcuts
+                        description = "Stop operation"
+                        disabledReason = None
+                    }
+
+                let disabled =
+                    {
+                        name = "Stop"
+                        action = ClientAction.StopAgent
+                        description = "Hidden purpose"
+                        disabledReason = Some "Stop requires work"
+                    }
+
+                let complete query =
+                    CommandCompletion.ofQuery query [ disabled; active ]
+
+                let completion = complete "stop"
+
+                Expect.equal
+                    (CommandCompletion.matches completion)
+                    [ active; disabled ]
+                    "availability outranks an exact name"
+
+                Expect.equal
+                    (CommandCompletion.matches (complete "requires work"))
+                    [ disabled ]
+                    "matches the displayed refusal"
+
+                Expect.isEmpty
+                    (CommandCompletion.matches (complete "hidden purpose"))
+                    "the hidden purpose contributes no match"
+
+                let view = CommandResults.canvas palette false 60 2 completion ignore ignore
+                let buffer = ClientAvatarFixture.draw 60 2 view
+                Expect.equal buffer[2, 0].Style.Foreground palette.Foreground "enabled command name"
+                Expect.equal buffer[2, 1].Style.Foreground palette.Muted "disabled command name"
+
+                for y, label, expected in
+                    [
+                        0, "Stop operation", palette.MatchHighlight
+                        1, "Stop requires work", palette.Muted
+                    ] do
+                    let description = (buffer.RowText y).LastIndexOf(label, StringComparison.Ordinal)
+                    Expect.isGreaterThanOrEqual description 0 "the description is visible"
+
+                    for x in description .. description + 3 do
+                        Expect.equal buffer[x, y].Style.Foreground expected "style of matching description text"
+
+            testCase "omni scroll treats a nonpositive viewport as one row"
+            <| fun () ->
+                let opened = ready () |> apply ClientAction.OpenOmniPalette
+                let completion = OmniPalette.completion opened.interaction.omniPalette.Value opened
+                let matches = CommandCompletion.matches completion
+                let nextAction = matches[1].action
+
+                for rows in [ 0; -2; 1 ] do
+                    let moved = opened |> apply (ClientAction.MoveOmni(1, rows))
+                    let palette = moved.interaction.omniPalette.Value
+                    Expect.equal palette.selectedAction (Some nextAction) "moving selects the next result"
+                    Expect.equal palette.top 1 "the selected row is visible"
+
+            testCase "slash and history trays use the full width of the composer"
+            <| fun () ->
+                let state = ready ()
+                let slash = state |> apply (ClientAction.TypeComposerText "/")
+                let history = state |> apply ClientAction.SearchPromptHistory
+
+                for key, state in [ "slash.tray", slash; "history.tray", history ] do
+                    let _, tree = render 140 24 false state
+                    Expect.equal (bounds key tree).Width 140 key
+            testCase "editing or Escape dismisses the inline shortcut tray"
+            <| fun () ->
+                let opened = ready () |> apply (ClientAction.OpenShortcuts)
+                let typed = opened |> apply (ClientAction.TypeComposerText "x")
+                Expect.isNone typed.panel "typing leaves the panel stack empty"
+                Expect.isFalse typed.interaction.shortcutsOpen "typing closes the tray"
+                Expect.equal (ClientState.composerEditor typed).Text "x" "first editing key is preserved"
+
+                Expect.isFalse
+                    (opened |> apply ClientAction.Escape).interaction.shortcutsOpen
+                    "Escape dismisses without sending"
+            testCase "dismissing shortcuts over Settings preserves the covered sheet and composer"
+            <| fun () ->
+                let settings =
+                    ready ()
+                    |> typeText "saved draft"
+                    |> apply (ClientAction.OpenPanel PanelKind.Settings)
+
+                let opened =
+                    settings
+                    |> apply ClientAction.ToggleOmniPalette
+                    |> apply (ClientAction.SetOmniEditor(TextEditor "help"))
+                    |> apply (ClientAction.AcceptOmni(Some(ClientAction.OpenShortcuts)))
+
+                Expect.isTrue opened.interaction.shortcutsOpen "commands open shortcuts"
+                Expect.equal opened.panel settings.panel "Settings retains its original instance"
+                Expect.equal opened.coveredPanels settings.coveredPanels "shortcuts do not alter the panel stack"
+
+                for action in
+                    [
+                        ClientAction.TypeComposerText "x"
+                        ClientAction.InsertComposerBatch "batch"
+                        ClientAction.PasteComposerText "pasted\ntext"
+                        ClientAction.ComposerBackspace
+                        ClientAction.ComposerDelete
+                        ClientAction.ComposerVertical(1, 40)
+                    ] do
+                    let restored = apply action opened
+                    Expect.equal (restored.panel |> Option.map _.name) (Some PanelKind.Settings) "Settings returns"
+
+                    Expect.equal restored.focusOrigin.region settings.focusOrigin.region "focus returns to the sheet"
+
+                    Expect.equal (ClientState.composerEditor restored).Text "saved draft" "hidden draft is untouched"
+            testCase "shortcuts and four attachments share the short terminal budget"
+            <| fun () ->
+                let state =
+                    ready ()
+                    |> ClientConversations.change "s" (fun view ->
+                        { view with
+                            attachments =
+                                [
+                                    for n in 1..4 ->
+                                        {
+                                            id = string n
+                                            path = sprintf "/project/%d.png" n
+                                            label = sprintf "%d.png" n
+                                        }
+                                ]
+                        })
+                    |> apply (ClientAction.OpenShortcuts)
+
+                for height in 8..12 do
+                    let layout = Composer.layout 40 height state
+                    let _, tree = render 40 height false state
+                    let tray = bounds ComposerTray.shortcutsKey tree
+
+                    Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
+                    Expect.equal layout.attachmentRows (height - 8) "attachments use the remaining rows"
+                    Expect.equal layout.shortcutRows 1 "the tray keeps one row"
+                    Expect.equal tray.Height 1 "the grid and close control share that row"
+                    Expect.equal (tray.Y + tray.Height) height "the tray fits on screen"
+            testCase "datum action follows the leading rule and remains clickable"
+            <| fun () ->
+                let actions = ResizeArray<ClientAction>()
+
+                let state =
+                    ClientState.create "/project" "draft"
+                    |> apply (ClientAction.Notice ClientFeedback.unconfiguredModelHint)
+
+                let buffer, tree = renderWith actions.Add 84 24 false state
+                let datum = bounds "footer.supporting" tree
+
+                let details =
+                    UiLayout.tryFind (fun node -> node.Element.Key = "footer.details") tree
+                    |> Option.get
+
+                let row = buffer.RowText datum.Y
+
+                Expect.stringStarts
+                    row
+                    "── auto · ! No model configured · Enter or /setup"
+                    "the rule starts symmetrically"
+
+                Expect.isTrue (row.TrimEnd().EndsWith " [Details] ──") "action is separated on the right"
+
+                match details.Element.Node with
+                | Button spec -> spec.Activate()
+                | _ -> failtest "Details must be an action button"
+
+                Expect.equal
+                    (List.ofSeq actions)
+                    [ ClientAction.OpenPanel PanelKind.Notice ]
+                    "details remains actionable"
+            testCase "empty landing remains above inline shortcuts with a framed datum"
+            <| fun () ->
+                let state =
+                    ClientState.create "/project" "draft"
+                    |> apply (ClientAction.Notice ClientFeedback.unconfiguredModelHint)
+                    |> apply (ClientAction.OpenShortcuts)
+
+                for state in [ state; state |> apply ClientAction.DismissNotice ] do
+                    let buffer, tree = render 84 24 false state
+                    let editor = bounds ComposerControl.Editor.key tree
+
+                    let screen =
+                        [ for y in 0 .. editor.Y - 1 -> buffer.RowText y ] |> String.concat "\n"
+
+                    Expect.stringContains screen "◇ Galatea" "the landing hero stays visible above the composer"
+                    let datum = buffer.RowText (bounds "footer.supporting" tree).Y
+
+                    if state.notice.IsSome then
+                        Expect.stringContains
+                            datum
+                            "! No model configured · Enter or /setup"
+                            "active errors keep priority"
+                    else
+                        Expect.stringStarts datum "── auto · shortcuts " "tray context starts inside the rule"
+                        Expect.stringContains (buffer.RowText 23) "[Esc Close]" "scoped close finishes the tray"
+                        Expect.isFalse (datum.Contains "↑↓ scroll") "the datum keeps the tray framing quiet"
+            testCase "avatar scrims cover both composer and shortcuts"
+            <| fun () ->
+                let state = ready () |> apply (ClientAction.OpenShortcuts)
+                let buffer, tree = render 100 24 true state
+                let editor = bounds ComposerControl.Editor.key tree
+
+                let tray = bounds (ComposerTray.shortcutsKey) tree
+
+                for row in [ editor.Y; tray.Y ] do
+                    Expect.isTrue
+                        (buffer.GraphicsScrims
+                         |> List.exists (fun scrim -> scrim.Row <= row && row < scrim.Row + scrim.Rows))
+                        "occupied text keeps the frosted backdrop"
+        ]
+
+
 let tests =
-    testList "client bottom pane" (existingTests @ [ Presentation.tests; todoTests ])
+    testList "client bottom pane" (existingTests @ [ presentationTests; todoTests ])

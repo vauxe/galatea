@@ -5,12 +5,12 @@ open Expecto
 open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
-
-let private act action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state |> fst
-
-let private event notification state =
-    (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
+open Galatea.App.ClientTransitionFixture
+open System
+open System.Collections.Generic
+open System.IO
+open Galatea.App
+open Galatea.Terminal
 
 let private query text state =
     let state, effects =
@@ -34,7 +34,7 @@ let private query text state =
     state, id
 
 let private answered id state =
-    event
+    note
         (HistoryResponseFixtures.notification
             "s"
             (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ]))
@@ -49,9 +49,6 @@ let private existingTests =
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
 
-                    let notify event state =
-                        ClientTransition.update 0L event state |> fst
-
                     let set feedback = { initial with feedback = feedback }
                     let first = ClientFeedback.confirm "Copied." initial.feedback
                     let firstId = (ClientFeedback.confirmationId first).Value
@@ -59,7 +56,7 @@ let private existingTests =
                     let secondId = (ClientFeedback.confirmationId second).Value
 
                     let expires id =
-                        notify (ClientEvent.ConfirmationExpired id)
+                        handle (ClientEvent.ConfirmationExpired id)
 
                     Expect.isGreaterThan secondId firstId "replacement has a new ID"
 
@@ -71,7 +68,7 @@ let private existingTests =
                     Expect.isNone (set second |> expires secondId).notice "matching expiry clears the toast"
 
                     Expect.isNone
-                        (set first |> act (ClientAction.TypeComposerText "x")).notice
+                        (set first |> apply (ClientAction.TypeComposerText "x")).notice
                         "typing clears the previous toast"
 
                     let offline =
@@ -82,27 +79,27 @@ let private existingTests =
                     let draft = Galatea.Terminal.TextEditor "unsent"
 
                     let submitting =
-                        act (ClientAction.SetEditor(ClientState.composerKey offline, draft)) offline
+                        apply (ClientAction.SetEditor(ClientState.composerKey offline, draft)) offline
 
-                    let refused = act ClientAction.ComposerEnter submitting
+                    let refused = apply ClientAction.ComposerEnter submitting
                     Expect.isNone (ClientFeedback.confirmationId refused.feedback) "submit clears the old confirmation"
                     Expect.isSome refused.notice "submit preserves its new notice"
 
                     let loading = ClientFeedback.progress "Loading text to copy…" second
 
                     Expect.equal
-                        (set loading |> expires secondId |> act (ClientAction.TypeComposerText "x")).notice
+                        (set loading |> expires secondId |> apply (ClientAction.TypeComposerText "x")).notice
                         (Some "Loading text to copy…")
                         "ongoing progress survives both"
 
                     let warning = ClientFeedback.attention "Bad avatar pack" second
 
                     Expect.equal
-                        (set warning |> expires secondId |> act (ClientAction.TypeComposerText "x")).notice
+                        (set warning |> expires secondId |> apply (ClientAction.TypeComposerText "x")).notice
                         (Some "Bad avatar pack")
                         "attention survives both"
 
-                    let unresolved = initial |> act (ClientAction.Notice "Still unresolved")
+                    let unresolved = initial |> apply (ClientAction.Notice "Still unresolved")
 
                     let announced =
                         { unresolved with
@@ -117,7 +114,8 @@ let private existingTests =
                         "expiry preserves condition ownership"
                 testCase "typed feedback operations remain independent across conversation names"
                 <| fun () ->
-                    let first = ClientState.create "/project" "a:b" |> act (ClientAction.Notice "first")
+                    let first =
+                        ClientState.create "/project" "a:b" |> apply (ClientAction.Notice "first")
 
                     let second =
                         { first with
@@ -126,7 +124,7 @@ let private existingTests =
                             conversations = first.conversations.Add("a", first.conversations["a:b"])
                         }
 
-                    let second = second |> act (ClientAction.Notice "second")
+                    let second = second |> apply (ClientAction.Notice "second")
 
                     Expect.equal
                         second.feedback.conditions.Count
@@ -194,7 +192,7 @@ let private existingTests =
                             )
 
                         match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes wire with
-                        | Ok notification -> event notification state
+                        | Ok notification -> note notification state
                         | Error detail -> failtest detail.text
 
                     let warned =
@@ -234,11 +232,9 @@ let private existingTests =
 
                 testCase "clipboard completion retains its owner and retry clears only its failure"
                 <| fun () ->
-                    let update change state =
-                        (ClientTransition.update 0L) change state |> fst
 
                     let initial = ClientState.create (absolutePath "/project") "A"
-                    let started = initial |> update (ClientEvent.Act(ClientAction.Copy "first"))
+                    let started = initial |> handle (ClientEvent.Act(ClientAction.Copy "first"))
                     let first = started.interaction.clipboardPending.Value.operation
 
                     let busy, effects =
@@ -267,7 +263,7 @@ let private existingTests =
 
                     let failed =
                         switched
-                        |> update (ClientEvent.ClipboardFinished(first, "A", Error "clipboard failed"))
+                        |> handle (ClientEvent.ClipboardFinished(first, "A", Error "clipboard failed"))
 
                     Expect.equal failed.selected "B" "completion does not navigate"
 
@@ -280,12 +276,12 @@ let private existingTests =
                         { failed with
                             active = ActiveSurface.Session "A"
                         }
-                        |> update (ClientEvent.Act(ClientAction.Copy "retry"))
+                        |> handle (ClientEvent.Act(ClientAction.Copy "retry"))
 
                     let second = retry.interaction.clipboardPending.Value.operation
 
                     let stale =
-                        retry |> update (ClientEvent.ClipboardFinished(first, "A", Error "stale"))
+                        retry |> handle (ClientEvent.ClipboardFinished(first, "A", Error "stale"))
 
                     Expect.equal
                         stale.interaction.clipboardPending
@@ -298,7 +294,7 @@ let private existingTests =
 
                     let succeeded =
                         stale
-                        |> update (ClientEvent.ClipboardFinished(second, "A", Ok ClipboardDelivery.Native))
+                        |> handle (ClientEvent.ClipboardFinished(second, "A", Ok ClipboardDelivery.Native))
 
                     Expect.isNone succeeded.interaction.clipboardPending "matching completion retires operation"
 
@@ -321,7 +317,7 @@ let private existingTests =
                         |> ClientState.validationFailed ClientOperation.Budget "Choose a token budget"
                         |> fst
 
-                    let retried = failed |> act (ClientAction.SetBinding(None, Some "fixture", None))
+                    let retried = failed |> apply (ClientAction.SetBinding(None, Some "fixture", None))
 
                     Expect.isFalse
                         (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Binding)))
@@ -335,10 +331,10 @@ let private existingTests =
                 <| fun _ ->
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
-                        |> act (ClientAction.Notice "unrelated issue")
+                        |> apply (ClientAction.Notice "unrelated issue")
 
                     let rename title state =
-                        let opened = act (ClientAction.OpenPanel PanelKind.Rename) state
+                        let opened = apply (ClientAction.OpenPanel PanelKind.Rename) state
                         let scope = opened.panel.Value.scope
 
                         let edit =
@@ -347,7 +343,7 @@ let private existingTests =
                                 PanelMsg.Rename(RenameMsg.Edit(Galatea.Terminal.TextEditor title))
                             )
 
-                        let edited = act edit opened
+                        let edited = apply edit opened
 
                         ClientTransition.update
                             0L
@@ -360,7 +356,7 @@ let private existingTests =
                     let created =
                         ClientDrafts.beginMessage invalid.selected "first" "hello" MessageOrigin.Composer invalid
                         |> fst
-                        |> event (
+                        |> note (
                             ServerFrame.Reply(
                                 "first",
                                 HostReply.Accepted(
@@ -389,7 +385,7 @@ let private existingTests =
 
                     let renamed =
                         requested
-                        |> event (ServerFrame.Reply(id, HostReply.Renamed((SessionTarget.ofSelector "main"))))
+                        |> note (ServerFrame.Reply(id, HostReply.Renamed((SessionTarget.ofSelector "main"))))
 
                     Expect.isFalse
                         ((ClientState.noticeDetails renamed).Contains "Enter a Session title")
@@ -405,10 +401,10 @@ let private existingTests =
                         (ClientTransition.update 0L) (ClientEvent.Disconnected "wire lost") initial
                         |> fst
 
-                    let copied = act (ClientAction.Progress "Copied.") offline
+                    let copied = apply (ClientAction.Progress "Copied.") offline
                     Expect.equal copied.notice offline.notice "unresolved failure wins over success"
                     Expect.stringContains (ClientState.noticeDetails copied) "wire lost" "failure remains reachable"
-                    let dismissed = act ClientAction.DismissNotice copied
+                    let dismissed = apply ClientAction.DismissNotice copied
                     Expect.isNone dismissed.notice "dismissal hides announcement"
                     Expect.stringContains (ClientState.noticeDetails dismissed) "wire lost" "dismissal retains source"
 
@@ -435,20 +431,20 @@ let private existingTests =
 
                     let connected =
                         ClientState.create (absolutePath "/project") "main"
-                        |> event host
-                        |> event (notice 0 "Optional server unavailable.")
-                        |> event (notice 1 "Plugin unavailable.")
+                        |> note host
+                        |> note (notice 0 "Optional server unavailable.")
+                        |> note (notice 1 "Plugin unavailable.")
 
                     Expect.equal connected.notice (Some "Optional server unavailable.") "first notice is visible"
-                    let dismissed = act ClientAction.DismissNotice connected
+                    let dismissed = apply ClientAction.DismissNotice connected
                     Expect.equal dismissed.notice (Some "Plugin unavailable.") "the second notice remains"
 
                     let reconnected =
                         (ClientTransition.update 0L) ClientEvent.Reconnected dismissed
                         |> fst
-                        |> event host
-                        |> event (notice 0 "Optional server unavailable.")
-                        |> event (notice 1 "Plugin unavailable.")
+                        |> note host
+                        |> note (notice 0 "Optional server unavailable.")
+                        |> note (notice 1 "Plugin unavailable.")
 
                     Expect.equal reconnected.notice (Some "Plugin unavailable.") "replayed notices keep dismissal"
                     Expect.hasLength reconnected.feedback.conditions 2 "reconnect preserves both notice identities"
@@ -464,7 +460,7 @@ let private existingTests =
                     let second, secondId = query "beta" first
 
                     let failed =
-                        event
+                        note
                             (ServerFrame.Problem
                                 {
                                     owner = ProblemOwner.Request secondId
@@ -474,7 +470,7 @@ let private existingTests =
                             second
 
                     let late =
-                        event
+                        note
                             (ServerFrame.Problem
                                 {
                                     owner = ProblemOwner.Request firstId
@@ -502,15 +498,15 @@ let private existingTests =
                 <| fun _ ->
                     let first =
                         ClientState.create (absolutePath "/project") "first"
-                        |> act (ClientAction.Notice "first blocked")
+                        |> apply (ClientAction.Notice "first blocked")
 
                     let second =
                         first
-                        |> act (ClientAction.NewSession "second")
-                        |> act (ClientAction.Notice "second blocked")
+                        |> apply (ClientAction.NewSession "second")
+                        |> apply (ClientAction.Notice "second blocked")
 
                     Expect.equal second.notice (Some "second blocked") "selected Session takes priority"
-                    let returned = second |> act (ClientAction.SelectSession "first")
+                    let returned = second |> apply (ClientAction.SelectSession "first")
                     Expect.equal returned.notice (Some "first blocked") "changing context restores owned failure"
 
                     Expect.stringContains
@@ -518,19 +514,19 @@ let private existingTests =
                         "second blocked"
                         "other errors remain reachable"
 
-                    let dismissed = returned |> act ClientAction.DismissNotice
+                    let dismissed = returned |> apply ClientAction.DismissNotice
                     Expect.equal dismissed.notice (Some "second blocked") "next unresolved condition is announced"
 
                 testCase "current action failure precedes old selected-Session feedback"
                 <| fun _ ->
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
-                        |> act (ClientAction.Notice "old local issue")
+                        |> apply (ClientAction.Notice "old local issue")
 
                     let requested, id = query "alpha" initial
 
                     let failed =
-                        event
+                        note
                             (ServerFrame.Problem
                                 {
                                     owner = ProblemOwner.Request id
@@ -599,65 +595,54 @@ let private existingTests =
     ]
 
 
-module private Presentation =
+open Galatea.App.ClientViewTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+let private presentationTests =
+    testList
+        "notification timing/unit"
+        [
+            testCase "unfocused notifications require five seconds unless input is needed"
+            <| fun () ->
+                let notify snapshot state =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
+                        state
+                    |> snd
+                    |> List.exists (function
+                        | ClientEffect.NotifyAttention _ -> true
+                        | _ -> false)
 
-    open Galatea.App.ClientViewTestFixture
+                for focused in [ true; false ] do
+                    for elapsed in [ 4999L; 5000L ] do
+                        let state =
+                            running ()
+                            |> clock (1000L + elapsed)
+                            |> handle (ClientEvent.TerminalFocusChanged focused)
 
-    let tests =
-        testList
-            "notification timing/unit"
-            [
-                testCase "unfocused notifications require five seconds unless input is needed"
-                <| fun () ->
-                    let notify snapshot state =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
-                            state
-                        |> snd
-                        |> List.exists (function
-                            | ClientEffect.NotifyAttention _ -> true
-                            | _ -> false)
+                        Expect.equal
+                            (notify session state)
+                            (not focused && elapsed >= 5000L)
+                            "completion gate is conjunctive"
 
-                    for focused in [ true; false ] do
-                        for elapsed in [ 4999L; 5000L ] do
-                            let state =
-                                running ()
-                                |> clock (1000L + elapsed)
-                                |> apply (ClientEvent.TerminalFocusChanged focused)
+                        let question =
+                            {
+                                id = "approval"
+                                kind = QuestionKind.Approval
+                                text = "Allow?"
+                                options = []
+                            }
 
-                            Expect.equal
-                                (notify session state)
-                                (not focused && elapsed >= 5000L)
-                                "completion gate is conjunctive"
-
-                            let question =
-                                {
-                                    id = "approval"
-                                    kind = QuestionKind.Approval
-                                    text = "Allow?"
-                                    options = []
+                        Expect.equal
+                            (notify
+                                { session with
+                                    state = SessionRunState.Waiting
+                                    question = Some question
                                 }
-
-                            Expect.equal
-                                (notify
-                                    { session with
-                                        state = SessionRunState.Waiting
-                                        question = Some question
-                                    }
-                                    state)
-                                (not focused)
-                                "approval bypasses duration but never focus"
-            ]
+                                state)
+                            (not focused)
+                            "approval bypasses duration but never focus"
+        ]
 
 
-let tests = testList "client feedback" (existingTests @ [ Presentation.tests ])
+let tests = testList "client feedback" (existingTests @ [ presentationTests ])

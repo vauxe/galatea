@@ -11,16 +11,8 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 open Galatea.TestSupport
+open Galatea.App.ClientTransitionFixture
 
-let private act action state =
-    ClientTransition.update 0L (ClientEvent.Act action) state
-
-let private apply action = act action >> fst
-
-let private receive message =
-    ClientTransition.update 0L (ClientEvent.Received message)
-
-let private note message = receive message >> fst
 let private groupAction action = act (ClientAction.Group action)
 let private manage action = groupAction action >> fst
 
@@ -49,38 +41,13 @@ let private agent handle state =
     }
 
 let private session sid : SessionDetail =
-    {
-        group_id = None
-        revision = 0L
+    { QueryResponseFixtures.snapshot sid with
         instance = "host"
-        session = sid
-        selector = sid
         title = Some sid
-        preview = ""
-        parent = None
-        root = sid
-        profile = None
         workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-        head = None
-        state = SessionRunState.Idle
-        stepping = false
-        todos = None
-        question = None
-        binding =
-            {
-                provider = Some "openai"
-                model = "echo"
-                reasoning_effort = None
-                tools = []
-                permission_mode = SessionPermissionMode.Ask
-            }
-        budget_limit = None
-        tokens_charged = 0L
-        context =
-            {
-                estimated_tokens = None
-                window_tokens = 4096L
-            }
+        binding.provider = Some "openai"
+        binding.model = "echo"
+        context.window_tokens = 4096L
     }
 
 let private group members : GroupSnapshot =

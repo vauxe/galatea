@@ -4,6 +4,12 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Expecto
 open Galatea.Protocol
+open System
+open System.Collections.Generic
+open System.IO
+open Galatea.App.Common
+open Galatea.Terminal
+open Galatea.Tui
 
 let private decode = ClientProtocol.readFrame 1_000_000
 
@@ -305,66 +311,53 @@ let private existingTests =
     ]
 
 
-module private Readiness =
+let private readinessTests =
+    testList
+        "readiness/unit"
+        [
+            testCase "readiness wire fields are required and reject unknown or secret-shaped members"
+            <| fun () ->
+                let snapshot =
+                    { SettingsFixtures.defaults with
+                        provider_readiness =
+                            Map.ofList
+                                [
+                                    "openai",
+                                    {
+                                        credential_present = true
+                                        status = "presence only"
+                                    }
+                                ]
+                    }
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open System.Text.Json.Nodes
-    open Expecto
-    open Galatea.App.Common
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+                let encoded =
+                    Protocol.encode (ServerFrame.Reply("ready", HostReply.Settings(snapshot)))
 
+                Expect.equal
+                    (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes encoded)
+                    (Ok(ServerFrame.Reply("ready", HostReply.Settings(snapshot))))
+                    "wire round-trip"
 
-    let tests =
-        testList
-            "readiness/unit"
-            [
-                testCase "readiness wire fields are required and reject unknown or secret-shaped members"
-                <| fun () ->
-                    let snapshot =
-                        { SettingsFixtures.defaults with
-                            provider_readiness =
-                                Map.ofList
-                                    [
-                                        "openai",
-                                        {
-                                            credential_present = true
-                                            status = "presence only"
-                                        }
-                                    ]
-                        }
+                let absent = JsonNode.Parse encoded |> nonNull
 
-                    let encoded =
-                        Protocol.encode (ServerFrame.Reply("ready", HostReply.Settings(snapshot)))
+                (nonNull ((nonNull absent["result"]).["items"])).AsObject().Remove "provider_readiness"
+                |> ignore
 
-                    Expect.equal
-                        (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes encoded)
-                        (Ok(ServerFrame.Reply("ready", HostReply.Settings(snapshot))))
-                        "wire round-trip"
+                match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (absent.ToJsonString()) with
+                | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "required metadata"
+                | other -> failtestf "Expected strict rejection: %O" other
 
-                    let absent = JsonNode.Parse encoded |> nonNull
+                let root = JsonNode.Parse encoded |> nonNull
 
-                    (nonNull ((nonNull absent["result"]).["items"])).AsObject().Remove "provider_readiness"
-                    |> ignore
+                let items = nonNull ((nonNull root["result"]).["items"])
+                let providers = nonNull items["provider_readiness"]
+                let readiness = nonNull providers["openai"]
+                readiness.AsObject()["secret"] <- JsonValue.Create "forbidden"
 
-                    match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (absent.ToJsonString()) with
-                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "required metadata"
-                    | other -> failtestf "Expected strict rejection: %O" other
-
-                    let root = JsonNode.Parse encoded |> nonNull
-
-                    let items = nonNull ((nonNull root["result"]).["items"])
-                    let providers = nonNull items["provider_readiness"]
-                    let readiness = nonNull providers["openai"]
-                    readiness.AsObject()["secret"] <- JsonValue.Create "forbidden"
-
-                    match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "strict readiness contract"
-                    | other -> failtestf "Expected strict rejection: %O" other
-            ]
+                match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
+                | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "strict readiness contract"
+                | other -> failtestf "Expected strict rejection: %O" other
+        ]
 
 
-let tests = testList "reply decoding" (existingTests @ [ Readiness.tests ])
+let tests = testList "reply decoding" (existingTests @ [ readinessTests ])

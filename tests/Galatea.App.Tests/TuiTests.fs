@@ -1,5 +1,6 @@
 module Galatea.App.TuiTests
 
+open Galatea.App.Fixtures
 open System
 open System.IO
 open System.Diagnostics
@@ -12,13 +13,9 @@ open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Transport
+open Galatea.App.ClientTransitionFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
 
 let private exchange (connection: IClientConnection) maximumBytes json (cancellation: CancellationToken) =
     task {
@@ -66,38 +63,14 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
     }
 
 let private session =
-    {
-        group_id = None
-        session = "s"
+    { QueryResponseFixtures.snapshot "s" with
         selector = "main"
-        title = None
-        preview = ""
-        parent = None
-        state = SessionRunState.Idle
-        stepping = false
-        binding =
-            {
-                provider = None
-                model = "echo"
-                reasoning_effort = Some "high"
-                tools = []
-                permission_mode = SessionPermissionMode.Ask
-            }
-        todos = None
-        question = None
-        root = "s"
-        profile = None
+        binding.model = "echo"
+        binding.reasoning_effort = Some "high"
         workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
-        head = None
         budget_limit = Some 100L
-        revision = 0L
-        instance = "fixture"
         tokens_charged = 3L
-        context =
-            {
-                estimated_tokens = Some 20L
-                window_tokens = 1000L
-            }
+        context.estimated_tokens = Some 20L
     }
 
 let private call state _observation sequence =
@@ -115,9 +88,6 @@ let private call state _observation sequence =
         awaitingApproval = false
         problem = None
     }
-
-let private act action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private rename title state =
     let opened, _ = act (ClientAction.OpenPanel PanelKind.Rename) state

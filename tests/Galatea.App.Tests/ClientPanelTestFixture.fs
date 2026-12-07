@@ -5,13 +5,9 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
-
-let act action state =
-    ClientTransition.update 0L (ClientEvent.Act action) state
-
-let apply action state = act action state |> fst
 
 let set field value =
     apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(field, value)))

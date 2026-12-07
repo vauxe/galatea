@@ -8,17 +8,10 @@ open Galatea.App
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-
-let apply event state =
-    ClientTransition.update 0L event state |> fst
-
-let act action = apply (ClientEvent.Act action)
+open Galatea.App.ClientTransitionFixture
 
 let clock now state =
     ClientTransition.update now ClientEvent.Tick state |> fst
-
-let note notification =
-    apply (ClientEvent.Received notification)
 
 let spansText spans =
     spans |> List.map (fun (span: Span) -> span.Text) |> String.concat ""
@@ -26,38 +19,16 @@ let spansText spans =
 let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
 let session =
-    {
-        group_id = None
-        session = "s"
-        selector = "s"
+    { QueryResponseFixtures.snapshot "s" with
         title = Some "Test"
-        preview = ""
-        parent = None
-        root = "s"
-        profile = None
-        workspace = WorkspaceSnapshot.Dir("/project", SnapshotAccess.ReadWrite)
-        revision = 0L
         instance = "host"
-        head = None
-        state = SessionRunState.Idle
-        stepping = false
-        todos = None
-        question = None
-        binding =
-            {
-                provider = Some "custom-provider"
-                model = "Custom/Model-ID"
-                reasoning_effort = Some "high"
-                tools = []
-                permission_mode = SessionPermissionMode.Auto
-            }
-        budget_limit = None
+        binding.provider = Some "custom-provider"
+        binding.model = "Custom/Model-ID"
+        binding.reasoning_effort = Some "high"
+        binding.permission_mode = SessionPermissionMode.Auto
         tokens_charged = 12000L
-        context =
-            {
-                estimated_tokens = Some 18000L
-                window_tokens = 100000L
-            }
+        context.estimated_tokens = Some 18000L
+        context.window_tokens = 100000L
     }
 
 let ready () =
@@ -65,7 +36,7 @@ let ready () =
     |> note (ServerFrame.Event(HostEvent.Session session))
 
 let typeText text state =
-    act (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
+    apply (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
 
 let running () =
     ready ()

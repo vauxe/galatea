@@ -67,30 +67,6 @@ let private startInfo arguments =
 let private launch mode marker pipe =
     startInfo [ "--avatar-test-worker"; mode; marker; pipe ]
 
-let private waitFor label condition =
-    task {
-        let elapsed = Stopwatch.StartNew()
-
-        while not (condition ()) do
-            if elapsed.Elapsed > watchdog then
-                failtest ("Timeout: " + label)
-
-            do! System.Threading.Tasks.Task.Delay(10)
-
-        return ()
-    }
-
-let private temporary action =
-    task {
-        let root = TestPaths.temporaryPath "galatea-avatar-worker-"
-        Directory.CreateDirectory root |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
-
 let private fake mode marker (received: AvatarOptions) =
     if received <> options then
         invalidOp "The worker did not receive the configured model and display."
@@ -162,7 +138,7 @@ let tryRun arguments =
 
             renderOnce renderer |> WorkerProcess.observe
 
-            do! waitFor "worker started" (fun () -> File.Exists marker)
+            do! Fixtures.eventually watchdog.TotalSeconds "worker started" (fun () -> File.Exists marker)
             Console.WriteLine "ready"
             Console.ReadLine() |> ignore
             Environment.Exit 0
@@ -175,7 +151,7 @@ let private workerInPhase marker phase =
         let mutable pid = None
 
         do!
-            waitFor "worker phase marker" (fun () ->
+            Fixtures.eventually watchdog.TotalSeconds "worker phase marker" (fun () ->
                 if File.Exists marker then
                     match File.ReadAllLines marker with
                     | [| id; current |] when Option.forall ((=) current) phase -> pid <- Some(Int32.Parse id)
@@ -262,7 +238,7 @@ let tests =
                 [
                     testCaseTask "view closes the renderer with the expired coordinator grace"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                             task {
                                 let entered =
                                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -749,7 +725,7 @@ let tests =
                 [
                     testCaseTask "FSI loads the client outside its base and reports an incompatible native library"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                             task {
                                 let script = Path.Combine(root, "host.fsx")
 
@@ -772,7 +748,7 @@ let tests =
 
                     testCaseTask "capture resolves equivalent FSI library directories before creating output"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                             task {
                                 let script =
                                     Path.GetFullPath(
@@ -809,7 +785,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                     task {
                                         let marker = Path.Combine(root, "worker")
 
@@ -841,7 +817,10 @@ let tests =
                                             "camera metadata is usable"
 
                                         do! renderer.CloseAsync()
-                                        do! waitFor "graceful worker exit" (fun () -> exited pid)
+
+                                        do!
+                                            Fixtures.eventually watchdog.TotalSeconds "graceful worker exit" (fun () ->
+                                                exited pid)
 
                                         return
                                             Expect.equal
@@ -853,7 +832,7 @@ let tests =
                         }
                     testCaseTask "disposing during launch prevents the worker from starting"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                             task {
                                 let marker = Path.Combine(root, "worker")
 
@@ -900,7 +879,7 @@ let tests =
                         task {
                             for mode in [ "startup"; "render" ] do
                                 do!
-                                    temporary (fun root ->
+                                    Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                         task {
                                             let marker = Path.Combine(root, "worker")
 
@@ -927,7 +906,12 @@ let tests =
                                                     mode
 
                                             do! renderer.CloseAsync()
-                                            return! waitFor "timed-out worker exit" (fun () -> exited pid)
+
+                                            return!
+                                                Fixtures.eventually
+                                                    watchdog.TotalSeconds
+                                                    "timed-out worker exit"
+                                                    (fun () -> exited pid)
                                         })
 
                         }
@@ -936,7 +920,7 @@ let tests =
                         task {
                             for mode in [ "startup"; "render" ] do
                                 do!
-                                    temporary (fun root ->
+                                    Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                         task {
                                             let marker = Path.Combine(root, "worker")
                                             use renderer = new WorkerRenderer(options, launch = launch mode marker)
@@ -957,13 +941,18 @@ let tests =
                                                     "cancellation")
 
                                             do! renderer.CloseAsync()
-                                            return! waitFor "cancelled worker exit" (fun () -> exited pid)
+
+                                            return!
+                                                Fixtures.eventually
+                                                    watchdog.TotalSeconds
+                                                    "cancelled worker exit"
+                                                    (fun () -> exited pid)
                                         })
 
                         }
                     testCaseTask "cancelling a stuck worker shutdown kills and reaps the rendering process"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                             task {
                                 let marker = Path.Combine(root, "worker")
                                 use renderer = new WorkerRenderer(options, launch = launch "shutdown" marker)
@@ -995,7 +984,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                     task {
                                         let marker = Path.Combine(root, "worker")
 
@@ -1019,7 +1008,11 @@ let tests =
                                                 (fun () -> task { do! renderer.CloseAsync() })
                                                 "subsequent close observes the same failure"
 
-                                        return! waitFor "failed cleanup worker exit" (fun () -> exited pid)
+                                        return!
+                                            Fixtures.eventually
+                                                watchdog.TotalSeconds
+                                                "failed cleanup worker exit"
+                                                (fun () -> exited pid)
                                     })
 
                         }
@@ -1028,7 +1021,7 @@ let tests =
                         task {
                             for mode in [ "crash"; "invalid" ] do
                                 do!
-                                    temporary (fun root ->
+                                    Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                         task {
                                             let marker = Path.Combine(root, "worker")
 
@@ -1046,7 +1039,12 @@ let tests =
 
                                             let! pid = workerPid marker
                                             do! renderer.CloseAsync()
-                                            return! waitFor "failed worker exit" (fun () -> exited pid)
+
+                                            return!
+                                                Fixtures.eventually
+                                                    watchdog.TotalSeconds
+                                                    "failed worker exit"
+                                                    (fun () -> exited pid)
                                         })
 
                         }
@@ -1054,7 +1052,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                     task {
                                         let marker = Path.Combine(root, "worker")
 
@@ -1083,7 +1081,11 @@ let tests =
                                                                 .WaitAsync(TimeSpan.FromSeconds 5.)
 
 
-                                                        return! waitFor "orphan worker exit" (fun () -> exited pid)
+                                                        return!
+                                                            Fixtures.eventually
+                                                                watchdog.TotalSeconds
+                                                                "orphan worker exit"
+                                                                (fun () -> exited pid)
 
                                                     })
                                                 (fun () ->
@@ -1104,7 +1106,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-worker-" (fun root ->
                                     task {
                                         let marker = Path.Combine(root, "worker")
                                         let path = Path.Combine(root, "tui.json")
@@ -1147,20 +1149,26 @@ let tests =
                                                 (fun () ->
                                                     task {
                                                         do!
-                                                            waitFor "conversation available" (fun () ->
-                                                                device.Contains "❯ ")
+                                                            Fixtures.eventually
+                                                                watchdog.TotalSeconds
+                                                                "conversation available"
+                                                                (fun () -> device.Contains "❯ ")
 
                                                         let! _ = workerInPhase marker (Some "startup")
                                                         device.Push "retained draft"
 
                                                         do!
-                                                            waitFor "input during GPU initialization" (fun () ->
-                                                                device.Contains "retained draft")
+                                                            Fixtures.eventually
+                                                                watchdog.TotalSeconds
+                                                                "input during GPU initialization"
+                                                                (fun () -> device.Contains "retained draft")
 
 
                                                         do!
-                                                            waitFor "avatar timeout notice" (fun () ->
-                                                                device.Contains "Avatar disabled")
+                                                            Fixtures.eventually
+                                                                watchdog.TotalSeconds
+                                                                "avatar timeout notice"
+                                                                (fun () -> device.Contains "Avatar disabled")
 
 
                                                         do!
@@ -1178,8 +1186,10 @@ let tests =
 
 
                                                         return!
-                                                            waitFor "stream after timeout" (fun () ->
-                                                                device.Contains "Conversation still works")
+                                                            Fixtures.eventually
+                                                                watchdog.TotalSeconds
+                                                                "stream after timeout"
+                                                                (fun () -> device.Contains "Conversation still works")
 
                                                     })
                                                 (fun () ->
@@ -1189,7 +1199,10 @@ let tests =
                                                     }))
 
                                         let! pid = workerPid marker
-                                        return! waitFor "UI worker exit" (fun () -> exited pid)
+
+                                        return!
+                                            Fixtures.eventually watchdog.TotalSeconds "UI worker exit" (fun () ->
+                                                exited pid)
                                     })
 
                         }

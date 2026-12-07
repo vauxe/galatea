@@ -5,6 +5,11 @@ open System.Text.Json
 open Expecto
 open Galatea.Tui
 open Galatea.Protocol
+open System.Collections.Generic
+open System.IO
+open Galatea.App
+open Galatea.Terminal
+open Galatea.App.ClientTransitionFixture
 
 let private contains expected actual description =
     Expect.stringContains actual expected description
@@ -205,246 +210,232 @@ let private existingTests =
     ]
 
 
-module private Presentation =
+open Galatea.App.ClientViewTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+let private presentationTests =
+    testList
+        "tool group presentation/unit"
+        [
+            testCase "consecutive reads and skills fold and expand without folding mutations"
+            <| fun () ->
+                let items =
+                    [
+                        tool "read-a" "read" "/src/A.fs"
+                        tool "read-b" "read" "/src/B.fs"
+                        tool "skill" "skill" "guide"
+                        tool "edit" "edit" "/src/C.fs"
+                        tool "shell" "shell" "dotnet test"
+                    ]
 
-    open Galatea.App.ClientViewTestFixture
+                let state =
+                    items
+                    |> List.fold (fun state item -> ClientConversations.add state.selected item state) (ready ())
+                    |> ClientPresentationFixture.initialize 100 24
 
-    let tests =
-        testList
-            "tool group presentation/unit"
-            [
-                testCase "consecutive reads and skills fold and expand without folding mutations"
-                <| fun () ->
-                    let items =
-                        [
-                            tool "read-a" "read" "/src/A.fs"
-                            tool "read-b" "read" "/src/B.fs"
-                            tool "skill" "skill" "guide"
-                            tool "edit" "edit" "/src/C.fs"
-                            tool "shell" "shell" "dotnet test"
-                        ]
+                let reader = state.interaction.reader state.readerKey
+                Expect.equal reader.Entries.Length 3 "one exploration branch plus two side-effect calls"
+                let group = reader.Entries.Head
+                Expect.stringContains group.label "read 2 files" "read count is semantic"
+                Expect.stringContains group.label "load 1 skill" "skills stay represented"
+                Expect.isFalse group.expanded "branch starts folded"
+                let expanded = state |> apply (ClientAction.ToggleDetails group.id)
 
-                    let state =
-                        items
-                        |> List.fold (fun state item -> ClientConversations.add state.selected item state) (ready ())
-                        |> ClientPresentationFixture.initialize 100 24
+                Expect.isTrue
+                    (expanded.interaction.reader expanded.readerKey).Entries.Head.expanded
+                    "disclosure opens the group"
 
-                    let reader = state.interaction.reader state.readerKey
-                    Expect.equal reader.Entries.Length 3 "one exploration branch plus two side-effect calls"
-                    let group = reader.Entries.Head
-                    Expect.stringContains group.label "read 2 files" "read count is semantic"
-                    Expect.stringContains group.label "load 1 skill" "skills stay represented"
-                    Expect.isFalse group.expanded "branch starts folded"
-                    let expanded = state |> act (ClientAction.ToggleDetails group.id)
+                Expect.stringContains
+                    (expanded.interaction.reader expanded.readerKey).Entries.Head.text
+                    "B.fs"
+                    "every call remains inspectable in the branch"
 
-                    Expect.isTrue
-                        (expanded.interaction.reader expanded.readerKey).Entries.Head.expanded
-                        "disclosure opens the group"
+                Expect.equal
+                    (reader.Entries |> List.tail |> List.map _.id)
+                    [ "edit"; "shell" ]
+                    "mutations remain individually visible"
+            testCase "wide mutation headers use compact separators and diff counts"
+            <| fun () ->
+                let path = "/src/" + String.replicate 10 "directory/" + "file.fs"
 
-                    Expect.stringContains
-                        (expanded.interaction.reader expanded.readerKey).Entries.Head.text
-                        "B.fs"
-                        "every call remains inspectable in the branch"
+                let edit =
+                    tool "edit" "edit" path
+                    |> withToolDiff (
+                        Some
+                            {
+                                text = "--- a\n+++ b\n-old\n+new\n+next\n"
+                                complete = false
+                            }
+                    )
 
-                    Expect.equal
-                        (reader.Entries |> List.tail |> List.map _.id)
-                        [ "edit"; "shell" ]
-                        "mutations remain individually visible"
-                testCase "wide mutation headers use compact separators and diff counts"
-                <| fun () ->
-                    let path = "/src/" + String.replicate 10 "directory/" + "file.fs"
+                let state =
+                    ready ()
+                    |> ClientConversations.add "s" edit
+                    |> ClientPresentationFixture.initialize 160 24
 
-                    let edit =
-                        tool "edit" "edit" path
-                        |> withToolDiff (
-                            Some
-                                {
-                                    text = "--- a\n+++ b\n-old\n+new\n+next\n"
-                                    complete = false
-                                }
-                        )
+                let reader = state.interaction.reader state.readerKey
+                let wide = reader.Layout(160, 24)
 
+                Expect.equal
+                    (wide.Rows |> Array.map _.text)
+                    [| $"▸ edit · {path} · +2 −1 (partial) ✓" |]
+                    "single-line header excludes patch metadata and padding"
+
+                let narrow = reader.Layout(52, 24)
+                Expect.stringContains narrow.Rows[0].text "· …" "path clipping keeps the end"
+                Expect.stringContains narrow.Rows[0].text "file.fs · +2 −1 (partial)" "both basename and diff fit"
+
+            testCase "reasoning headers show the latest live line and first settled line"
+            <| fun () ->
+                let reason =
+                    item
+                        "Reasoning"
+                        ItemKind.Reasoning
+                        1L
+                        ItemState.Streaming
+                        "\r\n#\r\n# First  thought\r\n- middle\r\n> * Latest\t progress\r\n>\r\n"
+
+                let render source expanded =
                     let state =
                         ready ()
-                        |> ClientConversations.add "s" edit
-                        |> ClientPresentationFixture.initialize 160 24
+                        |> ClientConversations.add "s" source
+                        |> ClientPresentationFixture.initialize 100 24
 
-                    let reader = state.interaction.reader state.readerKey
-                    let wide = reader.Layout(160, 24)
+                    let state =
+                        if expanded then
+                            apply (ClientAction.ToggleDetails source.id) state
+                        else
+                            state
 
-                    Expect.equal
-                        (wide.Rows |> Array.map _.text)
-                        [| $"▸ edit · {path} · +2 −1 (partial) ✓" |]
-                        "single-line header excludes patch metadata and padding"
+                    (state.interaction.reader state.readerKey).Layout(100, 24).Rows
 
-                    let narrow = reader.Layout(52, 24)
-                    Expect.stringContains narrow.Rows[0].text "· …" "path clipping keeps the end"
-                    Expect.stringContains narrow.Rows[0].text "file.fs · +2 −1 (partial)" "both basename and diff fit"
+                let settled =
+                    { reason with
+                        state = ItemState.Complete
+                    }
 
-                testCase "reasoning headers show the latest live line and first settled line"
-                <| fun () ->
-                    let reason =
-                        item
-                            "Reasoning"
-                            ItemKind.Reasoning
-                            1L
-                            ItemState.Streaming
-                            "\r\n#\r\n# First  thought\r\n- middle\r\n> * Latest\t progress\r\n>\r\n"
+                Expect.equal
+                    (render reason false |> Array.map _.text)
+                    [| "▸ Reasoning · Latest progress" |]
+                    "live header uses the last meaningful line"
 
-                    let render source expanded =
-                        let state =
-                            ready ()
-                            |> ClientConversations.add "s" source
-                            |> ClientPresentationFixture.initialize 100 24
+                Expect.equal
+                    (render settled false |> Array.map _.text)
+                    [| "▸ Reasoning · First thought ✓" |]
+                    "settled header uses the first meaningful line"
 
-                        let state =
-                            if expanded then
-                                act (ClientAction.ToggleDetails source.id) state
-                            else
-                                state
+                let expanded = render settled true
+                Expect.equal expanded[0].text "▾ Reasoning ✓" "expanded header leaves the excerpt in the body"
+                Expect.exists expanded (fun row -> row.text.Contains "First") "first line is still present"
+                Expect.exists expanded (fun row -> row.text.Contains "Latest") "last line is still present"
 
-                        (state.interaction.reader state.readerKey).Layout(100, 24).Rows
-
-                    let settled =
-                        { reason with
-                            state = ItemState.Complete
-                        }
-
-                    Expect.equal
-                        (render reason false |> Array.map _.text)
-                        [| "▸ Reasoning · Latest progress" |]
-                        "live header uses the last meaningful line"
-
-                    Expect.equal
-                        (render settled false |> Array.map _.text)
-                        [| "▸ Reasoning · First thought ✓" |]
-                        "settled header uses the first meaningful line"
-
-                    let expanded = render settled true
-                    Expect.equal expanded[0].text "▾ Reasoning ✓" "expanded header leaves the excerpt in the body"
-                    Expect.exists expanded (fun row -> row.text.Contains "First") "first line is still present"
-                    Expect.exists expanded (fun row -> row.text.Contains "Latest") "last line is still present"
-
-                testCase "reasoning excerpts unwrap emphasis and skip fence markers"
-                <| fun () ->
-                    for text, status, expected in
-                        [
-                            "```fsharp\n```\n**Checking the layout**", ItemState.Complete, "Checking the layout"
-                            "*Thinking...*\n~~~fsharp\n~~~", ItemState.Streaming, "Thinking..."
-                            "+ __Strong__", ItemState.Complete, "Strong"
-                            "- _Emphasis_", ItemState.Complete, "Emphasis"
-                            "-flag", ItemState.Complete, "-flag"
-                            "+flag", ItemState.Complete, "+flag"
-                            "*literal", ItemState.Complete, "*literal"
-                        ] do
-                        let source = item "Reasoning" ItemKind.Reasoning 1L status text
-
-                        let state =
-                            ready ()
-                            |> ClientConversations.add "s" source
-                            |> ClientPresentationFixture.initialize 80 24
-
-                        let entry = (state.interaction.reader state.readerKey).Entries.Head
-                        Expect.equal entry.label ("Reasoning · " + expected) text
-
-                testCase "narrow reasoning headers preserve the interrupted badge"
-                <| fun () ->
-                    let source =
-                        item "Reasoning" ItemKind.Reasoning 1L ItemState.Interrupted "Checking the layout"
+            testCase "reasoning excerpts unwrap emphasis and skip fence markers"
+            <| fun () ->
+                for text, status, expected in
+                    [
+                        "```fsharp\n```\n**Checking the layout**", ItemState.Complete, "Checking the layout"
+                        "*Thinking...*\n~~~fsharp\n~~~", ItemState.Streaming, "Thinking..."
+                        "+ __Strong__", ItemState.Complete, "Strong"
+                        "- _Emphasis_", ItemState.Complete, "Emphasis"
+                        "-flag", ItemState.Complete, "-flag"
+                        "+flag", ItemState.Complete, "+flag"
+                        "*literal", ItemState.Complete, "*literal"
+                    ] do
+                    let source = item "Reasoning" ItemKind.Reasoning 1L status text
 
                     let state =
                         ready ()
                         |> ClientConversations.add "s" source
-                        |> ClientPresentationFixture.initialize 29 24
+                        |> ClientPresentationFixture.initialize 80 24
 
-                    let reader = state.interaction.reader state.readerKey
+                    let entry = (state.interaction.reader state.readerKey).Entries.Head
+                    Expect.equal entry.label ("Reasoning · " + expected) text
 
-                    for width, expected in
-                        [
-                            13, "▸ interrupted"
-                            25, "▸ Reasoning · interrupted"
-                            28, "▸ Reasoning · interrupted"
-                            29, "▸ Reasoning · interrupted · …"
-                        ] do
-                        let row = (reader.Layout(width, 24).Rows |> Array.exactlyOne)
-                        Expect.equal row.text expected $"header at width {width}"
+            testCase "narrow reasoning headers preserve the interrupted badge"
+            <| fun () ->
+                let source =
+                    item "Reasoning" ItemKind.Reasoning 1L ItemState.Interrupted "Checking the layout"
 
-                testCase "expanded inline tools separate arguments, result, failure, diff and approval"
-                <| fun () ->
-                    let tool =
-                        item "edit" ItemKind.Tool 1L ItemState.Returned "updated"
-                        |> editTool (fun tool ->
-                            { tool with
-                                arguments = Some """{"path":"file.fs"}"""
-                            })
-                        |> withToolDiff (Some { text = "-old\n+new"; complete = true })
+                let state =
+                    ready ()
+                    |> ClientConversations.add "s" source
+                    |> ClientPresentationFixture.initialize 29 24
 
-                    let expanded width source =
-                        let state =
-                            ready ()
-                            |> ClientConversations.add "s" source
-                            |> ClientPresentationFixture.initialize width 24
-                            |> act (ClientAction.ToggleDetails source.id)
+                let reader = state.interaction.reader state.readerKey
 
-                        state.interaction.reader state.readerKey
+                for width, expected in
+                    [
+                        13, "▸ interrupted"
+                        25, "▸ Reasoning · interrupted"
+                        28, "▸ Reasoning · interrupted"
+                        29, "▸ Reasoning · interrupted · …"
+                    ] do
+                    let row = (reader.Layout(width, 24).Rows |> Array.exactlyOne)
+                    Expect.equal row.text expected $"header at width {width}"
 
-                    let headings source =
-                        let reader = expanded 100 source
+            testCase "expanded inline tools separate arguments, result, failure, diff and approval"
+            <| fun () ->
+                let tool =
+                    item "edit" ItemKind.Tool 1L ItemState.Returned "updated"
+                    |> editTool (fun tool ->
+                        { tool with
+                            arguments = Some """{"path":"file.fs"}"""
+                        })
+                    |> withToolDiff (Some { text = "-old\n+new"; complete = true })
 
-                        reader.Layout(100, 24).Rows
-                        |> Array.choose (fun row -> if row.style = Subheading then Some row.text else None)
+                let expanded width source =
+                    let state =
+                        ready ()
+                        |> ClientConversations.add "s" source
+                        |> ClientPresentationFixture.initialize width 24
+                        |> apply (ClientAction.ToggleDetails source.id)
 
-                    Expect.equal
-                        (headings tool)
-                        [| "┆ Arguments"; "┆ Result"; "┆ Diff" |]
-                        "the structured headings appear on their own railed rows"
+                    state.interaction.reader state.readerKey
 
-                    let failed =
-                        { tool with state = ItemState.Failed }
-                        |> editTool (fun body ->
-                            { body with
-                                arguments = Some " { } "
-                                diff = None
-                            })
+                let headings source =
+                    let reader = expanded 100 source
 
-                    Expect.equal
-                        (headings failed)
-                        [| "┆ Failure" |]
-                        "failure has its own heading and empty input is omitted"
+                    reader.Layout(100, 24).Rows
+                    |> Array.choose (fun row -> if row.style = Subheading then Some row.text else None)
 
-                    let waiting =
-                        { failed with
-                            state = ItemState.Blocked
-                            textContent = ClientText.ofString ""
-                        }
-                        |> editTool (fun body ->
-                            { body with
-                                arguments = tool.arguments
-                                awaitingApproval = true
-                            })
+                Expect.equal
+                    (headings tool)
+                    [| "┆ Arguments"; "┆ Result"; "┆ Diff" |]
+                    "the structured headings appear on their own railed rows"
 
-                    Expect.equal
-                        (headings waiting)
-                        [| "┆ Arguments"; "┆ Approval" |]
-                        "approval stays separate from input"
+                let failed =
+                    { tool with state = ItemState.Failed }
+                    |> editTool (fun body ->
+                        { body with
+                            arguments = Some " { } "
+                            diff = None
+                        })
 
-                    let source =
-                        item "edit" ItemKind.Tool 1L ItemState.Returned ""
-                        |> withToolDiff (Some { text = "-old\n+new"; complete = true })
+                Expect.equal
+                    (headings failed)
+                    [| "┆ Failure" |]
+                    "failure has its own heading and empty input is omitted"
 
-                    let entry = (expanded 80 source).Entries.Head
-                    Expect.isTrue entry.expanded "the tool is open"
-                    Expect.equal entry.text "### Diff\n\n```diff\n-old\n+new\n```" "the patch is the only section"
-            ]
+                let waiting =
+                    { failed with
+                        state = ItemState.Blocked
+                        textContent = ClientText.ofString ""
+                    }
+                    |> editTool (fun body ->
+                        { body with
+                            arguments = tool.arguments
+                            awaitingApproval = true
+                        })
+
+                Expect.equal (headings waiting) [| "┆ Arguments"; "┆ Approval" |] "approval stays separate from input"
+
+                let source =
+                    item "edit" ItemKind.Tool 1L ItemState.Returned ""
+                    |> withToolDiff (Some { text = "-old\n+new"; complete = true })
+
+                let entry = (expanded 80 source).Entries.Head
+                Expect.isTrue entry.expanded "the tool is open"
+                Expect.equal entry.text "### Diff\n\n```diff\n-old\n+new\n```" "the patch is the only section"
+        ]
 
 
-let tests = testList "tool presentation" (existingTests @ [ Presentation.tests ])
+let tests = testList "tool presentation" (existingTests @ [ presentationTests ])

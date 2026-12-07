@@ -43,17 +43,6 @@ let private toolEntry id action subject outcome state text =
             }
     }
 
-let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
-    task {
-        while not (condition ()) do
-            if cancellation.IsCancellationRequested then
-                failtestf "Timed out waiting for %s. Screen: %s" description presentation.Screen
-
-            do! Task.Delay(20, cancellation)
-
-        return ()
-    }
-
 let private sgr button column line final =
     sprintf "\u001b[<%d;%d;%d%c" button column line final
 
@@ -70,14 +59,14 @@ let private drag
     task {
         presentation.Push(sgr 0 startX startY 'M')
 
-        do! waitUntil presentation cancellation "mouse selection start" (fun () -> (view ()).Selection.IsSome)
+        do! presentation.WaitUntil("mouse selection start", (fun () -> (view ()).Selection.IsSome), cancellation)
 
         presentation.Push(sgr 32 endX endY 'M')
 
-        do! waitUntil presentation cancellation "mouse selection extension" (fun () -> (view ()).SelectedText <> "")
+        do! presentation.WaitUntil("mouse selection extension", (fun () -> (view ()).SelectedText <> ""), cancellation)
 
         presentation.Push(sgr 0 endX endY 'm')
-        return! waitUntil presentation cancellation "one copy on release" (fun () -> copies.Count = 1)
+        return! presentation.WaitUntil("one copy on release", (fun () -> copies.Count = 1), cancellation)
     }
 
 let private withConversationActionsWithPalette palette width height entries visible withButton onLink check =
@@ -478,8 +467,11 @@ let tests =
                                     releaseThenClick terminal x y
 
                                     do!
-                                        waitUntil terminal token "fresh disclosure click" (fun () ->
-                                            expansions.Count > 0)
+                                        terminal.WaitUntil(
+                                            "fresh disclosure click",
+                                            (fun () -> expansions.Count > 0),
+                                            token
+                                        )
 
                                     Expect.sequenceEqual expansions [ "bravo" ] "only the fresh click expands an entry"
                                 })
@@ -504,9 +496,9 @@ let tests =
 
                                 Expect.isFalse (underlined ()) "Copy rests without an underline"
                                 terminal.Push(sgr 35 x y 'M')
-                                do! waitUntil terminal token "code Copy highlighted" underlined
+                                do! terminal.WaitUntil("code Copy highlighted", underlined, token)
                                 terminal.Push(sgr 35 (x - 1) y 'M')
-                                do! waitUntil terminal token "hover leaves the Copy label" (underlined >> not)
+                                do! terminal.WaitUntil("hover leaves the Copy label", (underlined >> not), token)
 
                                 holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
 
@@ -521,7 +513,7 @@ let tests =
                                     )
 
                                 releaseThenClick terminal x y
-                                do! waitUntil terminal token "fresh code-copy click" (fun () -> copies.Count > 0)
+                                do! terminal.WaitUntil("fresh code-copy click", (fun () -> copies.Count > 0), token)
                                 Expect.sequenceEqual copies [ "bravo body" ] "only the fresh click copies a block"
                             })
 
@@ -538,8 +530,11 @@ let tests =
                                     terminal.Push(sgr 0 x y 'M' + sgr 32 (x + 2) y 'M' + sgr 0 (x + 7) y 'm')
 
                                     do!
-                                        waitUntil terminal token "copy through offset eight" (fun () ->
-                                            copies.Count = 1)
+                                        terminal.WaitUntil(
+                                            "copy through offset eight",
+                                            (fun () -> copies.Count = 1),
+                                            token
+                                        )
 
                                     Expect.sequenceEqual
                                         copies
@@ -575,15 +570,21 @@ let tests =
                                             presentation.Push(sgr 0 x y 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "link press" (fun () ->
-                                                    (view ()).Selection.IsSome)
+                                                presentation.WaitUntil(
+                                                    "link press",
+                                                    (fun () -> (view ()).Selection.IsSome),
+                                                    cancellation
+                                                )
 
                                             Expect.equal links.Count 0 "press alone does not open a link"
                                             presentation.Push(sgr 0 x y 'm')
 
                                             do!
-                                                waitUntil presentation cancellation "link release" (fun () ->
-                                                    links.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "link release",
+                                                    (fun () -> links.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             Expect.equal
@@ -597,17 +598,20 @@ let tests =
                                             presentation.Push(sgr 0 (x + 2) y 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "second link press" (fun () ->
-                                                    (view ()).Selection.IsSome)
+                                                presentation.WaitUntil(
+                                                    "second link press",
+                                                    (fun () -> (view ()).Selection.IsSome),
+                                                    cancellation
+                                                )
 
                                             presentation.Push(sgr 0 otherX otherY 'm')
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "mismatched release processed",
+                                                    (fun () -> copies.Count = 2),
                                                     cancellation
-                                                    "mismatched release processed"
-                                                    (fun () -> copies.Count = 2)
+                                                )
 
 
                                             Expect.equal
@@ -618,11 +622,11 @@ let tests =
                                             presentation.Push(sgr 0 (x + 4) y 'M')
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "link press before update",
+                                                    (fun () -> (view ()).Selection.IsSome),
                                                     cancellation
-                                                    "link press before update"
-                                                    (fun () -> (view ()).Selection.IsSome)
+                                                )
 
 
                                             setEntries
@@ -638,11 +642,11 @@ let tests =
                                             presentation.Push(sgr 0 (x + 4) y 'm')
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "changed link release processed",
+                                                    (fun () -> (view ()).Selection.IsNone),
                                                     cancellation
-                                                    "changed link release processed"
-                                                    (fun () -> (view ()).Selection.IsNone)
+                                                )
 
 
                                             return
@@ -710,14 +714,20 @@ let tests =
                                                     presentation.Push(sgr 0 x y 'M')
 
                                                     do!
-                                                        waitUntil presentation cancellation "header press" (fun () ->
-                                                            (view ()).Selection.IsSome)
+                                                        presentation.WaitUntil(
+                                                            "header press",
+                                                            (fun () -> (view ()).Selection.IsSome),
+                                                            cancellation
+                                                        )
 
                                                     presentation.Push(sgr 32 (x + 1) y 'M' + sgr 0 (x + 1) y 'm')
 
                                                     do!
-                                                        waitUntil presentation cancellation "summary copy" (fun () ->
-                                                            copies.Count = 1)
+                                                        presentation.WaitUntil(
+                                                            "summary copy",
+                                                            (fun () -> copies.Count = 1),
+                                                            cancellation
+                                                        )
 
 
                                                     Expect.equal
@@ -766,8 +776,11 @@ let tests =
                                     presentation.Push(sgr 35 60 y 'M')
 
                                     do!
-                                        waitUntil presentation cancellation "hovered title" (fun () ->
-                                            (title ()).Foreground <> ordinary.Foreground)
+                                        presentation.WaitUntil(
+                                            "hovered title",
+                                            (fun () -> (title ()).Foreground <> ordinary.Foreground),
+                                            cancellation
+                                        )
 
                                     Expect.equal
                                         (title ()).Background
@@ -777,8 +790,11 @@ let tests =
                                     presentation.Push(sgr 35 60 24 'M')
 
                                     do!
-                                        waitUntil presentation cancellation "hover left title" (fun () ->
-                                            (title ()).Foreground = ordinary.Foreground)
+                                        presentation.WaitUntil(
+                                            "hover left title",
+                                            (fun () -> (title ()).Foreground = ordinary.Foreground),
+                                            cancellation
+                                        )
 
                                     presentation.Push(sgr 0 60 y 'M')
 
@@ -794,10 +810,14 @@ let tests =
                                     presentation.Push(sgr 35 1 bodyLine 'M')
 
                                     do!
-                                        waitUntil presentation cancellation "hovered body rail" (fun () ->
-                                            (title ()).Foreground <> ordinary.Foreground
-                                            && (presentation.Cell(0, bodyLine - 1) |> Option.get).Foreground =
-                                                (title ()).Foreground)
+                                        presentation.WaitUntil(
+                                            "hovered body rail",
+                                            (fun () ->
+                                                (title ()).Foreground <> ordinary.Foreground
+                                                && (presentation.Cell(0, bodyLine - 1) |> Option.get).Foreground =
+                                                    (title ()).Foreground),
+                                            cancellation
+                                        )
 
                                     Expect.notEqual
                                         (title ()).Foreground
@@ -812,23 +832,43 @@ let tests =
                                     presentation.Push(sgr 35 60 24 'M')
 
                                     do!
-                                        waitUntil presentation cancellation "hover removed" (fun () ->
-                                            (title ()).Foreground = ordinary.Foreground)
+                                        presentation.WaitUntil(
+                                            "hover removed",
+                                            (fun () -> (title ()).Foreground = ordinary.Foreground),
+                                            cancellation
+                                        )
 
                                     do! presentation.ClickText("link", cancellation)
-                                    do! waitUntil presentation cancellation "link opened" (fun () -> links.Count = 1)
+
+                                    do!
+                                        presentation.WaitUntil(
+                                            "link opened",
+                                            (fun () -> links.Count = 1),
+                                            cancellation
+                                        )
+
                                     Expect.equal (links.ToArray()) [| "src/A.fs" |] "link retains its target"
 
                                     do! presentation.ClickText("[Copy]", cancellation)
-                                    do! waitUntil presentation cancellation "code copied" (fun () -> copies.Count = 1)
+
+                                    do!
+                                        presentation.WaitUntil(
+                                            "code copied",
+                                            (fun () -> copies.Count = 1),
+                                            cancellation
+                                        )
+
                                     Expect.equal (copies.ToArray()) [| "copy source" |] "Copy wins over the fold"
                                     Expect.equal expansions.Count 1 "link and Copy leave the block expanded"
 
                                     do! presentation.ClickText("line02", cancellation)
 
                                     do!
-                                        waitUntil presentation cancellation "body collapsed" (fun () ->
-                                            not (view ()).Entries.Head.expanded)
+                                        presentation.WaitUntil(
+                                            "body collapsed",
+                                            (fun () -> not (view ()).Entries.Head.expanded),
+                                            cancellation
+                                        )
 
                                     Expect.equal (view ()).Rows.Length 1 "collapse restores the header alone"
                                     do! presentation.WaitForAbsent("line01", cancellation)
@@ -864,11 +904,11 @@ let tests =
                                             )
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "input after right click",
+                                                    (fun () -> clicks.Count = 1),
                                                     cancellation
-                                                    "input after right click"
-                                                    (fun () -> clicks.Count = 1)
+                                                )
 
                                             Expect.isEmpty copies "an empty selection never writes the clipboard"
 
@@ -904,20 +944,29 @@ let tests =
                                             presentation.Push(sgr 0 firstX firstY 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "selection start" (fun () ->
-                                                    (view ()).Selection.IsSome)
+                                                presentation.WaitUntil(
+                                                    "selection start",
+                                                    (fun () -> (view ()).Selection.IsSome),
+                                                    cancellation
+                                                )
 
                                             presentation.Push(sgr 32 (firstX + 2) firstY 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "selection extension" (fun () ->
-                                                    (view ()).SelectedText = "alp")
+                                                presentation.WaitUntil(
+                                                    "selection extension",
+                                                    (fun () -> (view ()).SelectedText = "alp"),
+                                                    cancellation
+                                                )
 
                                             presentation.Push(sgr 0 (firstX + 2) firstY 'm')
 
                                             do!
-                                                waitUntil presentation cancellation "automatic copy" (fun () ->
-                                                    copies.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "automatic copy",
+                                                    (fun () -> copies.Count = 1),
+                                                    cancellation
+                                                )
 
                                             let before = view ()
                                             let selection = before.Selection
@@ -934,11 +983,11 @@ let tests =
                                             )
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "input after right click",
+                                                    (fun () -> clicks.Count = 1),
                                                     cancellation
-                                                    "input after right click"
-                                                    (fun () -> clicks.Count = 1)
+                                                )
 
 
                                             Expect.equal
@@ -1401,23 +1450,32 @@ let tests =
                                             presentation.Push(sgr 0 1 codeY 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "mouse selection start" (fun () ->
-                                                    (view ()).Selection.IsSome)
+                                                presentation.WaitUntil(
+                                                    "mouse selection start",
+                                                    (fun () -> (view ()).Selection.IsSome),
+                                                    cancellation
+                                                )
 
 
                                             for column in [ 13; 14; 13; 14; 13; 14; 13; 14 ] do
                                                 presentation.Push(sgr 32 column codeY 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "right edge scrolling" (fun () ->
-                                                    (view ()).HorizontalOffset >= 8)
+                                                presentation.WaitUntil(
+                                                    "right edge scrolling",
+                                                    (fun () -> (view ()).HorizontalOffset >= 8),
+                                                    cancellation
+                                                )
 
                                             do! presentation.WaitFor("HIJ", cancellation)
                                             presentation.Push(sgr 0 14 codeY 'm')
 
                                             do!
-                                                waitUntil presentation cancellation "copy after edge drag" (fun () ->
-                                                    copies.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "copy after edge drag",
+                                                    (fun () -> copies.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             return
@@ -1487,23 +1545,34 @@ let tests =
                                     terminal.Push(sgr 0 x y 'M')
 
                                     do!
-                                        waitUntil terminal cancellation "wheel drag anchor" (fun () ->
-                                            (view ()).Selection.IsSome)
+                                        terminal.WaitUntil(
+                                            "wheel drag anchor",
+                                            (fun () -> (view ()).Selection.IsSome),
+                                            cancellation
+                                        )
 
                                     let before = (view ()).Top
 
                                     terminal.Push(String.replicate 3 (sgr 96 x y 'M'))
 
                                     do!
-                                        waitUntil terminal cancellation "wheel extends the source range" (fun () ->
-                                            (view ()).Top <= before - 9 && (view ()).SelectedText.Contains "line 09")
+                                        terminal.WaitUntil(
+                                            "wheel extends the source range",
+                                            (fun () ->
+                                                (view ()).Top <= before - 9
+                                                && (view ()).SelectedText.Contains "line 09"),
+                                            cancellation
+                                        )
 
                                     Expect.isEmpty copies "wheel motion holds the selection until release"
                                     terminal.Push(sgr 0 x y 'm')
 
                                     do!
-                                        waitUntil terminal cancellation "wheel drag copies once" (fun () ->
-                                            copies.Count = 1)
+                                        terminal.WaitUntil(
+                                            "wheel drag copies once",
+                                            (fun () -> copies.Count = 1),
+                                            cancellation
+                                        )
 
                                     Expect.stringContains
                                         (copies |> Seq.exactlyOne)
@@ -1554,8 +1623,11 @@ let tests =
                                             presentation.Push(sgr 0 2 1 'm')
 
                                             do!
-                                                waitUntil presentation cancellation "empty click" (fun () ->
-                                                    (view ()).Cursor.IsSome && (view ()).Selection.IsNone)
+                                                presentation.WaitUntil(
+                                                    "empty click",
+                                                    (fun () -> (view ()).Cursor.IsSome && (view ()).Selection.IsNone),
+                                                    cancellation
+                                                )
 
                                             Expect.equal copies.Count 0 "empty click does not invoke copy"
                                             setEntries [ { item with text = "alpha later" } ]
@@ -1565,23 +1637,29 @@ let tests =
                                             presentation.Push(sgr 0 1 1 'M')
 
                                             do!
-                                                waitUntil presentation cancellation "drag selection start" (fun () ->
-                                                    (view ()).Selection.IsSome)
+                                                presentation.WaitUntil(
+                                                    "drag selection start",
+                                                    (fun () -> (view ()).Selection.IsSome),
+                                                    cancellation
+                                                )
 
                                             presentation.Push(sgr 32 (buttonX + 2) buttonY 'M')
 
                                             do!
-                                                waitUntil
-                                                    presentation
+                                                presentation.WaitUntil(
+                                                    "drag selection extension",
+                                                    (fun () -> (view ()).SelectedText <> ""),
                                                     cancellation
-                                                    "drag selection extension"
-                                                    (fun () -> (view ()).SelectedText <> "")
+                                                )
 
                                             presentation.Push(sgr 0 (buttonX + 2) buttonY 'm')
 
                                             do!
-                                                waitUntil presentation cancellation "copy on drag release" (fun () ->
-                                                    copies.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "copy on drag release",
+                                                    (fun () -> copies.Count = 1),
+                                                    cancellation
+                                                )
 
                                             return
                                                 Expect.equal

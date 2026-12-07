@@ -6,19 +6,6 @@ open System.Threading
 open Expecto
 open Galatea.Tui
 
-let private temporary action =
-    task {
-        let root =
-            Path.Combine(Path.GetTempPath(), "galatea-client-git-" + Guid.NewGuid().ToString("N"))
-
-        Directory.CreateDirectory root |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
-
 let private git = Galatea.GitFixture.run
 
 let private branch directory =
@@ -35,7 +22,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-client-git-" (fun root ->
                                     task {
                                         let repository = Path.Combine(root, "repository")
                                         Directory.CreateDirectory repository |> ignore

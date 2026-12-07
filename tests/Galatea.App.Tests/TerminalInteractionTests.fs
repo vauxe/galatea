@@ -460,6 +460,30 @@ type TestPresentation(device: TestTerminalDevice) =
             cancellation
         )
 
+    /// Poll a condition that can change without a new frame; without a timeout, the token bounds the wait.
+    member this.WaitUntil
+        (description: string, condition: unit -> bool, cancellation: CancellationToken, ?timeout: TimeSpan)
+        =
+        task {
+            let limit = defaultArg timeout Timeout.InfiniteTimeSpan
+            let elapsed = Stopwatch.StartNew()
+
+            while not (condition ()) do
+                if
+                    cancellation.IsCancellationRequested
+                    || (limit <> Timeout.InfiniteTimeSpan && elapsed.Elapsed >= limit)
+                then
+                    failtestf
+                        "Expected %s. Focus=%O region=%O editor=%O. Screen:\n%s"
+                        description
+                        this.FocusedNode
+                        this.FocusedRegion
+                        this.FocusedEditor
+                        this.Screen
+
+                do! Task.Delay 20
+        }
+
     member this.PostAndWaitForFrame(update, cancellation: CancellationToken) =
         task {
             let posted =
@@ -2537,42 +2561,16 @@ let tests =
                                         (fun () ->
                                             task {
                                                 let session =
-                                                    {
-                                                        group_id = None
-                                                        session = "session-id"
+                                                    { QueryResponseFixtures.snapshot "session-id" with
                                                         selector = "main"
-                                                        title = None
-                                                        preview = ""
-                                                        parent = None
-                                                        state = SessionRunState.Idle
-                                                        stepping = false
-                                                        binding =
-                                                            {
-                                                                provider = None
-                                                                model = "echo"
-                                                                reasoning_effort = None
-                                                                tools = []
-                                                                permission_mode = SessionPermissionMode.Ask
-                                                            }
-                                                        todos = None
-                                                        question = None
-                                                        root = "session-id"
-                                                        profile = None
+                                                        binding.model = "echo"
                                                         workspace =
                                                             WorkspaceSnapshot.Dir(
                                                                 Path.GetTempPath(),
                                                                 SnapshotAccess.ReadWrite
                                                             )
                                                         head = Some "2"
-                                                        budget_limit = None
-                                                        revision = 0L
-                                                        instance = "fixture"
-                                                        tokens_charged = 0L
-                                                        context =
-                                                            {
-                                                                estimated_tokens = None
-                                                                window_tokens = 10000L
-                                                            }
+                                                        context.window_tokens = 10000L
                                                     }
 
                                                 do! notify (ServerFrame.Event(HostEvent.Session session))
@@ -3969,38 +3967,11 @@ let tests =
 
 
                                     let session =
-                                        {
-                                            group_id = None
-                                            session = rootId
+                                        { QueryResponseFixtures.snapshot rootId with
                                             selector = (Message.selector message).Value
-                                            title = None
-                                            preview = ""
-                                            parent = None
-                                            state = SessionRunState.Idle
-                                            stepping = false
-                                            binding =
-                                                {
-                                                    provider = None
-                                                    model = "review-model"
-                                                    reasoning_effort = None
-                                                    tools = []
-                                                    permission_mode = SessionPermissionMode.Ask
-                                                }
-                                            todos = None
-                                            question = None
-                                            root = rootId
-                                            profile = None
+                                            binding.model = "review-model"
                                             workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
-                                            head = None
-                                            budget_limit = None
-                                            revision = 0L
-                                            instance = "fixture"
-                                            tokens_charged = 0L
-                                            context =
-                                                {
-                                                    estimated_tokens = None
-                                                    window_tokens = 10000L
-                                                }
+                                            context.window_tokens = 10000L
                                         }
 
                                     do! (send writer (ServerFrame.Event(HostEvent.Session session)) cancellation.Token)

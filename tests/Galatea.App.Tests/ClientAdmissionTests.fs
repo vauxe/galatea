@@ -4,9 +4,7 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-
-let private apply action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state
+open Galatea.App.ClientTransitionFixture
 
 let private fill (state: ClientSnapshot) =
     [ 1 .. ClientState.messageAdmissionLimit ]
@@ -50,7 +48,7 @@ let tests =
                                 submitted
 
                         Expect.isTrue (ClientState.admissionUnknown "m" unknown) "unknown admission"
-                        let _, retry = apply (ClientAction.RetryPending "m") unknown
+                        let _, retry = act (ClientAction.RetryPending "m") unknown
                         Expect.equal retry [ ClientEffect.Send submitted.pending["m"].request ] "same request and ID"
 
                     testCase "queued messages retain their attachment files"
@@ -203,10 +201,10 @@ let tests =
                         let initial = ClientState.create "/project" "main"
 
                         let edited, _ =
-                            apply (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("hello"))) initial
+                            act (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("hello"))) initial
 
-                        let accepted, effects = apply ClientAction.ComposerEnter edited
-                        let replayed, replayEffects = apply ClientAction.ComposerEnter edited
+                        let accepted, effects = act ClientAction.ComposerEnter edited
+                        let replayed, replayEffects = act ClientAction.ComposerEnter edited
 
                         Expect.equal
                             accepted.requestSequence
@@ -227,7 +225,7 @@ let tests =
                             "acceptance clears the captured draft"
 
                         let refused, effects =
-                            apply
+                            act
                                 ClientAction.ComposerEnter
                                 { edited with
                                     connection = ConnectionState.Disconnected
@@ -243,11 +241,11 @@ let tests =
                     testCase "late local search results cannot replace a repeated query or reopen a picker"
                     <| fun () ->
                         let initial = ClientState.create "/project" "main"
-                        let opened, _ = apply (ClientAction.TypeComposerText "@") initial
+                        let opened, _ = act (ClientAction.TypeComposerText "@") initial
                         let key = EditorKey.Message "main"
 
                         let edit text state =
-                            apply (ClientAction.SetEditor(key, TextEditor text)) state
+                            act (ClientAction.SetEditor(key, TextEditor text)) state
 
                         let first, firstEffects = edit "@old" opened
                         let changed, _ = edit "@new" first
@@ -289,7 +287,7 @@ let tests =
                             let updated, effects =
                                 initial
                                 |> ClientEditors.set (EditorKey.Message "main") (TextEditor text)
-                                |> apply ClientAction.ComposerEnter
+                                |> act ClientAction.ComposerEnter
 
                             Expect.equal
                                 (unconfirmed updated = 1)
@@ -325,7 +323,7 @@ let tests =
                                     }
                             }
 
-                        let refused, effects = apply ClientAction.ComposerEnter initial
+                        let refused, effects = act ClientAction.ComposerEnter initial
 
                         Expect.isEmpty effects "no request is sent"
                         Expect.equal (unconfirmed refused) 0 "no admission slot is taken"
@@ -354,7 +352,7 @@ let tests =
                                     }
                             }
 
-                        let refused, effects = apply ClientAction.ComposerEnter full
+                        let refused, effects = act ClientAction.ComposerEnter full
 
                         Expect.equal
                             full.conversations["main"].queued.Length
@@ -399,7 +397,7 @@ let tests =
                         let unknown, _ =
                             ClientTransition.update 0L (ClientEvent.InvalidReply("1", "invalid receipt")) full
 
-                        let retrying, retryEffects = apply (ClientAction.RetryPending "1") unknown
+                        let retrying, retryEffects = act (ClientAction.RetryPending "1") unknown
                         Expect.equal (unconfirmed retrying) (unconfirmed full) "explicit retry reuses its original slot"
 
                         Expect.isTrue
@@ -409,7 +407,7 @@ let tests =
                                  | _ -> false))
                             "capacity does not prevent resolving an existing uncertain admission"
 
-                        let other, _ = apply (ClientAction.NewSession "other") full
+                        let other, _ = act (ClientAction.NewSession "other") full
 
                         let refused, effects =
                             ClientDrafts.beginMessage
@@ -528,9 +526,9 @@ let tests =
                                         }
                                 ))
 
-                        let kept, _ = apply (ClientAction.RestoreRecovered "request") refused
+                        let kept, _ = act (ClientAction.RestoreRecovered "request") refused
                         Expect.equal (kept.interaction.editor key) newer "restoring does not replace newer typing"
-                        let _, copies = apply (ClientAction.CopyRecovered "request") kept
+                        let _, copies = act (ClientAction.CopyRecovered "request") kept
 
                         Expect.equal
                             copies
@@ -540,7 +538,7 @@ let tests =
                         let restored, _ =
                             kept
                             |> ClientEditors.set key (TextEditor())
-                            |> apply (ClientAction.RestoreRecovered "request")
+                            |> act (ClientAction.RestoreRecovered "request")
 
                         let recovered = restored.interaction.editor key
 
@@ -563,7 +561,7 @@ let tests =
 
                         let typed = submitted.interaction.editor(key).Insert "second draft"
                         let cleared = typed.Replace ""
-                        let edited, _ = apply (ClientAction.SetEditor(key, cleared)) submitted
+                        let edited, _ = act (ClientAction.SetEditor(key, cleared)) submitted
 
                         let refused, _ =
                             ClientTransition.update
@@ -708,7 +706,7 @@ let tests =
                                 again
 
                         Expect.isFalse (ClientState.admissionUnknown "request" refused) "rejection ends retry state"
-                        let _, retryEffects = apply (ClientAction.RetryPending "request") refused
+                        let _, retryEffects = act (ClientAction.RetryPending "request") refused
                         Expect.isEmpty retryEffects "resolved rejection has no request to resend"
 
                     testCase "repeated retry sends a restored draft once and a late receipt leaves it intact"
@@ -716,8 +714,8 @@ let tests =
                         let key = EditorKey.Message "main"
                         let editor = TextEditor("alpha").SetCursor(2)
                         let initial = ClientState.create "/project" "main"
-                        let edited, _ = apply (ClientAction.SetEditor(key, editor)) initial
-                        let submitted, sends = apply ClientAction.ComposerEnter edited
+                        let edited, _ = act (ClientAction.SetEditor(key, editor)) initial
+                        let submitted, sends = act ClientAction.ComposerEnter edited
 
                         let id, request =
                             sends
@@ -729,8 +727,8 @@ let tests =
                             ClientTransition.update 0L (ClientEvent.Disconnected "lost") submitted
 
                         let online, _ = ClientTransition.update 0L ClientEvent.Reconnected offline
-                        let retrying, retry = apply (ClientAction.RetryPending id) online
-                        let duplicate, second = apply (ClientAction.RetryPending id) retrying
+                        let retrying, retry = act (ClientAction.RetryPending id) online
+                        let duplicate, second = act (ClientAction.RetryPending id) retrying
 
                         Expect.equal retry [ ClientEffect.Send request ] "retry reuses the original wire request"
                         Expect.isEmpty second "in-flight retry suppresses a second send"

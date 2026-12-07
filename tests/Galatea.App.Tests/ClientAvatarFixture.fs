@@ -13,18 +13,8 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.TerminalInteractionTests
-
-let ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
-
-let act action state =
-    ClientTransition.update 0L (ClientEvent.Act action) state |> fst
-
-let receive notification state =
-    ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
 let observe now state tracker =
     AvatarDirectorFixture.observe now 0 0. 30. state tracker
@@ -34,42 +24,18 @@ let palette = TerminalTheme.avatarPalette
 let interaction = AvatarInteraction.initial
 
 let session stepping =
-    {
-        group_id = None
-        revision = 0L
-        instance = "fixture"
-        session = "main"
-        selector = "main"
-        title = None
-        preview = ""
-        parent = None
-        root = "main"
-        profile = None
+    { QueryResponseFixtures.snapshot "main" with
         workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
-        head = None
         state =
             if stepping then
                 SessionRunState.Running
             else
                 SessionRunState.Idle
         stepping = stepping
-        todos = None
-        question = None
-        binding =
-            {
-                provider = Some "test"
-                model = "deepseek-reasoner"
-                reasoning_effort = None
-                tools = []
-                permission_mode = SessionPermissionMode.Auto
-            }
-        budget_limit = None
-        tokens_charged = 0L
-        context =
-            {
-                estimated_tokens = Some 0L
-                window_tokens = 1000L
-            }
+        binding.provider = Some "test"
+        binding.model = "deepseek-reasoner"
+        binding.permission_mode = SessionPermissionMode.Auto
+        context.estimated_tokens = Some 0L
     }
 
 let state stepping =
@@ -127,17 +93,6 @@ let withItems (items: ClientItem list) (snapshot: ClientSnapshot) =
 let settle (snapshot: ClientSnapshot) =
     { snapshot with
         sessions = snapshot.sessions.observe DetailSource.Read (session false)
-    }
-
-let waitFor label condition =
-    task {
-        let timer = Stopwatch.StartNew()
-
-        while not (condition ()) do
-            if timer.Elapsed.TotalSeconds > 5. then
-                failtestf "Timed out: %s" label
-
-            do! Task.Delay 10
     }
 
 type Packs(?installed: bool) =

@@ -6,16 +6,12 @@ open Expecto
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.Tui
-
-let private act action state =
-    ClientTransition.update 0L (ClientEvent.Act action) state
+open Galatea.App.ClientTransitionFixture
+open System.Collections.Generic
+open System.Text.Json.Nodes
+open Galatea.Terminal
 
 let private detail action = act (ClientAction.Detail action)
-
-let private receive notification state =
-    ClientTransition.update 0L (ClientEvent.Received notification) state
-
-let private apply action = act action >> fst
 
 let private openDetail target =
     detail (DetailAction.Open target) >> fst
@@ -85,38 +81,18 @@ let private refuse id code reason state =
 let private example = SettingsFixtures.defaults
 
 let private session id parent root state =
-    {
-        group_id = None
-        revision = 0L
+    { QueryResponseFixtures.snapshot id with
         instance = "instance"
-        session = id
-        selector = id
         title = Some id
-        preview = ""
         parent = parent
         root = root
         profile = Some "reviewer"
         workspace = WorkspaceSnapshot.Dir("/work", SnapshotAccess.ReadWrite)
-        head = None
         state = state
-        stepping = false
-        todos = None
-        question = None
-        binding =
-            {
-                provider = Some "openai"
-                model = "echo"
-                reasoning_effort = None
-                tools = []
-                permission_mode = SessionPermissionMode.Auto
-            }
-        budget_limit = None
-        tokens_charged = 0L
-        context =
-            {
-                estimated_tokens = None
-                window_tokens = 4096L
-            }
+        binding.provider = Some "openai"
+        binding.model = "echo"
+        binding.permission_mode = SessionPermissionMode.Auto
+        context.window_tokens = 4096L
     }
 
 let private listed snapshot =
@@ -1834,376 +1810,353 @@ let private existingTests =
     ]
 
 
-module private ReadOnlyPanels =
+open Galatea.App.ClientPanelScreenTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open System.Text.Json.Nodes
-    open Expecto
-    open Galatea.App.Common
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+let private readOnlyPanelsTests =
+    testList
+        "read-only panels/unit"
+        [
+            testCase "read-only Status and pre-turn Context expose focusable scroll targets without tabs or Back"
+            <| fun () ->
+                for kind in [ PanelKind.Status; PanelKind.Context ] do
+                    let state = initial () |> apply (ClientAction.OpenPanel kind)
+                    let screen, tree = frame 80 24 ignore state
+                    let panel = state.panel.Value
 
-    open Galatea.App.ClientPanelScreenTestFixture
+                    let key =
+                        match panel.state with
 
-    let tests =
-        testList
-            "read-only panels/unit"
-            [
-                testCase "read-only Status and pre-turn Context expose focusable scroll targets without tabs or Back"
-                <| fun () ->
-                    for kind in [ PanelKind.Status; PanelKind.Context ] do
-                        let state = initial () |> apply (ClientAction.OpenPanel kind)
-                        let screen, tree = frame 80 24 ignore state
-                        let panel = state.panel.Value
+                        | _ -> panel.ControlKey "scroll"
 
-                        let key =
-                            match panel.state with
+                    let targets = UiLayout.focusables tree ""
 
-                            | _ -> panel.ControlKey "scroll"
+                    Expect.isTrue
+                        (targets
+                         |> List.exists (fun target -> target.Key = key && target.Region = FocusRegion.Panel.key))
+                        "reading target owns panel focus"
 
-                        let targets = UiLayout.focusables tree ""
+                    Expect.equal state.focusOrigin.key (Some key) "initial focus is a reading target"
+                    Expect.isFalse (screen.Contains "[Back]") "no header button"
 
-                        Expect.isTrue
-                            (targets
-                             |> List.exists (fun target -> target.Key = key && target.Region = FocusRegion.Panel.key))
-                            "reading target owns panel focus"
+                    Expect.isFalse
+                        (screen.Contains "◂Status▸"
+                         || screen.Contains "◂Context▸"
+                         || screen.Contains "◂Config▸")
+                        "no tab deck"
 
-                        Expect.equal state.focusOrigin.key (Some key) "initial focus is a reading target"
-                        Expect.isFalse (screen.Contains "[Back]") "no header button"
+                    let bindings = configured (find key tree)
 
-                        Expect.isFalse
-                            (screen.Contains "◂Status▸"
-                             || screen.Contains "◂Context▸"
-                             || screen.Contains "◂Config▸")
-                            "no tab deck"
+                    bindings.TryFind(KeyPress.Of Key.Escape)
+                    |> Option.get
+                    |> fun action -> action ()
 
-                        let bindings = configured (find key tree)
+                    let dismissed = apply ClientAction.Escape state
+                    Expect.isNone dismissed.panel "Esc dismisses independently"
+                    Expect.equal dismissed.focusOrigin.region FocusRegion.Composer "focus returns to composer"
+            testCase "Status keybar follows the viewport as focus moves into the host list"
+            <| fun () ->
+                let active: HostSessionStatus =
+                    {
+                        session = "active"
+                        selector = "active"
+                        parent = None
+                        title = None
+                        workdir = "/project"
+                        model = "test"
+                        state = SessionRunState.Idle
+                        stepping = false
+                        turn_steps = 0
+                        consecutive_tool_failures = 0
+                        tokens_charged = 0L
+                        budget_limit = None
+                        last_activity = 0L
+                        tasks = []
+                    }
 
-                        bindings.TryFind(KeyPress.Of Key.Escape)
-                        |> Option.get
-                        |> fun action -> action ()
+                let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
 
-                        let dismissed = apply ClientAction.Escape state
-                        Expect.isNone dismissed.panel "Esc dismisses independently"
-                        Expect.equal dismissed.focusOrigin.region FocusRegion.Composer "focus returns to composer"
-                testCase "Status keybar follows the viewport as focus moves into the host list"
-                <| fun () ->
-                    let active: HostSessionStatus =
-                        {
-                            session = "active"
-                            selector = "active"
-                            parent = None
-                            title = None
-                            workdir = "/project"
-                            model = "test"
-                            state = SessionRunState.Idle
-                            stepping = false
-                            turn_steps = 0
-                            consecutive_tool_failures = 0
-                            tokens_charged = 0L
-                            budget_limit = None
-                            last_activity = 0L
-                            tasks = []
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
+                        | _ -> None)
+
+                let status =
+                    { QueryResponseFixtures.hostStatus with
+                        sessions = [ active ]
+                    }
+
+                let state =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(ServerFrame.Reply(id, HostReply.HostStatus(status))))
+                        opened
+                    |> fst
+
+                let scope = state.panel.Value.keyScope
+
+                let _, first = frame 40 12 ignore state
+                let initialScroll = find (scope.key "scroll") first
+                Expect.equal initialScroll.Bounds.Y initialScroll.Children.Head.Bounds.Y "status starts at the top"
+
+                let focused =
+                    ClientTransition.commitTerminal
+                        { state.interaction.terminal with
+                            FocusedKey = scope.key (StatusPanelState.listKey StatusList.Sessions)
                         }
+                        state
 
-                    let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
+                let screen, tree = frame 40 12 ignore focused
+                let scroll = find (scope.key "scroll") tree
+                let content = scroll.Children.Head
+                let offset = scroll.Bounds.Y - content.Bounds.Y
+                Expect.isGreaterThan offset 0 "focus reveals the lower active Session row"
 
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
-                            | _ -> None)
+                let expected =
+                    sprintf
+                        "%d–%d/%d"
+                        (offset + 1)
+                        (min content.Bounds.Height (offset + scroll.Bounds.Height))
+                        content.Bounds.Height
 
-                    let status =
-                        { QueryResponseFixtures.hostStatus with
-                            sessions = [ active ]
+                let keybar = find (scope.key "keybar") tree
+
+                Expect.stringContains
+                    (screen.Split('\n')[keybar.Bounds.Y])
+                    expected
+                    "same-frame range uses arranged slice"
+
+                Expect.isFalse (screen.Contains "0 turn steps") "zero turn steps are omitted"
+                Expect.isFalse (screen.Contains "0 consecutive tool failures") "zero failures are omitted"
+            testCase "Tool call Markdown separates result, facts and retained content"
+            <| fun () ->
+                let issuer =
+                    HistoryResponseFixtures.assistant
+                        "root"
+                        "assistant"
+                        None
+                        1L
+                        ""
+                        [ HistoryResponseFixtures.call "call" "shell" "{}" ]
+
+                let outcome =
+                    HistoryResponseFixtures.outcome OutcomeKind.Returned """{"exit_code":0}"""
+
+                let task =
+                    { HistoryResponseFixtures.task "root" "task" "call" "shell" (TaskRunState.Done outcome) with
+                        facts = Some(TaskFactsSnapshot.Shell(Some 0, false))
+                    }
+
+                let callId = RecordProjection.callKey issuer.id task.call_id
+
+                let state =
+                    Galatea.App.ClientPanelTestFixture.initial ()
+                    |> receive (ServerFrame.Event(HostEvent.Message issuer))
+                    |> fst
+                    |> receive (ServerFrame.Event(HostEvent.Task task))
+                    |> fst
+                    |> PanelRouter.openPanel (PanelPage.Call { reference = CallRef.Call callId })
+
+                let item =
+                    (ClientState.conversation state).items
+                    |> Map.values
+                    |> Seq.find (fun item -> item.call = Some callId)
+
+                let panel = PanelView.prepare ignore palette None state state.panel.Value 80 24
+                let reader = panel.readers |> Map.values |> Seq.exactlyOne
+                let markdown = (reader.Entries |> List.exactlyOne).text
+
+                let expected =
+                    $"Exit code: 0\n\nexit_code: 0\ntimed_out: false\n\n{item.label} · {item.state.key}\n{item.text}"
+
+                Expect.stringContains markdown expected "each section starts a Markdown block"
+            testCase "Status formats uptime and storage with human units"
+            <| fun () ->
+                Expect.equal (StatusPanel.duration 760000L) "12m 40s" "uptime"
+                Expect.equal (StatusPanel.storage 65536L) "64 KiB" "binary storage"
+                Expect.equal (StatusPanel.storage 1258291L) "1.2 MiB" "readable fraction"
+        ]
+
+
+open Galatea.TestSupport
+open Galatea.App.ClientPanelTestFixture
+
+let private panelInteractionTests =
+    testList
+        "dialog gestures/unit"
+        [
+            for kind, create in [ PanelKind.Hub, sessions; PanelKind.Profiles, profiles ] do
+                testCase (sprintf "%O delete confirmation focuses Cancel and Enter cancels" kind)
+                <| fun () ->
+                    let confirmation, _ = routeFocused "d" (create ())
+
+                    let confirmationKind =
+                        if kind = PanelKind.Profiles then
+                            PanelKind.ProfileDetail
+                        else
+                            kind
+
+                    Expect.equal
+                        confirmation.focusOrigin.key
+                        (Some(
+                            confirmation.panel.Value.ControlKey(
+                                PanelKeys.button confirmationKind "detail:cancel-delete"
+                            )
+                        ))
+                        "safe default focus"
+
+                    let screen, _ = frame 110 40 ignore confirmation
+
+                    Expect.stringContains
+                        screen
+                        "Tab switch · Enter confirm focused"
+                        "keybar describes focused activation"
+
+                    if kind = PanelKind.Hub then
+                        Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
+                        Expect.isFalse (screen.Contains "· Esc cancel") "no duplicate dismissal hint"
+
+                    let cancelled, effects = routeFocused "Enter" confirmation
+                    Expect.isEmpty effects "Enter on Cancel sends no delete"
+                    Expect.equal cancelled.panel.Value.name kind "returns to browser"
+
+                    if kind = PanelKind.Hub then
+                        Expect.isNone cancelled.panel.Value.sessions.Value.confirmation "session confirmation cleared"
+            for count, digitHint in [ 0, ""; 1, "1 choose"; 2, "1–2 choose"; 9, "1–9 choose"; 10, "1–9 choose" ] do
+                testCase (sprintf "approval with %d choices advertises only bound digits" count)
+                <| fun () ->
+                    let state = initial ()
+
+                    let q =
+                        {
+                            id = "approval"
+                            kind = QuestionKind.Approval
+                            text = "Allow the operation?"
+                            options = [ for n in 1..count -> sprintf "Option %d" n ]
                         }
 
                     let state =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.HostStatus(status))))
-                            opened
-                        |> fst
-
-                    let scope = state.panel.Value.keyScope
-
-                    let _, first = frame 40 12 ignore state
-                    let initialScroll = find (scope.key "scroll") first
-                    Expect.equal initialScroll.Bounds.Y initialScroll.Children.Head.Bounds.Y "status starts at the top"
-
-                    let focused =
-                        ClientTransition.commitTerminal
-                            { state.interaction.terminal with
-                                FocusedKey = scope.key (StatusPanelState.listKey StatusList.Sessions)
-                            }
-                            state
-
-                    let screen, tree = frame 40 12 ignore focused
-                    let scroll = find (scope.key "scroll") tree
-                    let content = scroll.Children.Head
-                    let offset = scroll.Bounds.Y - content.Bounds.Y
-                    Expect.isGreaterThan offset 0 "focus reveals the lower active Session row"
-
-                    let expected =
-                        sprintf
-                            "%d–%d/%d"
-                            (offset + 1)
-                            (min content.Bounds.Height (offset + scroll.Bounds.Height))
-                            content.Bounds.Height
-
-                    let keybar = find (scope.key "keybar") tree
-
-                    Expect.stringContains
-                        (screen.Split('\n')[keybar.Bounds.Y])
-                        expected
-                        "same-frame range uses arranged slice"
-
-                    Expect.isFalse (screen.Contains "0 turn steps") "zero turn steps are omitted"
-                    Expect.isFalse (screen.Contains "0 consecutive tool failures") "zero failures are omitted"
-                testCase "Tool call Markdown separates result, facts and retained content"
-                <| fun () ->
-                    let issuer =
-                        HistoryResponseFixtures.assistant
-                            "root"
-                            "assistant"
-                            None
-                            1L
-                            ""
-                            [ HistoryResponseFixtures.call "call" "shell" "{}" ]
-
-                    let outcome =
-                        HistoryResponseFixtures.outcome OutcomeKind.Returned """{"exit_code":0}"""
-
-                    let task =
-                        { HistoryResponseFixtures.task "root" "task" "call" "shell" (TaskRunState.Done outcome) with
-                            facts = Some(TaskFactsSnapshot.Shell(Some 0, false))
-                        }
-
-                    let callId = RecordProjection.callKey issuer.id task.call_id
-
-                    let state =
-                        Galatea.App.ClientPanelTestFixture.initial ()
-                        |> receive (ServerFrame.Event(HostEvent.Message issuer))
-                        |> fst
-                        |> receive (ServerFrame.Event(HostEvent.Task task))
-                        |> fst
-                        |> PanelRouter.openPanel (PanelPage.Call { reference = CallRef.Call callId })
-
-                    let item =
-                        (ClientState.conversation state).items
-                        |> Map.values
-                        |> Seq.find (fun item -> item.call = Some callId)
-
-                    let panel = PanelView.prepare ignore palette None state state.panel.Value 80 24
-                    let reader = panel.readers |> Map.values |> Seq.exactlyOne
-                    let markdown = (reader.Entries |> List.exactlyOne).text
-
-                    let expected =
-                        $"Exit code: 0\n\nexit_code: 0\ntimed_out: false\n\n{item.label} · {item.state.key}\n{item.text}"
-
-                    Expect.stringContains markdown expected "each section starts a Markdown block"
-                testCase "Status formats uptime and storage with human units"
-                <| fun () ->
-                    Expect.equal (StatusPanel.duration 760000L) "12m 40s" "uptime"
-                    Expect.equal (StatusPanel.storage 65536L) "64 KiB" "binary storage"
-                    Expect.equal (StatusPanel.storage 1258291L) "1.2 MiB" "readable fraction"
-            ]
-
-
-module private PanelInteraction =
-
-    open System
-    open System.Collections.Generic
-    open Expecto
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-    open Galatea.TestSupport
-
-    open Galatea.App.ClientPanelTestFixture
-
-    let tests =
-        testList
-            "dialog gestures/unit"
-            [
-                for kind, create in [ PanelKind.Hub, sessions; PanelKind.Profiles, profiles ] do
-                    testCase (sprintf "%O delete confirmation focuses Cancel and Enter cancels" kind)
-                    <| fun () ->
-                        let confirmation, _ = routeFocused "d" (create ())
-
-                        let confirmationKind =
-                            if kind = PanelKind.Profiles then
-                                PanelKind.ProfileDetail
-                            else
-                                kind
-
-                        Expect.equal
-                            confirmation.focusOrigin.key
-                            (Some(
-                                confirmation.panel.Value.ControlKey(
-                                    PanelKeys.button confirmationKind "detail:cancel-delete"
+                            (ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { root with
+                                            question = Some q
+                                            state = SessionRunState.Waiting
+                                        }
                                 )
                             ))
-                            "safe default focus"
+                            state
+                        |> fst
 
-                        let screen, _ = frame 110 40 ignore confirmation
+                    let screen, _ = frame 110 40 ignore state
+                    Expect.isFalse (screen.Contains "1–10 choose") "no unsupported digit 10"
 
-                        Expect.stringContains
-                            screen
-                            "Tab switch · Enter confirm focused"
-                            "keybar describes focused activation"
+                    if count = 0 then
+                        Expect.isFalse (screen.Contains " choose") "no empty digit range"
+                    else
+                        Expect.stringContains screen digitHint "accurate digit hint"
 
-                        if kind = PanelKind.Hub then
-                            Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
-                            Expect.isFalse (screen.Contains "· Esc cancel") "no duplicate dismissal hint"
+                    if count = 10 then
+                        let _, effects = routeFocused "9" state
 
-                        let cancelled, effects = routeFocused "Enter" confirmation
-                        Expect.isEmpty effects "Enter on Cancel sends no delete"
-                        Expect.equal cancelled.panel.Value.name kind "returns to browser"
+                        Expect.isTrue
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Send(Request.Answer(_, _, _, "Option 9")) -> true
+                                 | _ -> false))
+                            "9 chooses the ninth option"
 
-                        if kind = PanelKind.Hub then
-                            Expect.isNone
-                                cancelled.panel.Value.sessions.Value.confirmation
-                                "session confirmation cleared"
-                for count, digitHint in [ 0, ""; 1, "1 choose"; 2, "1–2 choose"; 9, "1–9 choose"; 10, "1–9 choose" ] do
-                    testCase (sprintf "approval with %d choices advertises only bound digits" count)
-                    <| fun () ->
-                        let state = initial ()
+                        let selected =
+                            ([ 1..9 ], state)
+                            ||> List.foldBack (fun _ current -> routeFocused "Down" current |> fst)
 
-                        let q =
-                            {
-                                id = "approval"
-                                kind = QuestionKind.Approval
-                                text = "Allow the operation?"
-                                options = [ for n in 1..count -> sprintf "Option %d" n ]
-                            }
+                        let _, effects = routeFocused "Enter" selected
 
-                        let state =
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.Received(
-                                    ServerFrame.Event(
-                                        HostEvent.Session
-                                            { root with
-                                                question = Some q
-                                                state = SessionRunState.Waiting
-                                            }
-                                    )
-                                ))
-                                state
-                            |> fst
+                        Expect.isTrue
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Send(Request.Answer(_, _, _, "Option 10")) -> true
+                                 | _ -> false))
+                            "arrows and Enter reach the tenth option"
+            testCase "approval title is in top rule and answer input occupies one row"
+            <| fun () ->
+                let state = question ()
+                let screen, tree = frame 110 40 ignore state
+                Expect.stringContains screen "✦ Approval required" "approval top rule"
+                let heading = find (panelKey "heading" state) tree
+                Expect.equal heading.Bounds.Height 1 "top rule is one row"
 
-                        let screen, _ = frame 110 40 ignore state
-                        Expect.isFalse (screen.Contains "1–10 choose") "no unsupported digit 10"
+                let input = "question:entry:answer:approval"
 
-                        if count = 0 then
-                            Expect.isFalse (screen.Contains " choose") "no empty digit range"
-                        else
-                            Expect.stringContains screen digitHint "accurate digit hint"
-
-                        if count = 10 then
-                            let _, effects = routeFocused "9" state
-
-                            Expect.isTrue
-                                (effects
-                                 |> List.exists (function
-                                     | ClientEffect.Send(Request.Answer(_, _, _, "Option 9")) -> true
-                                     | _ -> false))
-                                "9 chooses the ninth option"
-
-                            let selected =
-                                ([ 1..9 ], state)
-                                ||> List.foldBack (fun _ current -> routeFocused "Down" current |> fst)
-
-                            let _, effects = routeFocused "Enter" selected
-
-                            Expect.isTrue
-                                (effects
-                                 |> List.exists (function
-                                     | ClientEffect.Send(Request.Answer(_, _, _, "Option 10")) -> true
-                                     | _ -> false))
-                                "arrows and Enter reach the tenth option"
-                testCase "approval title is in top rule and answer input occupies one row"
+                Expect.equal (find input tree).Bounds.Height 1 "compact custom reason input remains available"
+                Expect.equal (screen.Split("Approval required").Length - 1) 1 "no duplicate body heading"
+            for number in [ 1..3 ] do
+                testCase (sprintf "approval %d chooses immediately without intercepting answer digits" number)
                 <| fun () ->
                     let state = question ()
-                    let screen, tree = frame 110 40 ignore state
-                    Expect.stringContains screen "✦ Approval required" "approval top rule"
-                    let heading = find (panelKey "heading" state) tree
-                    Expect.equal heading.Bounds.Height 1 "top rule is one row"
+
+                    expectAction
+                        (string<int> number)
+                        (main PanelKind.Question)
+                        (ClientAction.AnswerQuestion(
+                            "root",
+                            "approval",
+                            [ "Approve once"; "Always allow"; "Deny" ][number - 1]
+                        ))
+                        state
+
+                    let actions = ResizeArray<ClientAction>()
+                    let _, tree = frame 110 40 actions.Add state
 
                     let input = "question:entry:answer:approval"
 
-                    Expect.equal (find input tree).Bounds.Height 1 "compact custom reason input remains available"
-                    Expect.equal (screen.Split("Approval required").Length - 1) 1 "no duplicate body heading"
-                for number in [ 1..3 ] do
-                    testCase (sprintf "approval %d chooses immediately without intercepting answer digits" number)
-                    <| fun () ->
-                        let state = question ()
-
-                        expectAction
-                            (string<int> number)
-                            (main PanelKind.Question)
-                            (ClientAction.AnswerQuestion(
-                                "root",
-                                "approval",
-                                [ "Approve once"; "Always allow"; "Deny" ][number - 1]
-                            ))
-                            state
-
-                        let actions = ResizeArray<ClientAction>()
-                        let _, tree = frame 110 40 actions.Add state
-
-                        let input = "question:entry:answer:approval"
-
-                        Expect.isFalse (tryPressFocused (string<int> number) input tree) "digit remains editor text"
-                        Expect.isEmpty actions "no accidental approval"
-                for key, expected in
-                    [
-                        "Enter", [ ClientAction.RewindPrompt "prompt" ]
-                        "f", [ ClientAction.ForkBeforePrompt "prompt"; ClientAction.ClosePanel ]
-                    ] do
-                    testCase ("Rewind " + key + " uses the scoped prompt picker")
-                    <| fun () ->
-                        let state = rewind ()
-                        let sent = ResizeArray<ClientAction>()
-                        let _, tree = frame 110 40 sent.Add state
-                        Expect.isTrue (tryPressFocused key (panelKey "prompts" state) tree) "the shortcut is bound"
-                        let action = panelGesture expected state
-                        Expect.sequenceEqual sent [ action ] "the prompt picker emits a scoped gesture"
-
-                        if key = "f" then
-                            let forked, effects = act action state
-                            Expect.isNone forked.panel "keyboard fork closes the panel"
-
-                            Expect.isTrue
-                                (effects
-                                 |> List.exists (function
-                                     | ClientEffect.Send(Request.Control(_, ControlRequest.Fork(_, _, Some "prompt"))) ->
-                                         true
-                                     | _ -> false))
-                                "keyboard fork uses the selected prompt boundary"
-
-                testCase "Rename uses a one-row scalar input and Enter/Ctrl+S rename"
+                    Expect.isFalse (tryPressFocused (string<int> number) input tree) "digit remains editor text"
+                    Expect.isEmpty actions "no accidental approval"
+            for key, expected in
+                [
+                    "Enter", [ ClientAction.RewindPrompt "prompt" ]
+                    "f", [ ClientAction.ForkBeforePrompt "prompt"; ClientAction.ClosePanel ]
+                ] do
+                testCase ("Rewind " + key + " uses the scoped prompt picker")
                 <| fun () ->
-                    let state = initial () |> openPanel PanelKind.Rename
-                    let input = state.panel.Value.ControlKey "title"
+                    let state = rewind ()
+                    let sent = ResizeArray<ClientAction>()
+                    let _, tree = frame 110 40 sent.Add state
+                    Expect.isTrue (tryPressFocused key (panelKey "prompts" state) tree) "the shortcut is bound"
+                    let action = panelGesture expected state
+                    Expect.sequenceEqual sent [ action ] "the prompt picker emits a scoped gesture"
 
-                    let submit = ClientAction.RenameSession
+                    if key = "f" then
+                        let forked, effects = act action state
+                        Expect.isNone forked.panel "keyboard fork closes the panel"
 
-                    let _, tree = frame 80 24 ignore state
-                    Expect.equal (find input tree).Bounds.Height 1 "one row"
-                    expectAction "Enter" input submit state
-                    let actions = ResizeArray<ClientAction>()
-                    let _, tree = frame 80 24 actions.Add state
-                    Expect.isTrue (tryPressFocused "Ctrl+S" input tree) "direct save"
+                        Expect.isTrue
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Send(Request.Control(_, ControlRequest.Fork(_, _, Some "prompt"))) ->
+                                     true
+                                 | _ -> false))
+                            "keyboard fork uses the selected prompt boundary"
 
-                    Expect.contains (actions |> Seq.toList |> List.collect actionsOnly) submit "rename command"
-            ]
+            testCase "Rename uses a one-row scalar input and Enter/Ctrl+S rename"
+            <| fun () ->
+                let state = initial () |> openPanel PanelKind.Rename
+                let input = state.panel.Value.ControlKey "title"
+
+                let submit = ClientAction.RenameSession
+
+                let _, tree = frame 80 24 ignore state
+                Expect.equal (find input tree).Bounds.Height 1 "one row"
+                expectAction "Enter" input submit state
+                let actions = ResizeArray<ClientAction>()
+                let _, tree = frame 80 24 actions.Add state
+                Expect.isTrue (tryPressFocused "Ctrl+S" input tree) "direct save"
+
+                Expect.contains (actions |> Seq.toList |> List.collect actionsOnly) submit "rename command"
+        ]
 
 
 let tests =
-    testList "client management" (existingTests @ [ ReadOnlyPanels.tests; PanelInteraction.tests ])
+    testList "client management" (existingTests @ [ readOnlyPanelsTests; panelInteractionTests ])

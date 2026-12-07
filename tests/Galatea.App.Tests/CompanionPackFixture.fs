@@ -15,11 +15,6 @@ open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Terminal
 
-let ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%s" error
-
 let refused result =
     Expect.isError result "external input must be refused"
 
@@ -51,7 +46,7 @@ type PackFixture() =
     member _.Root = root
 
     member _.Load() =
-        CompanionPack.load CancellationToken.None root |> ok
+        CompanionPack.load CancellationToken.None root |> Fixtures.ok
 
     member _.Manifest(text: string) =
         File.WriteAllText(Path.Combine(root, "pack.json"), text)

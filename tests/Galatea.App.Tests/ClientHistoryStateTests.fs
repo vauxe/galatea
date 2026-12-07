@@ -4,11 +4,9 @@ open Expecto
 open System.Text.Json
 open Galatea.Protocol
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
-
-let private apply action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private seeded key session =
     let state = ClientState.create "/project" key
@@ -32,12 +30,10 @@ let private target id (state: ClientSnapshot) =
     | _ -> failtest "Expected a pending history read"
 
 let private answer id state =
-    (ClientTransition.update 0L)
-        (ClientEvent.Received(
-            HistoryResponseFixtures.notification
-                (target id state)
-                (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ])
-        ))
+    receive
+        (HistoryResponseFixtures.notification
+            (target id state)
+            (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ]))
         state
 
 let private answerWithEntry id state =
@@ -55,9 +51,6 @@ let private answerWithEntry id state =
         ))
         state
 
-let private receive notification state =
-    (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
-
 let private projectedIds state =
     let presented = ClientPresentationFixture.initialize 100 40 state
 
@@ -66,7 +59,7 @@ let private projectedIds state =
 
 let private historyPage entries continuation state =
     let cursor = state.conversations["main"].cursor
-    let loading, effects = apply (ClientAction.LoadHistory(cursor, None)) state
+    let loading, effects = act (ClientAction.LoadHistory(cursor, None)) state
 
     // A live record can already have started the conversation's first history read.
     let request =
@@ -86,7 +79,7 @@ let private historyPage entries continuation state =
            |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
            |> Option.defaultValue [])
 
-    receive (HistoryResponseFixtures.notification "session" (request, JsonFixture.objectValue fields)) loading
+    note (HistoryResponseFixtures.notification "session" (request, JsonFixture.objectValue fields)) loading
 
 let private observationEntries turn _observation sequence reasoning answer =
     [|
@@ -121,13 +114,10 @@ let private recordReads effects =
                                                 })) -> Some(id, record, field, range)
         | _ -> None)
 
-let private packet notification =
-    ClientTransition.update 0L (ClientEvent.Received notification)
-
 let private sliced (id, record, field, range: HistoryRange) (text: string) total =
     let finish = range.offset + int64 (System.Text.Encoding.UTF8.GetByteCount text)
 
-    packet (
+    receive (
         ServerFrame.Reply(
             id,
             HostReply.History(
@@ -164,12 +154,12 @@ let tests =
                     <| fun () ->
                         let state =
                             seeded "main" "session"
-                            |> receive (
+                            |> note (
                                 ServerFrame.Event(
                                     HostEvent.Message(HistoryResponseFixtures.user "session" "old" None 1L "older")
                                 )
                             )
-                            |> receive (
+                            |> note (
                                 ServerFrame.Event(
                                     HostEvent.Message(
                                         HistoryResponseFixtures.user "session" "new" (Some "old") 2L "newest"
@@ -178,11 +168,10 @@ let tests =
                             )
 
                         let set (editor: Galatea.Terminal.TextEditor) state =
-                            apply (ClientAction.SetEditor(ClientState.composerKey state, editor)) state
-                            |> fst
+                            act (ClientAction.SetEditor(ClientState.composerKey state, editor)) state |> fst
 
                         let vertical delta width state =
-                            apply (ClientAction.ComposerVertical(delta, width)) state |> fst
+                            act (ClientAction.ComposerVertical(delta, width)) state |> fst
 
                         let draft = (Galatea.Terminal.TextEditor "typed draft").MoveDocumentEnd()
                         let typed = set draft state
@@ -236,14 +225,14 @@ let tests =
                     <| fun () ->
                         let state =
                             seeded "main" "session"
-                            |> receive (
+                            |> note (
                                 ServerFrame.Event(
                                     HostEvent.Message(
                                         HistoryResponseFixtures.user "session" "old" None 1L "review older"
                                     )
                                 )
                             )
-                            |> receive (
+                            |> note (
                                 ServerFrame.Event(
                                     HostEvent.Message(
                                         HistoryResponseFixtures.user "session" "new" (Some "old") 2L "review newest"
@@ -254,10 +243,9 @@ let tests =
                         let draft = (Galatea.Terminal.TextEditor "unfinished").SetCursor(3, true)
 
                         let state =
-                            apply (ClientAction.SetEditor(ClientState.composerKey state, draft)) state
-                            |> fst
+                            act (ClientAction.SetEditor(ClientState.composerKey state, draft)) state |> fst
 
-                        let search = apply ClientAction.SearchPromptHistory state |> fst
+                        let search = act ClientAction.SearchPromptHistory state |> fst
                         Expect.isNone search.panel "search reuses the composer"
                         Expect.equal (ClientState.composerEditor search).Text "" "query starts empty"
 
@@ -271,21 +259,21 @@ let tests =
                             1
                             "newest selected"
 
-                        let older = apply ClientAction.SearchPromptHistory search |> fst
+                        let older = act ClientAction.SearchPromptHistory search |> fst
 
                         Expect.equal
                             (ComposerTray.selectedPrompt older (ComposerTray.promptHistory older))
                             0
                             "Ctrl+R moves older"
 
-                        let filtered = apply (ClientAction.TypeComposerText "newest") older |> fst
+                        let filtered = act (ClientAction.TypeComposerText "newest") older |> fst
 
                         Expect.equal
                             filtered.interaction.historySearch.Value.selected
                             (Some "review newest")
                             "query falls back to newest match"
 
-                        let accepted = apply ClientAction.ComposerEnter filtered |> fst
+                        let accepted = act ClientAction.ComposerEnter filtered |> fst
                         Expect.isNone accepted.interaction.historySearch "Enter closes search"
 
                         Expect.equal
@@ -299,7 +287,7 @@ let tests =
                             "accept is one edit over draft"
 
                         for cancel in [ ClientAction.Escape; ClientAction.HandleInterrupt ] do
-                            let cancelled, effects = apply cancel filtered
+                            let cancelled, effects = act cancel filtered
 
                             Expect.isTrue
                                 (obj.ReferenceEquals(ClientState.composerEditor cancelled, draft))
@@ -307,20 +295,20 @@ let tests =
 
                             Expect.isEmpty effects "cancel never interrupts work"
 
-                        let literal = apply (ClientAction.TypeComposerText "!") search |> fst
-                        let literal = apply (ClientAction.TypeComposerText "@") literal |> fst
-                        let literal = apply (ClientAction.PasteComposerText "/?") literal |> fst
+                        let literal = act (ClientAction.TypeComposerText "!") search |> fst
+                        let literal = act (ClientAction.TypeComposerText "@") literal |> fst
+                        let literal = act (ClientAction.PasteComposerText "/?") literal |> fst
                         Expect.equal (ClientState.composerEditor literal).Text "!@/?" "special prefixes stay literal"
                         Expect.isFalse (ClientState.shellMode literal) "query never enters shell"
                         Expect.isNone literal.panel "query never opens references"
-                        let opened = apply (ClientAction.OpenPanel PanelKind.Settings) filtered |> fst
+                        let opened = act (ClientAction.OpenPanel PanelKind.Settings) filtered |> fst
                         Expect.isNone opened.interaction.historySearch "opening a panel cancels search"
 
                         Expect.isTrue
                             (obj.ReferenceEquals(ClientState.composerEditor opened, draft))
                             "panel restores draft"
 
-                        let switched = apply (ClientAction.NewSession "next") filtered |> fst
+                        let switched = act (ClientAction.NewSession "next") filtered |> fst
                         Expect.isNone switched.interaction.historySearch "session switch cancels search"
 
                         Expect.isTrue
@@ -342,8 +330,8 @@ let tests =
                         let assistant =
                             HistoryResponseFixtures.assistant "session" "turn" None 1L "" [ call ]
 
-                        let initial = receive (ServerFrame.Event(HostEvent.Message assistant)) initial
-                        let expanded, effects = apply (ClientAction.ToggleDetails "call:turn/tool") initial
+                        let initial = note (ServerFrame.Event(HostEvent.Message assistant)) initial
+                        let expanded, effects = act (ClientAction.ToggleDetails "call:turn/tool") initial
                         let arguments = recordReads effects |> List.exactlyOne
                         let _, _, field, _ = arguments
                         Expect.equal field RecordField.Arguments "reads incomplete arguments even before output"
@@ -370,7 +358,9 @@ let tests =
                         let finished =
                             HistoryResponseFixtures.finished "session" "result" (Some "turn") 2L "tool" outcome
 
-                        let loading, effects = packet (ServerFrame.Event(HostEvent.Message finished)) loaded
+                        let loading, effects =
+                            receive (ServerFrame.Event(HostEvent.Message finished)) loaded
+
                         let reads = recordReads effects
 
                         Expect.equal
@@ -421,7 +411,7 @@ let tests =
                                 RecordField.Diff, patch
                             ] do
                             let _, effects =
-                                apply (ClientAction.CopyItem("call:turn/tool", CopyContent.Record field)) completed
+                                act (ClientAction.CopyItem("call:turn/tool", CopyContent.Record field)) completed
 
                             Expect.equal effects [ ClientEffect.Copy("main", expected) ] "copy preserves exact bytes"
 
@@ -431,11 +421,11 @@ let tests =
                             seeded "main" "session"
                             |> historyPage (observationEntries "old" "a" 10L "reasoning" "old branch") (Some "older")
 
-                        let pending, effects = apply (ClientAction.LoadHistory(Some "older", None)) state
+                        let pending, effects = act (ClientAction.LoadHistory(Some "older", None)) state
                         let request, _ = sentHistory effects
 
                         let refreshed, effects =
-                            packet
+                            receive
                                 (ServerFrame.Problem
                                     {
                                         owner = ProblemOwner.Request request
@@ -466,7 +456,7 @@ let tests =
                         let initial = seeded "main" "session"
 
                         let streamed =
-                            receive (ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, text))) initial
+                            note (ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, text))) initial
 
                         let message =
                             { HistoryResponseFixtures.assistant "session" "reply" (Some "turn") 2L "" [] with
@@ -479,7 +469,7 @@ let tests =
                             }
 
                         let committed, effects =
-                            packet (ServerFrame.Event(HostEvent.Message message)) streamed
+                            receive (ServerFrame.Event(HostEvent.Message message)) streamed
 
                         let item (state: ClientSnapshot) =
                             state.conversations["main"].items["stream:turn"]
@@ -499,7 +489,7 @@ let tests =
                         Expect.equal range.maximumBytes 16_384 "a background request uses the existing chunk limit"
 
                         let same, duplicate =
-                            packet (ServerFrame.Event(HostEvent.Message message)) committed
+                            receive (ServerFrame.Event(HostEvent.Message message)) committed
 
                         Expect.isEmpty (recordReads duplicate) "a repeated commit does not duplicate the active read"
 
@@ -522,7 +512,7 @@ let tests =
                         "history auto-reads bounded multipart body text and drops replies after leaving the conversation"
                     <| fun () ->
                         let loaded, effects =
-                            apply (ClientAction.LoadHistory(None, None)) (seeded "main" "session")
+                            act (ClientAction.LoadHistory(None, None)) (seeded "main" "session")
 
                         let id, _ = sentHistory effects
 
@@ -564,7 +554,7 @@ let tests =
                                 )
                             )
 
-                        let loaded, effects = packet page loaded
+                        let loaded, effects = receive page loaded
                         let reads = recordReads effects
                         Expect.hasLength reads 2 "only two records are in flight"
 
@@ -608,8 +598,8 @@ let tests =
                         let pendingId, request = afterOther
                         let read = request.recordRead.Value
                         let original = loaded.conversations["main"].items[read.source.entry]
-                        let away, _ = apply (ClientAction.NewSession "elsewhere") loaded
-                        let returned, _ = apply (ClientAction.SelectSession "main") away
+                        let away, _ = act (ClientAction.NewSession "elsewhere") loaded
+                        let returned, _ = act (ClientAction.SelectSession "main") away
 
                         let late, _ =
                             sliced
@@ -632,14 +622,14 @@ let tests =
                     testCase "a search keeps the transcript read independent and does not complete it"
                     <| fun _ ->
                         let loading, effects =
-                            seeded "main" "session" |> apply (ClientAction.LoadHistory(None, None))
+                            seeded "main" "session" |> act (ClientAction.LoadHistory(None, None))
 
                         let historyId, _ = sentHistory effects
 
-                        let search = apply (ClientAction.OpenPanel PanelKind.Search) loading |> fst
+                        let search = act (ClientAction.OpenPanel PanelKind.Search) loading |> fst
 
                         let search =
-                            apply
+                            act
                                 (ClientAction.PanelMessage(
                                     search.panel.Value.scope,
                                     PanelMsg.Search(SearchMsg.Edit(Galatea.Terminal.TextEditor "needle"))
@@ -647,7 +637,7 @@ let tests =
                                 search
                             |> fst
 
-                        let pending, effects = apply (ClientAction.SearchHistory None) search
+                        let pending, effects = act (ClientAction.SearchHistory None) search
                         let searchId, _ = sentHistory effects
 
                         Expect.isTrue pending.pending[historyId].current "a search preserves the transcript request"
@@ -670,12 +660,12 @@ let tests =
                     testCase "a jump during the initial page starts after that page completes"
                     <| fun _ ->
                         let initial = seeded "main" "session"
-                        let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let first, around = sentHistory effects
                         Expect.equal around "" "initial page has no around target"
 
                         let queued, effects =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         Expect.isEmpty effects "the active page is serialized"
 
@@ -710,10 +700,10 @@ let tests =
                                     historyRepair = Some repair
                                 })
 
-                        let repairing, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let repairing, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let initialId, _ = sentHistory effects
                         let jump = recordOnly (RecordId.create "record")
-                        let queued, effects = apply (ClientAction.RevealSearchResult jump) repairing
+                        let queued, effects = act (ClientAction.RevealSearchResult jump) repairing
                         Expect.isEmpty effects "reveal waits for the current repair page"
 
                         let cursor = Some "repair-page"
@@ -757,7 +747,7 @@ let tests =
 
                         let loaded =
                             seeded "main" "session"
-                            |> receive (ServerFrame.Event(HostEvent.Session snapshot))
+                            |> note (ServerFrame.Event(HostEvent.Session snapshot))
                             |> ClientConversations.change "main" (fun view ->
                                 { view with
                                     historyLoaded = true
@@ -765,7 +755,7 @@ let tests =
                                 })
 
                         let jump = recordOnly (RecordId.create "old-message")
-                        let revealing, effects = apply (ClientAction.RevealSearchResult jump) loaded
+                        let revealing, effects = act (ClientAction.RevealSearchResult jump) loaded
                         let revealId, _ = sentHistory effects
 
                         let newer =
@@ -774,7 +764,9 @@ let tests =
                                 revision = 1L
                             }
 
-                        let waiting, effects = packet (ServerFrame.Event(HostEvent.Session newer)) revealing
+                        let waiting, effects =
+                            receive (ServerFrame.Event(HostEvent.Session newer)) revealing
+
                         Expect.isEmpty effects "the active reveal owns the history slot"
                         Expect.isNone waiting.conversations["main"].historyRepair "no repair existed before the reveal"
 
@@ -795,15 +787,15 @@ let tests =
                         let initial = seeded "main" "session"
 
                         let loading, effects =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
 
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
 
                         let latest, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "gamma")))) queued
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "gamma")))) queued
 
                         let following, effects = answer first latest
                         let second, around = sentHistory effects
@@ -812,15 +804,15 @@ let tests =
                         Expect.isEmpty effects "completed jump does not retry"
 
                         let loading, effects =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
 
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
 
                         let restored, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) queued
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) queued
 
                         let completed, effects = answer first restored
                         Expect.isEmpty effects "returning to active target cancels the queued jump"
@@ -833,11 +825,11 @@ let tests =
                     testCase "failure drains the queued jump and a failed jump does not retry"
                     <| fun _ ->
                         let initial = seeded "main" "session"
-                        let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         let following, effects =
                             (ClientTransition.update 0L)
@@ -873,13 +865,13 @@ let tests =
                     testCase "clearing a queued reveal cancels its pending jump"
                     <| fun _ ->
                         let initial = seeded "main" "session"
-                        let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
-                        let cleared, _ = apply ClientAction.JumpToLatest queued
+                        let cleared, _ = act ClientAction.JumpToLatest queued
 
                         let completed, effects = answer first cleared
                         Expect.isEmpty effects "cleared jump is not sent"
@@ -888,15 +880,15 @@ let tests =
                     testCase "switching Sessions keeps each request and jump with its source conversation"
                     <| fun _ ->
                         let initial = seeded "first" "session-first"
-                        let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
+                            act
                                 (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record-first"))))
                                 loading
 
-                        let switched, effects = apply (ClientAction.SelectSession "session-second") queued
+                        let switched, effects = act (ClientAction.SelectSession "session-second") queued
                         let second, around = sentHistory effects
                         Expect.equal around "" "second Session starts its own page"
 
@@ -918,11 +910,11 @@ let tests =
                     testCase "disconnect and reused conversation key ignore stale responses"
                     <| fun _ ->
                         let initial = seeded "main" "session"
-                        let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) initial
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         let disconnected, _ =
                             (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") queued
@@ -946,7 +938,7 @@ let tests =
 
                         Expect.isNonEmpty effects "reconnect requests fresh Session metadata"
 
-                        let replaced, _ = apply (ClientAction.NewSession "main") queued
+                        let replaced, _ = act (ClientAction.NewSession "main") queued
                         let afterLate, effects = answerWithEntry first replaced
                         Expect.isEmpty effects "reply for replaced conversation has no new effects"
 
@@ -986,13 +978,13 @@ let tests =
                                 else
                                     [ answerId; reasonId ]
 
-                            let firstSeen = seeded "main" "session" |> receive first
-                            let streamed = firstSeen |> receive second
+                            let firstSeen = seeded "main" "session" |> note first
+                            let streamed = firstSeen |> note second
                             Expect.equal (projectedIds streamed) expected "first appearance fixes live order"
 
                             let replied =
                                 streamed
-                                |> receive (HistoryResponseFixtures.reply "session" "turn" 10L "exact retained answer")
+                                |> note (HistoryResponseFixtures.reply "session" "turn" 10L "exact retained answer")
 
                             Expect.equal (projectedIds replied) expected "reply confirms text in its original place"
 
@@ -1040,12 +1032,8 @@ let tests =
 
                         let late =
                             retained
-                            |> receive (
-                                ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, "late answer"))
-                            )
-                            |> receive (
-                                ServerFrame.Event(HostEvent.Delta("session", Some "turn", true, "late reasoning"))
-                            )
+                            |> note (ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, "late answer")))
+                            |> note (ServerFrame.Event(HostEvent.Delta("session", Some "turn", true, "late reasoning")))
 
                         Expect.equal (projectedIds late) [ reasonId; answerId ] "late events add no duplicate rows"
 
@@ -1075,7 +1063,7 @@ let tests =
                         let initial = seeded "main" "session" |> historyPage preview (Some "older")
 
                         let reading, effects =
-                            apply (ClientAction.LoadRecordText("call:a/open", RecordField.Arguments)) initial
+                            act (ClientAction.LoadRecordText("call:a/open", RecordField.Arguments)) initial
 
                         let request, body =
                             effects
@@ -1092,7 +1080,7 @@ let tests =
                         let byteCount = int64 (System.Text.Encoding.UTF8.GetByteCount exactArguments)
 
                         let completedRead =
-                            receive
+                            note
                                 (HistoryResponseFixtures.notification
                                     "session"
                                     (request,
@@ -1152,7 +1140,7 @@ let tests =
                                 initial
 
                         let withLater =
-                            receive (HistoryResponseFixtures.reply "session" "later" 30L "later reply") pending
+                            note (HistoryResponseFixtures.reply "session" "later" 30L "later reply") pending
 
                         Expect.equal
                             (projectedIds withLater)
@@ -1160,7 +1148,7 @@ let tests =
                             "a later reply follows the pending input"
 
                         let accepted =
-                            receive
+                            note
                                 (ServerFrame.Reply(
                                     "request",
                                     HostReply.Accepted(AdmissionKind.Message, "session", "new", 20L)
@@ -1208,7 +1196,7 @@ let tests =
                             let loaded = historyPage retained None pending
 
                             let accepted =
-                                receive
+                                note
                                     (ServerFrame.Reply(
                                         "request",
                                         HostReply.Accepted(AdmissionKind.Message, "session", "new", 20L)
@@ -1243,12 +1231,8 @@ let tests =
 
                         let live =
                             seeded "main" "session"
-                            |> receive (
-                                ServerFrame.Event(HostEvent.Delta("session", Some "newer", false, "first shown"))
-                            )
-                            |> receive (
-                                ServerFrame.Event(HostEvent.Delta("session", Some "older", false, "second shown"))
-                            )
+                            |> note (ServerFrame.Event(HostEvent.Delta("session", Some "newer", false, "first shown")))
+                            |> note (ServerFrame.Event(HostEvent.Delta("session", Some "older", false, "second shown")))
 
                         let entries =
                             [|

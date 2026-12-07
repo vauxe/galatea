@@ -1,7 +1,6 @@
 module Galatea.App.TerminalInputTests
 
 open System
-open System.Text
 open Expecto
 open Galatea.Terminal
 open Galatea.Tui
@@ -57,27 +56,4 @@ let tests =
                 Expect.equal (mapChord "Ctrl+j") "Enter" "lowercase Ctrl+j is Enter"
                 Expect.equal (mapChord "Ctrl+H") "Backspace" "legacy Ctrl+H is Backspace"
                 Expect.equal (mapChord "Ctrl+h") "Backspace" "lowercase Ctrl+h is Backspace"
-            testCase "split paste markers keep a pasted Ctrl+_ as text and the later key as a key"
-            <| fun () ->
-                let events =
-                    decode
-                        [
-                            Encoding.ASCII.GetBytes "before\u001b[20"
-                            [| 0x30uy; 0x7euy; 0x1fuy |]
-                            Encoding.ASCII.GetBytes "paste\u001b[201"
-                            [| 0x7euy; 0x1fuy |]
-                        ]
-
-                Expect.equal
-                    events
-                    [
-                        TextInput "before"
-                        Paste "\u001fpaste"
-                        KeyInput
-                            {
-                                Key = Key.Character "_"
-                                Modifiers = Modifiers.Ctrl
-                            }
-                    ]
-                    "paste bytes and marker boundaries survive"
         ]

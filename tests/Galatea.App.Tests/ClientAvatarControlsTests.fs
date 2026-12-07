@@ -1,5 +1,6 @@
 module Galatea.App.ClientAvatarControlsTests
 
+open Galatea.App.Fixtures
 open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
@@ -14,6 +15,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientAvatarFixture
 
 let private hiddenInputTests =
@@ -230,7 +232,7 @@ let private optionVInput =
                         lines = 24
                         palette = palette
                         pulse = 0
-                        dispatch = fun action -> snapshot <- act action snapshot
+                        dispatch = fun action -> snapshot <- apply action snapshot
                         terminalLink = None
                         nextCompanionCharacter = None
                         renderAvatar =
@@ -417,7 +419,7 @@ let private hintTests =
                         Expect.sequenceEqual actions [ action ] "restore key"
 
                         Expect.isFalse
-                            (act action snapshot).interaction.avatar.Value.uiHidden
+                            (apply action snapshot).interaction.avatar.Value.uiHidden
                             "restore leaves the stage"
 
             testCase "The hidden stage reserves space for copy feedback and restores the subtitle after expiry"
@@ -459,10 +461,7 @@ let private hintTests =
                         tone
                         "notice color"
 
-                let update event snapshot =
-                    ClientTransition.update 0L event snapshot |> fst
-
-                let pending = update (ClientEvent.Act(ClientAction.Copy "selection")) idle
+                let pending = handle (ClientEvent.Act(ClientAction.Copy "selection")) idle
 
                 let pending =
                     { pending with
@@ -474,12 +473,12 @@ let private hintTests =
 
                 let finish (pending: ClientSnapshot) result =
                     let operation = pending.interaction.clipboardPending.Value.operation
-                    update (ClientEvent.ClipboardFinished(operation, "main", result)) pending
+                    handle (ClientEvent.ClipboardFinished(operation, "main", result)) pending
 
                 let copied = finish pending (Ok ClipboardDelivery.Native)
                 expectBar 36 "Copied." palette.Accent copied
                 let id = ClientFeedback.confirmationId copied.feedback |> Option.get
-                expectBar 80 "Standing by." palette.Foreground (update (ClientEvent.ConfirmationExpired id) copied)
+                expectBar 80 "Standing by." palette.Foreground (handle (ClientEvent.ConfirmationExpired id) copied)
 
                 expectBar
                     80
@@ -490,7 +489,7 @@ let private hintTests =
                 let failed = finish pending (Error "Clipboard busy.")
                 expectBar 36 "Clipboard busy." palette.Error failed
 
-                let frame = update (ClientEvent.FrameCopyRequested "selection") hidden
+                let frame = handle (ClientEvent.FrameCopyRequested "selection") hidden
                 let retry = finish frame (Error "Clipboard busy.")
 
                 for width in 36..43 do

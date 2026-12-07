@@ -10,6 +10,7 @@
     <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="../StoreFixture.fs" Link="StoreFixture.fs" />
+    <Compile Include="../ModelFixture.fs" Link="ModelFixture.fs" />
     <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
     <Compile Include="ImageFixture.fs" />
     <Compile Include="TestPaths.fs" />
@@ -22,6 +23,7 @@
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />
     <Compile Include="ClientPresentationFixture.fs" />
+    <Compile Include="ClientTransitionFixture.fs" />
     <Compile Include="TestAgentBackend.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="BoundedIOTests.fs" />
@@ -55,7 +57,6 @@
     <Compile Include="HostProcessTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />
     <Compile Include="CompanionPackFixture.fs" />
-    <Compile Include="ClientThemeTests.fs" />
     <Compile Include="TerminalInputTests.fs" />
     <Compile Include="TerminalKeysTests.fs" />
     <Compile Include="ClientUserShellTests.fs" />
@@ -84,6 +85,7 @@
     <Compile Include="AgentBackendTests.fs" />
     <Compile Include="CollaborationTests.fs" />
     <Compile Include="ClientViewTestFixture.fs" />
+    <Compile Include="ClientThemeTests.fs" />
     <Compile Include="ClientPanelScreenTestFixture.fs" />
     <Compile Include="ClientConfigTestFixture.fs" />
     <Compile Include="ClientRenderingTests.fs" />

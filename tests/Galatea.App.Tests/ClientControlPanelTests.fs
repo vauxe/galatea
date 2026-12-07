@@ -13,40 +13,21 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
 open Galatea.App.TerminalInteractionTests
+open System.Collections.Generic
+open Galatea.App.ClientTransitionFixture
 
 let private session id parent =
-    {
-        group_id = None
-        session = id
-        selector = id
+    { QueryResponseFixtures.snapshot id with
         title = Some "Report"
-        preview = ""
         parent = parent
-        state = SessionRunState.Idle
-        stepping = false
-        binding =
-            {
-                provider = None
-                model = "fixture"
-                reasoning_effort = None
-                tools = [ "file.read" ]
-                permission_mode = SessionPermissionMode.Ask
-            }
-        todos = None
-        question = None
+        binding.model = "fixture"
+        binding.tools = [ "file.read" ]
         root = "root"
-        profile = None
         workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
-        head = None
         budget_limit = Some 1000L
-        revision = 0L
-        instance = "fixture"
         tokens_charged = 600L
-        context =
-            {
-                estimated_tokens = Some 123L
-                window_tokens = 4096L
-            }
+        context.estimated_tokens = Some 123L
+        context.window_tokens = 4096L
     }
 
 let private initial panelName =
@@ -1986,463 +1967,443 @@ let private profileMode (panel: ClientPanel) =
     | _ -> failtest "Expected Profile detail"
 
 
-module private PanelInteraction =
+open Galatea.App.ClientPanelTestFixture
 
-    open System
-    open System.Collections.Generic
-    open Expecto
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-    open Galatea.TestSupport
-
-    open Galatea.App.ClientPanelTestFixture
-
-    let tests =
-        testList
-            "tools and profiles interaction/unit"
-            [
-                for key in [ "Space"; "Enter" ] do
-                    testCase ("Tools " + key + " toggles selected tool")
-                    <| fun () ->
-                        expectAction
-                            key
-                            (PanelList.Capabilities.terminalKey)
-                            (ClientAction.ToggleTool "read")
-                            (tools ())
-                testCase "Tools shortcuts work on the list and More tools, and the panel reports pending capabilities"
+let private panelInteractionTests =
+    testList
+        "tools and profiles interaction/unit"
+        [
+            for key in [ "Space"; "Enter" ] do
+                testCase ("Tools " + key + " toggles selected tool")
                 <| fun () ->
-                    let state = tools ()
+                    expectAction key (PanelList.Capabilities.terminalKey) (ClientAction.ToggleTool "read") (tools ())
+            testCase "Tools shortcuts work on the list and More tools, and the panel reports pending capabilities"
+            <| fun () ->
+                let state = tools ()
 
-                    let draft =
-                        { ClientState.create "/project" "draft" with
-                            connection = ConnectionState.Connected
-                        }
+                let draft =
+                    { ClientState.create "/project" "draft" with
+                        connection = ConnectionState.Connected
+                    }
 
-                    for state, status in
-                        [
-                            draft |> PanelRouter.openPanel (PanelPage.Tools ToolsModel.Empty), "Loading tools…"
-                            draft |> openPanel PanelKind.Tools, "Refreshing tools…"
-                        ] do
-                        let screen, _ = frame 80 24 ignore state
-                        Expect.stringContains screen status "capabilities are loading"
-
-                    for control in
-                        [
-                            PanelList.Capabilities.terminalKey
-                            PanelKeys.button PanelKind.Tools "more-results"
-                        ] do
-                        for key, expected in
-                            [
-                                "r", ClientAction.SearchCapabilities
-                                "m", ClientAction.RefreshCapabilities("", Some "more")
-                                "/", ClientAction.FocusPanelFilter FormField.CapabilityQuery
-                            ] do
-                            let actions = ResizeArray<ClientAction>()
-                            let _, tree = frame 110 40 actions.Add state
-                            Expect.isTrue (tryPressFocused key control tree) $"{key} works on {control}"
-                            Expect.equal (actions |> Seq.toList |> List.collect actionsOnly) [ expected ] key
-                for key, expected in
+                for state, status in
                     [
-                        "Enter", DetailAction.OpenProfile "reviewer"
-                        "n", DetailAction.NewProfile
-                        "s", DetailAction.StartProfileNamed("reviewer", false)
-                        "w", DetailAction.StartProfileNamed("reviewer", true)
-                        "d", DetailAction.ConfirmProfileDeleteNamed "reviewer"
+                        draft |> PanelRouter.openPanel (PanelPage.Tools ToolsModel.Empty), "Loading tools…"
+                        draft |> openPanel PanelKind.Tools, "Refreshing tools…"
                     ] do
-                    testCase ("Profiles " + key + " acts on selected profile")
-                    <| fun () ->
-                        let state = profiles ()
+                    let screen, _ = frame 80 24 ignore state
+                    Expect.stringContains screen status "capabilities are loading"
 
-                        Expect.equal
-                            state.focusOrigin.key
-                            (Some(state.panel.Value.ControlKey(main PanelKind.Profiles)))
-                            "profile list first"
-
-                        let next, _ = routeFocused key state
-
-                        match expected with
-                        | DetailAction.StartProfileNamed(_, false) ->
-                            Expect.equal
-                                (ClientState.conversation next).setup.profile
-                                (Some "reviewer")
-                                "starts draft with profile"
-                        | DetailAction.StartProfileNamed(_, true) ->
-                            Expect.equal next.panel.Value.name PanelKind.PathPicker "opens folder picker"
-
-                            let picked =
-                                let picker =
-                                    match next.panel.Value.state with
-                                    | PanelPage.PathPicker value -> value
-                                    | _ -> failtest "picker"
-
-                                let id, _, _ = picker.reading.Value
-
-                                ClientTransition.update
-                                    0L
-                                    (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
-                                    next
-                                |> fst
-
-                            Expect.equal
-                                (ClientState.conversation picked).setup.profile
-                                (Some "reviewer")
-                                "folder retains profile binding"
-
-                            Expect.equal
-                                ((ClientState.conversation picked).Workdir(picked.sessions))
-                                "/chosen"
-                                "chosen folder used"
-                        | DetailAction.ConfirmProfileDeleteNamed _ ->
-                            Expect.equal
-                                next.panel.Value.state
-                                (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "reviewer")))
-                                "direct confirmation"
-                        | DetailAction.OpenProfile _ ->
-                            Expect.equal next.panel.Value.name PanelKind.ProfileDetail "Enter opens the profile"
-                        | DetailAction.NewProfile ->
-                            Expect.equal (profileMode next.panel.Value) ProfileDetail.New "n opens the new profile"
-                        | _ -> failtestf "Unexpected shortcut %s" key
-                testCase "profile delete cancellation restores its exact list or edited form"
+                for control in
+                    [
+                        PanelList.Capabilities.terminalKey
+                        PanelKeys.button PanelKind.Tools "more-results"
+                    ] do
+                    for key, expected in
+                        [
+                            "r", ClientAction.SearchCapabilities
+                            "m", ClientAction.RefreshCapabilities("", Some "more")
+                            "/", ClientAction.FocusPanelFilter FormField.CapabilityQuery
+                        ] do
+                        let actions = ResizeArray<ClientAction>()
+                        let _, tree = frame 110 40 actions.Add state
+                        Expect.isTrue (tryPressFocused key control tree) $"{key} works on {control}"
+                        Expect.equal (actions |> Seq.toList |> List.collect actionsOnly) [ expected ] key
+            for key, expected in
+                [
+                    "Enter", DetailAction.OpenProfile "reviewer"
+                    "n", DetailAction.NewProfile
+                    "s", DetailAction.StartProfileNamed("reviewer", false)
+                    "w", DetailAction.StartProfileNamed("reviewer", true)
+                    "d", DetailAction.ConfirmProfileDeleteNamed "reviewer"
+                ] do
+                testCase ("Profiles " + key + " acts on selected profile")
                 <| fun () ->
-                    let listed = profiles ()
-
-                    let confirmed =
-                        listed
-                        |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer"))
-
-                    let cancelled = confirmed |> apply ClientAction.Escape
+                    let state = profiles ()
 
                     Expect.equal
-                        cancelled.panel.Value.scope
-                        listed.panel.Value.scope
-                        "direct confirmation returns to list"
+                        state.focusOrigin.key
+                        (Some(state.panel.Value.ControlKey(main PanelKind.Profiles)))
+                        "profile list first"
 
-                    let edited =
+                    let next, _ = routeFocused key state
+
+                    match expected with
+                    | DetailAction.StartProfileNamed(_, false) ->
+                        Expect.equal
+                            (ClientState.conversation next).setup.profile
+                            (Some "reviewer")
+                            "starts draft with profile"
+                    | DetailAction.StartProfileNamed(_, true) ->
+                        Expect.equal next.panel.Value.name PanelKind.PathPicker "opens folder picker"
+
+                        let picked =
+                            let picker =
+                                match next.panel.Value.state with
+                                | PanelPage.PathPicker value -> value
+                                | _ -> failtest "picker"
+
+                            let id, _, _ = picker.reading.Value
+
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
+                                next
+                            |> fst
+
+                        Expect.equal
+                            (ClientState.conversation picked).setup.profile
+                            (Some "reviewer")
+                            "folder retains profile binding"
+
+                        Expect.equal
+                            ((ClientState.conversation picked).Workdir(picked.sessions))
+                            "/chosen"
+                            "chosen folder used"
+                    | DetailAction.ConfirmProfileDeleteNamed _ ->
+                        Expect.equal
+                            next.panel.Value.state
+                            (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "reviewer")))
+                            "direct confirmation"
+                    | DetailAction.OpenProfile _ ->
+                        Expect.equal next.panel.Value.name PanelKind.ProfileDetail "Enter opens the profile"
+                    | DetailAction.NewProfile ->
+                        Expect.equal (profileMode next.panel.Value) ProfileDetail.New "n opens the new profile"
+                    | _ -> failtestf "Unexpected shortcut %s" key
+            testCase "profile delete cancellation restores its exact list or edited form"
+            <| fun () ->
+                let listed = profiles ()
+
+                let confirmed =
+                    listed
+                    |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer"))
+
+                let cancelled = confirmed |> apply ClientAction.Escape
+
+                Expect.equal cancelled.panel.Value.scope listed.panel.Value.scope "direct confirmation returns to list"
+
+                let edited =
+                    listed
+                    |> PanelRouter.openPanel (
+                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                    )
+                    |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
+
+                let confirmed =
+                    edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
+
+                let cancelled = confirmed |> apply ClientAction.Escape
+
+                Expect.equal
+                    cancelled.panel.Value.scope
+                    edited.panel.Value.scope
+                    "editor confirmation returns to same form"
+
+                Expect.equal
+                    (ClientEditors.pageText
+                        cancelled.panel.Value
+                        (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName))
+                        "")
+                    "Unsaved name"
+                    "unsaved form preserved"
+
+                for confirmed in
+                    [
+                        confirmed
                         listed
+                        |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer"))
+                    ] do
+                    let deleting, effects =
+                        act (ClientAction.Detail DetailAction.DeleteProfile) confirmed
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
+                                name.value = "reviewer"
+                                ->
+                                Some id
+                            | _ -> None)
+
+                    let deleted =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
+                            ))
+                            deleting
+                        |> fst
+
+                    Expect.equal (profileNames deleted.panel.Value) [] "successful deletion returns to updated list"
+            testCase "Profiles keybar keeps Esc close visible at 84x24"
+            <| fun () ->
+                let screen, _ = frame 84 24 ignore (profiles ())
+                Expect.stringContains screen "[Esc Close]" "the shared keycap fits"
+
+                Expect.stringContains
+                    screen
+                    "↑↓ · Enter edit · n new · s start · w folder · d del"
+                    "all profile shortcuts fit on one row"
+            testCase "empty Profiles keeps initial list focus and n opens New profile"
+            <| fun () ->
+                let state = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
+                let screen, _ = frame 110 40 ignore state
+                Expect.stringContains screen "No profiles saved yet." "empty state"
+
+                let focused = resolveFocused state
+
+                Expect.equal
+                    focused.focusOrigin.key
+                    (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
+                    "empty list is focusable"
+
+                let created, _ = routeFocused "n" state
+
+                Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n creates"
+            testCase "Profiles n works from the scroll area of an empty list"
+            <| fun () ->
+                let empty = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
+                let scroll = routeFocused "Shift+Tab" empty |> fst
+
+                Expect.equal
+                    scroll.focusOrigin.key
+                    (Some(empty.panel.Value.ControlKey "scroll"))
+                    "keyboard reaches scroll body"
+
+                let created, effects = routeFocused "n" scroll
+                Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n is a panel shortcut"
+                Expect.isEmpty effects "opening the editor sends no request"
+            for covered in [ false; true ] do
+                testCase (sprintf "delayed profile delete after Escape removes matching editors covered=%b" covered)
+                <| fun () ->
+                    let edited =
+                        profiles ()
                         |> PanelRouter.openPanel (
                             PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
                         )
-                        |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
+                        |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
 
-                    let confirmed =
+                    let confirmation =
                         edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
 
-                    let cancelled = confirmed |> apply ClientAction.Escape
+                    let deleting, effects =
+                        confirmation |> routeFocused "Right" |> fst |> routeFocused "Enter"
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
+                                name.value = "reviewer"
+                                ->
+                                Some id
+                            | _ -> None)
+
+                    let escaped = routeFocused "Esc" deleting |> fst
 
                     Expect.equal
-                        cancelled.panel.Value.scope
-                        edited.panel.Value.scope
-                        "editor confirmation returns to same form"
+                        escaped.panel.Value.state
+                        edited.panel.Value.state
+                        "Escape uncovers editor before reply"
 
-                    Expect.equal
-                        (ClientEditors.pageText
-                            cancelled.panel.Value
-                            (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName))
-                            "")
-                        "Unsaved name"
-                        "unsaved form preserved"
+                    let waiting =
+                        if covered then
+                            escaped |> openPanel PanelKind.Notice
+                        else
+                            escaped
 
-                    for confirmed in
-                        [
-                            confirmed
-                            listed
-                            |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer"))
-                        ] do
-                        let deleting, effects =
-                            act (ClientAction.Detail DetailAction.DeleteProfile) confirmed
+                    let deleted, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
+                            ))
+                            waiting
 
-                        let id =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
-                                    name.value = "reviewer"
-                                    ->
-                                    Some id
-                                | _ -> None)
+                    Expect.isFalse
+                        (PanelRouter.exists
+                            (fun panel ->
+                                match panel.state with
+                                | PanelPage.ProfileDetail {
+                                                              mode = ProfileDetail.Edit("reviewer", _)
+                                                          } -> true
+                                | _ -> false)
+                            deleted)
+                        "no active or covered editor can recreate the profile"
 
-                        let deleted =
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.Received(
-                                    ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
-                                ))
-                                deleting
-                            |> fst
+                    let listed =
+                        if covered then
+                            routeFocused "Esc" deleted |> fst
+                        else
+                            deleted
 
-                        Expect.equal (profileNames deleted.panel.Value) [] "successful deletion returns to updated list"
-                testCase "Profiles keybar keeps Esc close visible at 84x24"
+                    Expect.equal (profileNames listed.panel.Value) [] "returns to cleaned list"
+
+                    let _, effects = routeFocused "Ctrl+S" listed
+                    Expect.isEmpty effects "Save after the late reply cannot recreate the profile"
+            testCase "delayed Tools refresh preserves active filter focus and r m slash remain text"
+            <| fun () ->
+                let refreshing, effects = routeFocused "r" (tools ())
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                        | _ -> None)
+
+                let filtering = routeFocused "/" refreshing |> fst
+
+                let replied, effects =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(
+                            ServerFrame.Reply(
+                                id,
+                                HostReply.Capabilities(
+                                    CapabilityPage.Session(
+                                        "root",
+                                        (ClientState.conversation refreshing).capabilities.Value.entries,
+                                        Some "more"
+                                    )
+                                )
+                            )
+                        ))
+                        filtering
+
+                Expect.isEmpty effects "reply only updates the checklist"
+
+                Expect.equal
+                    replied.focusOrigin.key
+                    (Some(replied.panel.Value.ControlKey(PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)))
+                    "reply leaves filter focused"
+
+                let typed, effects = typeFocused "rm/" replied
+                Expect.isEmpty effects "typing in the filter sends no requests"
+
+                Expect.equal
+                    (ClientEditors.pageText typed.panel.Value FormField.CapabilityQuery "")
+                    "rm/"
+                    "the editor receives all three shortcut characters"
+            for loading in [ false; true ] do
+                testCase (sprintf "Profiles loading=%b routes its first n through the focused list" loading)
                 <| fun () ->
-                    let screen, _ = frame 84 24 ignore (profiles ())
-                    Expect.stringContains screen "[Esc Close]" "the shared keycap fits"
-
-                    Expect.stringContains
-                        screen
-                        "↑↓ · Enter edit · n new · s start · w folder · d del"
-                        "all profile shortcuts fit on one row"
-                testCase "empty Profiles keeps initial list focus and n opens New profile"
-                <| fun () ->
-                    let state = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
-                    let screen, _ = frame 110 40 ignore state
-                    Expect.stringContains screen "No profiles saved yet." "empty state"
+                    let state =
+                        if loading then
+                            initial () |> openPanel PanelKind.Profiles
+                        else
+                            profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
 
                     let focused = resolveFocused state
 
                     Expect.equal
                         focused.focusOrigin.key
                         (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
-                        "empty list is focusable"
+                        "list owns initial focus"
 
-                    let created, _ = routeFocused "n" state
+                    let screen, _ = frame 110 40 ignore focused
+                    Expect.isFalse (screen.Contains "[New profile]") "the keybar keeps the new shortcut"
 
-                    Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n creates"
-                testCase "Profiles n works from the scroll area of an empty list"
-                <| fun () ->
-                    let empty = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
-                    let scroll = routeFocused "Shift+Tab" empty |> fst
+                    let created, effects = routeFocused "n" focused
 
-                    Expect.equal
-                        scroll.focusOrigin.key
-                        (Some(empty.panel.Value.ControlKey "scroll"))
-                        "keyboard reaches scroll body"
+                    Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n opens form"
 
-                    let created, effects = routeFocused "n" scroll
-                    Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n is a panel shortcut"
-                    Expect.isEmpty effects "opening the editor sends no request"
-                for covered in [ false; true ] do
-                    testCase (sprintf "delayed profile delete after Escape removes matching editors covered=%b" covered)
-                    <| fun () ->
-                        let edited =
-                            profiles ()
-                            |> PanelRouter.openPanel (
-                                PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
-                            )
-                            |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
+                    Expect.isEmpty effects "opening the form sends no mutation"
 
-                        let confirmation =
-                            edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
-
-                        let deleting, effects =
-                            confirmation |> routeFocused "Right" |> fst |> routeFocused "Enter"
-
-                        let id =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete name)) when
-                                    name.value = "reviewer"
-                                    ->
-                                    Some id
-                                | _ -> None)
-
-                        let escaped = routeFocused "Esc" deleting |> fst
-
-                        Expect.equal
-                            escaped.panel.Value.state
-                            edited.panel.Value.state
-                            "Escape uncovers editor before reply"
-
-                        let waiting =
-                            if covered then
-                                escaped |> openPanel PanelKind.Notice
-                            else
-                                escaped
-
-                        let deleted, _ =
+                    if loading then
+                        let replied, _ =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
+                                    ServerFrame.Reply(
+                                        (PanelRouter.activeRequest state state.panel.Value).Value,
+                                        HostReply.Profile(ProfileReply.Listed [ "late" ])
+                                    )
                                 ))
-                                waiting
+                                created
 
-                        Expect.isFalse
+                        Expect.equal replied.panel created.panel "late list reply preserves the new form"
+
+                        Expect.isTrue
                             (PanelRouter.exists
                                 (fun panel ->
                                     match panel.state with
-                                    | PanelPage.ProfileDetail {
-                                                                  mode = ProfileDetail.Edit("reviewer", _)
-                                                              } -> true
+                                    | PanelPage.Profiles { names = [ "late" ] } -> true
                                     | _ -> false)
-                                deleted)
-                            "no active or covered editor can recreate the profile"
+                                replied)
+                            "covered list receives its reply"
 
-                        let listed =
-                            if covered then
-                                routeFocused "Esc" deleted |> fst
-                            else
-                                deleted
+            for kind, create, field, letters, emptyNote in
+                [
+                    PanelKind.Profiles,
+                    (fun () ->
+                        profiles ()
+                        |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer"; "nswd" ]))),
+                    FormField.ProfileFilter,
+                    "nswd",
+                    "No matching profiles."
+                ] do
+                for activate in [ "/"; "Up" ] do
+                    for accept in [ "Enter"; "Down" ] do
+                        testCase (
+                            sprintf
+                                "%O %s filter consumes shortcut letters and %s returns to its list"
+                                kind
+                                activate
+                                accept
+                        )
+                        <| fun () ->
+                            let state = create () |> resolveFocused
+                            let screen, tree = frame 110 40 ignore state
+                            Expect.stringContains screen "2 items" "heading counts loaded entries"
+                            let row = (find (main kind) tree).Bounds.Y
+                            let filtering, effects = routeFocused activate state
+                            Expect.isEmpty effects "filter opens locally"
 
-                        Expect.equal (profileNames listed.panel.Value) [] "returns to cleaned list"
+                            Expect.equal
+                                filtering.focusOrigin.key
+                                (Some(filtering.panel.Value.ControlKey(PanelKeys.entry kind field)))
+                                "filter receives focus"
 
-                        let _, effects = routeFocused "Ctrl+S" listed
-                        Expect.isEmpty effects "Save after the late reply cannot recreate the profile"
-                testCase "delayed Tools refresh preserves active filter focus and r m slash remain text"
-                <| fun () ->
-                    let refreshing, effects = routeFocused "r" (tools ())
+                            let filtered, effects = typeFocused letters filtering
+                            Expect.isEmpty effects "shortcut letters emit no requests"
 
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
-                            | _ -> None)
+                            Expect.equal
+                                filtered.panel.Value.scope
+                                state.panel.Value.scope
+                                "no list operation opens a form"
 
-                    let filtering = routeFocused "/" refreshing |> fst
+                            Expect.equal
+                                (ClientEditors.pageText filtered.panel.Value field "")
+                                letters
+                                "all letters insert text"
 
-                    let replied, effects =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(
-                                ServerFrame.Reply(
-                                    id,
-                                    HostReply.Capabilities(
-                                        CapabilityPage.Session(
-                                            "root",
-                                            (ClientState.conversation refreshing).capabilities.Value.entries,
-                                            Some "more"
-                                        )
-                                    )
-                                )
-                            ))
-                            filtering
+                            let screen, tree = frame 110 40 ignore filtered
+                            Expect.stringContains screen "(1/2)" "heading counts matches"
+                            Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
+                            let accepted, effects = routeFocused accept filtered
+                            Expect.isEmpty effects "local filter acceptance sends no request"
 
-                    Expect.isEmpty effects "reply only updates the checklist"
+                            Expect.equal
+                                accepted.focusOrigin.key
+                                (Some(accepted.panel.Value.ControlKey(main kind)))
+                                "returns to list"
 
-                    Expect.equal
-                        replied.focusOrigin.key
-                        (Some(replied.panel.Value.ControlKey(PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)))
-                        "reply leaves filter focused"
+                            let cleared, _ = routeFocused "Esc" accepted
 
-                    let typed, effects = typeFocused "rm/" replied
-                    Expect.isEmpty effects "typing in the filter sends no requests"
+                            Expect.equal (ClientEditors.pageText cleared.panel.Value field "") "" "first Escape clears"
 
-                    Expect.equal
-                        (ClientEditors.pageText typed.panel.Value FormField.CapabilityQuery "")
-                        "rm/"
-                        "the editor receives all three shortcut characters"
-                for loading in [ false; true ] do
-                    testCase (sprintf "Profiles loading=%b routes its first n through the focused list" loading)
-                    <| fun () ->
-                        let state =
-                            if loading then
-                                initial () |> openPanel PanelKind.Profiles
-                            else
-                                profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
+                            Expect.equal
+                                cleared.focusOrigin.key
+                                (Some(cleared.panel.Value.ControlKey(main kind)))
+                                "clear restores list focus"
 
-                        let focused = resolveFocused state
+                            Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
 
-                        Expect.equal
-                            focused.focusOrigin.key
-                            (Some(focused.panel.Value.ControlKey(main PanelKind.Profiles)))
-                            "list owns initial focus"
-
-                        let screen, _ = frame 110 40 ignore focused
-                        Expect.isFalse (screen.Contains "[New profile]") "the keybar keeps the new shortcut"
-
-                        let created, effects = routeFocused "n" focused
-
-                        Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n opens form"
-
-                        Expect.isEmpty effects "opening the form sends no mutation"
-
-                        if loading then
-                            let replied, _ =
-                                ClientTransition.update
-                                    0L
-                                    (ClientEvent.Received(
-                                        ServerFrame.Reply(
-                                            (PanelRouter.activeRequest state state.panel.Value).Value,
-                                            HostReply.Profile(ProfileReply.Listed [ "late" ])
-                                        )
-                                    ))
-                                    created
-
-                            Expect.equal replied.panel created.panel "late list reply preserves the new form"
-
-                            Expect.isTrue
-                                (PanelRouter.exists
-                                    (fun panel ->
-                                        match panel.state with
-                                        | PanelPage.Profiles { names = [ "late" ] } -> true
-                                        | _ -> false)
-                                    replied)
-                                "covered list receives its reply"
-
-                for kind, create, field, letters, emptyNote in
-                    [
-                        PanelKind.Profiles,
-                        (fun () ->
-                            profiles ()
-                            |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer"; "nswd" ]))),
-                        FormField.ProfileFilter,
-                        "nswd",
-                        "No matching profiles."
-                    ] do
-                    for activate in [ "/"; "Up" ] do
-                        for accept in [ "Enter"; "Down" ] do
-                            testCase (
-                                sprintf
-                                    "%O %s filter consumes shortcut letters and %s returns to its list"
-                                    kind
-                                    activate
-                                    accept
-                            )
-                            <| fun () ->
-                                let state = create () |> resolveFocused
-                                let screen, tree = frame 110 40 ignore state
-                                Expect.stringContains screen "2 items" "heading counts loaded entries"
-                                let row = (find (main kind) tree).Bounds.Y
-                                let filtering, effects = routeFocused activate state
-                                Expect.isEmpty effects "filter opens locally"
-
-                                Expect.equal
-                                    filtering.focusOrigin.key
-                                    (Some(filtering.panel.Value.ControlKey(PanelKeys.entry kind field)))
-                                    "filter receives focus"
-
-                                let filtered, effects = typeFocused letters filtering
-                                Expect.isEmpty effects "shortcut letters emit no requests"
-
-                                Expect.equal
-                                    filtered.panel.Value.scope
-                                    state.panel.Value.scope
-                                    "no list operation opens a form"
-
-                                Expect.equal
-                                    (ClientEditors.pageText filtered.panel.Value field "")
-                                    letters
-                                    "all letters insert text"
-
-                                let screen, tree = frame 110 40 ignore filtered
-                                Expect.stringContains screen "(1/2)" "heading counts matches"
-                                Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
-                                let accepted, effects = routeFocused accept filtered
-                                Expect.isEmpty effects "local filter acceptance sends no request"
-
-                                Expect.equal
-                                    accepted.focusOrigin.key
-                                    (Some(accepted.panel.Value.ControlKey(main kind)))
-                                    "returns to list"
-
-                                let cleared, _ = routeFocused "Esc" accepted
-
-                                Expect.equal
-                                    (ClientEditors.pageText cleared.panel.Value field "")
-                                    ""
-                                    "first Escape clears"
-
-                                Expect.equal
-                                    cleared.focusOrigin.key
-                                    (Some(cleared.panel.Value.ControlKey(main kind)))
-                                    "clear restores list focus"
-
-                                Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
-
-                                let unmatched = typeFocused "unmatched" filtering |> fst
-                                let screen, _ = frame 110 40 ignore unmatched
-                                Expect.stringContains screen emptyNote "filtered empty note is specific"
-                                Expect.stringContains screen "(0/2)" "zero matches retain total"
-            ]
+                            let unmatched = typeFocused "unmatched" filtering |> fst
+                            let screen, _ = frame 110 40 ignore unmatched
+                            Expect.stringContains screen emptyNote "filtered empty note is specific"
+                            Expect.stringContains screen "(0/2)" "zero matches retain total"
+        ]
 
 
 let tests =
-    testList "client control panels" (existingTests @ [ PanelInteraction.tests ])
+    testList "client control panels" (existingTests @ [ panelInteractionTests ])

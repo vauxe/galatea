@@ -24,17 +24,6 @@ open Expecto
 [<DllImport("libc", SetLastError = true)>]
 extern int private kill(int pid, int signal)
 
-let private waitUntil label predicate =
-    task {
-        let timer = Stopwatch.StartNew()
-
-        while not (predicate ()) do
-            Expect.isLessThan timer.Elapsed (TimeSpan.FromSeconds 15.) ("timeout: " + label)
-            do! System.Threading.Tasks.Task.Delay(20)
-
-        return ()
-    }
-
 let private parse (text: string) =
     use document = JsonDocument.Parse text
     document.RootElement.Clone()
@@ -214,19 +203,6 @@ type private Client(data, work) =
 
     interface IDisposable with
         member this.Dispose() = this.Close()
-
-let private withDirectory action =
-    task {
-        let root = TestPaths.temporaryPath "galatea-host-"
-
-        Directory.CreateDirectory(root, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
-        |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
 
 let rec private checkStatusPage (raw: Client) cursor count =
     task {
@@ -1471,7 +1447,7 @@ let private printProcessTests =
         [
             testCaseTask "print continue and resume refuse a Session already waiting or running"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         for busy in [ "waiting"; "running" ] do
                             let data = Path.Combine(root, busy)
@@ -1571,7 +1547,7 @@ let private printProcessTests =
 
             testCaseTask "print starts the shared host and supports text JSON NDJSON continue and resume"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         let data = Path.Combine(root, "data")
                         let other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName
@@ -1703,7 +1679,7 @@ let private printProcessTests =
 
             testCaseTask "print ends at its own receipt while another client queues work on the real Host"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         let data = Path.Combine(root, "data")
                         use provider = new MockProviderServer()
@@ -1829,7 +1805,7 @@ let private printProcessTests =
                                             "the queued client runs next"
 
                                         do!
-                                            waitUntil "the other reply is durable" (fun () ->
+                                            Fixtures.eventually 15. "the other reply is durable" (fun () ->
                                                 match store.Head session.id with
                                                 | Some { body = MessageBody.Assistant turn } ->
                                                     turn.parts = [ Part.Text "Mock reply: other client's prompt" ]
@@ -1842,7 +1818,7 @@ let private printProcessTests =
 
             testCaseTask "print falls back to committed text when the provider emits no deltas"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         let data = Path.Combine(root, "data")
                         use provider = new MockProviderServer(emitDeltas = false)
@@ -1868,7 +1844,7 @@ let private printProcessTests =
 
             testCaseTask "print cancels permissions and user questions before disconnecting"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         for name, args, blocked in
                             [
@@ -1961,7 +1937,7 @@ let private printProcessTests =
 
             testCaseTask "SIGTERM cancels a live print turn and leaves the host available"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         let data = Path.Combine(root, "data")
                         use provider = new MockProviderServer()
@@ -2050,7 +2026,7 @@ let private printProcessTests =
 let private suspendedRetirementTest =
     testCaseTask "host shutdown releases retired MCP mounts held by a suspended permission turn"
     <| fun () ->
-        withDirectory (fun root ->
+        Fixtures.withDirectory "galatea-host-" (fun root ->
             task {
                 let data = Path.Combine(root, "data")
                 let pidFile = Path.Combine(root, "retired.pid")
@@ -2146,7 +2122,7 @@ let private suspendedRetirementTest =
                                 Expect.equal host.ExitCode 0 "shutdown succeeds"
 
                                 do!
-                                    waitUntil "the retired MCP process group was reaped" (fun () ->
+                                    Fixtures.eventually 15. "the retired MCP process group was reaped" (fun () ->
                                         not (alive pid || alive childPid))
                             })
                         (fun () -> stopHost host)
@@ -2155,7 +2131,7 @@ let private suspendedRetirementTest =
 let private forcedRetirementTest =
     testCaseTask "ToolSet closes retired MCP processes at shutdown even if their drain never completes"
     <| fun () ->
-        withDirectory (fun root ->
+        Fixtures.withDirectory "galatea-host-" (fun root ->
             task {
                 let pidFile = Path.Combine(root, "retired.pid")
                 let childPidFile = Path.Combine(root, "retired-child.pid")
@@ -2254,7 +2230,9 @@ let private forcedRetirementTest =
                 host.Runtime.TrackAdapterTask(taskId, (adapter.spec, blocked.Task))
 
                 try
-                    do! waitUntil "retiring MCP call starts" (fun () -> File.Exists(pidFile + ".calling"))
+                    do!
+                        Fixtures.eventually 15. "retiring MCP call starts" (fun () ->
+                            File.Exists(pidFile + ".calling"))
 
                     let! result = tools.reload host [] CancellationToken.None
 
@@ -2264,7 +2242,7 @@ let private forcedRetirementTest =
                     Expect.isFalse blocked.Task.IsCompleted "the original drain remains blocked"
 
                     do!
-                        waitUntil "shutdown force-closes the process group" (fun () ->
+                        Fixtures.eventually 15. "shutdown force-closes the process group" (fun () ->
                             not (alive pid || alive childPid))
 
                     let! finished = running.WaitAsync(TimeSpan.FromSeconds 1.)
@@ -2283,7 +2261,7 @@ let private reloadProcessTests =
         [
             testCaseTask "MCP changes reuse, replace and drain mounts while Skills refresh open root Sessions"
             <| fun () ->
-                withDirectory (fun root ->
+                Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
                         let data = Path.Combine(root, "data")
                         let oldPid = Path.Combine(root, "old.pid")
@@ -2539,8 +2517,10 @@ let private reloadProcessTests =
                                         let provisional = File.ReadAllText provisionalPid |> Int32.Parse
 
                                         do!
-                                            waitUntil "provisional MCP mount closes after rollback" (fun () ->
-                                                not (alive provisional))
+                                            Fixtures.eventually
+                                                15.
+                                                "provisional MCP mount closes after rollback"
+                                                (fun () -> not (alive provisional))
 
                                         let! previous = selectedTools "after-failure"
 
@@ -2660,8 +2640,10 @@ let private reloadProcessTests =
                                                         provider.Release()
 
                                                         do!
-                                                            waitUntil "retired MCP tool starts" (fun () ->
-                                                                File.Exists(oldPid + ".calling"))
+                                                            Fixtures.eventually
+                                                                15.
+                                                                "retired MCP tool starts"
+                                                                (fun () -> File.Exists(oldPid + ".calling"))
 
                                                         Expect.isTrue
                                                             (alive mounted)
@@ -2674,8 +2656,10 @@ let private reloadProcessTests =
                                                             "removal is applied live"
 
                                                         do!
-                                                            waitUntil "replacement MCP exits" (fun () ->
-                                                                not (alive replacedPid))
+                                                            Fixtures.eventually
+                                                                15.
+                                                                "replacement MCP exits"
+                                                                (fun () -> not (alive replacedPid))
 
                                                         Expect.isTrue
                                                             (alive mounted)
@@ -2693,8 +2677,10 @@ let private reloadProcessTests =
                                                             "the model completes after the retired call settles"
 
                                                         do!
-                                                            waitUntil "old MCP drains and exits" (fun () ->
-                                                                not (alive mounted))
+                                                            Fixtures.eventually
+                                                                15.
+                                                                "old MCP drains and exits"
+                                                                (fun () -> not (alive mounted))
 
                                                         use store = agentStore data
 
@@ -2746,7 +2732,7 @@ let private reloadProcessTests =
 
 let private guideTest =
     testCaseTask "model loads the offline guide with the active host and Session configuration" (fun () ->
-        withDirectory (fun root ->
+        Fixtures.withDirectory "galatea-host-" (fun root ->
             task {
                 let data = Path.Combine(root, "data")
 
@@ -2886,7 +2872,7 @@ let tests =
                     guideTest
                     testCaseTask "worktree CLI lists every page and exits two after a Git removal failure"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 use _host = stopBackgroundHostOnExit data root
@@ -3047,7 +3033,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                withDirectory (fun root ->
+                                Fixtures.withDirectory "galatea-host-" (fun root ->
                                     task {
                                         let data = Path.Combine(root, "not-created")
 
@@ -3088,7 +3074,7 @@ let tests =
 
                     testCaseTask "subcommand help and invalid flags do not start a host or touch the store"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "not-created")
 
@@ -3132,7 +3118,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                withDirectory (fun root ->
+                                Fixtures.withDirectory "galatea-host-" (fun root ->
                                     task {
                                         let config = Path.Combine(root, "config.json")
                                         let invalid = "{invalid configuration"
@@ -3163,7 +3149,7 @@ let tests =
 
                     testCaseTask "redirected interactive launches fail before starting a host"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "not-created")
 
@@ -3190,7 +3176,7 @@ let tests =
 
                     testCaseTask "a foreground host is refused before store creation when the supervisor lock is held"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 use _claim = BackendDiscovery.claimSupervisor root |> Result.defaultWith failtest
                                 let! code, output, errors = command root root [ "host" ]
@@ -3202,7 +3188,7 @@ let tests =
 
                     testCaseTask "the launching client reports errors before background detachment"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let claim = BackendDiscovery.claimSupervisor root |> Result.defaultWith failtest
                                 claim.Dispose()
@@ -3220,7 +3206,7 @@ let tests =
                         task {
                             if OperatingSystem.IsLinux() then
                                 do!
-                                    withDirectory (fun root ->
+                                    Fixtures.withDirectory "galatea-host-" (fun root ->
                                         task {
                                             use child = start root root [ "host"; "--background" ]
                                             child.StandardInput.Close()
@@ -3230,8 +3216,11 @@ let tests =
                                                     (fun () ->
                                                         task {
                                                             do!
-                                                                waitUntil "background host ready" (fun () ->
-                                                                    File.Exists(Fixtures.sharedSocketPath root))
+                                                                Fixtures.eventually
+                                                                    15.
+                                                                    "background host ready"
+                                                                    (fun () ->
+                                                                        File.Exists(Fixtures.sharedSocketPath root))
 
                                                             use! _connection =
                                                                 Fixtures.connectSocket
@@ -3266,7 +3255,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                withDirectory (fun root ->
+                                Fixtures.withDirectory "galatea-host-" (fun root ->
                                     task {
                                         let selected = Path.Combine(root, "selected account.json")
                                         let defaultPath = Path.Combine(root, "chatgpt", "default.json")
@@ -3353,7 +3342,7 @@ let tests =
 
                     testCaseTask "CLI status reads a refresh marker without taking the credential lock"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "account.json")
                                 let marker = path + ".refreshing"
@@ -3443,7 +3432,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                withDirectory (fun root ->
+                                Fixtures.withDirectory "galatea-host-" (fun root ->
                                     task {
                                         let missing = Path.Combine(root, "missing-account.json")
                                         let! code, output, errors = command root root [ "auth"; "models"; missing ]
@@ -3472,7 +3461,7 @@ let tests =
 
                             for mode in [ "bad"; "wait" ] do
                                 do!
-                                    withDirectory (fun root ->
+                                    Fixtures.withDirectory "galatea-host-" (fun root ->
                                         task {
                                             let data = Path.Combine(root, "data")
                                             Directory.CreateDirectory data |> ignore
@@ -3514,10 +3503,14 @@ let tests =
                                                                  |> List.collect (fun path ->
                                                                      [ path; path + ".child" ])) do
                                                                 do!
-                                                                    waitUntil "MCP process startup" (fun () ->
-                                                                        (File.Exists owner
-                                                                         && File.ReadAllText(owner).Trim().Length > 0)
-                                                                        || host.HasExited)
+                                                                    Fixtures.eventually
+                                                                        15.
+                                                                        "MCP process startup"
+                                                                        (fun () ->
+                                                                            (File.Exists owner
+                                                                             && File.ReadAllText(owner).Trim().Length >
+                                                                                 0)
+                                                                            || host.HasExited)
 
 
                                                                 Expect.isTrue
@@ -3585,7 +3578,8 @@ let tests =
                                                                 let pid = Int32.Parse(File.ReadAllText(owner).Trim())
 
                                                                 do!
-                                                                    waitUntil
+                                                                    Fixtures.eventually
+                                                                        15.
                                                                         "every started mount process exits"
                                                                         (fun () -> not (alive pid))
 
@@ -3635,7 +3629,7 @@ let tests =
                                 skiptest "Linux process regression"
 
                             do!
-                                withDirectory (fun root ->
+                                Fixtures.withDirectory "galatea-host-" (fun root ->
                                     task {
                                         let data = Path.Combine(root, "data")
                                         Directory.CreateDirectory data |> ignore
@@ -3686,7 +3680,8 @@ let tests =
                                                 (fun () ->
                                                     task {
                                                         do!
-                                                            waitUntil
+                                                            Fixtures.eventually
+                                                                15.
                                                                 "optional failure does not prevent startup"
                                                                 (fun () ->
                                                                     Fixtures.hasSharedHost data || host.HasExited)
@@ -3765,7 +3760,7 @@ let tests =
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux process observation"
 
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 Directory.CreateDirectory data |> ignore
@@ -3803,7 +3798,7 @@ let tests =
                                         (fun () ->
                                             task {
                                                 do!
-                                                    waitUntil "shared host starts" (fun () ->
+                                                    Fixtures.eventually 15. "shared host starts" (fun () ->
                                                         Fixtures.hasSharedHost data || host.HasExited)
 
                                                 if host.HasExited then
@@ -3820,7 +3815,7 @@ let tests =
                                                 Expect.equal host.ExitCode 0 diagnostics
 
                                                 do!
-                                                    waitUntil "MCP processes terminate" (fun () ->
+                                                    Fixtures.eventually 15. "MCP processes terminate" (fun () ->
                                                         pids |> List.forall (alive >> not))
 
                                                 let! _ = output
@@ -3830,7 +3825,7 @@ let tests =
                             })
                     testCaseTask "a disabled host shell call cannot start hooks or write its sentinel"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName
                                 let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
@@ -3874,7 +3869,8 @@ let tests =
                                                 let! receipt = client.Message "launch" "main" "exercise shell policy"
 
                                                 do!
-                                                    waitUntil
+                                                    Fixtures.eventually
+                                                        15.
                                                         "the provider receives the denied tool result"
                                                         (fun () -> provider.RequestCount >= 2)
 
@@ -3901,7 +3897,7 @@ let tests =
 
                             for ending in [ "signal"; "killed" ] do
                                 do!
-                                    withDirectory (fun root ->
+                                    Fixtures.withDirectory "galatea-host-" (fun root ->
                                         task {
                                             let data = Path.Combine(root, "data")
                                             let work = Path.Combine(root, "work")
@@ -3923,7 +3919,7 @@ let tests =
                                                     (fun () ->
                                                         task {
                                                             do!
-                                                                waitUntil "host listens" (fun () ->
+                                                                Fixtures.eventually 15. "host listens" (fun () ->
                                                                     Fixtures.hasSharedHost data || host.HasExited)
 
                                                             use client = new Client(data, work)
@@ -3931,7 +3927,7 @@ let tests =
 
                                                             try
                                                                 do!
-                                                                    waitUntil "shell starts" (fun () ->
+                                                                    Fixtures.eventually 15. "shell starts" (fun () ->
                                                                         File.Exists marker)
                                                             with :? AssertException as failure ->
                                                                 use store = agentStore data
@@ -3959,8 +3955,10 @@ let tests =
                                                                 "the command holds the file lock"
 
                                                             do!
-                                                                waitUntil "model observed shell handle" (fun () ->
-                                                                    provider.RequestCount >= 2)
+                                                                Fixtures.eventually
+                                                                    15.
+                                                                    "model observed shell handle"
+                                                                    (fun () -> provider.RequestCount >= 2)
 
                                                             client.Close()
 
@@ -3983,7 +3981,8 @@ let tests =
                                                                 Expect.equal host.ExitCode 0 diagnostics
 
                                                             do!
-                                                                waitUntil
+                                                                Fixtures.eventually
+                                                                    15.
                                                                     "sandboxed command releases its lock"
                                                                     (fun () -> Fixtures.lockReleased held)
 
@@ -4000,7 +3999,7 @@ let tests =
                                 skiptest "Linux process regression"
 
                             return!
-                                withDirectory
+                                Fixtures.withDirectory "galatea-host-"
                                 <| fun root ->
                                     task {
                                         let data = Path.Combine(root, "data")
@@ -4016,7 +4015,7 @@ let tests =
                                                 (fun () ->
                                                     task {
                                                         do!
-                                                            waitUntil "explicit host listens" (fun () ->
+                                                            Fixtures.eventually 15. "explicit host listens" (fun () ->
                                                                 Fixtures.hasSharedHost path)
 
                                                         use first = new Client(data, root)
@@ -4081,7 +4080,7 @@ let tests =
                                                         use later = new Client(data, root)
 
                                                         do!
-                                                            waitUntil "accepted work finishes" (fun () ->
+                                                            Fixtures.eventually 15. "accepted work finishes" (fun () ->
                                                                 use store = agentStore data
                                                                 store.Sessions() |> List.exists (answered store))
 
@@ -4125,7 +4124,7 @@ let tests =
                         }
                     testCaseTask "host serves Group requests and preserves the stored Session profile"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 Directory.CreateDirectory data |> ignore
@@ -4171,7 +4170,7 @@ let tests =
                                         (fun () ->
                                             task {
                                                 do!
-                                                    waitUntil "group host listens" (fun () ->
+                                                    Fixtures.eventually 15. "group host listens" (fun () ->
                                                         Fixtures.hasSharedHost data || host.HasExited)
 
                                                 if host.HasExited then
@@ -4229,7 +4228,7 @@ let tests =
                     <| fun () ->
                         task {
                             return!
-                                withDirectory
+                                Fixtures.withDirectory "galatea-host-"
                                 <| fun root ->
                                     task {
                                         let data = Path.Combine(root, "data")
@@ -4245,13 +4244,13 @@ let tests =
                                         Expect.equal output "" "a second command succeeds during retirement or restart"
 
                                         do!
-                                            waitUntil "background host stops" (fun () ->
+                                            Fixtures.eventually 15. "background host stops" (fun () ->
                                                 not (File.Exists(Fixtures.sharedSocketPath data)))
                                     }
                         }
                     testCaseTask "CLI list and stop drain snapshots across multiple Session pages"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 let selectors = [ for index in 1..40 -> sprintf "session-%02d" index ]
@@ -4264,7 +4263,7 @@ let tests =
                                 let mutable supervisor = None
 
                                 do!
-                                    waitUntil "the background host releases its lock" (fun () ->
+                                    Fixtures.eventually 15. "the background host releases its lock" (fun () ->
                                         match BackendDiscovery.claimSupervisor data with
                                         | Ok claim ->
                                             supervisor <- Some claim
@@ -4339,7 +4338,7 @@ let tests =
                                                 Expect.equal code 0 errors
 
                                                 do!
-                                                    waitUntil "background host stops" (fun () ->
+                                                    Fixtures.eventually 15. "background host stops" (fun () ->
                                                         not (Fixtures.hasSharedHost data))
                                             })
                                         (fun () -> stopHost host)
@@ -4349,7 +4348,7 @@ let tests =
                     <| fun () ->
                         task {
                             return!
-                                withDirectory
+                                Fixtures.withDirectory "galatea-host-"
                                 <| fun root ->
                                     task {
                                         let data = Path.Combine(root, "data")
@@ -4365,7 +4364,7 @@ let tests =
                                             Expect.equal code 0 ("both launches attach: " + errors)
 
                                         do!
-                                            waitUntil "shared host retires after both commands" (fun () ->
+                                            Fixtures.eventually 15. "shared host retires after both commands" (fun () ->
                                                 not (File.Exists(Fixtures.sharedSocketPath data)))
                                     }
                         }
@@ -4373,7 +4372,7 @@ let tests =
                     <| fun () ->
                         task {
                             return!
-                                withDirectory
+                                Fixtures.withDirectory "galatea-host-"
                                 <| fun root ->
                                     task {
                                         let data = Path.Combine(root, "data")
@@ -4416,7 +4415,7 @@ let tests =
                         }
                     testCaseTask "status refuses an absent host and rejects unsupported arguments"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 let! code, output, errors = command data root [ "status"; "--json" ]
@@ -4443,7 +4442,7 @@ let tests =
 
                     testCaseTask "status JSON, watch shutdown, and delete use the running host"
                     <| fun () ->
-                        withDirectory (fun root ->
+                        Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "data")
                                 Galatea.App.Common.AgentDirectory.initialize data
@@ -4524,7 +4523,7 @@ let tests =
                                         (fun () ->
                                             task {
                                                 do!
-                                                    waitUntil "host listens" (fun () ->
+                                                    Fixtures.eventually 15. "host listens" (fun () ->
                                                         host.HasExited || Fixtures.hasSharedHost data)
 
                                                 if host.HasExited then

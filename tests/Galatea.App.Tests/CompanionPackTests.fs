@@ -1,5 +1,6 @@
 module Galatea.App.CompanionPackTests
 
+open Galatea.App.Fixtures
 open System
 open System.Buffers.Binary
 open System.IO

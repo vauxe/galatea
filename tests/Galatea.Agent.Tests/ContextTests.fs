@@ -22,33 +22,18 @@ let private user text =
     MessageBody.Input(Source.User, [ Part.Text text ])
 
 let private assistant input text =
-    MessageBody.Assistant
-        {
-            model = "m"
-            parts = [ Part.Text text ]
-            calls = []
-            reasoning = Some(String('r', 40_000))
-            native = None
-            usage =
-                { Usage.zero with
-                    input = input
-                    output = 50_000L
-                }
-            stop = StopReason.Natural
+    let usage =
+        { Usage.zero with
+            input = input
+            output = 50_000L
         }
 
-let private settings =
-    {
-        providerProfile = None
-        instructions = None
-        model = "m"
-        effort = None
-        profile = None
-        rawPrompt = false
-        workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
-        tools = Set.empty
-        mode = PermissionMode.Ask
-    }
+    MessageBody.Assistant
+        { ModelFixture.turn "m" text [] usage with
+            reasoning = Some(String('r', 40_000))
+        }
+
+let private settings = ModelFixture.settings "m" [] PermissionMode.Ask
 
 let private historySession =
     {

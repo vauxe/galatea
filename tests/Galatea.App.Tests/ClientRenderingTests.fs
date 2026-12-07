@@ -28,38 +28,17 @@ let private makeSession
     estimatedTokens
     windowTokens
     : SessionDetail =
-    {
-        group_id = None
-        session = "sess-01"
-        selector = "sess-01"
+    { QueryResponseFixtures.snapshot "sess-01" with
         title = Some "Alpha task"
-        preview = ""
-        parent = None
         state = state
         stepping = state = SessionRunState.Running
-        binding =
-            {
-                provider = None
-                model = "claude-sonnet"
-                reasoning_effort = Some "high"
-                tools = []
-                permission_mode = SessionPermissionMode.Ask
-            }
-        todos = None
-        question = None
-        root = "sess-01"
-        profile = None
-        workspace = WorkspaceSnapshot.Dir(absolutePath "/project", SnapshotAccess.ReadWrite)
-        head = None
+        binding.model = "claude-sonnet"
+        binding.reasoning_effort = Some "high"
         budget_limit = budgetLimit
-        revision = 0L
         instance = "inst-1"
         tokens_charged = tokensCharged
-        context =
-            {
-                estimated_tokens = estimatedTokens
-                window_tokens = windowTokens
-            }
+        context.estimated_tokens = estimatedTokens
+        context.window_tokens = windowTokens
     }
 
 let private makeState (session: SessionDetail) (items: ClientItem list) =
@@ -288,20 +267,14 @@ let tests =
                                 let tree = UiLayout.arrange UiViewState.Empty "list" controls bounds bounds
 
                                 let hover y =
-                                    let buffer = CellBuffer(bounds.Width, bounds.Height)
-
-                                    UiDraw.draw
+                                    ClientViewTestFixture.drawArranged
                                         theme
                                         (UiPrepare.update UiViewState.Empty tree)
                                         "list"
-                                        (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
                                         (ValueSome(struct (3, y)))
-                                        Style.Default
-                                        buffer
+                                        bounds.Width
+                                        bounds.Height
                                         tree
-                                    |> ignore
-
-                                    buffer
 
                                 let buffer = hover 1
                                 Expect.equal ((buffer.RowText 1).Trim()) tier "the whole hovered label is visible"
@@ -376,18 +349,16 @@ let tests =
                                     Ui.empty
 
                             let tree = UiLayout.arrange UiViewState.Empty "" border bounds bounds
-                            let buffer = CellBuffer(bounds.Width, bounds.Height)
 
-                            UiDraw.draw
-                                theme
-                                UiViewState.Empty
-                                ""
-                                (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
-                                ValueNone
-                                Style.Default
-                                buffer
-                                tree
-                            |> ignore
+                            let buffer =
+                                ClientViewTestFixture.drawArranged
+                                    theme
+                                    UiViewState.Empty
+                                    ""
+                                    ValueNone
+                                    bounds.Width
+                                    bounds.Height
+                                    tree
 
                             Expect.stringContains (buffer.RowText 0) "╭─ Claude " "titled border"
                             Expect.equal buffer[1, 0].Style theme.Border "hairline edge"
@@ -566,18 +537,15 @@ let tests =
                                     bounds
                                     bounds
 
-                            let buffer = CellBuffer(frame.width, frame.height)
-
-                            UiDraw.draw
-                                (TerminalTheme.theme palette)
-                                UiViewState.Empty
-                                ""
-                                (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
-                                ValueNone
-                                Style.Default
-                                buffer
-                                tree
-                            |> ignore
+                            let buffer =
+                                ClientViewTestFixture.drawArranged
+                                    (TerminalTheme.theme palette)
+                                    UiViewState.Empty
+                                    ""
+                                    ValueNone
+                                    frame.width
+                                    frame.height
+                                    tree
 
                             let check y (text: string) foreground background dim =
                                 let x = (buffer.RowText y).IndexOf(text, StringComparison.Ordinal)

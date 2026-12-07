@@ -20,49 +20,31 @@ let permissionPrompt =
     | _ -> None
 
 let settings mode =
-    {
-        providerProfile = None
-        instructions = None
-        model = "fake"
-        effort = None
-        profile = None
-        rawPrompt = false
-        workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
-        tools =
-            Set.ofList
-                [
-                    "probe"
-                    "slow"
-                    "run"
-                    "big"
-                    "agent_spawn"
-                    "agent_send"
-                    "agent_manage"
-                    "task_stop"
-                    "ask_user"
-                    "session_query"
-                ]
-        mode = mode
-    }
+    ModelFixture.settings
+        "fake"
+        [
+            "probe"
+            "slow"
+            "run"
+            "big"
+            "agent_spawn"
+            "agent_send"
+            "agent_manage"
+            "task_stop"
+            "ask_user"
+            "session_query"
+        ]
+        mode
 
 let turn text calls =
-    {
-        model = "fake"
-        parts = [ Part.Text text ]
-        calls = calls
-        reasoning = None
-        native = None
-        usage =
-            { Usage.zero with
-                input = 100L
-                output = 10L
-            }
-        stop =
-            (if List.isEmpty calls then
-                 StopReason.Natural
-             else
-                 StopReason.ToolUse)
-    }
+    ModelFixture.turn
+        "fake"
+        text
+        calls
+        { Usage.zero with
+            input = 100L
+            output = 10L
+        }
 
 let call id name arguments =
     {
@@ -71,64 +53,8 @@ let call id name arguments =
         arguments = arguments
     }
 
-/// A scripted model: each request is answered by the next responder, which sees the request.
 type FakeModel() =
-    let responders =
-        ConcurrentQueue<ModelRequest -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>>>()
-
-    let requests = ConcurrentQueue<ModelRequest>()
-
-    member _.Requests = List.ofSeq requests
-
-    member _.Reply(respond: ModelRequest -> AssistantTurn) =
-        responders.Enqueue(fun request _ -> Task.FromResult(Ok(respond request)))
-
-    member _.ReplyAsync respond =
-        responders.Enqueue(fun request cancellation ->
-            task {
-                let! answer = respond request cancellation
-                return Ok answer
-            })
-
-    member _.Fail(error: ProviderError) =
-        responders.Enqueue(fun _ _ -> Task.FromResult(Error error))
-
-    member _.Block() =
-        responders.Enqueue(fun _ cancellation ->
-            task {
-                do! Task.Delay(Timeout.Infinite, cancellation)
-
-                return
-                    Error
-                        {
-                            kind = ProviderErrorKind.Other
-                            message = "unreachable"
-                            started = false
-                            retryAfter = None
-                        }
-            })
-
-    member _.Adapter =
-        {
-            stream =
-                fun request emit cancellation ->
-                    requests.Enqueue request
-
-                    match responders.TryDequeue() with
-                    | true, respond ->
-                        emit false "delta"
-                        respond request cancellation
-                    | _ ->
-                        Task.FromResult(
-                            Error
-                                {
-                                    kind = ProviderErrorKind.Other
-                                    message = "No scripted reply."
-                                    started = false
-                                    retryAfter = None
-                                }
-                        )
-        }
+    inherit ModelFixture.FakeModel("delta")
 
 let toolWait (wait: TimeSpan) =
     if wait = TimeSpan.Zero then

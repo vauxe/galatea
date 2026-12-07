@@ -4,12 +4,9 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientPanelTestFixture
 
-let private event message state =
-    ClientTransition.update 0L message state |> fst
-
-let private receive message = event (ClientEvent.Received message)
 let private screen state = frame 110 64 ignore state |> fst
 
 let private shows label state =
@@ -25,7 +22,7 @@ let private requestId effects =
         | _ -> None)
 
 let private refuse id state =
-    receive
+    note
         (ServerFrame.Problem
             {
                 owner = ProblemOwner.Request id
@@ -40,7 +37,7 @@ let tests =
         [
             testCase "idle disconnect exposes clickable recovery through failure and success"
             <| fun () ->
-                let offline = initial () |> event (ClientEvent.Disconnected "closed")
+                let offline = initial () |> handle (ClientEvent.Disconnected "closed")
                 let footer = clickActions 100 "footer.reconnect" offline
                 Expect.contains footer ClientAction.Reconnect "direct footer action"
                 let alerts = openPanel PanelKind.Notice offline
@@ -63,10 +60,10 @@ let tests =
                      |> Seq.exists (fun node -> node.Element.Key = panelKey "reconnect" alertBusy))
                     "no clickable reconnect target"
 
-                let failed = event (ClientEvent.ReconnectFailed "denied") busy
+                let failed = handle (ClientEvent.ReconnectFailed "denied") busy
                 shows "Reconnect failed: denied" failed
                 shows "[Reconnect]" failed
-                let online = apply ClientAction.Reconnect failed |> event ClientEvent.Reconnected
+                let online = apply ClientAction.Reconnect failed |> handle ClientEvent.Reconnected
                 omits "Reconnecting…" online
                 omits "[Reconnect]" online
 
@@ -75,12 +72,12 @@ let tests =
                 let waiting, effects = act (ClientAction.CompactContext None) (initial ())
 
                 let accepted =
-                    receive (
+                    note (
                         ServerFrame.Reply(requestId effects, HostReply.Accepted(AdmissionKind.Control, "root", "", 0L))
                     )
 
                 let summary =
-                    receive (
+                    note (
                         ServerFrame.Event(
                             HostEvent.Message
                                 {
@@ -116,10 +113,10 @@ let tests =
 
                 let terminal =
                     [
-                        receive (notice "root" "Compaction interrupted.") admitted
-                        receive (notice "root" "Compaction failed: context unavailable") admitted
-                        receive (ServerFrame.Event(HostEvent.Session root)) admitted
-                        receive
+                        note (notice "root" "Compaction interrupted.") admitted
+                        note (notice "root" "Compaction failed: context unavailable") admitted
+                        note (ServerFrame.Event(HostEvent.Session root)) admitted
+                        note
                             (ServerFrame.Event(
                                 HostEvent.Session
                                     { root with
@@ -128,7 +125,7 @@ let tests =
                             ))
                             admitted
                         refuse (requestId effects) waiting
-                        event (ClientEvent.Disconnected "closed") admitted
+                        handle (ClientEvent.Disconnected "closed") admitted
                     ]
 
                 for finished in terminal do
@@ -139,12 +136,12 @@ let tests =
                         (Some "Compacting context…")
                         "terminal outcome clears progress"
 
-                let other = receive (notice "other" "Compaction interrupted.") admitted
+                let other = note (notice "other" "Compaction interrupted.") admitted
                 Expect.equal other.feedback.transient (Some "Compacting context…") "other session cannot clear progress"
                 let context = initial () |> openPanel PanelKind.Context
                 shows "c compact now" context
                 shows "t manage tools" context
-                let offline = event (ClientEvent.Disconnected "closed") context
+                let offline = handle (ClientEvent.Disconnected "closed") context
                 omits "c compact now" offline
                 let toolsAllowed = (CommandRegistry.reason offline ClientAction.BrowseTools).IsNone
                 Expect.equal ((screen offline).Contains "t manage tools") toolsAllowed "tools hint follows availability"
@@ -210,7 +207,7 @@ let tests =
                 shows "Reading clipboard image…" reading
 
                 let finish result =
-                    event (ClientEvent.AttachmentRead(reading.interaction.attachmentRead.Value.id, result)) reading
+                    handle (ClientEvent.AttachmentRead(reading.interaction.attachmentRead.Value.id, result)) reading
 
                 let empty = finish (Ok None)
                 Expect.equal empty.feedback.progress.Value.severity NoticeSeverity.Attention "empty clipboard"
@@ -237,7 +234,7 @@ let tests =
                 let draft = apply (ClientAction.SetEditor(key, TextEditor "before")) state
 
                 let finishEdit result =
-                    event
+                    handle
                         (ClientEvent.ExternalEditFinished(
                             ExternalEditTarget.Composer key,
                             (ClientState.composerEditor draft).Version,
@@ -286,7 +283,7 @@ let tests =
                 shows "device failed" failed
 
                 let waiting =
-                    receive
+                    note
                         (ServerFrame.Event(
                             HostEvent.Session
                                 { (failed.sessions.detail "main").Value with
@@ -301,7 +298,7 @@ let tests =
                     { failed with
                         sessions = SessionIndex.Empty
                     }
-                    |> receive (
+                    |> note (
                         ServerFrame.Event(
                             HostEvent.Task(
                                 HistoryResponseFixtures.task "main" "tool" "call" "shell" TaskRunState.Waiting
@@ -310,7 +307,7 @@ let tests =
                     )
 
                 shows "Waiting for your input" blocked
-                let offline = event (ClientEvent.Disconnected "closed") waiting
+                let offline = handle (ClientEvent.Disconnected "closed") waiting
                 shows "Offline" offline
                 shows "Esc show UI" offline
 
@@ -377,7 +374,7 @@ let tests =
                         )
                     )
 
-                let alpha = receive (page (requestId first) cursor) reading
+                let alpha = note (page (requestId first) cursor) reading
                 shows "More results" alpha
                 let editing = edit " beta " alpha
                 omits "More results" editing
@@ -397,7 +394,7 @@ let tests =
                     "beta remains pending"
 
                 let betaCursor = Some "beta-cursor"
-                let beta = receive (page (requestId sent) betaCursor) after
+                let beta = note (page (requestId sent) betaCursor) after
                 shows "More results" beta
                 let _, more = act (ClientAction.SearchHistory betaCursor) beta
 
@@ -425,8 +422,8 @@ let tests =
 
                 let online =
                     covered
-                    |> event (ClientEvent.Disconnected "closed")
-                    |> event ClientEvent.Reconnected
+                    |> handle (ClientEvent.Disconnected "closed")
+                    |> handle ClientEvent.Reconnected
 
                 let exposed, effects = act ClientAction.ClosePanel online
 
@@ -448,7 +445,7 @@ let tests =
             <| fun () ->
                 let offline =
                     initial ()
-                    |> event (ClientEvent.Disconnected "lost")
+                    |> handle (ClientEvent.Disconnected "lost")
                     |> apply ClientAction.OpenHubGroups
                     |> set FormField.HubQuery "  review  "
 
@@ -505,7 +502,7 @@ let tests =
                         })
 
                 let loaded =
-                    receive
+                    note
                         (ServerFrame.Reply(requestId effects, HostReply.Sessions((SessionPage.create entries None))))
                         loading
 
@@ -529,7 +526,7 @@ let tests =
                 let retrying, effects = listPresets failed
 
                 let loaded =
-                    receive
+                    note
                         (ServerFrame.Reply(requestId effects, HostReply.GroupPreset(GroupPresetReply.Listed [ "team" ])))
                         retrying
 
@@ -544,7 +541,7 @@ let tests =
                 let offline =
                     initial ()
                     |> PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit editor))
-                    |> event (ClientEvent.Disconnected "lost")
+                    |> handle (ClientEvent.Disconnected "lost")
 
                 let expanded, effects =
                     act (ClientAction.Group(GroupAction.PickExisting None)) offline
@@ -563,7 +560,7 @@ let tests =
                         | _ -> None)
 
                 let loaded =
-                    receive (ServerFrame.Reply(id, HostReply.Sessions((SessionPage.create [] None)))) online
+                    note (ServerFrame.Reply(id, HostReply.Sessions((SessionPage.create [] None)))) online
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
@@ -594,7 +591,7 @@ let tests =
 
                 let asked =
                     initial ()
-                    |> receive (
+                    |> note (
                         ServerFrame.Event(
                             HostEvent.Session
                                 { root with
@@ -609,10 +606,10 @@ let tests =
                 let id = requestId effects
                 shows "Submitting answer…" sent
                 omits "Retry answer" sent
-                let offline = event (ClientEvent.Disconnected "lost") sent
+                let offline = handle (ClientEvent.Disconnected "lost") sent
                 shows "Answer awaiting confirmation" offline
                 shows "Reconnect" offline
-                let online = event ClientEvent.Reconnected offline
+                let online = handle ClientEvent.Reconnected offline
                 shows "Retry answer" online
                 let retried = apply (ClientAction.RetryPending id) online
                 shows "Submitting answer…" retried

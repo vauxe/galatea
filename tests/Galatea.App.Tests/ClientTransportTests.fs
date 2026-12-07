@@ -1,5 +1,6 @@
 module Galatea.App.ClientTransportTests
 
+open Galatea.App.Fixtures
 open System
 open System.Diagnostics
 open System.IO
@@ -15,23 +16,6 @@ open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Transport
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
-
-let private temporary action =
-    task {
-        let root = TestPaths.temporaryPath "galatea-clients-"
-
-        Directory.CreateDirectory root |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
 
 /// A stored model turn reads as `reply`, the event these tests wait for.
 let private kind (item: JsonElement) =
@@ -1165,7 +1149,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-clients-" (fun root ->
                                     task {
                                         let directory = Path.Combine(root, "data")
                                         let path = directory
@@ -1335,7 +1319,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-clients-" (fun root ->
                                     task {
                                         let directory = Path.Combine(root, "data")
                                         let path = directory
@@ -1573,7 +1557,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-clients-" (fun root ->
                                     task {
                                         let directory = Path.Combine(root, "data")
                                         let path = directory
@@ -1825,7 +1809,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-clients-" (fun root ->
                                     task {
                                         let directory = Path.Combine(root, "data")
                                         let discovery = directory

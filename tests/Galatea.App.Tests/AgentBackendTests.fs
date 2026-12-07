@@ -30,17 +30,7 @@ let private properties =
 let private at = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    {
-        providerProfile = None
-        instructions = None
-        model = "fake"
-        effort = None
-        workspace = Galatea.Agent.Workspace.Dir("/work", Galatea.Agent.WorkspaceAccess.ReadWrite)
-        profile = None
-        rawPrompt = false
-        tools = Set.ofList [ "probe"; "run" ]
-        mode = PermissionMode.Ask
-    }
+    ModelFixture.settings "fake" [ "probe"; "run" ] PermissionMode.Ask
 
 let private instructionsFor data work tools raw instructions =
     { settings with
@@ -81,13 +71,7 @@ let private context: ProjectionContext =
 
 let private turn text calls =
     MessageBody.Assistant
-        {
-            model = "fake"
-            parts = [ Part.Text text ]
-            calls = calls
-            reasoning = None
-            native = None
-            usage = Usage.zero
+        { ModelFixture.turn "fake" text calls Usage.zero with
             stop = StopReason.Natural
         }
 
@@ -1974,74 +1958,18 @@ let private projectionTests =
 // End-to-end fixtures: the backend behind the in-process transport.
 
 type private FakeModel() =
-    let responders =
-        ConcurrentQueue<ModelRequest -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>>>()
+    inherit ModelFixture.FakeModel("streamed")
 
-    let requests = ConcurrentQueue<ModelRequest>()
-
-    member _.Requests = List.ofSeq requests
-
-    member _.Reply(text: string, calls: ToolCall list) =
-        responders.Enqueue(fun _ _ ->
-            Task.FromResult(
-                Ok
-                    {
-                        model = "fake"
-                        parts = [ Part.Text text ]
-                        calls = calls
-                        reasoning = None
-                        native = None
-                        usage =
-                            { Usage.zero with
-                                input = 10L
-                                output = 5L
-                            }
-                        stop =
-                            if calls.IsEmpty then
-                                StopReason.Natural
-                            else
-                                StopReason.ToolUse
-                    }
-            ))
-
-    member _.ReplyAsync(respond) = responders.Enqueue respond
-
-    member _.Block() =
-        responders.Enqueue(fun _ cancellation ->
-            task {
-                do! Task.Delay(Timeout.Infinite, cancellation)
-
-                return
-                    Error
-                        {
-                            kind = ProviderErrorKind.Other
-                            message = "unreachable"
-                            started = false
-                            retryAfter = None
-                        }
-            })
-
-    member _.Adapter =
-        {
-            stream =
-                fun request emit cancellation ->
-                    requests.Enqueue request
-
-                    match responders.TryDequeue() with
-                    | true, respond ->
-                        emit false "streamed"
-                        respond request cancellation
-                    | _ ->
-                        Task.FromResult(
-                            Error
-                                {
-                                    kind = ProviderErrorKind.Other
-                                    message = "No scripted reply."
-                                    started = false
-                                    retryAfter = None
-                                }
-                        )
-        }
+    member model.Reply(text: string, calls: ToolCall list) =
+        model.Reply(fun _ ->
+            ModelFixture.turn
+                "fake"
+                text
+                calls
+                { Usage.zero with
+                    input = 10L
+                    output = 5L
+                })
 
 let private tool name kind (target: string -> Target) =
     {
@@ -4656,17 +4584,7 @@ let private e2eTests =
                             entered.SetResult()
                             do! release.Task.WaitAsync token
 
-                            return
-                                Ok
-                                    {
-                                        model = "fake"
-                                        parts = [ Part.Text text ]
-                                        calls = []
-                                        reasoning = None
-                                        native = None
-                                        usage = Usage.zero
-                                        stop = StopReason.Natural
-                                    }
+                            return ModelFixture.turn "fake" text [] Usage.zero
                         })
 
                     entered.Task, release
@@ -7470,9 +7388,7 @@ let private sideQuestionTransportTests =
                             entered.SetResult()
                             do! release.Task.WaitAsync token
 
-                            match turn "private answer" [] with
-                            | MessageBody.Assistant answer -> return Ok answer
-                            | _ -> return failtest "expected an assistant turn"
+                            return ModelFixture.turn "fake" "private answer" [] Usage.zero
                         finally
                             if token.IsCancellationRequested then
                                 cancelled.TrySetResult() |> ignore

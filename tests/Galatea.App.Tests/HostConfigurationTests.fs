@@ -1,5 +1,6 @@
 module Galatea.App.HostConfigurationTests
 
+open Galatea.App.Fixtures
 open Expecto
 open System
 open System.IO
@@ -7,11 +8,6 @@ open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Tools
 open Galatea.Protocol
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
 
 let private keyFileConfig kind path fields =
     let encoded = TestJson.text path

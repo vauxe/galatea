@@ -1,5 +1,6 @@
 module Galatea.App.ImagePreparationTests
 
+open Galatea.App.Fixtures
 open System
 open System.Buffers.Binary
 open System.IO
@@ -11,11 +12,6 @@ open Galatea.App.Media
 open Expecto
 open OneImage
 open Galatea.App.ImageFixture
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
 
 let private fixture width height pixel =
     let pixels = Array.init (width * height) pixel

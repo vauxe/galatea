@@ -1,5 +1,6 @@
 module Galatea.App.ClientAvatarRenderingTests
 
+open Galatea.App.Fixtures
 open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
@@ -14,6 +15,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
+open Galatea.App.ClientTransitionFixture
 open Galatea.App.ClientAvatarFixture
 
 let private backpressure =
@@ -1613,7 +1615,7 @@ let private cadenceTests =
 
                     let snapshot =
                         state false
-                        |> act (ClientAction.InsertComposerText "draft")
+                        |> apply (ClientAction.InsertComposerText "draft")
                         |> QueryResponseFixtures.withCompanion CompanionOptions.defaults
 
                     let datum () =
@@ -1686,7 +1688,7 @@ let private cadenceTests =
                         )
 
                     let idle = state false
-                    let panel = idle |> act ClientAction.OpenOmniPalette
+                    let panel = idle |> apply ClientAction.OpenOmniPalette
                     view.PublishScenario(80, 24, interaction, panel)
                     do! Task.Delay 400
                     view.PublishScenario(80, 24, interaction, idle)
@@ -1856,10 +1858,10 @@ let private pmxTests =
                     let avatar = AvatarInteraction.initial
                     view.PublishScenario(80, 24, avatar, state false)
                     view.Start()
-                    do! waitFor "parked" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
+                    do! Fixtures.eventually 5. "parked" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
                     let before = renderer.Requests.Length
                     view.PublishScenario(80, 24, avatar, state true)
-                    do! waitFor "agent wake" (fun () -> renderer.Requests.Length > before)
+                    do! Fixtures.eventually 5. "agent wake" (fun () -> renderer.Requests.Length > before)
                     let request = renderer.Requests[before]
                     Expect.equal request.State.Presence AvatarPresence.Awake "thinking wakes the avatar"
                     Expect.equal request.State.PresenceFrom 1.f "thinking wakes from the parked pose"
@@ -1879,17 +1881,17 @@ let private pmxTests =
 
                     use view = new AvatarView(options, renderer, ignore)
                     let avatar = AvatarInteraction.initial
-                    let draft = state false |> act (ClientAction.InsertComposerText "draft")
+                    let draft = state false |> apply (ClientAction.InsertComposerText "draft")
                     view.PublishScenario(80, 24, avatar, draft)
                     view.Start()
 
                     do!
-                        waitFor "composer gaze burst" (fun () ->
+                        Fixtures.eventually 5. "composer gaze burst" (fun () ->
                             renderer.Requests
                             |> Array.exists (fun request -> request.State.Gaze.Y < 0.f && request.MotionActive))
 
                     do!
-                        waitFor "calm while the draft remains" (fun () ->
+                        Fixtures.eventually 5. "calm while the draft remains" (fun () ->
                             renderer.Requests
                             |> Array.filter (fun request -> not request.MotionActive)
                             |> Array.length
@@ -1906,18 +1908,18 @@ let private pmxTests =
                     view.PublishScenario(80, 24, camera, draft)
 
                     do!
-                        waitFor "camera burst" (fun () ->
+                        Fixtures.eventually 5. "camera burst" (fun () ->
                             renderer.Requests
                             |> Array.exists (fun request ->
                                 request.State.Yaw = camera.camera.yaw && request.MotionActive))
 
                     let streaming =
-                        receive (ServerFrame.Event(HostEvent.Delta("main", None, false, "new tokens"))) draft
+                        note (ServerFrame.Event(HostEvent.Delta("main", None, false, "new tokens"))) draft
 
                     view.PublishScenario(80, 24, camera, streaming)
 
                     do!
-                        waitFor "speaking at the active cap" (fun () ->
+                        Fixtures.eventually 5. "speaking at the active cap" (fun () ->
                             renderer.Requests
                             |> Array.exists (fun request ->
                                 request.State.SpeakingUntil > request.State.Time && request.MotionActive))
@@ -1940,7 +1942,7 @@ let private pmxTests =
                     view.Start()
 
                     do!
-                        waitFor "thinking" (fun () ->
+                        Fixtures.eventually 5. "thinking" (fun () ->
                             renderer.Requests
                             |> Array.exists (fun r -> r.State.Expression = Expression.Troubled))
 
@@ -1960,7 +1962,7 @@ let private pmxTests =
                     view.PublishScenario(80, 24, avatar, failed)
 
                     do!
-                        waitFor "error notice is troubled" (fun () ->
+                        Fixtures.eventually 5. "error notice is troubled" (fun () ->
                             renderer.Requests
                             |> Array.skip beforeError
                             |> Array.exists (fun r ->
@@ -1973,7 +1975,7 @@ let private pmxTests =
                         view.PublishScenario(80, 24, avatar, { failed with windowFocused = focused })
 
                         do!
-                            waitFor "another animated frame with the same expression" (fun () ->
+                            Fixtures.eventually 5. "another animated frame with the same expression" (fun () ->
                                 let current = renderer.Requests |> Array.last
 
                                 current.State.Time > previous.State.Time
@@ -2018,7 +2020,7 @@ let private pmxTests =
                     view.Start()
 
                     do!
-                        waitFor "continuous fatigue" (fun () ->
+                        Fixtures.eventually 5. "continuous fatigue" (fun () ->
                             renderer.Requests
                             |> Array.exists (fun r -> r.State.Fatigue > 0.45f && r.State.Fatigue < 0.75f))
 
@@ -2046,7 +2048,7 @@ let private pmxTests =
                     )
 
                     do!
-                        waitFor "substantial nod" (fun () ->
+                        Fixtures.eventually 5. "substantial nod" (fun () ->
                             renderer.Requests |> Array.exists (fun r -> r.State.Action = Action.Nod))
                 }
             testCaseTask "PMX cache and inactivity deadlines elapse below the minimum viewport"
@@ -2126,7 +2128,7 @@ let private pmxTests =
                     do! hiddenCapture.Task.WaitAsync(TimeSpan.FromSeconds 5.)
                     Expect.isEmpty renderer.Requests "the unsupported viewport produces no render requests"
                     publishIdleAt cacheCueMs 80 24
-                    do! waitFor "first restored frame" (fun () -> not (Array.isEmpty renderer.Requests))
+                    do! Fixtures.eventually 5. "first restored frame" (fun () -> not (Array.isEmpty renderer.Requests))
                     let beforeHidden = renderer.Requests.Length
                     let first = renderer.Requests[0]
                     Expect.equal (first.Columns, first.Rows) (80, 24) "the first request uses the restored viewport"
@@ -2147,7 +2149,7 @@ let private pmxTests =
                     publishIdleAt asleepMs 81 24
 
                     do!
-                        waitFor "expanded viewport frame" (fun () ->
+                        Fixtures.eventually 5. "expanded viewport frame" (fun () ->
                             renderer.Requests |> Array.exists (fun r -> r.Columns = 81))
 
                     let restored = renderer.Requests |> Array.find (fun r -> r.Columns = 81)

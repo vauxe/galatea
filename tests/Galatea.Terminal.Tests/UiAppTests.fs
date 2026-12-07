@@ -11,28 +11,19 @@ open Galatea.Terminal
 
 let private waitUntil (description: string) (condition: unit -> bool) =
     task {
-        let timer = Stopwatch.StartNew()
+        let! ready = TestWait.Until(condition, TimeSpan.FromSeconds 5.)
 
-        while not (condition ()) do
-            if timer.Elapsed > TimeSpan.FromSeconds 5. then
-                failtestf "Timed out waiting for %s" description
-
-            do! System.Threading.Tasks.Task.Delay(10)
-
-        return ()
+        if not ready then
+            failtestf "Timed out waiting for %s" description
     }
 
 let private waitScreen (device: TestTerminalDevice) (text: string) =
     task {
-        let timer = Stopwatch.StartNew()
+        let! shown =
+            TestWait.Until((fun () -> device.Contains text), TimeSpan.FromSeconds 5.)
 
-        while not (device.Contains text) do
-            if timer.Elapsed > TimeSpan.FromSeconds 5. then
-                failtestf "Timed out waiting for %O. Screen:\n%s" text device.Text
-
-            do! System.Threading.Tasks.Task.Delay(10)
-
-        return ()
+        if not shown then
+            failtestf "Timed out waiting for %O. Screen:\n%s" text device.Text
     }
 
 let private observeScreen (device: TestTerminalDevice) =

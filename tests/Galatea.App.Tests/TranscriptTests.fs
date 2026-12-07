@@ -2,6 +2,12 @@ module Galatea.App.TranscriptTests
 
 open Expecto
 open Galatea.Tui
+open System
+open System.Collections.Generic
+open System.IO
+open Galatea.App
+open Galatea.Protocol
+open Galatea.Terminal
 
 let private entry id text =
     {
@@ -3418,72 +3424,58 @@ let private existingTests =
     ]
 
 
-module private Presentation =
+open Galatea.App.ClientViewTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
+let private presentationTests =
+    testList
+        "copy presentation/unit"
+        [
+            testCase "selection and code-block copying strip gutters and diff prefixes only in code"
+            <| fun () ->
+                for language, body, expected in
+                    [
+                        "fs", "  12 │ let x = 1\n  13 │ -value", "let x = 1\n-value"
+                        "fs", "    12\tlet x = 1\n    13\t-value", "let x = 1\n-value"
+                        "fs", "42 | flags", "42 | flags"
+                        "diff", "+added\n-removed\n context", "added\nremoved\ncontext"
+                    ] do
+                    let source = "```" + language + "\n" + body + "\n```"
+                    let start = source.IndexOf('\n') + 1
 
-    open Galatea.App.ClientViewTestFixture
-
-    let tests =
-        testList
-            "copy presentation/unit"
-            [
-                testCase "selection and code-block copying strip gutters and diff prefixes only in code"
-                <| fun () ->
-                    for language, body, expected in
-                        [
-                            "fs", "  12 │ let x = 1\n  13 │ -value", "let x = 1\n-value"
-                            "fs", "    12\tlet x = 1\n    13\t-value", "let x = 1\n-value"
-                            "fs", "42 | flags", "42 | flags"
-                            "diff", "+added\n-removed\n context", "added\nremoved\ncontext"
-                        ] do
-                        let source = "```" + language + "\n" + body + "\n```"
-                        let start = source.IndexOf('\n') + 1
-
-                        let reader =
-                            TranscriptState()
-                                .SetEntries(
-                                    [
-                                        { textEntry source with
-                                            state = ItemState.Complete
-                                            complete = true
-                                        }
-                                    ]
-                                )
-                                .Layout(80, 20)
-
-                        let selected =
-                            reader
-                                .BeginSelection({ entryId = "body"; offset = start })
-                                .ExtendSelection(
-                                    {
-                                        entryId = "body"
-                                        offset = start + body.Length
+                    let reader =
+                        TranscriptState()
+                            .SetEntries(
+                                [
+                                    { textEntry source with
+                                        state = ItemState.Complete
+                                        complete = true
                                     }
-                                )
+                                ]
+                            )
+                            .Layout(80, 20)
 
-                        Expect.equal
-                            selected.SelectedText
-                            expected
-                            "source-aware selection excludes only presentation prefixes"
+                    let selected =
+                        reader
+                            .BeginSelection({ entryId = "body"; offset = start })
+                            .ExtendSelection(
+                                {
+                                    entryId = "body"
+                                    offset = start + body.Length
+                                }
+                            )
 
-                        Expect.equal selected.CodeBlockAtCursor (Some expected) "copy-code uses the same clean contract"
+                    Expect.equal
+                        selected.SelectedText
+                        expected
+                        "source-aware selection excludes only presentation prefixes"
 
-                        let header =
-                            reader.VisibleRows |> Array.findIndex (fun row -> row.style = CodeHeader)
+                    Expect.equal selected.CodeBlockAtCursor (Some expected) "copy-code uses the same clean contract"
 
-                        Expect.equal
-                            (reader.CopyCodeAtHeader header)
-                            (Some expected)
-                            "the header copies the exact block"
-            ]
+                    let header =
+                        reader.VisibleRows |> Array.findIndex (fun row -> row.style = CodeHeader)
+
+                    Expect.equal (reader.CopyCodeAtHeader header) (Some expected) "the header copies the exact block"
+        ]
 
 
-let tests = testList "transcript" (existingTests @ [ Presentation.tests ])
+let tests = testList "transcript" (existingTests @ [ presentationTests ])

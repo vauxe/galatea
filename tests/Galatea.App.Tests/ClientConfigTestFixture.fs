@@ -8,15 +8,9 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientTransitionFixture
 open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
-
-let update event state = ClientTransition.update 0L event state
-let act action state = update (ClientEvent.Act action) state
-let apply action state = act action state |> fst
-
-let receive event state =
-    update (ClientEvent.Received event) state
 
 let field id = FormField.Detail id
 

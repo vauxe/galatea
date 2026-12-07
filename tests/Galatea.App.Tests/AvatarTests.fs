@@ -238,32 +238,6 @@ let private authoredMorph (source: Model) index =
 
     Animator.Evaluator(source, vmd = clip)
 
-let private waitFor description condition =
-    task {
-        let elapsed = Stopwatch.StartNew()
-
-        while not (condition ()) do
-            if elapsed.Elapsed.TotalSeconds > 5.0 then
-                failtest ("Timeout: " + description)
-
-            do! System.Threading.Tasks.Task.Delay(10)
-
-        return ()
-    }
-
-let private temporary action =
-    task {
-        let root =
-            Path.Combine(Path.GetTempPath(), "galatea-avatar-test-" + Guid.NewGuid().ToString("N"))
-
-        Directory.CreateDirectory root |> ignore
-
-        try
-            return! action root
-        finally
-            Directory.Delete(root, true)
-    }
-
 let private writePmxFixtureWithIk
     (sharedToons: int list)
     (sdef: Sdef option)
@@ -573,7 +547,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
     }
 
 let private withClientTerminalFull environment kitty sixel cellPixels attach preferences enabled fail check =
-    temporary (fun root ->
+    Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
         task {
             let path = Path.Combine(root, "tui.json")
 
@@ -614,7 +588,7 @@ let tests =
                 [
                     testCaseTask "loaded PMX geometry and textures are collectible during secondary animation"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 writeTransparentTga (Path.Combine(root, "transparent.tga"))
                                 let path = Path.Combine(root, "fixture.pmx")
@@ -680,7 +654,7 @@ let tests =
 
                     testCaseTask "material and secondary motion tryLoad reject missing and oversized JSON files"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "profile.json")
                                 Expect.isError (MaterialProfile.tryLoad model (Some path)) "missing material profile"
@@ -701,7 +675,7 @@ let tests =
 
                     testCaseTask "external avatar profiles report missing fields without property lookup exceptions"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "profile.json")
                                 let digest = String.replicate 64 "A"
@@ -1320,7 +1294,7 @@ let tests =
 
                     testCaseTask "GPU renderer rejects a truncated albedo before loading the material profile"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "fixture.pmx")
                                 writePmx path [ 3 ] [] None
@@ -1368,7 +1342,7 @@ let tests =
                     testCaseTask
                         "PMX albedo aliases preserve alpha while Toon and sphere share one budgeted opaque copy"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 writeTransparentTga (Path.Combine(root, "transparent.tga"))
                                 let path = Path.Combine(root, "aliases.pmx")
@@ -1596,7 +1570,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let digest = String.replicate 64 "A"
 
@@ -2563,7 +2537,7 @@ let tests =
                             Volatile.Write(&timestamp, 3L * Stopwatch.Frequency)
 
                             do!
-                                waitFor "parked pose" (fun () ->
+                                Fixtures.eventually 5. "parked pose" (fun () ->
                                     renderer.Count > 0 && (let request = renderer.Request in request.IsSettledSleep))
 
                             let parked = renderer.Request.State
@@ -2571,7 +2545,7 @@ let tests =
                             view.NotifyUserActivity()
 
                             do!
-                                waitFor "first wake pose" (fun () ->
+                                Fixtures.eventually 5. "first wake pose" (fun () ->
                                     renderer.Request.State.Presence = AvatarPresence.Awake)
 
                             let waking = renderer.Request.State
@@ -2703,15 +2677,21 @@ let tests =
                                             advance 3.5
 
                                             do!
-                                                waitFor "the idle deadline starts the sleep transition" (fun () ->
-                                                    renderer.Request.State.Presence = AvatarPresence.Sleeping)
+                                                Fixtures.eventually
+                                                    5.
+                                                    "the idle deadline starts the sleep transition"
+                                                    (fun () ->
+                                                        renderer.Request.State.Presence = AvatarPresence.Sleeping)
 
                                             advance 6.
 
                                             do!
-                                                waitFor "settled asleep after the idle deadline" (fun () ->
-                                                    let request = renderer.Request
-                                                    request.IsSettledSleep)
+                                                Fixtures.eventually
+                                                    5.
+                                                    "settled asleep after the idle deadline"
+                                                    (fun () ->
+                                                        let request = renderer.Request
+                                                        request.IsSettledSleep)
 
                                         Expect.isNone (view.BeforeFrame()) "the initial frame is available for picking"
                                         let initial = renderer.Request.State
@@ -2783,7 +2763,7 @@ let tests =
                                         Expect.isEmpty actions "face click stays on the stage"
 
                                         do!
-                                            waitFor "nod with glance toward the face click" (fun () ->
+                                            Fixtures.eventually 5. "nod with glance toward the face click" (fun () ->
                                                 let state = renderer.Request.State
 
                                                 state.Action = Action.Nod
@@ -2820,7 +2800,7 @@ let tests =
                                         let mutable settled = reacting
 
                                         do!
-                                            waitFor "open-eyed idle without another UI update" (fun () ->
+                                            Fixtures.eventually 5. "open-eyed idle without another UI update" (fun () ->
                                                 settled <- renderer.Request.State
 
                                                 settled.Action = Action.Idle
@@ -2867,13 +2847,13 @@ let tests =
                             let interaction = AvatarInteraction.initial
                             view.PublishScenario(80, 20, interaction, idle)
                             view.Start()
-                            do! waitFor "initial animated frame" (fun () -> renderer.Count > 0)
+                            do! Fixtures.eventually 5. "initial animated frame" (fun () -> renderer.Count > 0)
                             let first = renderer.Request.State
                             Expect.equal first.Presence AvatarPresence.Awake "idle startup is awake"
                             Expect.equal first.PresenceFrom 0.f "startup is fully awake"
 
                             do!
-                                waitFor "automatic sleep without further UI publications" (fun () ->
+                                Fixtures.eventually 5. "automatic sleep without further UI publications" (fun () ->
                                     let scene = renderer.Request.State
 
                                     scene.Presence = AvatarPresence.Sleeping
@@ -2884,7 +2864,7 @@ let tests =
                                 view.PublishScenario(80, 20, interaction, { idle with windowFocused = focused })
 
                                 do!
-                                    waitFor "focus leaves sleeping motion running" (fun () ->
+                                    Fixtures.eventually 5. "focus leaves sleeping motion running" (fun () ->
                                         renderer.Request.State.Time > before)
 
                                 Expect.equal renderer.Request.State.Presence AvatarPresence.Sleeping "focus cannot wake"
@@ -2893,7 +2873,7 @@ let tests =
                             view.NotifyUserActivity()
 
                             do!
-                                waitFor "interrupted sleep frame" (fun () ->
+                                Fixtures.eventually 5. "interrupted sleep frame" (fun () ->
                                     renderer.Request.State.Presence = AvatarPresence.Awake)
 
                             let resumed = renderer.Request.State
@@ -2946,7 +2926,7 @@ let tests =
                                 let interaction = AvatarInteraction.initial
                                 view.PublishScenario(80, 20, interaction, snapshot)
                                 view.Start()
-                                do! waitFor "active startup frame" (fun () -> renderer.Count > 0)
+                                do! Fixtures.eventually 5. "active startup frame" (fun () -> renderer.Count > 0)
                                 let scene = renderer.Request.State
 
                                 Expect.equal
@@ -3678,7 +3658,7 @@ let tests =
                 [
                     testCaseTask "PMX zero-angle IK links remain locked and invalid bounds stay disabled"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "locked.pmx")
 
@@ -3732,7 +3712,7 @@ let tests =
 
                     testCaseTask "authored stage motion uses rigid bodies loaded from PMX"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "rig.pmx")
                                 writePmxFixture [ 0 ] None path [ 3 ] [] []
@@ -3798,7 +3778,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "sdef.pmx")
 
@@ -3841,7 +3821,7 @@ let tests =
                         }
                     testCaseTask "PMX height uses both bounds and malformed vertices are rejected"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "bounds.pmx")
                                 writePmx path [ 3 ] [] None
@@ -3876,7 +3856,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let modelPath = Path.Combine(root, "fixture.pmx")
                                         writePmx modelPath [ 3; 0 ] [] None
@@ -4188,7 +4168,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "two-pixels.bmp")
                                         writeTwoPixelBmp path
@@ -4241,7 +4221,7 @@ let tests =
                         }
                     testCaseTask "all shared Toon slots use distinct budgeted built-in ramps"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "all-slots.pmx")
                                 writeTwoPixelBmp (Path.Combine(root, "Toon01.BMP"))
@@ -4321,7 +4301,7 @@ let tests =
 
                     testCaseTask "shared Toon ramps are reserved before local texture decoding"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 // The PNG advertises 8192 by 8192 pixels and has no image data to decode.
                                 let header =
@@ -4347,7 +4327,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         writeTransparentTga (Path.Combine(root, "transparent.tga"))
                                         let path = Path.Combine(root, "fixture.pmx")
@@ -4379,7 +4359,7 @@ let tests =
                         }
                     testCaseTask "PMX corruption reports a typed error with its section and reason"
                     <| fun () ->
-                        temporary (fun root ->
+                        Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                             task {
                                 let path = Path.Combine(root, "fixture.pmx")
 
@@ -4430,7 +4410,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "fixture.pmx")
                                         writePmx path (3 :: List.replicate 254 0) [] None
@@ -4460,7 +4440,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "fixture.pmx")
                                         writePmx path [ 3 ] [ 500000; 500000 ] None
@@ -4483,7 +4463,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "tui.json")
 
@@ -4520,7 +4500,10 @@ let tests =
                     <| fun () ->
                         withClient true false (fun device _ renderer _ _ ->
                             task {
-                                do! waitFor "startup avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                do!
+                                    Fixtures.eventually 5. "startup avatar frame" (fun () ->
+                                        device.Contains "AAAAAAAA")
+
                                 let first = renderer.Request.State
                                 Expect.equal first.Presence AvatarPresence.Awake "startup presence"
 
@@ -4529,7 +4512,7 @@ let tests =
                                     device.Push report
 
                                     do!
-                                        waitFor "another animated frame after focus report" (fun () ->
+                                        Fixtures.eventually 5. "another animated frame after focus report" (fun () ->
                                             renderer.Request.Animating && renderer.Request.State.Time > before + 0.08)
 
                                     Expect.equal
@@ -4543,7 +4526,11 @@ let tests =
                                         "focus preserves the wake anchor"
 
                                 device.Resize(20, 5)
-                                do! waitFor "native tiny viewport" (fun () -> not (device.Contains "AAAAAAAA"))
+
+                                do!
+                                    Fixtures.eventually 5. "native tiny viewport" (fun () ->
+                                        not (device.Contains "AAAAAAAA"))
+
                                 let count = renderer.Count
                                 do! Task.Delay 120
                                 Expect.equal renderer.Count count "the tiny viewport suspends frame production"
@@ -4551,7 +4538,7 @@ let tests =
                                 device.Resize(20, 6)
 
                                 do!
-                                    waitFor "six rows resume rendering" (fun () ->
+                                    Fixtures.eventually 5. "six rows resume rendering" (fun () ->
                                         renderer.Request.Rows = 6
                                         && renderer.Request.Columns = 20
                                         && renderer.Request.Animating)
@@ -4564,7 +4551,9 @@ let tests =
                                     task {
                                         return!
                                             task {
-                                                do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                                do!
+                                                    Fixtures.eventually 5. "avatar frame" (fun () ->
+                                                        device.Contains "AAAAAAAA")
 
                                                 Expect.equal (created ()) 1 "one worker per client"
 
@@ -4588,10 +4577,12 @@ let tests =
 
 
                                                 do!
-                                                    waitFor "backend stream" (fun () ->
+                                                    Fixtures.eventually 5. "backend stream" (fun () ->
                                                         device.Contains "Actual backend stream")
 
-                                                do! waitFor "stream animation" (fun () -> renderer.Speaking)
+                                                do!
+                                                    Fixtures.eventually 5. "stream animation" (fun () ->
+                                                        renderer.Speaking)
 
                                                 Expect.equal
                                                     renderer.Request.State.Presence
@@ -4604,11 +4595,15 @@ let tests =
                                                     "the stream preserves the awake blend"
 
                                                 device.Push "draft remains"
-                                                do! waitFor "draft" (fun () -> device.Contains "draft remains")
+
+                                                do!
+                                                    Fixtures.eventually 5. "draft" (fun () ->
+                                                        device.Contains "draft remains")
+
                                                 device.Resize(80, 21)
 
                                                 do!
-                                                    waitFor "smaller full backdrop" (fun () ->
+                                                    Fixtures.eventually 5. "smaller full backdrop" (fun () ->
                                                         renderer.Request.Columns = 80
                                                         && renderer.Request.Rows = 21
                                                         && device.Contains "AAAAAAAA"
@@ -4617,7 +4612,7 @@ let tests =
                                                 device.Resize(100, 45)
 
                                                 return!
-                                                    waitFor "restored avatar" (fun () ->
+                                                    Fixtures.eventually 5. "restored avatar" (fun () ->
                                                         device.Contains "AAAAAAAA" && device.Contains "draft remains")
 
                                             }
@@ -4638,11 +4633,15 @@ let tests =
                                     (fun device _ renderer _ _ ->
                                         task {
                                             let terminal = presentation.Value
-                                            do! waitFor "avatar frame" (fun () -> terminal.ScreenContains "AAAAAAAA")
+
+                                            do!
+                                                Fixtures.eventually 5. "avatar frame" (fun () ->
+                                                    terminal.ScreenContains "AAAAAAAA")
+
                                             device.Resize(100, 29)
 
                                             do!
-                                                waitFor "full backdrop with footer" (fun () ->
+                                                Fixtures.eventually 5. "full backdrop with footer" (fun () ->
                                                     renderer.Request.Rows = 29
                                                     && (terminal.Bounds "footer.supporting"
                                                         |> Option.exists (fun b -> b.Y = 28)))
@@ -4660,7 +4659,7 @@ let tests =
                                             paste (String.concat "\n" lines)
 
                                             do!
-                                                waitFor "six visible input rows" (fun () ->
+                                                Fixtures.eventually 5. "six visible input rows" (fun () ->
                                                     shown (fun frame ->
                                                         editorHeight frame = Some 6
                                                         && frame.Size = struct (100, 29)
@@ -4670,7 +4669,7 @@ let tests =
                                             device.Resize(80, 27)
 
                                             do!
-                                                waitFor "small window keeps six input rows" (fun () ->
+                                                Fixtures.eventually 5. "small window keeps six input rows" (fun () ->
                                                     shown (fun frame ->
                                                         frame.ScreenContains "AAAAAAAA"
                                                         && frame.Size = struct (80, 27)
@@ -4682,7 +4681,7 @@ let tests =
                                             device.Resize(100, tallRows)
 
                                             do!
-                                                waitFor "avatar and draft restored" (fun () ->
+                                                Fixtures.eventually 5. "avatar and draft restored" (fun () ->
                                                     shown (fun frame ->
                                                         frame.Size = struct (100, tallRows)
                                                         && frame.ScreenContains "AAAAAAAA"
@@ -4691,7 +4690,7 @@ let tests =
                                             device.Push "\u0003"
 
                                             do!
-                                                waitFor "draft cleared" (fun () ->
+                                                Fixtures.eventually 5. "draft cleared" (fun () ->
                                                     terminal.Frame |> Option.bind editorHeight = Some 1
                                                     && renderer.Request.Rows = tallRows
                                                     && not (terminal.ScreenContains "draft-line-1"))
@@ -4699,13 +4698,14 @@ let tests =
                                             paste (String.replicate 500 "x")
 
                                             do!
-                                                waitFor "automatic wrapping uses six rows" (fun () ->
+                                                Fixtures.eventually 5. "automatic wrapping uses six rows" (fun () ->
                                                     terminal.Frame |> Option.bind editorHeight = Some 6)
 
                                             device.Push "\u0003"
 
                                             return!
-                                                waitFor
+                                                Fixtures.eventually
+                                                    5.
                                                     "backdrop dimensions are independent of draft height"
                                                     (fun () ->
                                                         terminal.Frame |> Option.bind editorHeight = Some 1
@@ -4724,15 +4724,17 @@ let tests =
                                             task {
                                                 try
                                                     do!
-                                                        waitFor "avatar failure" (fun () ->
+                                                        Fixtures.eventually 5. "avatar failure" (fun () ->
                                                             device.Contains "Avatar disabled: synthetic GPU failure")
 
                                                 with error ->
                                                     failtestf "%s. Screen: %s" error.Message device.Text
 
                                                 do!
-                                                    waitFor "failed renderer disposed during the session" (fun () ->
-                                                        renderer.Disposed)
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "failed renderer disposed during the session"
+                                                        (fun () -> renderer.Disposed)
 
                                                 do!
                                                     peer.Notify(
@@ -4749,13 +4751,13 @@ let tests =
 
 
                                                 do!
-                                                    waitFor "backend after GPU failure" (fun () ->
+                                                    Fixtures.eventually 5. "backend after GPU failure" (fun () ->
                                                         device.Contains "Backend still works")
 
                                                 device.Push "usable draft"
 
                                                 return!
-                                                    waitFor "composer after GPU failure" (fun () ->
+                                                    Fixtures.eventually 5. "composer after GPU failure" (fun () ->
                                                         device.Contains "usable draft")
 
                                             }
@@ -4784,12 +4786,15 @@ let tests =
                                     device.Push "\u001b[<0;21;12M\u001b[<32;26;15M\u001b[<0;26;15m"
 
                                     do!
-                                        waitFor "landing pointer drag orbits and wakes" (fun () ->
+                                        Fixtures.eventually 5. "landing pointer drag orbits and wakes" (fun () ->
                                             renderer.Request.State.Yaw <> 0.f
                                             && renderer.Request.State.Presence = AvatarPresence.Awake)
 
                                     device.Push "\u001b[<64;21;12M"
-                                    do! waitFor "landing wheel zooms" (fun () -> renderer.Request.State.Zoom > 1.f)
+
+                                    do!
+                                        Fixtures.eventually 5. "landing wheel zooms" (fun () ->
+                                            renderer.Request.State.Zoom > 1.f)
 
                                     device.Push "retained draft\u001bv"
 
@@ -4811,7 +4816,7 @@ let tests =
                                     device.Push "\u001b[<0;21;4M\u001b[<0;21;4m"
 
                                     do!
-                                        waitFor "face click nods" (fun () ->
+                                        Fixtures.eventually 5. "face click nods" (fun () ->
                                             renderer.Request.State.Action = Galatea.Avatar.Action.Nod)
 
                                     Expect.equal
@@ -4820,46 +4825,57 @@ let tests =
                                         "the click preserves idle expression"
 
                                     do!
-                                        waitFor "face click settles without more terminal input" (fun () ->
-                                            let state = renderer.Request.State
-                                            state.Action = Action.Idle && state.Gaze = Vector2(0.f, -0.22f))
+                                        Fixtures.eventually
+                                            5.
+                                            "face click settles without more terminal input"
+                                            (fun () ->
+                                                let state = renderer.Request.State
+                                                state.Action = Action.Idle && state.Gaze = Vector2(0.f, -0.22f))
 
                                     device.Push "\u001b[<0;25;30M\u001b[<0;25;30m"
 
                                     do!
-                                        waitFor "body click waves" (fun () ->
+                                        Fixtures.eventually 5. "body click waves" (fun () ->
                                             renderer.Request.State.Action = Galatea.Avatar.Action.Wave)
 
                                     device.Push "\t"
 
                                     do!
-                                        waitFor "framing" (fun () ->
+                                        Fixtures.eventually 5. "framing" (fun () ->
                                             renderer.Request.State.Composition = Composition.Close)
 
                                     device.Push "\u001b[1;2C"
-                                    do! waitFor "key pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
+                                    do! Fixtures.eventually 5. "key pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
 
                                     device.Push "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
 
                                     do!
-                                        waitFor "double click resets camera" (fun () ->
+                                        Fixtures.eventually 5. "double click resets camera" (fun () ->
                                             renderer.Request.State.Composition = Composition.UpperBody
                                             && renderer.Request.State.Pan = Vector3.Zero)
 
                                     device.Push "\u001b"
 
                                     do!
-                                        waitFor "Escape restores the untouched draft" (fun () ->
+                                        Fixtures.eventually 5. "Escape restores the untouched draft" (fun () ->
                                             device.Contains "retained draft")
 
                                     device.Push "\u0010Diagnostics\r"
-                                    do! waitFor "diagnostic renderer label" (fun () -> device.Contains "Synthetic GPU")
+
+                                    do!
+                                        Fixtures.eventually 5. "diagnostic renderer label" (fun () ->
+                                            device.Contains "Synthetic GPU")
+
                                     device.Push "\u0010Diagnostics\r"
-                                    do! waitFor "diagnostics closed" (fun () -> not (device.Contains "Synthetic GPU"))
+
+                                    do!
+                                        Fixtures.eventually 5. "diagnostics closed" (fun () ->
+                                            not (device.Contains "Synthetic GPU"))
+
                                     device.Push " appended"
 
                                     do!
-                                        waitFor "composer retains its content" (fun () ->
+                                        Fixtures.eventually 5. "composer retains its content" (fun () ->
                                             device.Contains "retained draft appended")
                                 })
 
@@ -4867,17 +4883,17 @@ let tests =
                     <| fun () ->
                         withClient true false (fun device _ renderer _ _ ->
                             task {
-                                do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                do! Fixtures.eventually 5. "avatar frame" (fun () -> device.Contains "AAAAAAAA")
                                 device.Push "\u0010settings\r"
 
                                 do!
-                                    waitFor "Config with live backdrop" (fun () ->
+                                    Fixtures.eventually 5. "Config with live backdrop" (fun () ->
                                         device.Contains "◇ Config" && device.Contains "AAAAAAAA")
 
                                 device.Resize(136, 38)
 
                                 do!
-                                    waitFor "full resize with Config" (fun () ->
+                                    Fixtures.eventually 5. "full resize with Config" (fun () ->
                                         renderer.Request.Columns = 136
                                         && renderer.Request.Rows = 38
                                         && device.Contains "◇ Config")
@@ -4885,15 +4901,15 @@ let tests =
                                 device.Push "\u001bv"
 
                                 do!
-                                    waitFor "Config hidden" (fun () ->
+                                    Fixtures.eventually 5. "Config hidden" (fun () ->
                                         device.Contains "Esc show UI" && not (device.Contains "◇ Config"))
 
                                 device.Push "\u001b"
-                                do! waitFor "Config restored" (fun () -> device.Contains "◇ Config")
+                                do! Fixtures.eventually 5. "Config restored" (fun () -> device.Contains "◇ Config")
                                 device.Push "\u001b"
 
                                 do!
-                                    waitFor "Config closed" (fun () ->
+                                    Fixtures.eventually 5. "Config closed" (fun () ->
                                         device.Contains "❯ " && not (device.Contains "◇ Config"))
                             })
                     testCaseTask "Display opens Config and switches Chars, Pixel, Braille, and Kitty live"
@@ -4909,7 +4925,7 @@ let tests =
                                             device.Resize(136, 38)
 
                                             do!
-                                                waitFor "initial Full mode frame" (fun () ->
+                                                Fixtures.eventually 5. "initial Full mode frame" (fun () ->
                                                     renderer.Count > 0
                                                     && renderer.Request.State.Mode =
                                                         (AvatarRenderMode.Cell CellDisplay.Chars)
@@ -4918,26 +4934,26 @@ let tests =
                                             device.Push "\u0010Display\r"
 
                                             do!
-                                                waitFor "Display settings focused" (fun () ->
+                                                Fixtures.eventually 5. "Display settings focused" (fun () ->
                                                     device.Contains "Avatar display")
 
                                             device.Push "\r"
 
                                             do!
-                                                waitFor "Display choices" (fun () ->
+                                                Fixtures.eventually 5. "Display choices" (fun () ->
                                                     device.Contains "◇ Config · Avatar display")
 
                                             device.Push "\u001b[B\r"
 
                                             do!
-                                                waitFor "live Pixel mode frame" (fun () ->
+                                                Fixtures.eventually 5. "live Pixel mode frame" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         AvatarRenderMode.Cell CellDisplay.Pixel)
 
                                             device.Push "\u001b[C"
 
                                             do!
-                                                waitFor "live Braille mode frame" (fun () ->
+                                                Fixtures.eventually 5. "live Braille mode frame" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         (AvatarRenderMode.Cell CellDisplay.Braille)
                                                     && device.Contains "⣿⣿⣿⣿")
@@ -4945,7 +4961,7 @@ let tests =
                                             device.Push "\u001b[C"
 
                                             do!
-                                                waitFor "live Kitty Graphics placement" (fun () ->
+                                                Fixtures.eventually 5. "live Kitty Graphics placement" (fun () ->
                                                     renderer.Request.State.Mode = AvatarRenderMode.Graphics
                                                     && device.Output.Contains(
                                                         "\u001b_Ga=T,f=100,i=42,p=1,c=136,r=38,z=-1",
@@ -4955,28 +4971,31 @@ let tests =
                                             device.Push "\u001b[D"
 
                                             do!
-                                                waitFor "Kitty returns to Braille" (fun () ->
+                                                Fixtures.eventually 5. "Kitty returns to Braille" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         (AvatarRenderMode.Cell CellDisplay.Braille))
 
                                             device.Push "\u001b[D"
 
                                             do!
-                                                waitFor "Braille returns to Pixel" (fun () ->
+                                                Fixtures.eventually 5. "Braille returns to Pixel" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         AvatarRenderMode.Cell CellDisplay.Pixel)
 
                                             device.Push "\u001b[D"
 
                                             return!
-                                                waitFor "live return to Chars deletes Kitty placement" (fun () ->
-                                                    renderer.Request.State.Mode =
-                                                        (AvatarRenderMode.Cell CellDisplay.Chars)
-                                                    && device.Contains "AAAAAAAA"
-                                                    && device.Output.Contains(
-                                                        "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
-                                                        StringComparison.Ordinal
-                                                    ))
+                                                Fixtures.eventually
+                                                    5.
+                                                    "live return to Chars deletes Kitty placement"
+                                                    (fun () ->
+                                                        renderer.Request.State.Mode =
+                                                            (AvatarRenderMode.Cell CellDisplay.Chars)
+                                                        && device.Contains "AAAAAAAA"
+                                                        && device.Output.Contains(
+                                                            "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
+                                                            StringComparison.Ordinal
+                                                        ))
                                         })
                         }
                     testCaseTask "remote and multiplexed PMX Auto draws chars and shows the detected link in Config"
@@ -5010,7 +5029,7 @@ let tests =
                                         (fun device _ renderer _ _ ->
                                             task {
                                                 do!
-                                                    waitFor "remote character frame" (fun () ->
+                                                    Fixtures.eventually 5. "remote character frame" (fun () ->
                                                         renderer.Count > 0
                                                         && renderer.Request.State.Mode =
                                                             (AvatarRenderMode.Cell CellDisplay.Chars)
@@ -5019,14 +5038,14 @@ let tests =
                                                 device.Push "\u0010Display\r"
 
                                                 do!
-                                                    waitFor "remote display footer" (fun () ->
+                                                    Fixtures.eventually 5. "remote display footer" (fun () ->
                                                         device.Contains
                                                             $"Auto uses chars %s{link}. Images may lag or fail to appear.")
 
                                                 device.Push "\u001b[C"
 
                                                 do!
-                                                    waitFor "Chars restores the menu hint" (fun () ->
+                                                    Fixtures.eventually 5. "Chars restores the menu hint" (fun () ->
                                                         device.Contains "←→ step · Enter choose · / filter")
                                             })
                         }
@@ -5050,7 +5069,8 @@ let tests =
                                         device.Resize(136, 38)
 
                                         return!
-                                            waitFor
+                                            Fixtures.eventually
+                                                5.
                                                 "non-graphics terminal falls back to Full cells without blank stage"
                                                 (fun () ->
                                                     renderer.Count > 0
@@ -5084,7 +5104,7 @@ let tests =
                                             device.Resize(136, 38)
 
                                             do!
-                                                waitFor "full-screen Kitty placement" (fun () ->
+                                                Fixtures.eventually 5. "full-screen Kitty placement" (fun () ->
                                                     renderer.Count > 0
                                                     && renderer.Request.Columns = 136
                                                     && renderer.Request.Rows = 38
@@ -5098,9 +5118,12 @@ let tests =
                                             device.Push "\u0010"
 
                                             do!
-                                                waitFor "omni-palette overlays the existing image" (fun () ->
-                                                    terminal.ScreenContains "Enter run · Esc close"
-                                                    && renderer.Request.Scrims <> shaded)
+                                                Fixtures.eventually
+                                                    5.
+                                                    "omni-palette overlays the existing image"
+                                                    (fun () ->
+                                                        terminal.ScreenContains "Enter run · Esc close"
+                                                        && renderer.Request.Scrims <> shaded)
 
                                             Expect.isFalse
                                                 (device.Output
@@ -5111,7 +5134,7 @@ let tests =
                                             device.Push "\u001b[<0;1;2M\u001b[<0;1;2m"
 
                                             do!
-                                                waitFor "outside click closes omni-palette" (fun () ->
+                                                Fixtures.eventually 5. "outside click closes omni-palette" (fun () ->
                                                     not (terminal.ScreenContains "Enter run · Esc close"))
                                         })
                         }
@@ -5141,32 +5164,35 @@ let tests =
                                             device.Resize(136, 38)
 
                                             do!
-                                                waitFor "auto Sixel 1360x760 placement on Sixel terminal" (fun () ->
-                                                    renderer.Count > 0
-                                                    && renderer.Request.State.Mode = AvatarRenderMode.Sixel
-                                                    && renderer.Request.CellPixelWidth = 10
-                                                    && renderer.Request.CellPixelHeight = 20
-                                                    && device.Output.Contains(
-                                                        "\u001bP0;1;0q\"1;1;1360;760#",
-                                                        StringComparison.Ordinal
-                                                    )
-                                                    && not (
-                                                        device.Output.Contains(
-                                                            "\u001b_Ga=T",
+                                                Fixtures.eventually
+                                                    5.
+                                                    "auto Sixel 1360x760 placement on Sixel terminal"
+                                                    (fun () ->
+                                                        renderer.Count > 0
+                                                        && renderer.Request.State.Mode = AvatarRenderMode.Sixel
+                                                        && renderer.Request.CellPixelWidth = 10
+                                                        && renderer.Request.CellPixelHeight = 20
+                                                        && device.Output.Contains(
+                                                            "\u001bP0;1;0q\"1;1;1360;760#",
                                                             StringComparison.Ordinal
                                                         )
-                                                    ))
+                                                        && not (
+                                                            device.Output.Contains(
+                                                                "\u001b_Ga=T",
+                                                                StringComparison.Ordinal
+                                                            )
+                                                        ))
 
                                             device.Push "\u001bv"
 
                                             do!
-                                                waitFor "camera stage has focus" (fun () ->
+                                                Fixtures.eventually 5. "camera stage has focus" (fun () ->
                                                     device.Contains "Esc show UI")
 
                                             device.Push "m"
 
                                             do!
-                                                waitFor "Sixel to Full repaints stage cells" (fun () ->
+                                                Fixtures.eventually 5. "Sixel to Full repaints stage cells" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         (AvatarRenderMode.Cell CellDisplay.Chars)
                                                     && device.Contains "AAAAAAAA"
@@ -5180,14 +5206,14 @@ let tests =
                                             device.Push "m"
 
                                             do!
-                                                waitFor "Chars to Pixel" (fun () ->
+                                                Fixtures.eventually 5. "Chars to Pixel" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         AvatarRenderMode.Cell CellDisplay.Pixel)
 
                                             device.Push "m"
 
                                             do!
-                                                waitFor "Pixel to Braille" (fun () ->
+                                                Fixtures.eventually 5. "Pixel to Braille" (fun () ->
                                                     renderer.Request.State.Mode =
                                                         (AvatarRenderMode.Cell CellDisplay.Braille)
                                                     && device.Contains "⣿⣿⣿⣿")
@@ -5195,7 +5221,7 @@ let tests =
                                             device.Push "m"
 
                                             return!
-                                                waitFor "Braille back to Sixel" (fun () ->
+                                                Fixtures.eventually 5. "Braille back to Sixel" (fun () ->
                                                     renderer.Request.State.Mode = AvatarRenderMode.Sixel)
                                         })
                         }
@@ -5251,7 +5277,7 @@ let tests =
                         ] do
                         testCaseTask $"hidden PMX shortcuts persist and restore %s{label} with one renderer"
                         <| fun () ->
-                            temporary (fun root ->
+                            Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                 let path = Path.Combine(root, "tui.json")
                                 let current = { options with Display = initial }
 
@@ -5286,11 +5312,14 @@ let tests =
                                         run (fun device _ renderer created _ ->
                                             task {
                                                 do!
-                                                    waitFor "initial PMX renderer mode" (fun () ->
+                                                    Fixtures.eventually 5. "initial PMX renderer mode" (fun () ->
                                                         renderer.Count > 0 && renderer.Request.State.Mode = first)
 
                                                 device.Push "\u001bv"
-                                                do! waitFor "hidden PMX" (fun () -> device.Contains "m display")
+
+                                                do!
+                                                    Fixtures.eventually 5. "hidden PMX" (fun () ->
+                                                        device.Contains "m display")
 
                                                 Expect.isTrue
                                                     (device.Contains "c color")
@@ -5300,8 +5329,12 @@ let tests =
                                                     device.Push "m"
 
                                                     do!
-                                                        waitFor $"persisted {display} is live" (fun () ->
-                                                            renderer.Request.State.Mode = mode && saved () = display)
+                                                        Fixtures.eventually
+                                                            5.
+                                                            $"persisted {display} is live"
+                                                            (fun () ->
+                                                                renderer.Request.State.Mode = mode
+                                                                && saved () = display)
 
                                                     Expect.isTrue
                                                         (device.Contains "Esc show UI")
@@ -5317,11 +5350,16 @@ let tests =
                                                         device.Push "\u001b[?997;2n"
 
                                                         do!
-                                                            waitFor "terminal palette reaches the renderer" (fun () ->
-                                                                device.Output.Substring(start).Contains "\u001b]11;?"
-                                                                && renderer.Request.State.BackdropColor
-                                                                   <> before.BackdropColor
-                                                                && renderer.Request.State.ForegroundColor = 0x141414u)
+                                                            Fixtures.eventually
+                                                                5.
+                                                                "terminal palette reaches the renderer"
+                                                                (fun () ->
+                                                                    device.Output.Substring(start).Contains
+                                                                        "\u001b]11;?"
+                                                                    && renderer.Request.State.BackdropColor
+                                                                       <> before.BackdropColor
+                                                                    && renderer.Request.State.ForegroundColor =
+                                                                        0x141414u)
 
                                                         Expect.isTrue
                                                             renderer.Request.Animating
@@ -5333,10 +5371,13 @@ let tests =
                                                 device.Push "\u001b[99;2u"
 
                                                 do!
-                                                    waitFor "c persists Mono on the hidden stage" (fun () ->
-                                                        renderer.Request.State.Color = StageColor.Mono
-                                                        && (savedAvatar ()).Color = StageColor.Mono
-                                                        && device.Contains "Esc show UI")
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "c persists Mono on the hidden stage"
+                                                        (fun () ->
+                                                            renderer.Request.State.Color = StageColor.Mono
+                                                            && (savedAvatar ()).Color = StageColor.Mono
+                                                            && device.Contains "Esc show UI")
 
                                                 Expect.isTrue renderer.Request.Animating "color preserves playback"
 
@@ -5350,17 +5391,20 @@ let tests =
                                                 device.Push "\u001b"
 
                                                 do!
-                                                    waitFor "show UI after color save" (fun () ->
+                                                    Fixtures.eventually 5. "show UI after color save" (fun () ->
                                                         not (device.Contains "Esc show UI"))
 
                                                 device.Push "\u0010Display\r"
                                                 let display, _ = List.last cycle
 
                                                 do!
-                                                    waitFor "Config shows saved shortcut choice" (fun () ->
-                                                        device.Contains "Avatar display"
-                                                        && device.Contains
-                                                            $"‹ %s{AvatarOptions.displayKey display} ›")
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "Config shows saved shortcut choice"
+                                                        (fun () ->
+                                                            device.Contains "Avatar display"
+                                                            && device.Contains
+                                                                $"‹ %s{AvatarOptions.displayKey display} ›")
                                             })
 
                                     do!
@@ -5369,18 +5413,24 @@ let tests =
                                                 let display, mode = List.last cycle
 
                                                 do!
-                                                    waitFor "restart honors explicit saved mode" (fun () ->
-                                                        renderer.Count > 0
-                                                        && renderer.Request.State.Mode = mode
-                                                        && renderer.Request.State.Color = StageColor.Mono)
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "restart honors explicit saved mode"
+                                                        (fun () ->
+                                                            renderer.Count > 0
+                                                            && renderer.Request.State.Mode = mode
+                                                            && renderer.Request.State.Color = StageColor.Mono)
 
                                                 device.Push "\u0010Display\r"
 
                                                 do!
-                                                    waitFor "restart Config shows saved choice" (fun () ->
-                                                        device.Contains "Avatar display"
-                                                        && device.Contains
-                                                            $"‹ %s{AvatarOptions.displayKey display} ›")
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "restart Config shows saved choice"
+                                                        (fun () ->
+                                                            device.Contains "Avatar display"
+                                                            && device.Contains
+                                                                $"‹ %s{AvatarOptions.displayKey display} ›")
 
                                                 let steps =
                                                     if display = AvatarDisplay.Sixel then
@@ -5399,7 +5449,7 @@ let tests =
                                                     device.Push press
 
                                                     do!
-                                                        waitFor $"Config saved %s{key}" (fun () ->
+                                                        Fixtures.eventually 5. $"Config saved %s{key}" (fun () ->
                                                             device.Contains $"‹ %s{key} ›"
                                                             && AvatarOptions.displayKey (saved ()) = key)
 
@@ -5410,8 +5460,10 @@ let tests =
                                                         first
 
                                                 do!
-                                                    waitFor "Auto applies current terminal capabilities" (fun () ->
-                                                        renderer.Request.State.Mode = autoMode)
+                                                    Fixtures.eventually
+                                                        5.
+                                                        "Auto applies current terminal capabilities"
+                                                        (fun () -> renderer.Request.State.Mode = autoMode)
 
                                                 Expect.equal (created ()) 1 "returning to Auto preserves the renderer"
                                             })
@@ -5421,14 +5473,14 @@ let tests =
                     <| fun () ->
                         withClient true false (fun device _ renderer _ _ ->
                             task {
-                                do! waitFor "normal overlay" (fun () -> device.Contains "❯ ")
+                                do! Fixtures.eventually 5. "normal overlay" (fun () -> device.Contains "❯ ")
                                 device.Push "retained draft\u001bv"
-                                do! waitFor "hidden stage" (fun () -> device.Contains "[Esc show UI]")
+                                do! Fixtures.eventually 5. "hidden stage" (fun () -> device.Contains "[Esc show UI]")
 
                                 device.Push "text \r\u0010\u001bp\u001b[200~mcMC\u001b[201~m"
 
                                 do!
-                                    waitFor "mode shortcut keeps the overlay hidden" (fun () ->
+                                    Fixtures.eventually 5. "mode shortcut keeps the overlay hidden" (fun () ->
                                         renderer.Request.State.Mode = AvatarRenderMode.Cell CellDisplay.Pixel
                                         && device.Contains "[Esc show UI]")
 
@@ -5440,7 +5492,7 @@ let tests =
                                 device.Push "\u001bv"
 
                                 do!
-                                    waitFor "Alt+V restores the original draft" (fun () ->
+                                    Fixtures.eventually 5. "Alt+V restores the original draft" (fun () ->
                                         device.Contains "retained draft")
 
                                 Expect.isFalse
@@ -5451,7 +5503,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let path = Path.Combine(root, "metrics.json")
                                         use cells = new CellFrame(1, 1)
@@ -5537,7 +5589,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let device = TestTerminalDevice(100, 45)
                                         use peer = new ClientConnectionFixture()
@@ -5573,7 +5625,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let modelPath = Path.Combine(root, "fixture.pmx")
                                         writePmx modelPath [ 3 ] [] None
@@ -5675,7 +5727,7 @@ let tests =
                     <| fun () ->
                         task {
                             do!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         // 1. Topological Studio inference on unnamed materials ("m0".."m5") of a humanoid rig.
                                         let bones =
@@ -6304,7 +6356,7 @@ let tests =
                     <| fun () ->
                         task {
                             return!
-                                temporary (fun root ->
+                                Fixtures.withDirectory "galatea-avatar-test-" (fun root ->
                                     task {
                                         let prefPath = Path.Combine(root, "tui.json")
                                         let assets = Directory.CreateDirectory(Path.Combine(root, "assets")).FullName
@@ -6366,7 +6418,7 @@ let tests =
                                             presentation.WaitFor(value, cancellation.Token)
 
                                         let pickerRow name =
-                                            waitFor name (fun () ->
+                                            Fixtures.eventually 5. name (fun () ->
                                                 presentation.FocusedListItem
                                                 |> Option.exists (fun item ->
                                                     item.Contains(name, StringComparison.Ordinal)))
@@ -6385,7 +6437,7 @@ let tests =
                                                 (fun () ->
                                                     task {
                                                         do!
-                                                            waitFor "client composer" (fun () ->
+                                                            Fixtures.eventually 5. "client composer" (fun () ->
                                                                 presentation.ScreenContains "❯ "
                                                                 && presentation.ScreenContains
                                                                     "Interface preferences were not loaded")
@@ -6454,7 +6506,7 @@ let tests =
                                                         presentation.Push "\r"
 
                                                         do!
-                                                            waitFor "avatar enabled" (fun () ->
+                                                            Fixtures.eventually 5. "avatar enabled" (fun () ->
                                                                 createdRenderers.Count = 1
                                                                 && (presentation.FocusedListItem
                                                                     |> Option.exists (fun row ->
@@ -6490,9 +6542,12 @@ let tests =
                                                         let liveRenderer = snd (created 0)
 
                                                         do!
-                                                            waitFor "hot-enabled avatar renders frame" (fun () ->
-                                                                liveRenderer.Count > 0
-                                                                && presentation.ScreenContains "AAAAAAAA")
+                                                            Fixtures.eventually
+                                                                5.
+                                                                "hot-enabled avatar renders frame"
+                                                                (fun () ->
+                                                                    liveRenderer.Count > 0
+                                                                    && presentation.ScreenContains "AAAAAAAA")
 
                                                         do! pickerRow "Avatar model"
                                                         presentation.Push "\u001b[B"
@@ -6505,7 +6560,8 @@ let tests =
                                                         do! shown "braille"
 
                                                         do!
-                                                            waitFor
+                                                            Fixtures.eventually
+                                                                5.
                                                                 "full backdrop renders Braille under Config"
                                                                 (fun () ->
                                                                     liveRenderer.Request.State.Mode =
@@ -6531,7 +6587,8 @@ let tests =
                                                             )
 
                                                         do!
-                                                            waitFor
+                                                            Fixtures.eventually
+                                                                5.
                                                                 "Braille remains full terminal after Config closes"
                                                                 (fun () ->
                                                                     liveRenderer.Request.Columns = 120
@@ -6557,7 +6614,8 @@ let tests =
                                                         do! directPath modelB
 
                                                         do!
-                                                            waitFor
+                                                            Fixtures.eventually
+                                                                5.
                                                                 "replacement renderer created and previous renderer disposed"
                                                                 (fun () ->
                                                                     createdRenderers.Count = 2
@@ -6583,8 +6641,10 @@ let tests =
                                                         presentation.Push "\r"
 
                                                         do!
-                                                            waitFor "model picker for clearing" (fun () ->
-                                                                presentation.ScreenContains "Choose Model")
+                                                            Fixtures.eventually
+                                                                5.
+                                                                "model picker for clearing"
+                                                                (fun () -> presentation.ScreenContains "Choose Model")
 
                                                         do!
                                                             presentation.WaitForFocusedMetric(
@@ -6633,13 +6693,16 @@ let tests =
                                                         presentation.Push "\r"
 
                                                         do!
-                                                            waitFor "model picker for failure case" (fun () ->
-                                                                presentation.ScreenContains "Choose Model")
+                                                            Fixtures.eventually
+                                                                5.
+                                                                "model picker for failure case"
+                                                                (fun () -> presentation.ScreenContains "Choose Model")
 
                                                         do! directPath modelA
 
                                                         do!
-                                                            waitFor
+                                                            Fixtures.eventually
+                                                                5.
                                                                 "init failure reported while Avatar stays visible"
                                                                 (fun () ->
                                                                     presentation.ScreenContains
@@ -6650,13 +6713,15 @@ let tests =
                                                         presentation.Push "\r"
 
                                                         do!
-                                                            waitFor "model picker for recovery" (fun () ->
-                                                                presentation.ScreenContains "Choose Model")
+                                                            Fixtures.eventually
+                                                                5.
+                                                                "model picker for recovery"
+                                                                (fun () -> presentation.ScreenContains "Choose Model")
 
                                                         do! directPath modelB
 
                                                         do!
-                                                            waitFor "renderer recovered" (fun () ->
+                                                            Fixtures.eventually 5. "renderer recovered" (fun () ->
                                                                 createdRenderers.Count = 3)
                                                     })
                                                 (fun () ->

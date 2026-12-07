@@ -1,5 +1,6 @@
 module Galatea.App.QuestionInteractionTests
 
+open Galatea.App.Fixtures
 open System
 open System.Collections.Concurrent
 open System.Text.Json
@@ -12,11 +13,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
 open Galatea.App.TerminalInteractionTests
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error detail -> failtestf "%O" detail
+open Galatea.App.ClientTransitionFixture
 
 let private question =
     {
@@ -32,17 +29,13 @@ let private snapshot question =
         question = question
     }
 
-let private update event state = ClientTransition.update 0L event state
-
-let private act action state = update (ClientEvent.Act action) state
-
-let private receive snapshot state =
+let private receiveSession snapshot state =
     update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot))) state
 
 let private initialWith question =
     let state = ClientState.create (TestPaths.absolutePath "/project") "main"
 
-    receive
+    receiveSession
         (snapshot (Some question))
         { state with
             connection = ConnectionState.Connected
@@ -168,7 +161,7 @@ let tests =
                                     connection = ConnectionState.Connected
                                 }
 
-                        let next, _ = receive (snapshot (Some question)) draft
+                        let next, _ = receiveSession (snapshot (Some question)) draft
                         Expect.isNone next.panel "incoming question does not steal a nonempty composer"
 
                         Expect.equal
@@ -224,7 +217,7 @@ let tests =
                     testCase "resolved or foreign questions cannot redirect an answer"
                     <| fun () ->
                         let state = initial ()
-                        let changed, _ = receive (snapshot None) state
+                        let changed, _ = receiveSession (snapshot None) state
 
                         let _, effects =
                             act (ClientAction.AnswerQuestion("session", question.id, "Full")) changed
@@ -282,7 +275,7 @@ let tests =
                                 let connected, automatic = update ClientEvent.Reconnected closed
                                 Expect.isEmpty (answers automatic) "reconnect never resubmits"
 
-                                let synced, _ = receive (snapshot nextQuestion) connected
+                                let synced, _ = receiveSession (snapshot nextQuestion) connected
 
                                 let other, _ = act (ClientAction.SelectSession "other") synced
 

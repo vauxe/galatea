@@ -29,17 +29,6 @@ let private item id kind text availability =
         body = ClientItemBody.create kind text
     })
 
-let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
-    task {
-        while not (condition ()) do
-            if cancellation.IsCancellationRequested then
-                failtestf "Timed out waiting for %s. Screen: %s" description presentation.Screen
-
-            do! Task.Delay(20, cancellation)
-
-        return ()
-    }
-
 let private itemScope: PanelKeyScope = { id = PanelId 0L }
 
 let private focusActions (presentation: TestPresentation) key cancellation =
@@ -214,8 +203,11 @@ let tests =
                                                         | _ -> None)
 
                                                 do!
-                                                    waitUntil presentation cancellation "history selection" (fun () ->
-                                                        (request ()).IsSome)
+                                                    presentation.WaitUntil(
+                                                        "history selection",
+                                                        (fun () -> (request ()).IsSome),
+                                                        cancellation
+                                                    )
 
 
                                                 match request () with
@@ -277,8 +269,11 @@ let tests =
                                             do! activateAction presentation cancellation 0
 
                                             do!
-                                                waitUntil presentation cancellation "message source copy" (fun () ->
-                                                    effects.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "message source copy",
+                                                    (fun () -> effects.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             Expect.equal
@@ -331,8 +326,11 @@ let tests =
                                             do! activateAction presentation cancellation 0
 
                                             do!
-                                                waitUntil presentation cancellation "selection copy" (fun () ->
-                                                    effects.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "selection copy",
+                                                    (fun () -> effects.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             return
@@ -370,8 +368,11 @@ let tests =
                                             do! activateAction presentation cancellation 0
 
                                             do!
-                                                waitUntil presentation cancellation "record text request" (fun () ->
-                                                    effects.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "record text request",
+                                                    (fun () -> effects.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             let sent =
@@ -422,8 +423,11 @@ let tests =
                                             do! activateAction presentation cancellation 1
 
                                             do!
-                                                waitUntil presentation cancellation "literal code copy" (fun () ->
-                                                    effects.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "literal code copy",
+                                                    (fun () -> effects.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             return
@@ -463,8 +467,11 @@ let tests =
                                             do! activateAction presentation cancellation 0
 
                                             do!
-                                                waitUntil presentation cancellation "displayed output copy" (fun () ->
-                                                    effects.Count = 1)
+                                                presentation.WaitUntil(
+                                                    "displayed output copy",
+                                                    (fun () -> effects.Count = 1),
+                                                    cancellation
+                                                )
 
 
                                             Expect.equal

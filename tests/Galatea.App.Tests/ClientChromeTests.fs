@@ -5,6 +5,13 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open System
+open System.Collections.Generic
+open System.IO
+open Galatea.App
+open System.Text.Json.Nodes
+open Galatea.App.Common
+open Galatea.App.ClientTransitionFixture
 
 let private statusText state =
     StatusPanel.sections (TerminalTheme.createForBackground None) state
@@ -13,38 +20,12 @@ let private statusText state =
     |> String.concat "\n"
 
 let private session id title =
-    {
-        group_id = None
-        session = id
-        selector = id
+    { QueryResponseFixtures.snapshot id with
         title = Some title
-        preview = ""
-        parent = None
         state = SessionRunState.Running
         stepping = true
-        binding =
-            {
-                provider = None
-                model = "fixture"
-                reasoning_effort = None
-                tools = []
-                permission_mode = SessionPermissionMode.Ask
-            }
-        todos = None
-        question = None
-        root = id
-        profile = None
-        workspace = WorkspaceSnapshot.Dir("/project", SnapshotAccess.ReadWrite)
-        head = None
-        budget_limit = None
-        revision = 0L
-        instance = "fixture"
+        binding.model = "fixture"
         tokens_charged = 4L
-        context =
-            {
-                estimated_tokens = None
-                window_tokens = 1000L
-            }
     }
 
 let private state () =
@@ -1210,396 +1191,352 @@ let private existingTests =
     ]
 
 
-module private Presentation =
+open Galatea.App.ClientViewTestFixture
 
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open Expecto
-    open Galatea.App
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-
-    open Galatea.App.ClientViewTestFixture
-
-    let tests =
-        testList
-            "chrome presentation/unit"
-            [
-                testCase "all permission modes share prompt and datum colors without a horizon badge"
-                <| fun () ->
-                    for mode, label, color in
+let private presentationTests =
+    testList
+        "chrome presentation/unit"
+        [
+            testCase "all permission modes share prompt and datum colors without a horizon badge"
+            <| fun () ->
+                for mode, label, color in
+                    [
+                        SessionPermissionMode.Auto, "auto", palette.Accent
+                        SessionPermissionMode.Ask, "ask", palette.SecondaryAccent
+                        SessionPermissionMode.Plan, "plan", palette.Attention
+                        SessionPermissionMode.Bypass, "bypass", palette.Error
+                    ] do
+                    for runState, stepping in
                         [
-                            SessionPermissionMode.Auto, "auto", palette.Accent
-                            SessionPermissionMode.Ask, "ask", palette.SecondaryAccent
-                            SessionPermissionMode.Plan, "plan", palette.Attention
-                            SessionPermissionMode.Bypass, "bypass", palette.Error
+                            SessionRunState.Idle, false
+                            SessionRunState.Running, false
+                            SessionRunState.Running, true
                         ] do
-                        for runState, stepping in
-                            [
-                                SessionRunState.Idle, false
-                                SessionRunState.Running, false
-                                SessionRunState.Running, true
-                            ] do
-                            for width in [ 20; 40; 80; 100; 120 ] do
-                                let state =
-                                    ready ()
-                                    |> note (
-                                        ServerFrame.Event(
-                                            HostEvent.Session
-                                                { session with
-                                                    state = runState
-                                                    stepping = stepping
-                                                    binding =
-                                                        { session.binding with
-                                                            permission_mode = mode
-                                                        }
-                                                }
-                                        )
+                        for width in [ 20; 40; 80; 100; 120 ] do
+                            let state =
+                                ready ()
+                                |> note (
+                                    ServerFrame.Event(
+                                        HostEvent.Session
+                                            { session with
+                                                state = runState
+                                                stepping = stepping
+                                                binding =
+                                                    { session.binding with
+                                                        permission_mode = mode
+                                                    }
+                                            }
                                     )
-
-                                let buffer, tree = render width 40 false state
-                                let editor = bounds ComposerControl.Editor.key tree
-                                let datum = bounds "footer.supporting" tree
-                                let horizon = bounds "composer:horizon" tree
-                                let line = buffer.RowText datum.Y
-                                Expect.stringContains line label "mode survives narrow widths"
-                                Expect.equal buffer[editor.X, editor.Y].Text "❯" "normal prompt glyph"
-                                Expect.equal buffer[editor.X, editor.Y].Style.Foreground color "prompt semantic color"
-                                let x = line.IndexOf(label, StringComparison.Ordinal)
-                                Expect.equal buffer[x, datum.Y].Style.Foreground color "datum matches prompt"
-
-                                Expect.isFalse
-                                    ((buffer.RowText horizon.Y).Contains "Plan · read-only")
-                                    "Plan has no duplicate top badge"
-                testCase "delegated task previews only appear for active children while parent chips persist"
-                <| fun () ->
-                    let child =
-                        { session with
-                            session = "child"
-                            selector = "child"
-                            parent = Some session.session
-                            title = None
-                            preview = "Inspect ownership bug"
-                            state = SessionRunState.Running
-                        }
-
-                    for runState in [ SessionRunState.Running; SessionRunState.Waiting ] do
-                        let state =
-                            ready ()
-                            |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
-
-                        let buffer, tree = render 120 40 false state
-                        let chip = bounds "strip.child:child" tree
-                        let line = buffer.RowText chip.Y
-
-                        Expect.stringContains
-                            line
-                            "Inspect ownersh"
-                            "delegated prompt excerpt comes from backend preview"
-
-                        Expect.isFalse (line.Contains "New session") "preview replaces empty title fallback"
-
-                        let idle =
-                            state
-                            |> note (
-                                ServerFrame.Event(
-                                    HostEvent.Session
-                                        { child with
-                                            state = SessionRunState.Idle
-                                        }
                                 )
-                            )
 
-                        let _, tree = render 120 40 false idle
-
-                        Expect.isNone
-                            (UiLayout.tryFind (fun node -> node.Element.Key = "strip.child:child") tree)
-                            "idle child leaves strip"
-
-                        Expect.isEmpty (ClientChrome.childSessions idle) "horizon uses the same active set"
-
-                    for runState in [ SessionRunState.Idle; SessionRunState.Closed ] do
-                        let state =
-                            ready ()
-                            |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
-                            |> act (ClientAction.SelectSession "child")
-
-                        let _, tree = render 120 40 false state
-                        bounds "strip.parent" tree |> ignore
-                testCase "list selection uses an accent cursor and bold text with quiet headings"
-                <| fun () ->
-                    let list =
-                        Ui.listBox
-                            {
-                                Items = [ "Section"; "Choice" ] |> ImmutableArray.CreateRange
-                                SectionHeaders = set[0]
-                                Dividers = Set.empty
-                                ActivateOnClick = true
-                                StyledRanges = Map.empty
-                                ValueColumns = ImmutableArray.Empty
-                                ActiveWhenUnfocused = false
-                                ViewKey = None
-                                Selected = 1
-                                OnFocus = ignore
-                                OnActivate = ignore
-                            }
-                        |> Ui.key "list"
-
-                    let ansi =
-                        TerminalTheme.resolve
-                            ClientTheme.Auto
-                            { TerminalCapabilities.Unknown with
-                                Background = Some(18uy, 20uy, 26uy)
-                                Output =
-                                    { TerminalCapabilities.Unknown.Output with
-                                        ColorDepth = Palette16
-                                    }
-                            }
-
-                    for palette in [ palette; TerminalTheme.createForBackground None; ansi ] do
-                        let rect = { X = 0; Y = 0; Width = 30; Height = 2 }
-                        let tree = UiLayout.arrange UiViewState.Empty "list" list rect rect
-                        let buffer = CellBuffer(30, 2)
-
-                        UiDraw.draw
-                            (TerminalTheme.theme palette)
-                            UiViewState.Empty
-                            "list"
-                            (HashSet<Arranged>(HashIdentity.Reference))
-                            ValueNone
-                            Style.Default
-                            buffer
-                            tree
-                        |> ignore
-
-                        Expect.equal
-                            buffer[2, 0].Style.Foreground
-                            palette.SectionHeader
-                            "section headings use the header role"
-
-                        Expect.isTrue
-                            ((buffer[2, 0].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
-                            "headings retain typographic weight"
-
-                        Expect.equal buffer[0, 1].Text "❯" "crisp cursor"
-
-                        Expect.equal
-                            buffer[0, 1].Style.Foreground
-                            palette.SecondaryAccent
-                            "cursor carries the identity accent"
-
-                        Expect.equal
-                            buffer[2, 1].Style.Foreground
-                            palette.Foreground
-                            "selected text uses the foreground"
-
-                        Expect.isTrue
-                            ((buffer[2, 1].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
-                            "selection uses weight"
-
-                        if palette.SelectionTint = Color.Default then
-                            Expect.equal
-                                buffer[2, 1].Style.Background
-                                Color.Default
-                                "ANSI selection stays on native canvas"
-
-                            Expect.isTrue
-                                ((buffer[2, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
-                                "ANSI selection has an inverse-text fallback"
+                            let buffer, tree = render width 40 false state
+                            let editor = bounds ComposerControl.Editor.key tree
+                            let datum = bounds "footer.supporting" tree
+                            let horizon = bounds "composer:horizon" tree
+                            let line = buffer.RowText datum.Y
+                            Expect.stringContains line label "mode survives narrow widths"
+                            Expect.equal buffer[editor.X, editor.Y].Text "❯" "normal prompt glyph"
+                            Expect.equal buffer[editor.X, editor.Y].Style.Foreground color "prompt semantic color"
+                            let x = line.IndexOf(label, StringComparison.Ordinal)
+                            Expect.equal buffer[x, datum.Y].Style.Foreground color "datum matches prompt"
 
                             Expect.isFalse
-                                ((buffer[29, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
-                                "fallback never inverts the whole row"
-                        else
-                            Expect.notEqual
-                                buffer[2, 1].Style.Background
-                                palette.Selection
-                                "OSC 11 selection uses a subtle tint"
-                testCase "native composer and its symmetric hairlines keep terminal background"
-                <| fun () ->
-                    let state = ready ()
-                    let buffer, tree = render 100 24 false state
-                    let editor = bounds ComposerControl.Editor.key tree
-                    Expect.equal (bounds "composer:horizon" tree).Y (editor.Y - 1) "top frame hugs editor"
+                                ((buffer.RowText horizon.Y).Contains "Plan · read-only")
+                                "Plan has no duplicate top badge"
+            testCase "delegated task previews only appear for active children while parent chips persist"
+            <| fun () ->
+                let child =
+                    { session with
+                        session = "child"
+                        selector = "child"
+                        parent = Some session.session
+                        title = None
+                        preview = "Inspect ownership bug"
+                        state = SessionRunState.Running
+                    }
 
-                    Expect.equal
-                        (bounds "footer.supporting" tree).Y
-                        (editor.Y + editor.Height)
-                        "datum closes immediately below"
-
-                    Expect.stringStarts
-                        (buffer.RowText editor.Y)
-                        "❯ Message Galatea"
-                        "placeholder starts at the prompt width"
-
-                    for y in editor.Y - 1 .. editor.Y + editor.Height do
-                        for x in 0..99 do
-                            Expect.equal buffer[x, y].Style.Background Color.Default "native canvas stays native"
-                testCase "context gauge thresholds and compact telemetry fill the horizon"
-                <| fun () ->
-                    let horizon ratio =
+                for runState in [ SessionRunState.Running; SessionRunState.Waiting ] do
+                    let state =
                         ready ()
+                        |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
+
+                    let buffer, tree = render 120 40 false state
+                    let chip = bounds "strip.child:child" tree
+                    let line = buffer.RowText chip.Y
+
+                    Expect.stringContains line "Inspect ownersh" "delegated prompt excerpt comes from backend preview"
+
+                    Expect.isFalse (line.Contains "New session") "preview replaces empty title fallback"
+
+                    let idle =
+                        state
                         |> note (
                             ServerFrame.Event(
                                 HostEvent.Session
-                                    { session with
-                                        context =
-                                            { session.context with
-                                                estimated_tokens = Some ratio
-                                            }
+                                    { child with
+                                        state = SessionRunState.Idle
                                     }
                             )
                         )
-                        |> BottomChrome.horizonSpans palette 100 0
 
-                    for tokens, color in
-                        [
-                            84000L, palette.Gauge
-                            85000L, palette.GaugeWarning
-                            95000L, palette.GaugeError
-                        ] do
-                        let spans = horizon tokens
+                    let _, tree = render 120 40 false idle
 
-                        Expect.equal
-                            (spans |> List.find (fun span -> span.Text.Contains "▰")).Style.Foreground
-                            color
-                            "gauge pressure threshold"
+                    Expect.isNone
+                        (UiLayout.tryFind (fun node -> node.Element.Key = "strip.child:child") tree)
+                        "idle child leaves strip"
 
-                        Expect.equal (spansText spans |> TextWidth.measure) 100 "full-width optical instrument"
+                    Expect.isEmpty (ClientChrome.childSessions idle) "horizon uses the same active set"
 
-                    for tokens, percent in [ 9000L, "9%"; 99000L, "99%"; 100000L, "100%" ] do
-                        let spans = horizon tokens
-                        Expect.stringContains (spansText spans) (" · " + percent + " · ") "compact percentage"
-                        Expect.equal (spansText spans |> TextWidth.measure) 100 "the track still fills the row"
+                for runState in [ SessionRunState.Idle; SessionRunState.Closed ] do
+                    let state =
+                        ready ()
+                        |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
+                        |> apply (ClientAction.SelectSession "child")
 
-                    Expect.stringContains
-                        (horizon 18000L |> spansText)
-                        " · 12k tok"
-                        "unbudgeted tokens follow a single separator"
-                testCase "empty draft retains the landing hero under slash and omni overlays"
-                <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let _, tree = render 120 40 false state
+                    bounds "strip.parent" tree |> ignore
+            testCase "list selection uses an accent cursor and bold text with quiet headings"
+            <| fun () ->
+                let list =
+                    Ui.listBox
+                        {
+                            Items = [ "Section"; "Choice" ] |> ImmutableArray.CreateRange
+                            SectionHeaders = set[0]
+                            Dividers = Set.empty
+                            ActivateOnClick = true
+                            StyledRanges = Map.empty
+                            ValueColumns = ImmutableArray.Empty
+                            ActiveWhenUnfocused = false
+                            ViewKey = None
+                            Selected = 1
+                            OnFocus = ignore
+                            OnActivate = ignore
+                        }
+                    |> Ui.key "list"
 
-                    for shown in
-                        [
-                            initial |> act ClientAction.ToggleOmniPalette
-                            initial
-                            |> act (ClientAction.SetEditor(EditorKey.Message "draft", TextEditor "/"))
-                        ] do
-                        let _, tree = render 100 40 false shown
-
-                        let rec conversation (node: Arranged) =
-                            if node.Element.Key = "conversation" then
-                                Some node
-                            else
-                                node.Children |> List.tryPick conversation
-
-                        let node =
-                            conversation tree
-                            |> Option.defaultWith (fun () -> failtest "missing conversation")
-
-                        let buffer = CellBuffer(100, 40)
-
-                        match node.Element.Node with
-                        | Canvas spec -> spec.Draw(Painter(buffer, node.Bounds, node.Bounds))
-                        | _ -> failtest "expected the landing canvas"
-
-                        let screen =
-                            [ for y in 0 .. buffer.Height - 1 -> buffer.RowText y ] |> String.concat "\n"
-
-                        Expect.stringContains
-                            screen
-                            "/ commands · @ files · ! shell · ? shortcuts"
-                            "current landing hints survive overlays"
-
-                        Expect.isFalse (screen.Contains "@ reference") "obsolete sigil hints are absent"
-            ]
-
-
-module private ContextBar =
-
-    open System
-    open System.Collections.Generic
-    open System.IO
-    open System.Text.Json.Nodes
-    open Expecto
-    open Galatea.App.Common
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-
-    open Galatea.App.ClientPanelScreenTestFixture
-
-    let tests =
-        testList
-            "context bar/unit"
-            [
-                testCase "Context bar segments fill the window, distinguish six portions, and reserve output"
-                <| fun () ->
-                    let value =
-                        { QueryResponseFixtures.context with
-                            context_window = 200000L
-                            usable_window = 184000L
-                            reserved_output = 16000L
-                            estimated_input = 92000L
-                            system_instructions_tokens = 10000L
-                            builtin_tools_tokens = 20000L
-                            mcp_tools_tokens = 0L
-                            user_tokens = 30000L
-                            assistant_tokens = 10000L
-                            summary_and_notices_tokens = 0L
-                            tool_results_tokens = 22000L
+                let ansi =
+                    TerminalTheme.resolve
+                        ClientTheme.Auto
+                        { TerminalCapabilities.Unknown with
+                            Background = Some(18uy, 20uy, 26uy)
+                            Output =
+                                { TerminalCapabilities.Unknown.Output with
+                                    ColorDepth = Palette16
+                                }
                         }
 
-                    let segments = ContextPanel.segments 100 value
-                    Expect.equal (List.sumBy snd segments) 100 "fills exactly one window"
+                for palette in [ palette; TerminalTheme.createForBackground None; ansi ] do
+                    let rect = { X = 0; Y = 0; Width = 30; Height = 2 }
+                    let tree = UiLayout.arrange UiViewState.Empty "list" list rect rect
+
+                    let buffer =
+                        drawArranged (TerminalTheme.theme palette) UiViewState.Empty "list" ValueNone 30 2 tree
 
                     Expect.equal
-                        (List.map fst segments)
-                        [ '▓'; '█'; '▒'; '▥'; '░'; '╳' ]
-                        "categories have distinct glyphs"
+                        buffer[2, 0].Style.Foreground
+                        palette.SectionHeader
+                        "section headings use the header role"
 
-                    Expect.equal (segments |> List.last |> snd) 8 "reserved output is distinct from free usable space"
+                    Expect.isTrue
+                        ((buffer[2, 0].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                        "headings retain typographic weight"
 
-                    let state =
-                        initial ()
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view |> ConversationState.bind ("context-session")))
-                        |> PanelRouter.openPanel (PanelPage.Context(Some value))
+                    Expect.equal buffer[0, 1].Text "❯" "crisp cursor"
 
-                    let actions = ResizeArray<ClientAction>()
-                    let screen, tree = frame 110 32 actions.Add state
-                    Expect.stringContains screen "reserved output" "visual legend"
-                    Expect.stringContains screen "(92k / 184k usable)" "header uses compact tokens"
-                    Expect.isFalse (screen.Contains "[Compact]") "compact is in the keybar"
-                    Expect.isFalse (screen.Contains "[Tools]") "tools is in the keybar"
-                    let lines = screen.Split('\n')
-                    let breakdown = lines |> Array.findIndex (fun line -> line.Contains "Breakdown")
-                    let spend = lines |> Array.findIndex (fun line -> line.Contains "Session spend")
-                    Expect.isLessThan breakdown spend "spend follows breakdown vertically"
-                    Expect.stringContains screen "cache" "cache summary in title"
+                    Expect.equal
+                        buffer[0, 1].Style.Foreground
+                        palette.SecondaryAccent
+                        "cursor carries the identity accent"
 
-                    let bindings = configured (find (state.panel.Value.ControlKey "scroll") tree)
+                    Expect.equal buffer[2, 1].Style.Foreground palette.Foreground "selected text uses the foreground"
 
-                    for key in [ "c"; "t" ] do
-                        bindings.TryFind(KeyChord.tryParse key |> Option.get)
-                        |> Option.get
-                        |> fun action -> action ()
+                    Expect.isTrue
+                        ((buffer[2, 1].Style.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
+                        "selection uses weight"
 
-                    let flattened =
-                        actions
-                        |> Seq.collect (function
-                            | ClientAction.PanelGesture(_, actions) -> actions
-                            | action -> [ action ])
-                        |> Seq.toList
+                    if palette.SelectionTint = Color.Default then
+                        Expect.equal buffer[2, 1].Style.Background Color.Default "ANSI selection stays on native canvas"
 
-                    Expect.contains flattened (ClientAction.CompactContext None) "c compacts directly"
+                        Expect.isTrue
+                            ((buffer[2, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
+                            "ANSI selection has an inverse-text fallback"
 
-                    Expect.contains flattened ClientAction.BrowseTools "t opens tools directly"
-            ]
+                        Expect.isFalse
+                            ((buffer[29, 1].Style.Attributes &&& TextAttributes.Reverse = TextAttributes.Reverse))
+                            "fallback never inverts the whole row"
+                    else
+                        Expect.notEqual
+                            buffer[2, 1].Style.Background
+                            palette.Selection
+                            "OSC 11 selection uses a subtle tint"
+            testCase "native composer and its symmetric hairlines keep terminal background"
+            <| fun () ->
+                let state = ready ()
+                let buffer, tree = render 100 24 false state
+                let editor = bounds ComposerControl.Editor.key tree
+                Expect.equal (bounds "composer:horizon" tree).Y (editor.Y - 1) "top frame hugs editor"
+
+                Expect.equal
+                    (bounds "footer.supporting" tree).Y
+                    (editor.Y + editor.Height)
+                    "datum closes immediately below"
+
+                Expect.stringStarts
+                    (buffer.RowText editor.Y)
+                    "❯ Message Galatea"
+                    "placeholder starts at the prompt width"
+
+                for y in editor.Y - 1 .. editor.Y + editor.Height do
+                    for x in 0..99 do
+                        Expect.equal buffer[x, y].Style.Background Color.Default "native canvas stays native"
+            testCase "context gauge thresholds and compact telemetry fill the horizon"
+            <| fun () ->
+                let horizon ratio =
+                    ready ()
+                    |> note (
+                        ServerFrame.Event(
+                            HostEvent.Session
+                                { session with
+                                    context =
+                                        { session.context with
+                                            estimated_tokens = Some ratio
+                                        }
+                                }
+                        )
+                    )
+                    |> BottomChrome.horizonSpans palette 100 0
+
+                for tokens, color in
+                    [
+                        84000L, palette.Gauge
+                        85000L, palette.GaugeWarning
+                        95000L, palette.GaugeError
+                    ] do
+                    let spans = horizon tokens
+
+                    Expect.equal
+                        (spans |> List.find (fun span -> span.Text.Contains "▰")).Style.Foreground
+                        color
+                        "gauge pressure threshold"
+
+                    Expect.equal (spansText spans |> TextWidth.measure) 100 "full-width optical instrument"
+
+                for tokens, percent in [ 9000L, "9%"; 99000L, "99%"; 100000L, "100%" ] do
+                    let spans = horizon tokens
+                    Expect.stringContains (spansText spans) (" · " + percent + " · ") "compact percentage"
+                    Expect.equal (spansText spans |> TextWidth.measure) 100 "the track still fills the row"
+
+                Expect.stringContains
+                    (horizon 18000L |> spansText)
+                    " · 12k tok"
+                    "unbudgeted tokens follow a single separator"
+            testCase "empty draft retains the landing hero under slash and omni overlays"
+            <| fun () ->
+                let initial = ClientState.create "/project" "draft"
+
+                for shown in
+                    [
+                        initial |> apply ClientAction.ToggleOmniPalette
+                        initial
+                        |> apply (ClientAction.SetEditor(EditorKey.Message "draft", TextEditor "/"))
+                    ] do
+                    let _, tree = render 100 40 false shown
+
+                    let rec conversation (node: Arranged) =
+                        if node.Element.Key = "conversation" then
+                            Some node
+                        else
+                            node.Children |> List.tryPick conversation
+
+                    let node =
+                        conversation tree
+                        |> Option.defaultWith (fun () -> failtest "missing conversation")
+
+                    let buffer = CellBuffer(100, 40)
+
+                    match node.Element.Node with
+                    | Canvas spec -> spec.Draw(Painter(buffer, node.Bounds, node.Bounds))
+                    | _ -> failtest "expected the landing canvas"
+
+                    let screen =
+                        [ for y in 0 .. buffer.Height - 1 -> buffer.RowText y ] |> String.concat "\n"
+
+                    Expect.stringContains
+                        screen
+                        "/ commands · @ files · ! shell · ? shortcuts"
+                        "current landing hints survive overlays"
+
+                    Expect.isFalse (screen.Contains "@ reference") "obsolete sigil hints are absent"
+        ]
+
+
+open Galatea.App.ClientPanelScreenTestFixture
+
+let private contextBarTests =
+    testList
+        "context bar/unit"
+        [
+            testCase "Context bar segments fill the window, distinguish six portions, and reserve output"
+            <| fun () ->
+                let value =
+                    { QueryResponseFixtures.context with
+                        context_window = 200000L
+                        usable_window = 184000L
+                        reserved_output = 16000L
+                        estimated_input = 92000L
+                        system_instructions_tokens = 10000L
+                        builtin_tools_tokens = 20000L
+                        mcp_tools_tokens = 0L
+                        user_tokens = 30000L
+                        assistant_tokens = 10000L
+                        summary_and_notices_tokens = 0L
+                        tool_results_tokens = 22000L
+                    }
+
+                let segments = ContextPanel.segments 100 value
+                Expect.equal (List.sumBy snd segments) 100 "fills exactly one window"
+
+                Expect.equal (List.map fst segments) [ '▓'; '█'; '▒'; '▥'; '░'; '╳' ] "categories have distinct glyphs"
+
+                Expect.equal (segments |> List.last |> snd) 8 "reserved output is distinct from free usable space"
+
+                let state =
+                    initial ()
+                    |> ClientConversations.change "draft" (fun view ->
+                        (view |> ConversationState.bind ("context-session")))
+                    |> PanelRouter.openPanel (PanelPage.Context(Some value))
+
+                let actions = ResizeArray<ClientAction>()
+                let screen, tree = frame 110 32 actions.Add state
+                Expect.stringContains screen "reserved output" "visual legend"
+                Expect.stringContains screen "(92k / 184k usable)" "header uses compact tokens"
+                Expect.isFalse (screen.Contains "[Compact]") "compact is in the keybar"
+                Expect.isFalse (screen.Contains "[Tools]") "tools is in the keybar"
+                let lines = screen.Split('\n')
+                let breakdown = lines |> Array.findIndex (fun line -> line.Contains "Breakdown")
+                let spend = lines |> Array.findIndex (fun line -> line.Contains "Session spend")
+                Expect.isLessThan breakdown spend "spend follows breakdown vertically"
+                Expect.stringContains screen "cache" "cache summary in title"
+
+                let bindings = configured (find (state.panel.Value.ControlKey "scroll") tree)
+
+                for key in [ "c"; "t" ] do
+                    bindings.TryFind(KeyChord.tryParse key |> Option.get)
+                    |> Option.get
+                    |> fun action -> action ()
+
+                let flattened =
+                    actions
+                    |> Seq.collect (function
+                        | ClientAction.PanelGesture(_, actions) -> actions
+                        | action -> [ action ])
+                    |> Seq.toList
+
+                Expect.contains flattened (ClientAction.CompactContext None) "c compacts directly"
+
+                Expect.contains flattened ClientAction.BrowseTools "t opens tools directly"
+        ]
 
 
 let tests =
-    testList "client chrome" (existingTests @ [ Presentation.tests; ContextBar.tests ])
+    testList "client chrome" (existingTests @ [ presentationTests; contextBarTests ])

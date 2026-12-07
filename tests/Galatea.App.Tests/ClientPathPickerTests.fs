@@ -9,9 +9,8 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
-
-let private act action =
-    ClientTransition.update 0L (ClientEvent.Act action)
+open Galatea.App.ClientTransitionFixture
+open System.Collections.Generic
 
 let private directory =
     Path.GetFullPath(Path.Combine(Path.GetTempPath(), "galatea-picker"))
@@ -896,201 +895,6 @@ let private existingTests =
     ]
 
 
-module private PanelInteraction =
-
-    open System
-    open System.Collections.Generic
-    open Expecto
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-    open Galatea.TestSupport
-
-    open Galatea.App.ClientPanelTestFixture
-
-    let tests =
-        testList
-            "path picker gestures/unit"
-            [
-                for normal, typed in
-                    [
-                        for normal in [ false; true ] do
-                            for typed in [ ""; "src"; "/other" ] -> normal, typed
-                    ] do
-                    testCase (
-                        sprintf
-                            "PathPicker filter Escape preserves delayed directory read normal=%b query=%O"
-                            normal
-                            typed
-                    )
-                    <| fun () ->
-                        let loading, effects =
-                            if normal then
-                                picker () |> browse PathPickerAction.Home
-                            else
-                                initial ()
-                                |> act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
-
-                        let id =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.ReadPathPicker(id, _) -> Some id
-                                | _ -> None)
-
-                        let cleared =
-                            loading
-                            |> routeFocused "/"
-                            |> fst
-                            |> typeFocused typed
-                            |> fst
-                            |> routeFocused "Esc"
-                            |> fst
-
-                        let picker =
-                            match cleared.panel.Value.state with
-                            | PanelPage.PathPicker picker -> picker
-                            | _ -> failtest "picker expected"
-
-                        Expect.isSome picker.reading "filter clear keeps initial I/O"
-
-                        let listing =
-                            {
-                                directory = "/project"
-                                entries =
-                                    [
-                                        {
-                                            path = "/project/src"
-                                            name = "src"
-                                            kind = PathEntryKind.Directory
-                                            hidden = false
-                                        }
-                                    ]
-                                truncated = false
-                            }
-
-                        let loaded, _ =
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Directory(listing, None))))
-                                cleared
-
-                        let picker =
-                            match loaded.panel.Value.state with
-                            | PanelPage.PathPicker picker -> picker
-                            | _ -> failtest "picker expected"
-
-                        Expect.equal picker.root (Some listing) "delayed listing populates root and entries"
-                        Expect.isNone picker.reading "read completes"
-                        let screen, tree = frame 110 40 ignore loaded
-                        Expect.stringContains screen "src/" "directory entries render"
-
-                        match (find (PanelKeys.button PanelKind.PathPicker "path-select-folder") tree).Element.Node with
-                        | Button _ -> ()
-                        | _ -> failtest "folder selection must be enabled after loading"
-                testCase "PathPicker Alt arrows travel locally while its filter keeps bare Left"
-                <| fun () ->
-                    let picker =
-                        picker ()
-                        |> PanelRouter.update (fun panel ->
-                            match panel.state with
-                            | PanelPage.PathPicker state ->
-                                let history =
-                                    { state with
-                                        back = [ { directory = "/"; highlighted = None } ]
-                                        forward =
-                                            [
-                                                {
-                                                    directory = "/project/src"
-                                                    highlighted = None
-                                                }
-                                            ]
-                                    }
-
-                                { panel with
-                                    state = PanelPage.PathPicker history
-                                }
-                            | _ -> panel)
-
-                    for chord, expected in [ "Alt+Left", "/"; "Alt+Right", "/project/src" ] do
-                        let next, effects = routeFocused chord picker
-                        Expect.equal next.panel.Value.name PanelKind.PathPicker "the picker remains open"
-
-                        match effects with
-                        | [ ClientEffect.ReadPathPicker(_, PathPickerRead.List directory) ] ->
-                            Expect.equal directory expected "the picker travels to its history entry"
-                        | other -> failtestf "Expected a single path read, got %O" other
-
-                    let filtering = picker |> routeFocused "/" |> fst |> typeFocused "abc" |> fst
-                    let moved, effects = routeFocused "Left" filtering
-                    Expect.equal moved.panel.Value.name PanelKind.PathPicker "bare Left stays in the filter"
-
-                    Expect.equal
-                        (ClientEditors.pageEditor moved.panel.Value FormField.PathFilter "").Cursor
-                        2
-                        "bare Left moves the filter cursor"
-
-                    Expect.isEmpty effects "caret motion sends no request"
-                testCase "PathPicker Escape cancels an explicit path submission before its late selection"
-                <| fun () ->
-                    let filtering = picker () |> routeFocused "/" |> fst |> typeFocused "/chosen" |> fst
-                    let submitted, effects = routeFocused "Enter" filtering
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.ReadPathPicker(id, _) -> Some id
-                            | _ -> None)
-
-                    let cleared = routeFocused "Esc" submitted |> fst
-
-                    let picker =
-                        match cleared.panel.Value.state with
-                        | PanelPage.PathPicker picker -> picker
-                        | _ -> failtest "picker expected"
-
-                    Expect.isNone picker.reading "Escape cancels the explicit path submission"
-
-                    let replied, effects =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
-                            cleared
-
-                    Expect.equal replied.panel cleared.panel "late path selection is ignored"
-                    Expect.isEmpty effects "cancelled path cannot apply a working directory"
-                testCase "path filter submit returns to tree and absolute path resolves asynchronously"
-                <| fun () ->
-                    let state = picker () |> apply (ClientAction.FocusPanelFilter FormField.PathFilter)
-
-                    let filtered, effects =
-                        invoke
-                            "Enter"
-                            (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
-                            (state |> set FormField.PathFilter "src")
-
-                    Expect.isEmpty effects "filter does not read disk"
-
-                    Expect.equal
-                        filtered.focusOrigin.key
-                        (Some(filtered.panel.Value.ControlKey(main PanelKind.PathPicker)))
-                        "returns to tree"
-
-                    let _, effects =
-                        invoke
-                            "Enter"
-                            (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
-                            (state |> set FormField.PathFilter "~/src")
-
-                    Expect.isTrue
-                        (effects
-                         |> List.exists (function
-                             | ClientEffect.ReadPathPicker(_, PathPickerRead.Resolve("~/src", PathPickerKind.Folder)) ->
-                                 true
-                             | _ -> false))
-                        "path jump retained"
-            ]
-
-
 let private staleWorker =
     testCaseTask "stale work leaves the path picker worker idle"
     <| fun () ->
@@ -1113,5 +917,189 @@ let private staleWorker =
             Expect.isTrue stayedIdle "rejecting stale work does not start the worker"
         }
 
+
+open Galatea.TestSupport
+open Galatea.App.ClientPanelTestFixture
+
+let private panelInteractionTests =
+    testList
+        "path picker gestures/unit"
+        [
+            for normal, typed in
+                [
+                    for normal in [ false; true ] do
+                        for typed in [ ""; "src"; "/other" ] -> normal, typed
+                ] do
+                testCase (
+                    sprintf "PathPicker filter Escape preserves delayed directory read normal=%b query=%O" normal typed
+                )
+                <| fun () ->
+                    let loading, effects =
+                        if normal then
+                            picker () |> browse PathPickerAction.Home
+                        else
+                            initial ()
+                            |> act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.ReadPathPicker(id, _) -> Some id
+                            | _ -> None)
+
+                    let cleared =
+                        loading
+                        |> routeFocused "/"
+                        |> fst
+                        |> typeFocused typed
+                        |> fst
+                        |> routeFocused "Esc"
+                        |> fst
+
+                    let picker =
+                        match cleared.panel.Value.state with
+                        | PanelPage.PathPicker picker -> picker
+                        | _ -> failtest "picker expected"
+
+                    Expect.isSome picker.reading "filter clear keeps initial I/O"
+
+                    let listing =
+                        {
+                            directory = "/project"
+                            entries =
+                                [
+                                    {
+                                        path = "/project/src"
+                                        name = "src"
+                                        kind = PathEntryKind.Directory
+                                        hidden = false
+                                    }
+                                ]
+                            truncated = false
+                        }
+
+                    let loaded, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Directory(listing, None))))
+                            cleared
+
+                    let picker =
+                        match loaded.panel.Value.state with
+                        | PanelPage.PathPicker picker -> picker
+                        | _ -> failtest "picker expected"
+
+                    Expect.equal picker.root (Some listing) "delayed listing populates root and entries"
+                    Expect.isNone picker.reading "read completes"
+                    let screen, tree = frame 110 40 ignore loaded
+                    Expect.stringContains screen "src/" "directory entries render"
+
+                    match (find (PanelKeys.button PanelKind.PathPicker "path-select-folder") tree).Element.Node with
+                    | Button _ -> ()
+                    | _ -> failtest "folder selection must be enabled after loading"
+            testCase "PathPicker Alt arrows travel locally while its filter keeps bare Left"
+            <| fun () ->
+                let picker =
+                    picker ()
+                    |> PanelRouter.update (fun panel ->
+                        match panel.state with
+                        | PanelPage.PathPicker state ->
+                            let history =
+                                { state with
+                                    back = [ { directory = "/"; highlighted = None } ]
+                                    forward =
+                                        [
+                                            {
+                                                directory = "/project/src"
+                                                highlighted = None
+                                            }
+                                        ]
+                                }
+
+                            { panel with
+                                state = PanelPage.PathPicker history
+                            }
+                        | _ -> panel)
+
+                for chord, expected in [ "Alt+Left", "/"; "Alt+Right", "/project/src" ] do
+                    let next, effects = routeFocused chord picker
+                    Expect.equal next.panel.Value.name PanelKind.PathPicker "the picker remains open"
+
+                    match effects with
+                    | [ ClientEffect.ReadPathPicker(_, PathPickerRead.List directory) ] ->
+                        Expect.equal directory expected "the picker travels to its history entry"
+                    | other -> failtestf "Expected a single path read, got %O" other
+
+                let filtering = picker |> routeFocused "/" |> fst |> typeFocused "abc" |> fst
+                let moved, effects = routeFocused "Left" filtering
+                Expect.equal moved.panel.Value.name PanelKind.PathPicker "bare Left stays in the filter"
+
+                Expect.equal
+                    (ClientEditors.pageEditor moved.panel.Value FormField.PathFilter "").Cursor
+                    2
+                    "bare Left moves the filter cursor"
+
+                Expect.isEmpty effects "caret motion sends no request"
+            testCase "PathPicker Escape cancels an explicit path submission before its late selection"
+            <| fun () ->
+                let filtering = picker () |> routeFocused "/" |> fst |> typeFocused "/chosen" |> fst
+                let submitted, effects = routeFocused "Enter" filtering
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.ReadPathPicker(id, _) -> Some id
+                        | _ -> None)
+
+                let cleared = routeFocused "Esc" submitted |> fst
+
+                let picker =
+                    match cleared.panel.Value.state with
+                    | PanelPage.PathPicker picker -> picker
+                    | _ -> failtest "picker expected"
+
+                Expect.isNone picker.reading "Escape cancels the explicit path submission"
+
+                let replied, effects =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
+                        cleared
+
+                Expect.equal replied.panel cleared.panel "late path selection is ignored"
+                Expect.isEmpty effects "cancelled path cannot apply a working directory"
+            testCase "path filter submit returns to tree and absolute path resolves asynchronously"
+            <| fun () ->
+                let state = picker () |> apply (ClientAction.FocusPanelFilter FormField.PathFilter)
+
+                let filtered, effects =
+                    invoke
+                        "Enter"
+                        (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
+                        (state |> set FormField.PathFilter "src")
+
+                Expect.isEmpty effects "filter does not read disk"
+
+                Expect.equal
+                    filtered.focusOrigin.key
+                    (Some(filtered.panel.Value.ControlKey(main PanelKind.PathPicker)))
+                    "returns to tree"
+
+                let _, effects =
+                    invoke
+                        "Enter"
+                        (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
+                        (state |> set FormField.PathFilter "~/src")
+
+                Expect.isTrue
+                    (effects
+                     |> List.exists (function
+                         | ClientEffect.ReadPathPicker(_, PathPickerRead.Resolve("~/src", PathPickerKind.Folder)) ->
+                             true
+                         | _ -> false))
+                    "path jump retained"
+        ]
+
+
 let tests =
-    testList "Settings path picker" (existingTests @ [ PanelInteraction.tests; testList "unit" [ staleWorker ] ])
+    testList "Settings path picker" (existingTests @ [ panelInteractionTests; testList "unit" [ staleWorker ] ])

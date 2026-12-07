@@ -13,8 +13,6 @@ open Galatea.Tui
 open Galatea.Terminal
 open Galatea.App.TerminalInteractionTests
 
-let private await (work: Task<'a>) = task { return! work }
-
 let private awaitUnit (work: Task) = task { return! work }
 
 let private read (reader: ClientConnectionFixture) cancellation =
@@ -68,12 +66,6 @@ let private next
 
     loop ()
 
-let private waitFor (presentation: TestPresentation) text cancellation =
-    task { return! await (presentation.WaitFor(text, cancellation)) }
-
-let private waitAbsent (presentation: TestPresentation) text cancellation =
-    task { return! await (presentation.WaitForAbsent(text, cancellation)) }
-
 let private waitSize (presentation: TestPresentation) columns rows (cancellation: CancellationToken) =
     task {
         let elapsed = System.Diagnostics.Stopwatch.StartNew()
@@ -99,32 +91,6 @@ let private rowOf (presentation: TestPresentation) (marker: string) =
     presentation.Screen.Split('\n')
     |> Array.tryFindIndex (fun row -> row.Contains(marker, StringComparison.Ordinal))
     |> Option.defaultWith (fun () -> failtestf "Missing %O. Screen:\n%s" marker presentation.Screen)
-
-let private waitUntil
-    (presentation: TestPresentation)
-    description
-    (check: unit -> bool)
-    (cancellation: CancellationToken)
-    =
-    task {
-        let elapsed = System.Diagnostics.Stopwatch.StartNew()
-        let limit = TimeSpan.FromSeconds 3.
-
-        while not (check ()) do
-            if elapsed.Elapsed >= limit then
-                failtestf
-                    "Expected %s. Focus=%O metric=%O editor=%O. Screen:\n%s"
-                    description
-                    presentation.FocusedRegion
-                    (presentation.FocusedNode |> Option.map _.MetricName)
-                    presentation.FocusedEditor
-                    presentation.Screen
-
-            cancellation.ThrowIfCancellationRequested()
-            do! Task.Delay(20, cancellation)
-
-        return ()
-    }
 
 let tests =
     testList
@@ -208,7 +174,7 @@ let tests =
                                 withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            do! waitFor presentation "▸ 0/12 · Checklist 01" token
+                                            do! presentation.WaitFor("▸ 0/12 · Checklist 01", token)
 
                                             do!
                                                 presentation.ClickControl(
@@ -241,12 +207,12 @@ let tests =
                                                     (sprintf "\u001b[<65;%d;%dM" (list.X + 3) (list.Y + 2))
                                             )
 
-                                            do! waitFor presentation "Checklist 12" token
+                                            do! presentation.WaitFor("Checklist 12", token)
 
                                             do! presentation.WaitForFocusedMetric(key, token)
                                             presentation.Push("\r")
                                             do! presentation.WaitForNoBounds(listKey, token)
-                                            do! waitAbsent presentation "Checklist 12" token
+                                            do! presentation.WaitForAbsent("Checklist 12", token)
                                             do! presentation.WaitForFocusedMetric(key, token)
                                             presentation.Push("\r")
                                             let! repeated = presentation.WaitForBounds(listKey, token)
@@ -263,7 +229,7 @@ let tests =
                                                 app.Invalidate())
 
                                             do! presentation.WaitForNoBounds(key, token)
-                                            do! waitFor presentation "preserved draft" token
+                                            do! presentation.WaitFor("preserved draft", token)
                                         })
                                     (fun () -> stopView app running)
                         }
@@ -279,38 +245,12 @@ let tests =
                             let initial = ClientState.create (Path.GetTempPath()) "main"
 
                             let session: SessionDetail =
-                                {
-                                    group_id = None
-                                    session = "s"
+                                { QueryResponseFixtures.snapshot "s" with
                                     selector = "main"
-                                    title = None
-                                    preview = ""
-                                    parent = None
-                                    state = SessionRunState.Idle
-                                    stepping = false
-                                    binding =
-                                        {
-                                            provider = None
-                                            model = "echo"
-                                            reasoning_effort = None
-                                            tools = []
-                                            permission_mode = SessionPermissionMode.Ask
-                                        }
-                                    todos = None
-                                    question = None
-                                    root = "s"
-                                    profile = None
+                                    binding.model = "echo"
                                     workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
-                                    head = None
-                                    budget_limit = None
-                                    revision = 0L
-                                    instance = "fixture"
-                                    tokens_charged = 0L
-                                    context =
-                                        {
-                                            estimated_tokens = Some 48000L
-                                            window_tokens = 200000L
-                                        }
+                                    context.estimated_tokens = Some 48000L
+                                    context.window_tokens = 200000L
                                 }
 
                             let state =
@@ -405,21 +345,23 @@ let tests =
                                             do! presentation.ClickControl("horizon.context", token)
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "context mouse activation"
-                                                    (fun () -> actions.Count = 1)
-                                                    token
+                                                presentation.WaitUntil(
+                                                    "context mouse activation",
+                                                    (fun () -> actions.Count = 1),
+                                                    token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             do! presentation.WaitForFocusedMetric("horizon.context", token)
                                             presentation.Push("\r ")
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "context keyboard activation"
-                                                    (fun () -> actions.Count = 3)
-                                                    token
+                                                presentation.WaitUntil(
+                                                    "context keyboard activation",
+                                                    (fun () -> actions.Count = 3),
+                                                    token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             Expect.all
                                                 actions
@@ -450,13 +392,13 @@ let tests =
                                 (Galatea.TestSupport.withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            do! waitFor presentation "❯ " cancellation.Token
+                                            do! presentation.WaitFor("❯ ", cancellation.Token)
                                             presentation.Push "!printf hello"
-                                            do! waitFor presentation "Enter run" cancellation.Token
+                                            do! presentation.WaitFor("Enter run", cancellation.Token)
 
                                             do! presentation.TabToMetric("composer:sharing", cancellation.Token)
 
-                                            do! waitFor presentation "Enter keep output local" cancellation.Token
+                                            do! presentation.WaitFor("Enter keep output local", cancellation.Token)
 
                                             Expect.isFalse
                                                 (presentation.ScreenContains "Enter run")
@@ -464,7 +406,7 @@ let tests =
 
                                             presentation.Push "\r"
 
-                                            do! waitFor presentation "Enter share output" cancellation.Token
+                                            do! presentation.WaitFor("Enter share output", cancellation.Token)
 
                                             do! presentation.TabToMetric("composer:editor", cancellation.Token)
 
@@ -477,11 +419,12 @@ let tests =
                                             presentation.Push "\u001b"
 
                                             return!
-                                                waitUntil
-                                                    presentation
-                                                    "Escape returns to input"
-                                                    (fun () -> presentation.FocusedRegion = Some "composer")
-                                                    cancellation.Token
+                                                presentation.WaitUntil(
+                                                    "Escape returns to input",
+                                                    (fun () -> presentation.FocusedRegion = Some "composer"),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                         })
                                     (fun () ->
@@ -515,41 +458,44 @@ let tests =
                                 (Galatea.TestSupport.withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            do! waitFor presentation "❯ " cancellation.Token
+                                            do! presentation.WaitFor("❯ ", cancellation.Token)
                                             presentation.Push(String.replicate 31 "x")
-                                            do! waitFor presentation "Enter send" cancellation.Token
+                                            do! presentation.WaitFor("Enter send", cancellation.Token)
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "one text row and visible cursor"
+                                                presentation.WaitUntil(
+                                                    "one text row and visible cursor",
                                                     (fun () ->
                                                         presentation.Bounds "composer:editor"
                                                         |> Option.exists (fun bounds -> bounds.Height = 1)
-                                                        && presentation.TerminalCursor.IsSome)
-                                                    cancellation.Token
+                                                        && presentation.TerminalCursor.IsSome),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             presentation.Push "x"
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "wrapped insertion point"
+                                                presentation.WaitUntil(
+                                                    "wrapped insertion point",
                                                     (fun () ->
                                                         presentation.Bounds "composer:editor"
-                                                        |> Option.exists (fun bounds -> bounds.Height = 2))
-                                                    cancellation.Token
+                                                        |> Option.exists (fun bounds -> bounds.Height = 2)),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             presentation.Push "\u0010help"
-                                            do! waitFor presentation "❯ help" cancellation.Token
+                                            do! presentation.WaitFor("❯ help", cancellation.Token)
                                             presentation.Push "\r"
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "Help focus"
-                                                    (fun () -> presentation.FocusedRegion = Some "panel")
-                                                    cancellation.Token
+                                                presentation.WaitUntil(
+                                                    "Help focus",
+                                                    (fun () -> presentation.FocusedRegion = Some "panel"),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             presentation.Push("\t")
                                             do! Task.Delay(50, cancellation.Token)
@@ -562,25 +508,27 @@ let tests =
                                             presentation.Push "\u001b"
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "Help dismissed"
+                                                presentation.WaitUntil(
+                                                    "Help dismissed",
                                                     (fun () ->
                                                         presentation.FocusedRegion = Some "composer"
-                                                        && presentation.Bounds "panel:scroll" |> Option.isNone)
-                                                    cancellation.Token
+                                                        && presentation.Bounds "panel:scroll" |> Option.isNone),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
-                                            do! waitFor presentation "Enter send" cancellation.Token
+                                            do! presentation.WaitFor("Enter send", cancellation.Token)
 
                                             do! presentation.TabToMetric("conversation", cancellation.Token)
                                             presentation.Push "\u001b"
 
                                             do!
-                                                waitUntil
-                                                    presentation
-                                                    "reading Escape restores composer"
-                                                    (fun () -> presentation.FocusedRegion = Some "composer")
-                                                    cancellation.Token
+                                                presentation.WaitUntil(
+                                                    "reading Escape restores composer",
+                                                    (fun () -> presentation.FocusedRegion = Some "composer"),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
 
                                             for columns, rows in [ 40, 8; 80, 24; 40, 12 ] do

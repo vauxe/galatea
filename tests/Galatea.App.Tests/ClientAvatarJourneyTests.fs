@@ -1,5 +1,6 @@
 module Galatea.App.ClientAvatarJourneyTests
 
+open Galatea.App.Fixtures
 open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
@@ -88,7 +89,7 @@ let private parkedPmx display =
                     Expect.isFalse (diagnosticsParked ()) "the settled request is in flight"
                     let redraws = Volatile.Read(&invalidations)
                     settledFrames.Release() |> ignore
-                    do! waitFor label (fun () -> Volatile.Read(&invalidations) > redraws)
+                    do! Fixtures.eventually 5. label (fun () -> Volatile.Read(&invalidations) > redraws)
                     view.BeforeFrame() |> ignore
                     Expect.isTrue (diagnosticsParked ()) "the current settled frame has been accepted"
                     do! assertQuiet ()
@@ -100,7 +101,7 @@ let private parkedPmx display =
             advance 2.
 
             do!
-                waitFor "sleep ease-in" (fun () ->
+                Fixtures.eventually 5. "sleep ease-in" (fun () ->
                     renderer.Requests
                     |> Array.exists (fun request ->
                         request.State.Presence = AvatarPresence.Sleeping
@@ -108,7 +109,7 @@ let private parkedPmx display =
                         && request.MotionActive))
 
             advance 2.
-            do! waitFor "settled request" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
+            do! Fixtures.eventually 5. "settled request" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
             do! acceptSettled "settled completion"
 
             view.PublishScenario(81, 24, avatar, snapshot, scrimsFollow = true)
@@ -125,7 +126,7 @@ let private parkedPmx display =
                 task {
                     let before = renderer.Requests.Length
                     do! change ()
-                    do! waitFor label (fun () -> renderer.Requests.Length > before)
+                    do! Fixtures.eventually 5. label (fun () -> renderer.Requests.Length > before)
                     do! acceptSettled label
                     let requests = renderer.Requests[before..]
                     Expect.hasLength requests 1 label
@@ -195,7 +196,7 @@ let private parkedPmx display =
             advance 25.
             let parkedAt = renderer.Requests.Length
             view.NotifyUserActivity()
-            do! waitFor "wake from park" (fun () -> renderer.Requests.Length > parkedAt)
+            do! Fixtures.eventually 5. "wake from park" (fun () -> renderer.Requests.Length > parkedAt)
             let waking = renderer.Requests[parkedAt]
             Expect.equal waking.State.Presence AvatarPresence.Awake "input wakes"
             Expect.equal waking.State.PresenceFrom 1.f "wake starts from the settled blend"
@@ -206,7 +207,7 @@ let private parkedPmx display =
             advance 1.3
 
             do!
-                waitFor "calm again after waking" (fun () ->
+                Fixtures.eventually 5. "calm again after waking" (fun () ->
                     let request = renderer.Requests |> Array.last
                     request.State.Presence = AvatarPresence.Awake && not request.MotionActive)
 
@@ -288,14 +289,14 @@ let private journeys =
                             do! reload ()
 
                             do!
-                                waitFor "recovery clears discovery progress" (fun () ->
+                                Fixtures.eventually 5. "recovery clears discovery progress" (fun () ->
                                     owner.State.feedback.progress.IsNone)
 
                             Directory.CreateDirectory broken |> ignore
                             do! reload ()
 
                             do!
-                                waitFor "the warning is reported again" (fun () ->
+                                Fixtures.eventually 5. "the warning is reported again" (fun () ->
                                     owner.State.feedback.progress = Some warning)
 
                             let! accepted =
@@ -364,7 +365,7 @@ let private journeys =
                     let waitForCharacter id =
                         task {
                             do!
-                                waitFor $"selected character %s{id}" (fun () ->
+                                Fixtures.eventually 5. $"selected character %s{id}" (fun () ->
                                     (DirectorInput.resolveCompanion owner.State |> Option.map _.Id) = Some id)
 
                             Expect.equal
@@ -374,7 +375,7 @@ let private journeys =
                         }
 
                     let waitForArtwork id color =
-                        waitFor $"ready artwork for %s{id}" (fun () ->
+                        Fixtures.eventually 5. $"ready artwork for %s{id}" (fun () ->
                             terminal.Cell(42, 12)
                             |> Option.exists (fun cell -> cell.Background = Nullable color))
 
@@ -508,7 +509,7 @@ let private journeys =
                             do! terminal.WaitFor("[m display]", lifetime.Token)
 
                             do!
-                                waitFor "pickable character before deleting a pose" (fun () ->
+                                Fixtures.eventually 5. "pickable character before deleting a pose" (fun () ->
                                     terminal.Cell(42, 12)
                                     |> Option.exists (fun cell ->
                                         cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
@@ -535,12 +536,12 @@ let private journeys =
                             terminal.Push "\t"
 
                             do!
-                                waitFor "fallback Tab persists a healthy pack" (fun () ->
+                                Fixtures.eventually 5. "fallback Tab persists a healthy pack" (fun () ->
                                     let preferences = ClientPreferences.load packs.Preferences |> ok
                                     preferences.companion.Mode = CompanionMode.Character "claude")
 
                             do!
-                                waitFor "healthy character replaces the fallback" (fun () ->
+                                Fixtures.eventually 5. "healthy character replaces the fallback" (fun () ->
                                     terminal.Cell(42, 12)
                                     |> Option.exists (fun cell ->
                                         cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
@@ -649,7 +650,7 @@ let private journeys =
                             let expected = if value = "" then None else Some value
 
                             do!
-                                waitFor "preferences saved" (fun () ->
+                                Fixtures.eventually 5. "preferences saved" (fun () ->
                                     let actual =
                                         (ClientPreferences.load packs.Preferences |> ok).avatar |> Option.map _.Model
 
@@ -669,7 +670,7 @@ let private journeys =
                                 do! choose model
 
                                 do!
-                                    waitFor "PMX rendering" (fun () ->
+                                    Fixtures.eventually 5. "PMX rendering" (fun () ->
                                         renderers.Count = round
                                         && (renderers.ToArray() |> Array.item (round - 1)).Requests.Length > 0)
 
@@ -677,7 +678,7 @@ let private journeys =
                                 do! terminal.WaitFor("[Tab view]", lifetime.Token)
 
                                 do!
-                                    waitFor "PMX stage replaces companion color" (fun () ->
+                                    Fixtures.eventually 5. "PMX stage replaces companion color" (fun () ->
                                         terminal.Cell(42, 12)
                                         |> Option.exists (fun cell ->
                                             cell.Background = Nullable(TestColor.FromRgb(0uy, 0uy, 0uy))))
@@ -686,7 +687,7 @@ let private journeys =
                                 do! choose ""
 
                                 do!
-                                    waitFor "PMX released" (fun () ->
+                                    Fixtures.eventually 5. "PMX released" (fun () ->
                                         (renderers.ToArray() |> Array.item (round - 1)).Disposals = 1)
 
                                 let previous = renderers.ToArray()[round - 1]
@@ -695,7 +696,7 @@ let private journeys =
                                 do! terminal.WaitFor("[m display]", lifetime.Token)
 
                                 do!
-                                    waitFor "companion color restored" (fun () ->
+                                    Fixtures.eventually 5. "companion color restored" (fun () ->
                                         terminal.Cell(42, 12)
                                         |> Option.exists (fun cell ->
                                             cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
@@ -818,7 +819,7 @@ let private journeys =
                                 do! presentation.WaitFor(expected, cancellation.Token)
 
                                 do!
-                                    waitFor $"compact stage hints at %d{columns} columns" (fun () ->
+                                    Fixtures.eventually 5. $"compact stage hints at %d{columns} columns" (fun () ->
                                         stageAt columns
                                         && presentation.ScreenContains expected
                                         && not (presentation.ScreenContains absent))
@@ -826,7 +827,7 @@ let private journeys =
                             presentation.Resize(80, 24)
 
                             do!
-                                waitFor "full stage hints" (fun () ->
+                                Fixtures.eventually 5. "full stage hints" (fun () ->
                                     stageAt 80 && presentation.ScreenContains "[c color]")
 
                             Expect.isFalse (presentation.ScreenContains "Arrows orbit") "2D has no orbit hint"
@@ -843,12 +844,16 @@ let private journeys =
                             presentation.Push "m"
 
                             do!
-                                waitFor "Pixel half blocks" (fun () ->
+                                Fixtures.eventually 5. "Pixel half blocks" (fun () ->
                                     center () |> Option.exists (fun cell -> cell.Text = "▀"))
 
                             Expect.equal (saved ()).Display CellDisplay.Pixel "Pixel saved before rendering"
                             presentation.Push "m"
-                            do! waitFor "Braille sprite-colored dots" (fun () -> center () |> Option.exists isDot)
+
+                            do!
+                                Fixtures.eventually 5. "Braille sprite-colored dots" (fun () ->
+                                    center () |> Option.exists isDot)
+
                             let braille = center () |> Option.get
                             Expect.equal (saved ()).Display CellDisplay.Braille "Braille saved before rendering"
 
@@ -882,7 +887,7 @@ let private journeys =
                             presentation.Push "\u001b[99;2u"
 
                             do!
-                                waitFor "Mono theme-colored dots" (fun () ->
+                                Fixtures.eventually 5. "Mono theme-colored dots" (fun () ->
                                     center ()
                                     |> Option.exists (fun cell ->
                                         cell.Text = braille.Text && cell.Foreground <> braille.Foreground))
@@ -922,7 +927,7 @@ let private journeys =
                                 )
 
                             do!
-                                waitFor "Companion row selected" (fun () ->
+                                Fixtures.eventually 5. "Companion row selected" (fun () ->
                                     presentation.FocusedListItem
                                     |> Option.exists (fun row ->
                                         row.Contains("Companion")
@@ -933,7 +938,7 @@ let private journeys =
                             presentation.Push "\u001b[C"
 
                             do!
-                                waitFor "character saved" (fun () ->
+                                Fixtures.eventually 5. "character saved" (fun () ->
                                     (ClientPreferences.load packs.Preferences |> ok).companion.Mode =
                                         CompanionMode.Character "claude")
 
@@ -944,39 +949,39 @@ let private journeys =
                                 presentation.Push "\u001b[C"
 
                                 do!
-                                    waitFor $"%s{display.Key} display saved" (fun () ->
+                                    Fixtures.eventually 5. $"%s{display.Key} display saved" (fun () ->
                                         (saved ()).Display = display
                                         && presentation.ScreenContains $"‹ %s{display.Key} ›")
 
                             presentation.Push "\u001b[B"
 
                             do!
-                                waitFor "color row selected" (fun () ->
+                                Fixtures.eventually 5. "color row selected" (fun () ->
                                     presentation.FocusedListItem
                                     |> Option.exists (fun row -> row.Contains "Companion color"))
 
                             presentation.Push "\u001b[C"
 
                             do!
-                                waitFor "Color saved" (fun () ->
+                                Fixtures.eventually 5. "Color saved" (fun () ->
                                     (saved ()).Color = StageColor.Color && presentation.ScreenContains "‹ color ›")
 
                             presentation.Push "\u001b[C"
 
                             do!
-                                waitFor "Mono saved again" (fun () ->
+                                Fixtures.eventually 5. "Mono saved again" (fun () ->
                                     (saved ()).Color = StageColor.Mono && presentation.ScreenContains "‹ mono ›")
 
                             presentation.Push "\u001b[B\u001b[C"
 
                             do!
-                                waitFor "emotes saved" (fun () ->
+                                Fixtures.eventually 5. "emotes saved" (fun () ->
                                     not (ClientPreferences.load packs.Preferences |> ok).companion.Emotes)
 
                             presentation.Push "\u001b"
 
                             do!
-                                waitFor "Config filter cleared" (fun () ->
+                                Fixtures.eventually 5. "Config filter cleared" (fun () ->
                                     not (presentation.ScreenContains "[Esc Clear filter]"))
 
                             presentation.Push "\u001b"
@@ -999,18 +1004,18 @@ let private journeys =
                             presentation.Push "\u001b[200~mcMC\u001b[201~ \r\u0010\u001bp"
                             presentation.Resize(19, 24)
                             do! presentation.WaitFor("[Esc show UI]", cancellation.Token)
-                            do! waitFor "narrow hidden stage" (fun () -> stageAt 19)
+                            do! Fixtures.eventually 5. "narrow hidden stage" (fun () -> stageAt 19)
 
                             Expect.isFalse (presentation.ScreenContains "❯ ") "narrow resize keeps the stage hidden"
 
                             presentation.Resize(80, 24)
-                            do! waitFor "stage restored to 80 columns" (fun () -> stageAt 80)
+                            do! Fixtures.eventually 5. "stage restored to 80 columns" (fun () -> stageAt 80)
                             Expect.equal (saved ()).Color beforePaste.Color "paste leaves color alone"
                             Expect.equal (saved ()).Display beforePaste.Display "paste leaves display alone"
                             presentation.Push "m"
 
                             do!
-                                waitFor "Pixel saved from the hidden stage" (fun () ->
+                                Fixtures.eventually 5. "Pixel saved from the hidden stage" (fun () ->
                                     (saved ()).Display = CellDisplay.Pixel)
                         }
 
@@ -1044,7 +1049,7 @@ let private journeys =
                                     let! _ = restarted.WaitForBounds(stage, restartedLifetime.Token)
 
                                     do!
-                                        waitFor "Pixel restored on restart" (fun () ->
+                                        Fixtures.eventually 5. "Pixel restored on restart" (fun () ->
                                             restarted.Cell(40, 12) |> Option.exists (fun cell -> cell.Text = "▀"))
 
                                     restarted.Push "/config\r"

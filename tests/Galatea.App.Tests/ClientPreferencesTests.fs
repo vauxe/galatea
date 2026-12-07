@@ -1,5 +1,6 @@
 module Galatea.App.ClientPreferencesTests
 
+open Galatea.App.Fixtures
 open System
 open System.Diagnostics
 open System.IO
@@ -10,22 +11,6 @@ open Expecto
 open Galatea.Avatar
 open Galatea.Terminal
 open Galatea.Tui
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%O" error
-
-let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-client-preferences-" + Guid.NewGuid().ToString("N"))
-
-    Directory.CreateDirectory root |> ignore
-
-    try
-        action root
-    finally
-        Directory.Delete(root, true)
 
 let private copyText text =
     let local name =
@@ -61,7 +46,7 @@ let private integration =
                     "no binding uses F1 through F12"
             testCase "notification preferences round-trip and default to Desktop for older files"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
                     let path = Path.Combine(root, "tui.json")
                     File.WriteAllText(path, "{}")
 
@@ -84,7 +69,7 @@ let private integration =
 
             testCase "backdrop_dim defaults to 60, omits the default and validates integer bounds"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
                     let path = Path.Combine(root, "tui.json")
                     File.WriteAllText(path, "{}")
                     Expect.equal (ClientPreferences.load path |> ok).backdropDim 60 "old files use the new default"
@@ -119,7 +104,7 @@ let private integration =
 
             testCase "preferences reads enforce the byte limit and UTF-8"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
                     let path = Path.Combine(root, "preferences.json")
 
                     Expect.equal
@@ -167,7 +152,7 @@ let private integration =
                             "links are refused even if the target is missing")
             testCase "missing fields use defaults and removed or malformed fields are rejected"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
                     let path = Path.Combine(root, "preferences.json")
                     File.WriteAllText(path, "{}")
 
@@ -217,7 +202,7 @@ let private integration =
                             ("removed avatar field " + removed))
             testCase "preferences save writes atomically, round-trips avatar options, and enforces safety limits"
             <| fun () ->
-                temporary (fun root ->
+                Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
                     let nestedDir = Path.Combine(root, "nested")
                     let nested = Path.Combine(nestedDir, "tui.json")
 
@@ -635,7 +620,7 @@ let private integration =
 let private updateCorruptPreferences =
     testCase "updates replace corrupt preferences and refuse links"
     <| fun () ->
-        temporary (fun root ->
+        Fixtures.withDirectorySync "galatea-client-preferences-" (fun root ->
             let path = Path.Combine(root, "tui.json")
 
             let edit (prefs: ClientPreferences) =

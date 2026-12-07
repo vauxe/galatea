@@ -3,9 +3,7 @@ module Galatea.App.ClientRequestStateTests
 open Expecto
 open Galatea.Protocol
 open Galatea.Tui
-
-let private apply action state =
-    (ClientTransition.update 0L) (ClientEvent.Act action) state
+open Galatea.App.ClientTransitionFixture
 
 let private requests effects =
     effects
@@ -99,8 +97,8 @@ let tests =
                     <| fun _ ->
                         let state = ClientState.create (TestPaths.absolutePath "/project") "draft"
                         let action = ClientAction.OpenPanel PanelKind.Hub
-                        let first, firstEffects = apply action state
-                        let second, secondEffects = apply action state
+                        let first, firstEffects = act action state
+                        let second, secondEffects = act action state
                         Expect.equal first.requestSequence second.requestSequence "allocation is a state transition"
 
                         let signature effects =
@@ -123,16 +121,16 @@ let tests =
                     testCase "empty draft identifiers are replayable and unique across transitions"
                     <| fun _ ->
                         let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
-                        let first, _ = apply (ClientAction.NewSession "") initial
-                        let replay, _ = apply (ClientAction.NewSession "") initial
-                        let next, _ = apply (ClientAction.NewSession "") first
+                        let first, _ = act (ClientAction.NewSession "") initial
+                        let replay, _ = act (ClientAction.NewSession "") initial
+                        let next, _ = act (ClientAction.NewSession "") first
                         Expect.equal first.selected replay.selected "same input gives same draft"
                         Expect.notEqual first.selected next.selected "later draft has another identity"
                     testCase "independent client namespaces do not collide"
                     <| fun _ ->
                         let run () =
                             ClientState.create (TestPaths.absolutePath "/project") "draft"
-                            |> apply (ClientAction.OpenPanel PanelKind.Hub)
+                            |> act (ClientAction.OpenPanel PanelKind.Hub)
                             |> snd
                             |> requests
                             |> List.pick (function
