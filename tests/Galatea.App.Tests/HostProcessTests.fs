@@ -663,6 +663,74 @@ let private cliTests =
                             (CliArgs.parse root [| flag; "--workdir"; directory |])
                             "absolute path validation returns an expected refusal")
 
+            testCase "migrate CLI parses --dry-run positions, end-of-options, help, and rejects invalid arguments"
+            <| fun () ->
+                let parse args =
+                    CliArgs.migrate (Array.ofList ("migrate" :: args))
+
+                for args, expected in
+                    [
+                        [ "/old"; "/new" ],
+                        {
+                            oldDirectory = "/old"
+                            newDirectory = "/new"
+                            dryRun = false
+                        }
+                        [ "/old"; "/new"; "--dry-run" ],
+                        {
+                            oldDirectory = "/old"
+                            newDirectory = "/new"
+                            dryRun = true
+                        }
+                        [ "--dry-run"; "/old"; "/new" ],
+                        {
+                            oldDirectory = "/old"
+                            newDirectory = "/new"
+                            dryRun = true
+                        }
+                        [ "/old"; "--dry-run"; "/new" ],
+                        {
+                            oldDirectory = "/old"
+                            newDirectory = "/new"
+                            dryRun = true
+                        }
+                        [ "--"; "-old"; "-new" ],
+                        {
+                            oldDirectory = "-old"
+                            newDirectory = "-new"
+                            dryRun = false
+                        }
+                        [ "--dry-run"; "--"; "-old"; "-new" ],
+                        {
+                            oldDirectory = "-old"
+                            newDirectory = "-new"
+                            dryRun = true
+                        }
+                    ] do
+                    Expect.equal (parse args) (Ok expected) (sprintf "valid migrate args %O" args)
+
+                for bad in
+                    [
+                        []
+                        [ "/old" ]
+                        [ "--dry-run" ]
+                        [ "--dry-run"; "/old" ]
+                        [ "/old"; "/new"; "/extra" ]
+                        [ "/old"; "/new"; "--dry-run"; "--dry-run" ]
+                        [ "/old"; "/new"; "--unknown" ]
+                        [ "--unknown"; "/old"; "/new" ]
+                        [ ""; "/new" ]
+                        [ "/old"; "   " ]
+                        [ "--"; "/old" ]
+                        [ "--"; "/old"; "/new"; "/extra" ]
+                    ] do
+                    Expect.isError (parse bad) (sprintf "invalid migrate args %O" bad)
+
+                Expect.isTrue (CliArgs.isHelp [| "migrate"; "--help" |]) "migrate --help detected"
+                Expect.isTrue (CliArgs.isHelp [| "migrate"; "-h" |]) "migrate -h detected"
+                Expect.isTrue (CliArgs.isHelp [| "migrate"; "/old"; "/new"; "--help" |]) "trailing --help detected"
+                Expect.isFalse (CliArgs.isHelp [| "migrate"; "--"; "--help"; "/new" |]) "-- terminates help detection"
+
         ]
 
 let private printAdmissionTests =

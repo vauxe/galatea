@@ -34,6 +34,13 @@ type internal CliInvocation =
     | Attach of SessionSelection
     | Print of PrintOptions
 
+type internal MigrateOptions =
+    {
+        oldDirectory: string
+        newDirectory: string
+        dryRun: bool
+    }
+
 module internal CliArgs =
     let setup =
         function
@@ -211,6 +218,38 @@ module internal CliArgs =
             RequestChecks.identity "session" session
             |> Result.map (fun id -> id, args.Length = 4)
         | _ -> Error "Usage: galatea debug request <session> [--json]"
+
+    let migrate arguments =
+        let usage = "Usage: galatea migrate <old-dir> <new-dir> [--dry-run]"
+
+        let finish dryRun dirs =
+            match dirs with
+            | [ oldDir; newDir ] ->
+                result {
+                    let! oldDir = RequestChecks.nonBlank "<old-dir>" oldDir
+                    let! newDir = RequestChecks.nonBlank "<new-dir>" newDir
+
+                    return
+                        {
+                            oldDirectory = oldDir
+                            newDirectory = newDir
+                            dryRun = dryRun
+                        }
+                }
+            | _ -> Error usage
+
+        let rec parse dryRun dirs =
+            function
+            | [] -> finish dryRun (List.rev dirs)
+            | "--" :: rest -> finish dryRun (List.rev dirs @ rest)
+            | "--dry-run" :: rest when not dryRun -> parse true dirs rest
+            | (argument: string) :: _ when argument.StartsWith("-", StringComparison.Ordinal) -> Error usage
+            | dir :: rest when List.length dirs < 2 -> parse dryRun (dir :: dirs) rest
+            | _ -> Error usage
+
+        match Array.toList arguments with
+        | "migrate" :: rest -> parse false [] rest
+        | _ -> Error usage
 
     let parse cwd arguments =
         result {

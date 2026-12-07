@@ -11,6 +11,7 @@
     <Compile Include="ContextTests.fs" />
     <Compile Include="PermissionsTests.fs" />
     <Compile Include="StoreTests.fs" />
+    <Compile Include="StoreMigrationTests.fs" />
     <Compile Include="TransitionTests.fs" />
     <Compile Include="HostTestSupport.fs" />
     <Compile Include="HostCompactionTests.fs" />

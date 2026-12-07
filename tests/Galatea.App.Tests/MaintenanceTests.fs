@@ -3,6 +3,7 @@ module Galatea.App.MaintenanceTests
 open System
 open System.IO
 open Expecto
+open Microsoft.Data.Sqlite
 open Galatea.App.Fixtures
 open Galatea.App.Backend
 open Galatea.App.Common
@@ -44,6 +45,42 @@ let private seed (source: string) =
     Directory.CreateDirectory files |> ignore
     File.WriteAllText(Path.Combine(files, "note.txt"), "bytes")
     session.id
+
+let private seedWorkspaces home paths =
+    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+    for path in paths do
+        let workspace =
+            Galatea.Agent.Workspace.Dir(path, Galatea.Agent.WorkspaceAccess.ReadWrite)
+
+        store.CreateSession(
+            { settings with workspace = workspace },
+            Galatea.Agent.SessionLineage.Root None,
+            None,
+            DateTimeOffset.UtcNow
+        )
+        |> ok
+        |> ignore
+
+let private writeMemory home workspace (text: string) =
+    let path = AgentInstructions.memoryPath home workspace
+    Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+    File.WriteAllText(path, text)
+    path
+
+let private snapshotTree root =
+    Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories)
+    |> Seq.append [ root ]
+    |> Seq.sort
+    |> Seq.map (fun path ->
+        let content =
+            if File.Exists path then
+                Some(File.ReadAllBytes path)
+            else
+                None
+
+        Path.GetRelativePath(root, path), File.GetUnixFileMode path, File.GetLastWriteTimeUtc path, content)
+    |> Seq.toArray
 
 let tests =
     testList
@@ -364,5 +401,831 @@ let tests =
                         let root = TestPaths.temporaryPath "galatea-missing-"
                         Expect.isError (Maintenance.backup root (root + "-backup")) "missing source refuses"
                         Expect.isFalse (Directory.Exists root) "source was not created")
+                    testCase
+                        "migrate updates sessions, copies MEMORY.md while keeping source, skips existing targets, and reports permission reminders without mutating config.json"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-e2e-" (fun root ->
+                                let home = Path.Combine(root, "home")
+                                AgentDirectory.initialize home
+                                let realRoot = HostFilePath.resolveRealPath root |> ok
+                                let oldDir = Path.Combine(realRoot, "app")
+                                let oldSub = Path.Combine(oldDir, "sub")
+                                let oldSub2 = Path.Combine(oldDir, "sub2")
+                                let siblingDir = Path.Combine(realRoot, "app-2")
+                                let newDir = Path.Combine(realRoot, "moved")
+                                let alias = Path.Combine(realRoot, "app-link")
+                                Directory.CreateDirectory oldDir |> ignore
+                                Directory.CreateSymbolicLink(alias, oldDir) |> ignore
+                                Directory.CreateDirectory newDir |> ignore
+
+                                let rootSession, subSession, sub2Session, closedSession, childSession, siblingSession =
+                                    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                                    let now = DateTimeOffset.UtcNow
+
+                                    let mk workspace selector =
+                                        store.CreateSession(
+                                            { settings with workspace = workspace },
+                                            Galatea.Agent.SessionLineage.Root(Some selector),
+                                            Some selector,
+                                            now
+                                        )
+                                        |> ok
+
+                                    let r =
+                                        mk
+                                            (Galatea.Agent.Workspace.Dir(
+                                                oldDir,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            ))
+                                            "root-s"
+
+                                    let s1 =
+                                        mk
+                                            (Galatea.Agent.Workspace.Dir(
+                                                oldSub,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            ))
+                                            "sub-s"
+
+                                    let s2 =
+                                        mk
+                                            (Galatea.Agent.Workspace.Dir(
+                                                oldSub2,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            ))
+                                            "sub2-s"
+
+                                    let c =
+                                        mk
+                                            (Galatea.Agent.Workspace.Dir(
+                                                oldDir,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            ))
+                                            "closed-s"
+
+                                    store.CloseSessions([ c.id ], now.AddSeconds 1.)
+
+                                    let origin =
+                                        store.Append(r.id, Galatea.Agent.MessageBody.Notice "child", now).message.id
+
+                                    let ch =
+                                        store.CreateSession(
+                                            { settings with
+                                                workspace =
+                                                    Galatea.Agent.Workspace.Dir(
+                                                        oldDir,
+                                                        Galatea.Agent.WorkspaceAccess.ReadOnly
+                                                    )
+                                            },
+                                            Galatea.Agent.SessionLineage.Child(r.id, origin),
+                                            None,
+                                            now
+                                        )
+                                        |> ok
+
+                                    let sib =
+                                        mk
+                                            (Galatea.Agent.Workspace.Dir(
+                                                siblingDir,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            ))
+                                            "sibling-s"
+
+                                    r.id, s1.id, s2.id, c.id, ch.id, sib.id
+
+                                // Seed MEMORY.md for root oldDir, oldSub (fresh target), and oldSub2 (target already exists).
+                                let oldRootMem = AgentInstructions.memoryPath home oldDir
+                                let oldSubMem = AgentInstructions.memoryPath home oldSub
+                                let oldSub2Mem = AgentInstructions.memoryPath home oldSub2
+                                let newRootMem = AgentInstructions.memoryPath home newDir
+                                let newSubMem = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub"))
+                                let newSub2Mem = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub2"))
+
+                                for path, content in
+                                    [
+                                        oldRootMem, "root memory notes"
+                                        oldSubMem, "sub memory notes"
+                                        oldSub2Mem, "old sub2 notes"
+                                        newSub2Mem, "existing new sub2 notes"
+                                    ] do
+                                    Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+                                    File.WriteAllText(path, content)
+
+                                // Seed config.json with allow/ask/deny permission rules referencing oldDir (and sibling app-2).
+                                let configPath = Config.configurationPath home
+
+                                let configText =
+                                    sprintf
+                                        """{"permissions":{"allow":["read(/%s/**)","read(/%s/**)","shell(cd %s && make)","shell(git status)"],"ask":["edit(/%s/README.md)","shell(cd %s)"],"deny":["read(/%s)"]}}"""
+                                        oldDir
+                                        siblingDir
+                                        oldDir
+                                        oldDir
+                                        alias
+                                        oldDir
+
+                                File.WriteAllText(configPath, configText)
+                                let configBytesBefore = File.ReadAllBytes configPath
+
+                                let originalMode = File.GetUnixFileMode home
+                                File.SetUnixFileMode(home, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+                                let supervisor = Path.Combine(home, "supervisor.lock")
+                                Expect.isFalse (File.Exists supervisor) "fixture starts without supervisor.lock"
+                                let beforeDry = snapshotTree home
+
+                                let dryReport =
+                                    try
+                                        let report =
+                                            Maintenance.migrateWithCwd home realRoot "app-link" "./moved" true |> ok
+
+                                        Expect.equal
+                                            (snapshotTree home)
+                                            beforeDry
+                                            "dry-run left the entire GALATEA_HOME untouched"
+
+                                        Expect.isFalse
+                                            (File.Exists supervisor)
+                                            "dry-run did not create supervisor.lock"
+
+                                        report
+                                    finally
+                                        File.SetUnixFileMode(home, originalMode)
+
+                                Expect.isTrue dryReport.dryRun "dry run flag"
+                                Expect.equal dryReport.oldDirectory oldDir "resolved the source symlink"
+                                Expect.hasLength dryReport.sessions 5 "5 matching sessions planned"
+                                Expect.hasLength dryReport.memory 3 "3 memory entries planned"
+
+                                Expect.equal
+                                    (dryReport.memory
+                                     |> List.filter (fun m -> m.status = MemoryMigrationStatus.Copied)
+                                     |> List.length)
+                                    2
+                                    "2 memory copies planned"
+
+                                Expect.equal
+                                    (dryReport.memory
+                                     |> List.filter (fun m -> m.status = MemoryMigrationStatus.SkippedExisting)
+                                     |> List.length)
+                                    1
+                                    "1 existing target planned as skipped"
+
+                                Expect.equal
+                                    dryReport.permissionReminders
+                                    [
+                                        {
+                                            section = "allow"
+                                            rule = $"read(/{oldDir}/**)"
+                                        }
+                                        {
+                                            section = "allow"
+                                            rule = $"shell(cd {oldDir} && make)"
+                                        }
+                                        {
+                                            section = "ask"
+                                            rule = $"edit(/{oldDir}/README.md)"
+                                        }
+                                        {
+                                            section = "ask"
+                                            rule = $"shell(cd {alias})"
+                                        }
+                                        {
+                                            section = "deny"
+                                            rule = $"read(/{oldDir})"
+                                        }
+                                    ]
+                                    "exact permission rule reminders (excluding app-2 and git status)"
+
+                                // Live migration.
+                                let report =
+                                    Maintenance.migrateWithCwd home realRoot "app-link" "./moved" false |> ok
+
+                                Expect.isFalse report.dryRun "live run flag"
+                                Expect.hasLength report.sessions 5 "5 sessions migrated"
+
+                                Expect.equal (File.ReadAllText newRootMem) "root memory notes" "root MEMORY.md copied"
+
+                                Expect.equal
+                                    (File.ReadAllText oldRootMem)
+                                    "root memory notes"
+                                    "old root MEMORY.md preserved"
+
+                                Expect.equal (File.ReadAllText newSubMem) "sub memory notes" "sub MEMORY.md copied"
+
+                                Expect.equal
+                                    (File.ReadAllText oldSubMem)
+                                    "sub memory notes"
+                                    "old sub MEMORY.md preserved"
+
+                                Expect.equal
+                                    (File.ReadAllText newSub2Mem)
+                                    "existing new sub2 notes"
+                                    "existing target MEMORY.md was not overwritten"
+
+                                Expect.equal
+                                    (File.ReadAllText oldSub2Mem)
+                                    "old sub2 notes"
+                                    "old sub2 MEMORY.md preserved"
+
+                                Expect.equal
+                                    (File.ReadAllBytes configPath)
+                                    configBytesBefore
+                                    "live run never mutates config.json"
+
+                                use reopened = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                Expect.equal
+                                    (reopened.Session rootSession).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    "root session migrated"
+
+                                Expect.equal
+                                    (reopened.Session subSession).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(
+                                        Path.Combine(newDir, "sub"),
+                                        Galatea.Agent.WorkspaceAccess.ReadWrite
+                                    ))
+                                    "sub session migrated"
+
+                                Expect.equal
+                                    (reopened.Session sub2Session).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(
+                                        Path.Combine(newDir, "sub2"),
+                                        Galatea.Agent.WorkspaceAccess.ReadWrite
+                                    ))
+                                    "sub2 session migrated"
+
+                                Expect.equal
+                                    (reopened.Session closedSession).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    "closed session migrated"
+
+                                Expect.equal
+                                    (reopened.Session childSession).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(newDir, Galatea.Agent.WorkspaceAccess.ReadOnly))
+                                    "child session migrated with ReadOnly preserved"
+
+                                Expect.equal
+                                    (reopened.Session siblingSession).Value.settings.workspace
+                                    (Galatea.Agent.Workspace.Dir(siblingDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                    "sibling /app-2 session untouched"))
+                    testCase
+                        "migrate reports tilde permission rules and handles corrupt config.json gracefully"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-tilde-" (fun root ->
+                                let home = Path.Combine(root, "home")
+                                AgentDirectory.initialize home
+                                let userHome = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+                                let absentName = "galatea-absent-old-" + Guid.NewGuid().ToString("N")
+                                let absentOld = Path.Combine(userHome, absentName)
+                                let newDir = Path.Combine(root, "new")
+                                Directory.CreateDirectory newDir |> ignore
+
+                                do
+                                    use _store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                                    ()
+
+                                let configPath = Config.configurationPath home
+
+                                let tildeConfig =
+                                    sprintf
+                                        """{"permissions":{"allow":["read(~/%s/**)","read(~/%s-2/**)","shell(cd ~/%s && make)","shell(~/%s && make)","shell(~/other/bin && cd ~/%s)"]}}"""
+                                        absentName
+                                        absentName
+                                        absentName
+                                        absentName
+                                        absentName
+
+                                File.WriteAllText(configPath, tildeConfig)
+
+                                let report = Maintenance.migrate home absentOld newDir true |> ok
+
+                                Expect.equal
+                                    report.permissionReminders
+                                    [
+                                        {
+                                            section = "allow"
+                                            rule = $"read(~/{absentName}/**)"
+                                        }
+                                        {
+                                            section = "allow"
+                                            rule = $"shell(cd ~/{absentName} && make)"
+                                        }
+                                        {
+                                            section = "allow"
+                                            rule = $"shell(~/{absentName} && make)"
+                                        }
+                                        {
+                                            section = "allow"
+                                            rule = $"shell(~/other/bin && cd ~/{absentName})"
+                                        }
+                                    ]
+                                    "tilde path and shell rules matched while -2 sibling ignored"
+
+                                Expect.equal (File.ReadAllText configPath) tildeConfig "config.json not modified"
+
+                                // Corrupt config.json must not fail migration.
+                                File.WriteAllText(configPath, "{ invalid json")
+                                let corruptReport = Maintenance.migrate home absentOld newDir false |> ok
+                                Expect.isEmpty corruptReport.sessions "no-op sessions"
+                                Expect.isEmpty corruptReport.memory "no-op memory"
+                                Expect.isEmpty corruptReport.permissionReminders "corrupt config ignored safely"
+
+                                Expect.equal
+                                    (File.ReadAllText configPath)
+                                    "{ invalid json"
+                                    "corrupt config.json untouched"))
+                    testCase "migrate refuses running host supervisor lock, missing store, and legacy store" (fun () ->
+                        withDirectorySync "galatea-migrate-locks-" (fun root ->
+                            let realRoot = HostFilePath.resolveRealPath root |> ok
+                            let oldDir = Path.Combine(realRoot, "old")
+                            let newDir = Path.Combine(realRoot, "new")
+                            Directory.CreateDirectory newDir |> ignore
+
+                            // Missing store must not create GALATEA_HOME or supervisor.lock.
+                            let missingHome = Path.Combine(root, "missing-home")
+
+                            Expect.isError
+                                (Maintenance.migrate missingHome oldDir newDir false)
+                                "missing store refused"
+
+                            Expect.isFalse (Directory.Exists missingHome) "missing home not created"
+
+                            // Legacy store must be refused without creating supervisor.lock.
+                            let legacyHome = Path.Combine(root, "legacy-home")
+                            Directory.CreateDirectory(Config.storeDirectory legacyHome) |> ignore
+
+                            File.WriteAllText(
+                                Path.Combine(Config.storeDirectory legacyHome, "channels.sqlite"),
+                                "legacy"
+                            )
+
+                            match Maintenance.migrate legacyHome oldDir newDir false with
+                            | Ok _ -> failtest "legacy store should be refused"
+                            | Error reason -> Expect.stringContains reason "legacy" "legacy store refused"
+
+                            Expect.isFalse
+                                (File.Exists(Path.Combine(legacyHome, "supervisor.lock")))
+                                "supervisor.lock not created for legacy store"
+
+                            // Active supervisor.lock must refuse both live and dry-run migration.
+                            let home = Path.Combine(root, "running-home")
+                            AgentDirectory.initialize home
+
+                            let sid =
+                                use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                (store.CreateSession(
+                                    { settings with
+                                        workspace =
+                                            Galatea.Agent.Workspace.Dir(
+                                                oldDir,
+                                                Galatea.Agent.WorkspaceAccess.ReadWrite
+                                            )
+                                    },
+                                    Galatea.Agent.SessionLineage.Root(Some "s1"),
+                                    None,
+                                    DateTimeOffset.UtcNow
+                                 )
+                                 |> ok)
+                                    .id
+
+                            do
+                                use _claim = BackendDiscovery.claimSupervisor home |> ok
+
+                                match Maintenance.migrate home oldDir newDir false with
+                                | Ok _ -> failtest "live migrate should fail while host runs"
+                                | Error reason ->
+                                    Expect.stringContains reason "already running" "running host reported"
+
+                                match Maintenance.migrate home oldDir newDir true with
+                                | Ok _ -> failtest "dry-run migrate should fail while host runs"
+                                | Error reason ->
+                                    Expect.stringContains reason "already running" "running host reported"
+
+                            BackendDiscovery.inspectWithoutSupervisor home (fun () ->
+                                match BackendDiscovery.claimSupervisor home with
+                                | Ok claim ->
+                                    claim.Dispose()
+                                    failtest "live supervisor acquired the lock during inspection"
+                                | Error reason -> Expect.equal reason BackendDiscovery.supervisorBusy "same lock"
+
+                                Ok())
+                            |> ok
+
+                            let mode = File.GetUnixFileMode home
+
+                            try
+                                File.SetUnixFileMode(home, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+                                let beforeDry = snapshotTree home
+                                let report = Maintenance.migrate home oldDir newDir true |> ok
+
+                                Expect.hasLength
+                                    report.sessions
+                                    1
+                                    "dry-run locks an existing lock in a read-only home"
+
+                                Expect.equal
+                                    (snapshotTree home)
+                                    beforeDry
+                                    "existing supervisor and home left untouched"
+                            finally
+                                File.SetUnixFileMode(home, mode)
+
+                            use reopened = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                            Expect.equal
+                                (reopened.Session sid).Value.settings.workspace
+                                (Galatea.Agent.Workspace.Dir(oldDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                "session untouched after lock refusal"))
+                    testCase "dry-run detects a supervisor lock created during inspection" (fun () ->
+                        withDirectorySync "galatea-migrate-supervisor-" (fun home ->
+                            let inspected =
+                                BackendDiscovery.inspectWithoutSupervisor home (fun () ->
+                                    use _claim = BackendDiscovery.claimSupervisor home |> ok
+                                    Ok())
+
+                            match inspected with
+                            | Ok() -> failtest "the supervisor lock appeared during inspection"
+                            | Error reason ->
+                                Expect.stringContains reason "during inspection" "reported the concurrent start"))
+                    testCase "migrate rolls back a partial memory copy and can retry the entire migration" (fun () ->
+                        withDirectorySync "galatea-migrate-copy-failure-" (fun root ->
+                            let root = HostFilePath.resolveRealPath root |> ok
+                            let home = Path.Combine(root, "home")
+                            let oldDir = Path.Combine(root, "old")
+                            let newDir = Path.Combine(root, "new")
+                            let oldSub = Path.Combine(oldDir, "sub")
+                            let newSub = Path.Combine(newDir, "sub")
+                            Directory.CreateDirectory newDir |> ignore
+                            seedWorkspaces home [ oldDir; oldSub ]
+                            writeMemory home oldDir "root memory" |> ignore
+                            writeMemory home oldSub "subdirectory memory" |> ignore
+                            let rootTarget = AgentInstructions.memoryPath home newDir
+                            let subTarget = AgentInstructions.memoryPath home newSub
+                            let blocked = Path.GetDirectoryName subTarget |> nonNull
+                            Directory.CreateDirectory blocked |> ignore
+                            let kept = Path.Combine(blocked, "kept")
+                            File.WriteAllText(kept, "existing contents")
+                            let memory = Path.Combine(home, "memory")
+                            Directory.SetLastWriteTimeUtc(memory, DateTime.UnixEpoch)
+                            let store = Config.storeDirectory home
+                            let before = snapshotTree store
+                            let mode = File.GetUnixFileMode blocked
+
+                            try
+                                File.SetUnixFileMode(blocked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+                                match Maintenance.migrate home oldDir newDir false with
+                                | Ok _ -> failtest "copy unexpectedly succeeded in a read-only directory"
+                                | Error reason ->
+                                    Expect.stringContains reason "Permission denied" "copy denied by the filesystem"
+
+                                Expect.equal (snapshotTree store) before "SQLite and its sidecars are unchanged"
+
+                                Expect.notEqual
+                                    (Directory.GetLastWriteTimeUtc memory)
+                                    DateTime.UnixEpoch
+                                    "root memory was staged"
+
+                                Expect.isFalse
+                                    (Directory.Exists(Path.GetDirectoryName rootTarget |> nonNull))
+                                    "new root memory directory rolled back"
+
+                                Expect.sequenceEqual
+                                    (Directory.GetFileSystemEntries blocked)
+                                    [ kept ]
+                                    "pre-existing directory preserved"
+
+                                Expect.equal (File.ReadAllText kept) "existing contents" "pre-existing file preserved"
+                            finally
+                                File.SetUnixFileMode(blocked, mode)
+
+                            let report = Maintenance.migrate home oldDir newDir false |> ok
+                            Expect.hasLength report.sessions 2 "both sessions were still eligible for migration"
+                            Expect.equal (File.ReadAllText rootTarget) "root memory" "root memory copied on retry"
+
+                            Expect.equal
+                                (File.ReadAllText subTarget)
+                                "subdirectory memory"
+                                "subdirectory memory copied on retry"))
+                    testCase
+                        "migrate rolls back copied memory and preserves pre-existing entries when SQLite rejects a write"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-sql-failure-" (fun root ->
+                                let root = HostFilePath.resolveRealPath root |> ok
+                                let home = Path.Combine(root, "home")
+                                let oldDir = Path.Combine(root, "old")
+                                let newDir = Path.Combine(root, "new")
+                                let oldSub = Path.Combine(oldDir, "sub")
+                                let oldKept = Path.Combine(oldDir, "kept")
+                                Directory.CreateDirectory newDir |> ignore
+                                seedWorkspaces home [ oldDir; oldSub; oldKept ]
+
+                                for path in [ oldDir; oldSub; oldKept ] do
+                                    writeMemory home path "old memory" |> ignore
+
+                                let rootTarget = AgentInstructions.memoryPath home newDir
+                                let subTarget = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub"))
+                                let subDirectory = Path.GetDirectoryName subTarget |> nonNull
+                                Directory.CreateDirectory subDirectory |> ignore
+                                let existing = writeMemory home (Path.Combine(newDir, "kept")) "existing memory"
+                                let database = Path.Combine(Config.storeDirectory home, "galatea.sqlite")
+
+                                let execute sql =
+                                    use connection = new SqliteConnection($"Data Source={database};Pooling=False")
+                                    connection.Open()
+                                    use command = connection.CreateCommand()
+                                    command.CommandText <- sql
+                                    command.ExecuteNonQuery() |> ignore
+
+                                execute
+                                    """CREATE TRIGGER refuse_migration BEFORE UPDATE OF workspace_path ON sessions
+                                   WHEN EXISTS (
+                                       SELECT 1 FROM sessions
+                                       WHERE workspace_path LIKE '%/new' OR workspace_path LIKE '%/new/%'
+                                   )
+                                   BEGIN SELECT RAISE(FAIL, 'injected workspace update failure'); END;"""
+
+                                let memory = Path.Combine(home, "memory")
+                                Directory.SetLastWriteTimeUtc(memory, DateTime.UnixEpoch)
+                                Directory.SetLastWriteTimeUtc(subDirectory, DateTime.UnixEpoch)
+
+                                let storeContents () =
+                                    snapshotTree (Config.storeDirectory home)
+                                    |> Array.map (fun (path, mode, _, data) -> path, mode, data)
+
+                                let before = storeContents ()
+
+                                match Maintenance.migrate home oldDir newDir false with
+                                | Ok _ -> failtest "SQLite accepted the injected failure"
+                                | Error reason ->
+                                    Expect.stringContains
+                                        reason
+                                        "injected workspace update failure"
+                                        "write failed in SQLite"
+
+                                Expect.equal (storeContents ()) before "SQLite rolled back the earlier update"
+
+                                Expect.notEqual
+                                    (Directory.GetLastWriteTimeUtc memory)
+                                    DateTime.UnixEpoch
+                                    "root memory was staged first"
+
+                                Expect.notEqual
+                                    (Directory.GetLastWriteTimeUtc subDirectory)
+                                    DateTime.UnixEpoch
+                                    "subdirectory memory was staged first"
+
+                                Expect.isFalse
+                                    (Directory.Exists(Path.GetDirectoryName rootTarget |> nonNull))
+                                    "new empty directory removed"
+
+                                Expect.isTrue (Directory.Exists subDirectory) "pre-existing directory preserved"
+
+                                Expect.isEmpty
+                                    (Directory.GetFileSystemEntries subDirectory)
+                                    "new file removed from pre-existing directory"
+
+                                Expect.equal
+                                    (File.ReadAllText existing)
+                                    "existing memory"
+                                    "pre-existing memory preserved"
+
+                                execute "DROP TRIGGER refuse_migration"
+
+                                Expect.hasLength
+                                    (Maintenance.migrate home oldDir newDir false |> ok).sessions
+                                    3
+                                    "all sessions migrate on retry"
+
+                                Expect.equal
+                                    (File.ReadAllText rootTarget)
+                                    "old memory"
+                                    "root memory migrates on retry"
+
+                                Expect.equal
+                                    (File.ReadAllText subTarget)
+                                    "old memory"
+                                    "subdirectory memory migrates on retry"))
+                    for moveIntoChild in [ true; false ] do
+                        let direction =
+                            if moveIntoChild then
+                                "parent to child"
+                            else
+                                "child to parent"
+
+                        testCase $"migrate preserves existing memory during a nested move from {direction}" (fun () ->
+                            withDirectorySync "galatea-migrate-nested-" (fun root ->
+                                let root = HostFilePath.resolveRealPath root |> ok
+                                let home = Path.Combine(root, "home")
+                                let parent = Path.Combine(root, "old")
+                                let child = Path.Combine(parent, "sub")
+                                Directory.CreateDirectory child |> ignore
+                                let source, destination = if moveIntoChild then parent, child else child, parent
+                                let sourceSub = Path.Combine(source, "sub")
+                                let destinationSub = Path.Combine(destination, "sub")
+                                seedWorkspaces home [ source; sourceSub ]
+                                let rootMemory = writeMemory home source "root memory"
+                                let subMemory = writeMemory home sourceSub "subdirectory memory"
+                                let report = Maintenance.migrate home source destination false |> ok
+
+                                Expect.equal
+                                    (report.sessions
+                                     |> List.map (fun session -> session.oldPath, session.newPath)
+                                     |> List.sort)
+                                    [ source, destination; sourceSub, destinationSub ]
+                                    "each original session moved once"
+
+                                Expect.equal (File.ReadAllText rootMemory) "root memory" "root source kept"
+
+                                Expect.equal
+                                    (File.ReadAllText subMemory)
+                                    "subdirectory memory"
+                                    "subdirectory source kept"
+
+                                let target, expected =
+                                    if moveIntoChild then
+                                        destinationSub, "subdirectory memory"
+                                    else
+                                        destination, "root memory"
+
+                                Expect.equal
+                                    (File.ReadAllText(AgentInstructions.memoryPath home target))
+                                    expected
+                                    "new memory copied"
+
+                                Expect.equal
+                                    (report.memory |> List.map _.status |> List.sort)
+                                    [ MemoryMigrationStatus.Copied; MemoryMigrationStatus.SkippedExisting ]
+                                    "one overlapping destination kept"))
+                    testCase
+                        "migrate rejects symlink, directory, and FIFO memory entries before mutating SQLite"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-memory-links-" (fun root ->
+                                let home = Path.Combine(root, "home")
+                                AgentDirectory.initialize home
+                                let realRoot = HostFilePath.resolveRealPath root |> ok
+                                let oldDir = Path.Combine(realRoot, "old")
+                                let newDir = Path.Combine(realRoot, "new")
+                                let outside = Path.Combine(realRoot, "outside")
+                                Directory.CreateDirectory newDir |> ignore
+                                Directory.CreateDirectory outside |> ignore
+                                let outsideFile = Path.Combine(outside, "secret.md")
+                                File.WriteAllText(outsideFile, "secret")
+
+                                let sid =
+                                    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                    (store.CreateSession(
+                                        { settings with
+                                            workspace =
+                                                Galatea.Agent.Workspace.Dir(
+                                                    oldDir,
+                                                    Galatea.Agent.WorkspaceAccess.ReadWrite
+                                                )
+                                        },
+                                        Galatea.Agent.SessionLineage.Root(Some "s1"),
+                                        None,
+                                        DateTimeOffset.UtcNow
+                                     )
+                                     |> ok)
+                                        .id
+
+                                let memoryRoot = Path.Combine(home, "memory")
+                                let oldMemDir = AgentInstructions.memoryDirectory home oldDir
+                                let oldMemFile = Path.Combine(oldMemDir, "MEMORY.md")
+                                let newMemDir = AgentInstructions.memoryDirectory home newDir
+                                let newMemFile = Path.Combine(newMemDir, "MEMORY.md")
+
+                                let resetMemory () =
+                                    if
+                                        File.Exists memoryRoot
+                                        || Directory.Exists memoryRoot
+                                        || not (isNull (FileInfo(memoryRoot).LinkTarget))
+                                    then
+                                        if
+                                            isNull (FileInfo(memoryRoot).LinkTarget) && Directory.Exists memoryRoot
+                                        then
+                                            Directory.Delete(memoryRoot, true)
+                                        else
+                                            File.Delete memoryRoot
+
+                                let assertRefusedAndUnchanged label =
+                                    Expect.isError (Maintenance.migrate home oldDir newDir false) label
+                                    use reopened = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                    Expect.equal
+                                        (reopened.Session sid).Value.settings.workspace
+                                        (Galatea.Agent.Workspace.Dir(oldDir, Galatea.Agent.WorkspaceAccess.ReadWrite))
+                                        ("SQLite unchanged when " + label)
+
+                                // 1. memory/ itself is a symlink
+                                Directory.CreateSymbolicLink(memoryRoot, outside) |> ignore
+                                assertRefusedAndUnchanged "memory root is a symlink"
+                                resetMemory ()
+
+                                // 2. memory/<old-slug> is a symlink
+                                Directory.CreateDirectory memoryRoot |> ignore
+                                Directory.CreateSymbolicLink(oldMemDir, outside) |> ignore
+                                assertRefusedAndUnchanged "source memory dir is a symlink"
+                                resetMemory ()
+
+                                // 3. source MEMORY.md is a symlink
+                                Directory.CreateDirectory oldMemDir |> ignore
+                                File.CreateSymbolicLink(oldMemFile, outsideFile) |> ignore
+                                assertRefusedAndUnchanged "source MEMORY.md is a symlink"
+                                resetMemory ()
+
+                                // 4. source MEMORY.md is a directory
+                                Directory.CreateDirectory oldMemFile |> ignore
+                                assertRefusedAndUnchanged "source MEMORY.md is a directory"
+                                resetMemory ()
+
+                                // 5. source MEMORY.md is a FIFO
+                                Directory.CreateDirectory oldMemDir |> ignore
+                                Expect.equal (mkfifo (oldMemFile, 0o600u)) 0 "FIFO created"
+                                assertRefusedAndUnchanged "source MEMORY.md is a FIFO"
+                                resetMemory ()
+
+                                // 6. destination memory/<new-slug> is a symlink
+                                Directory.CreateDirectory oldMemDir |> ignore
+                                File.WriteAllText(oldMemFile, "valid memory")
+                                Directory.CreateSymbolicLink(newMemDir, outside) |> ignore
+                                assertRefusedAndUnchanged "destination memory dir is a symlink"
+                                resetMemory ()
+
+                                // 7. destination MEMORY.md is a symlink
+                                Directory.CreateDirectory oldMemDir |> ignore
+                                File.WriteAllText(oldMemFile, "valid memory")
+                                Directory.CreateDirectory newMemDir |> ignore
+                                File.CreateSymbolicLink(newMemFile, outsideFile) |> ignore
+                                assertRefusedAndUnchanged "destination MEMORY.md is a symlink"
+                                resetMemory ()))
+                    testCase
+                        "migrate copies root MEMORY.md even with zero matching sessions and CLI handles help, dry-run, live, and errors"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-cli-" (fun root ->
+                                let home = Path.Combine(root, "home")
+                                AgentDirectory.initialize home
+                                let realRoot = HostFilePath.resolveRealPath root |> ok
+                                let oldDir = Path.Combine(realRoot, "only-mem-old")
+                                let newDir = Path.Combine(realRoot, "only-mem-new")
+                                Directory.CreateDirectory newDir |> ignore
+
+                                do
+                                    use _store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                                    ()
+
+                                let oldMem = AgentInstructions.memoryPath home oldDir
+                                let newMem = AgentInstructions.memoryPath home newDir
+                                Directory.CreateDirectory(Path.GetDirectoryName oldMem |> nonNull) |> ignore
+                                File.WriteAllText(oldMem, "standalone memory")
+
+                                let runCli args =
+                                    use proc = startApp home realRoot args
+                                    proc.StandardInput.Close()
+                                    let stdout = proc.StandardOutput.ReadToEnd()
+                                    let stderr = proc.StandardError.ReadToEnd()
+                                    Expect.isTrue (proc.WaitForExit 15_000) "CLI exited"
+                                    proc.ExitCode, stdout, stderr
+
+                                let helpCode, helpOut, _ = runCli [ "migrate"; "--help" ]
+                                Expect.equal helpCode 0 "migrate --help exits 0"
+
+                                Expect.stringContains
+                                    helpOut
+                                    "galatea migrate <old-dir> <new-dir> [--dry-run]"
+                                    "usage lists migrate"
+
+                                let dryCode, dryOut, _ =
+                                    runCli [ "migrate"; "only-mem-old"; "only-mem-new"; "--dry-run" ]
+
+                                Expect.equal dryCode 0 "dry-run exits 0"
+                                Expect.stringContains dryOut "Dry run:" "dry-run output"
+                                Expect.isFalse (File.Exists newMem) "dry-run did not copy memory"
+
+                                let liveCode, liveOut, _ = runCli [ "migrate"; "only-mem-old"; "only-mem-new" ]
+                                Expect.equal liveCode 0 "live migrate exits 0"
+                                Expect.stringContains liveOut "Copied workspace memory" "reports copied memory"
+
+                                Expect.equal
+                                    (File.ReadAllText newMem)
+                                    "standalone memory"
+                                    "memory copied even with 0 sessions"
+
+                                Expect.equal (File.ReadAllText oldMem) "standalone memory" "source memory preserved"
+
+                                // No-op migration for an unrelated absent dir exits 0 cleanly.
+                                let noopCode, noopOut, _ =
+                                    runCli [ "migrate"; Path.Combine(realRoot, "never-used"); newDir ]
+
+                                Expect.equal noopCode 0 "no-op exits 0"
+                                Expect.stringContains noopOut "Nothing changed" "no-op message"
+
+                                // Bad arguments exit 2 with error on stderr.
+                                let badCode, _, badErr = runCli [ "migrate"; "only-one-arg" ]
+                                Expect.equal badCode 2 "bad CLI args exit 2"
+                                Expect.stringContains badErr "Usage: galatea migrate" "usage printed on stderr"))
                 ]
         ]

@@ -540,7 +540,7 @@ let private host background =
 
 let private usage (output: TextWriter) =
     output.WriteLine
-        "Usage: galatea [setup | attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
+        "Usage: galatea [setup | attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | migrate <old-dir> <new-dir> [--dry-run] | auth <action> [absolute-auth-file]]"
 
     output.WriteLine ""
     output.WriteLine "  galatea                 Start a new conversation in the background host, starting it if needed."
@@ -586,6 +586,10 @@ let private usage (output: TextWriter) =
 
     output.WriteLine "  galatea backup <destination>  Back up the store while no host runs."
     output.WriteLine "  galatea restore <source>      Restore into a new GALATEA_HOME directory that does not exist."
+
+    output.WriteLine
+        "  galatea migrate <old-dir> <new-dir> [--dry-run]  Migrate Session paths and workspace memory offline."
+
     output.WriteLine ""
     output.WriteLine "ChatGPT authentication actions:"
     output.WriteLine "  login    Sign in; SSH and headless Linux sessions show forwarding instructions."
@@ -606,6 +610,56 @@ let private usage (output: TextWriter) =
     output.WriteLine "Restart the host after changing its environment variables. Use /reload for MCP and Skills."
     output.WriteLine "Type / in the terminal UI for commands and Help."
     output.WriteLine "Use galatea -p for non-interactive runs."
+
+let private printMigration directory (report: WorkspaceMigrationReport) =
+    if report.dryRun then
+        if report.sessions.IsEmpty && report.memory.IsEmpty then
+            Console.WriteLine($"Dry run: no Sessions or workspace memory matched {report.oldDirectory}.")
+        else
+            Console.WriteLine(
+                $"Dry run: would migrate workspace paths from {report.oldDirectory} to {report.newDirectory}."
+            )
+
+            Console.WriteLine($"  Sessions to update: {report.sessions.Length}")
+
+            for session in report.sessions do
+                let identity =
+                    Galatea.Agent.StoreMigration.formatSessionIdentity session.id session.selector
+
+                Console.WriteLine($"    {identity}: {session.oldPath} -> {session.newPath}")
+
+            for entry in report.memory do
+                match entry.status with
+                | MemoryMigrationStatus.Copied ->
+                    Console.WriteLine($"  Would copy workspace memory: {entry.sourcePath} -> {entry.targetPath}")
+                | MemoryMigrationStatus.SkippedExisting ->
+                    Console.WriteLine(
+                        $"  Would skip workspace memory (destination exists): {entry.targetPath} (source: {entry.sourcePath})"
+                    )
+
+            Console.WriteLine("No changes were made.")
+    elif report.sessions.IsEmpty && report.memory.IsEmpty then
+        Console.WriteLine($"No Sessions or workspace memory matched {report.oldDirectory}. Nothing changed.")
+    else
+        Console.WriteLine($"Migrated workspace paths from {report.oldDirectory} to {report.newDirectory}.")
+        Console.WriteLine($"  Updated {report.sessions.Length} Session(s).")
+
+        for entry in report.memory do
+            match entry.status with
+            | MemoryMigrationStatus.Copied ->
+                Console.WriteLine($"  Copied workspace memory to {entry.targetPath} (kept {entry.sourcePath}).")
+            | MemoryMigrationStatus.SkippedExisting ->
+                Console.WriteLine(
+                    $"  Skipped workspace memory copy because {entry.targetPath} already exists (kept {entry.sourcePath})."
+                )
+
+    if not report.permissionReminders.IsEmpty then
+        Console.WriteLine(
+            $"Reminder: review and update permission rules in {Config.configurationPath directory} manually:"
+        )
+
+        for reminder in report.permissionReminders do
+            Console.WriteLine($"  permissions.{reminder.section}: {reminder.rule}")
 
 let private run arguments =
     let complete =
@@ -679,6 +733,17 @@ let private run arguments =
     | args when args[0] = "attach" -> complete (Error "Usage: galatea attach [session]")
     | args when args[0] = "backup" -> complete (Error "Usage: galatea backup <destination>")
     | args when args[0] = "restore" -> complete (Error "Usage: galatea restore <source>")
+    | args when Array.tryHead args = Some "migrate" ->
+        match CliArgs.migrate args with
+        | Error reason -> complete (Error reason)
+        | Ok options ->
+            let directory = AgentDirectory.defaultPath ()
+
+            match Maintenance.migrate directory options.oldDirectory options.newDirectory options.dryRun with
+            | Error detail -> complete (Error detail)
+            | Ok report ->
+                printMigration directory report
+                0
     | args when Array.tryHead args = Some "debug" ->
         match CliArgs.debugRequest args with
         | Error reason -> complete (Error reason)

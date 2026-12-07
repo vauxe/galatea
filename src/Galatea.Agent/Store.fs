@@ -445,6 +445,84 @@ type Store
             finally
                 temporary.Delete true
 
+    static let requireRegularFile path label =
+        match pathStatus path with
+        | Some entry when int entry.mode &&& 0xf000 = 0x8000 -> ()
+        | Some _ -> raise (IOException $"Expected a regular {label} file without links.")
+        | None -> raise (FileNotFoundException $"Missing {label} file.")
+
+    static let checkMigrationSidecar database suffix =
+        match pathStatus (database + suffix) with
+        | None -> false
+        | Some entry when int entry.mode &&& 0xf000 = 0x8000 -> true
+        | Some _ -> raise (IOException $"Expected a regular galatea.sqlite{suffix} file without links.")
+
+    static let inspectReadOnlyLocked directory action =
+        let database = Path.Combine(directory, "galatea.sqlite")
+        requireRegularFile database "galatea.sqlite"
+
+        let wal = checkMigrationSidecar database "-wal"
+        let journal = checkMigrationSidecar database "-journal"
+
+        if not (wal || journal) then
+            let immutable = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
+            inspectDatabase immutable SqliteOpenMode.ReadOnly action
+        else
+            // Keep WAL/journal recovery in a private temp directory so inspection never writes to the store.
+            let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
+
+            try
+                let copy = Path.Combine(temporary.FullName, "galatea.sqlite")
+                File.Copy(database, copy)
+
+                if wal then
+                    File.Copy(database + "-wal", copy + "-wal")
+
+                if journal then
+                    File.Copy(database + "-journal", copy + "-journal")
+
+                inspectDatabase copy SqliteOpenMode.ReadWrite action
+            finally
+                temporary.Delete true
+
+    static let withExclusiveStoreLock directory dryRun action =
+        let fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath directory)
+
+        match pathStatus fullDirectory with
+        | None -> Error "There is no galatea.sqlite store to migrate."
+        | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
+            Error "The store directory must be a regular directory without links."
+        | Some _ ->
+            if not (Galatea.HostPaths.hasDatabase fullDirectory) then
+                Error "There is no galatea.sqlite store to migrate."
+            else
+                requireRegularFile (Path.Combine(fullDirectory, "galatea.sqlite")) "galatea.sqlite"
+
+                if dryRun then
+                    let flags = openFlags ()
+                    let fd = openat (-1, fullDirectory, flags.openDirectory ||| flags.noFollow)
+
+                    if fd < 0 then
+                        failIo "open store directory" (System.Runtime.InteropServices.Marshal.GetLastPInvokeError())
+
+                    use root = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
+
+                    withDescriptor root (fun dirFd ->
+                        use held = tryLock dirFd "store.lock" StoreLockMode.Exclusive |> Option.toObj
+                        let result = action fullDirectory
+
+                        if isNull held then
+                            use appeared = tryOpenAt dirFd "store.lock" "store.lock" |> Option.toObj
+
+                            if not (isNull appeared) then
+                                raise (IOException "The store opened while inspecting it.")
+
+                        result)
+                else
+                    let lockPath = Path.Combine(fullDirectory, "store.lock")
+                    use _held = openLock lockPath StoreLockMode.Exclusive false
+                    action fullDirectory
+
     let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
         Galatea.Sync.withLock gate (fun () ->
             use transaction = connection.BeginTransaction(deferred = deferred)
@@ -857,6 +935,77 @@ type Store
 
     /// Checks a copied database without initializing or upgrading it.
     static member Validate(directory: string) = preflight directory false
+
+    /// Offline workspace path migration under the exclusive store lock.
+    /// Lets the caller prepare workspace files and roll them back if committing the plan fails.
+    static member internal MigrateWorkspace
+        (
+            directory: string,
+            oldDirectory: string,
+            newDirectory: string,
+            dryRun: bool,
+            migrateFiles: StoreMigrationPlan -> (unit -> Result<unit, string>) -> Result<'T, string>,
+            ?cwd: string
+        ) : Result<StoreMigrationPlan * 'T, string> =
+        try
+            let baseDir = defaultArg cwd (Directory.GetCurrentDirectory())
+
+            match StoreMigration.resolveDirectories baseDir oldDirectory newDirectory with
+            | Error reason -> Error reason
+            | Ok(resolvedOld, resolvedNew) ->
+                withExclusiveStoreLock directory dryRun (fun storeDir ->
+                    let planned =
+                        inspectReadOnlyLocked storeDir (fun tx ->
+                            if isEmptyDatabase tx then
+                                raise (InvalidDataException "An empty database cannot be migrated.")
+                            else
+                                validateExisting tx
+                                StoreMigration.plan tx resolvedOld resolvedNew)
+
+                    match planned with
+                    | Error reason -> Error reason
+                    | Ok plan ->
+                        let commit () =
+                            if dryRun || plan.sessions.IsEmpty then
+                                Ok()
+                            else
+                                checkMigrationSidecar (Path.Combine(storeDir, "galatea.sqlite")) "-shm"
+                                |> ignore
+
+                                use connection = connect storeDir SqliteOpenMode.ReadWrite
+                                connection.Open()
+                                use pragmas = connection.CreateCommand()
+
+                                pragmas.CommandText <-
+                                    "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
+
+                                pragmas.ExecuteNonQuery() |> ignore
+                                use tx = connection.BeginTransaction(deferred = false)
+
+                                if isEmptyDatabase tx then
+                                    raise (InvalidDataException "An empty database cannot be migrated.")
+
+                                match StoreMigration.apply tx plan with
+                                | Error reason -> Error reason
+                                | Ok() ->
+                                    tx.Commit()
+                                    Ok()
+
+                        migrateFiles plan commit |> Result.map (fun files -> plan, files))
+        with
+        | :? InvalidDataException
+        | :? System.Text.Json.JsonException
+        | :? SqliteException
+        | :? UnauthorizedAccessException
+        | :? IOException
+        | :? ArgumentException
+        | :? NotSupportedException as failure -> Error failure.Message
+
+    static member internal MigrateWorkspace
+        (directory: string, oldDirectory: string, newDirectory: string, dryRun: bool, ?cwd: string)
+        : Result<StoreMigrationPlan, string> =
+        Store.MigrateWorkspace(directory, oldDirectory, newDirectory, dryRun, (fun _ commit -> commit ()), ?cwd = cwd)
+        |> Result.map fst
 
     /// Opens a store directory, creating it and its schema when absent.
     /// The store holds its directory lock until disposal.

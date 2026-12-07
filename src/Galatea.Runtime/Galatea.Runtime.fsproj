@@ -45,8 +45,8 @@
     <Compile Include="ClientSettings.fs" />
     <Compile Include="Backend/Profiles.fs" />
     <Compile Include="Backend/WorktreeHost.fs" />
-    <Compile Include="Maintenance.fs" />
     <Compile Include="Backend/AgentInstructions.fs" />
+    <Compile Include="Maintenance.fs" />
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
     <Compile Include="Backend/GroupPresets.fs" />

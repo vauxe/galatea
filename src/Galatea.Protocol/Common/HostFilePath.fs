@@ -78,3 +78,4 @@ module internal HostFilePath =
             | parent -> containsLink parent)
 
     let resolveRealPath = Galatea.HostPaths.resolveRealPath
+    let internal hasDatabase = Galatea.HostPaths.hasDatabase

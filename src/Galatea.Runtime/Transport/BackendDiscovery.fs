@@ -1,9 +1,12 @@
 namespace Galatea.App.Transport
 
 open System
+open System.ComponentModel
 open System.IO
 open System.Net.Sockets
+open System.Runtime.InteropServices
 open System.Text
+open Microsoft.Win32.SafeHandles
 open Galatea.UnixFileStatus
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -90,6 +93,7 @@ module internal BackendDiscovery =
         }
 
     let supervisorBusy = "A host is already running for this application directory."
+    let private supervisorLock = "supervisor.lock"
 
     /// The operating system releases the supervisor lock when its holder exits.
     let claimSupervisor directory =
@@ -97,7 +101,7 @@ module internal BackendDiscovery =
             result {
                 let! directory = directoryPath directory
                 do! secureDirectory directory
-                let path = Path.Combine(directory, "supervisor.lock")
+                let path = Path.Combine(directory, supervisorLock)
 
                 match pathStatus path with
                 | Some entry ->
@@ -105,19 +109,58 @@ module internal BackendDiscovery =
                     do! requirePrivate fileMode entry
                 | None -> ()
 
-                let options =
-                    FileStreamOptions(
-                        Mode = FileMode.OpenOrCreate,
-                        Access = FileAccess.ReadWrite,
-                        Share = FileShare.None,
-                        UnixCreateMode = fileMode
-                    )
+                match tryAcquireLock path with
+                | Ok held -> return held :> IDisposable
+                | Error(FileLockError.Busy _) -> return! Error supervisorBusy
+                | Error error -> return! Error((lockException error).Message)
+            })
+
+    let inspectWithoutSupervisor directory action =
+        attempt (fun () ->
+            result {
+                let! path = directoryPath directory
+                let flags = openFlags ()
+                let fd = openat (-1, path, flags.openDirectory ||| flags.noFollow)
+
+                if fd < 0 then
+                    failIo "open the application directory" (Marshal.GetLastPInvokeError())
+
+                use root = new SafeFileHandle(nativeint fd, true)
+                let! entry = statusHandle root |> ofOption "Cannot verify the application directory."
+                do! requireOwner entry
 
                 return!
-                    try
-                        Ok(new FileStream(path, options) :> IDisposable)
-                    with :? IOException ->
-                        Error supervisorBusy
+                    withDescriptor root (fun parent ->
+                        result {
+                            let existing =
+                                try
+                                    Ok(tryLock parent supervisorLock StoreLockMode.Exclusive)
+                                with :? IOException as error ->
+                                    let wouldBlock = if OperatingSystem.IsMacOS() then 35 else 11
+
+                                    match error.InnerException with
+                                    | :? Win32Exception as native when native.NativeErrorCode = wouldBlock ->
+                                        Error supervisorBusy
+                                    | _ -> reraise ()
+
+                            let! existing = existing
+
+                            match existing with
+                            | None ->
+                                let inspected = action ()
+
+                                do!
+                                    check
+                                        (statusAt parent supervisorLock).IsNone
+                                        "A host opened the application directory during inspection."
+
+                                return! inspected
+                            | Some held ->
+                                use held = held
+                                let! entry = statusHandle held |> ofOption "Cannot verify the supervisor lock."
+                                do! requirePrivate fileMode entry
+                                return! action ()
+                        })
             })
 
     let supervisorLog directory =

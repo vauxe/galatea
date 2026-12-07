@@ -11,6 +11,7 @@ let private suite () =
             ContextTests.tests
             PermissionsTests.tests
             StoreTests.tests
+            StoreMigrationTests.tests
             TransitionTests.tests
             HostTests.tests
         ]

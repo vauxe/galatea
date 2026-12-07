@@ -27,6 +27,7 @@
     <Compile Include="StoreRecovery.fs" />
     <Compile Include="GroupRows.fs" />
     <Compile Include="HostGroups.fs" />
+    <Compile Include="StoreMigration.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="StoreGroups.fs" />
     <Compile Include="BackupFiles.fs" />

@@ -33,6 +33,18 @@ module internal SafeFs =
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int private unlinkat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
 
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private linkat(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        int targetParent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string target,
+        int flags
+    )
+
     let private fail = Galatea.UnixFileStatus.failIo
 
     let private loopError () =
@@ -221,3 +233,161 @@ module internal SafeFs =
                 sync parent
             elif Marshal.GetLastPInvokeError() <> 2 then
                 fail "remove file" (Marshal.GetLastPInvokeError()))
+
+    let private openDirectoryNoFollow parent name =
+        let flags = Galatea.UnixFileStatus.openFlags ()
+        Galatea.UnixFileStatus.openat (parent, name, flags.openDirectory ||| flags.noFollow)
+
+    let private directoryRemovalFlag = if OperatingSystem.IsMacOS() then 0x80 else 0x200
+
+    let private sameEntry (expected: Galatea.UnixFileStatus.FileStatus) (actual: Galatea.UnixFileStatus.FileStatus) =
+        actual.device = expected.device && actual.inode = expected.inode
+
+    let private stillOwned parent name expected =
+        Galatea.UnixFileStatus.statusAt parent name
+        |> Option.exists (sameEntry expected)
+
+    let private unlinkOwned parent name expected flags =
+        if stillOwned parent name expected then
+            if unlinkat (parent, name, flags) = 0 then
+                true
+            else
+                let error = Marshal.GetLastPInvokeError()
+                let notEmpty = if OperatingSystem.IsMacOS() then 66 else 39
+
+                if error <> 2 && (flags = 0 || (error <> notEmpty && error <> 17)) then
+                    fail "remove copied file or directory" error
+
+                false
+        else
+            false
+
+    let private removeOwned parent name expected flags =
+        if unlinkOwned parent name expected flags then
+            sync parent
+
+    let private copyFileBelowNoOverwrite root register sourceDirectory targetDirectory name =
+        let flags = Galatea.UnixFileStatus.openFlags ()
+
+        use source =
+            new SafeFileHandle(nativeint (openDirectoryNoFollow root sourceDirectory |> checkDescriptor), true)
+
+        use input = Galatea.UnixFileStatus.withDescriptor source (fun fd -> openAt fd name)
+        let sourceMode = File.GetUnixFileMode input.SafeFileHandle
+
+        let targetFd = openDirectoryNoFollow root targetDirectory
+
+        let targetFd =
+            if targetFd < 0 && Marshal.GetLastPInvokeError() = 2 then
+                if mkdirat (root, targetDirectory, 0o700u) = 0 then
+                    match Galatea.UnixFileStatus.statusAt root targetDirectory with
+                    | Some created when created.mode &&& 0xf000us = 0x4000us ->
+                        register (fun () -> removeOwned root targetDirectory created directoryRemovalFlag)
+                        sync root
+                    | _ -> raise (IOException $"Created directory '{targetDirectory}' changed unexpectedly.")
+                else
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if error <> 17 then
+                        fail "create directory" error
+
+                openDirectoryNoFollow root targetDirectory
+            else
+                targetFd
+
+        use target = new SafeFileHandle(nativeint (checkDescriptor targetFd), true)
+
+        let targetEntry = (Galatea.UnixFileStatus.statusHandle target).Value
+
+        Galatea.UnixFileStatus.withDescriptor target (fun targetFd ->
+            let destinationExists () =
+                match Galatea.UnixFileStatus.statusAt targetFd name with
+                | Some entry when entry.mode &&& 0xf000us = 0x8000us -> true
+                | Some _ -> raise (IOException $"Destination '{name}' must be a regular file without links.")
+                | None -> false
+
+            if destinationExists () then
+                false
+            else
+                let temporary = "." + Guid.NewGuid().ToString("N") + ".galatea.tmp"
+
+                let fd =
+                    Galatea.UnixFileStatus.openAtCreate
+                        targetFd
+                        temporary
+                        (flags.writeOnly
+                         ||| flags.closeOnExec
+                         ||| flags.create
+                         ||| flags.exclusive
+                         ||| flags.noFollow)
+                        0o600
+                    |> checkDescriptor
+
+                use handle = new SafeFileHandle(nativeint fd, true)
+                let created = (Galatea.UnixFileStatus.statusHandle handle).Value
+
+                try
+                    use output = new FileStream(handle, FileAccess.Write)
+                    input.CopyTo output
+                    File.SetUnixFileMode(output.SafeFileHandle, sourceMode)
+                    output.Flush true
+
+                    if not (stillOwned targetFd temporary created) then
+                        raise (IOException "Prepared temporary file changed before publication.")
+
+                    if linkat (targetFd, temporary, targetFd, name, 0) = 0 then
+                        register (fun () ->
+                            if stillOwned root targetDirectory targetEntry then
+                                use parent =
+                                    new SafeFileHandle(
+                                        nativeint (openDirectoryNoFollow root targetDirectory |> checkDescriptor),
+                                        true
+                                    )
+
+                                if
+                                    Galatea.UnixFileStatus.statusHandle parent
+                                    |> Option.exists (sameEntry targetEntry)
+                                then
+                                    Galatea.UnixFileStatus.withDescriptor parent (fun fd ->
+                                        removeOwned fd name created 0))
+
+                        true
+                    else
+                        let error = Marshal.GetLastPInvokeError()
+
+                        if error = 17 && destinationExists () then
+                            false
+                        else
+                            fail "publish file" error
+                finally
+                    unlinkOwned targetFd temporary created 0 |> ignore
+                    sync targetFd)
+
+    /// Keeps successful copies only if the operation that uses them succeeds.
+    let withCopyRollback root action =
+        withFileParent root (fun parent name ->
+            use directory =
+                new SafeFileHandle(nativeint (openDirectoryNoFollow parent name |> checkDescriptor), true)
+
+            Galatea.UnixFileStatus.withDescriptor directory (fun fd ->
+                let mutable undo = []
+                let register remove = undo <- remove :: undo
+                let mutable keep = false
+
+                try
+                    let result = action (copyFileBelowNoOverwrite fd register)
+                    keep <- Result.isOk result
+                    result
+                finally
+                    if not keep then
+                        let mutable failure = None
+
+                        for remove in undo do
+                            try
+                                remove ()
+                            with
+                            | :? IOException
+                            | :? UnauthorizedAccessException as error ->
+                                failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+
+                        failure |> Option.iter (fun error -> error.Throw())))
