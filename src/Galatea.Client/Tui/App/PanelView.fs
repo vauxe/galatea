@@ -137,6 +137,7 @@ module internal PanelView =
             }
 
         match panel.state with
+        | PanelPage.Setup _ -> invalidOp "The stage renders fullscreen panels."
         | PanelPage.Hub local -> Hub.presentation frame width local |> render
         | PanelPage.GroupEditor local -> GroupEditor.presentation frame local |> render
         | PanelPage.Question local -> Question.presentation frame width local |> render

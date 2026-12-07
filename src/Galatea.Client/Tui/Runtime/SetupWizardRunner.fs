@@ -13,7 +13,7 @@ open Galatea.Terminal
 open SetupWizard
 
 module internal SetupWizardRunner =
-    let private preview (companion: CompanionView) columns rows data wizard =
+    let preview (companion: CompanionView) columns rows data wizard =
         match wizard.step with
         | Companion _ -> None
         | _ ->
@@ -24,8 +24,7 @@ module internal SetupWizardRunner =
                 Some(width, height, options, pack)
             | _ -> None
 
-    let view columns rows palette (companion: CompanionView) dispatch (snapshot: ClientSnapshot) wizard =
-        let data = snapshot.setupData
+    let view scope columns rows palette (companion: CompanionView) dispatch (data: Data) wizard =
         let preview = preview companion columns rows data wizard
         let stageLayout = SetupWizardView.layout columns rows true
 
@@ -57,22 +56,19 @@ module internal SetupWizardRunner =
         let tileFrame width height pack silhouette =
             match wizard.step with
             | Companion form when companion.CanRenderTile(width, height, form.options, pack) ->
-                companion.GalleryFrame(companion.GalleryRequest(width, height, form.options, pack, silhouette, palette))
-                |> Option.orElseWith (fun () ->
-                    if silhouette then
-                        None
-                    else
-                        companion.GalleryFrame(
-                            companion.GalleryRequest(width, height, form.options, pack, true, palette)
-                        ))
+                let frame silhouette =
+                    companion.GalleryFrame(
+                        companion.GalleryRequest(width, height, form.options, pack, silhouette, palette)
+                    )
+
+                frame silhouette
+                |> Option.orElseWith (fun () -> if silhouette then None else frame true)
             | _ -> None
 
-        SetupWizardView.renderWithGallery tileFrame data palette dispatch wizard columns rows layout backdrop
+        SetupWizardView.renderWithGallery scope tileFrame data palette dispatch wizard columns rows layout backdrop
         |> TerminalTheme.canvas false palette
 
-    let prepare columns rows palette (companion: CompanionView) performance (snapshot: ClientSnapshot) wizard =
-        let data = snapshot.setupData
-
+    let prepare columns rows palette (companion: CompanionView) performance (data: Data) wizard =
         match preview companion columns rows data wizard with
         | Some(width, height, options, pack) ->
             companion.Publish(width, height, options, Some pack, palette, true, performance)
@@ -86,19 +82,8 @@ module internal SetupWizardRunner =
                     |> List.filter (fun (width, height, pack, _) ->
                         companion.CanRenderTile(width, height, form.options, pack))
 
-                let alternate =
-                    match form.activity with
-                    | Idle -> true
-                    | Downloading _ -> SetupRosterView.geometry columns rows <> SetupRosterView.Compact
-                    | _ -> false
-
                 [
-                    for invert in
-                        [
-                            false
-                            if alternate then
-                                true
-                        ] do
+                    for invert in [ false; true ] do
                         for width, height, pack, silhouette in slots do
                             yield
                                 companion.GalleryRequest(
@@ -163,14 +148,14 @@ module internal SetupWizardRunner =
         let operations =
             ConcurrentDictionary<string, CancellationTokenSource>(StringComparer.Ordinal)
 
-        let cancel (id: Guid) =
-            match operations.TryRemove(id.ToString("N")) with
+        let cancel (id: string) =
+            match operations.TryRemove id with
             | true, signal ->
                 use signal = signal
                 signal.Cancel()
             | _ -> ()
 
-        let startWork dispatch effect action =
+        let work dispatch effect action =
             Task.Run(
                 Func<Task>(fun () ->
                     task {
@@ -181,12 +166,9 @@ module internal SetupWizardRunner =
                             ()
                     })
             )
+            |> track
 
-        let work dispatch effect action =
-            startWork dispatch effect action |> track
-
-        let cancellable dispatch effect (id: Guid) action =
-            let key = id.ToString("N")
+        let cancellable dispatch effect key action =
             // Removing the signal claims its disposal. The worker owns a separate
             // linked source so its token stays usable until the operation returns.
             let signal = new CancellationTokenSource()
@@ -208,17 +190,20 @@ module internal SetupWizardRunner =
                             signal.Dispose()
                 })
 
+        let reply message (operation: Task<_>) =
+            task {
+                let! result = operation
+                return message result
+            }
+
         member _.Run(effect, dispatch) =
             let work action = work dispatch effect action
-            let cancellable id action = cancellable dispatch effect id action
+            let cancellable = cancellable dispatch effect
+            let guidKey (id: Guid) = id.ToString("N")
 
             match effect with
             | Effect.Load id ->
-                work (fun () ->
-                    task {
-                        let! result = services.settings lifetime
-                        return Msg.SettingsLoaded(id, result)
-                    })
+                work (fun () -> reply (fun result -> Msg.SettingsLoaded(id, result)) (services.settings lifetime))
             | Effect.CheckSandbox -> work (fun () -> Task.FromResult(Msg.SandboxChecked(services.sandboxHint ())))
             | Effect.DiscoverPacks id ->
                 work (fun () ->
@@ -227,7 +212,7 @@ module internal SetupWizardRunner =
             | Effect.CheckRegistration(id, path) ->
                 work (fun () -> Task.FromResult(Msg.RegistrationChecked(id, services.chatGptStatus path)))
             | Effect.Login(id, path, consent, configuredPaths) ->
-                cancellable id (fun token ->
+                cancellable (guidKey id) (fun token ->
                     let onPrompt prompt =
                         task {
                             try
@@ -247,21 +232,13 @@ module internal SetupWizardRunner =
                             token.IsCancellationRequested && not lifetime.IsCancellationRequested ->
                             return Msg.LoginFinished(id, services.chatGptStatus path, LoginOutcome.Cancelled)
                     })
-            | Effect.CancelLogin id -> cancel id
+            | Effect.CancelLogin id -> cancel (guidKey id)
             | Effect.Copy(id, text) ->
                 let copy = enqueueCopy text lifetime
-
-                work (fun () ->
-                    task {
-                        let! result = copy
-                        return Msg.CopyFinished(id, result)
-                    })
+                work (fun () -> reply (fun result -> Msg.CopyFinished(id, result)) copy)
             | Effect.DiscoverModels(id, source) ->
                 cancellable id (fun token ->
-                    task {
-                        let! result = services.models source token
-                        return Msg.ModelsLoaded(id, result)
-                    })
+                    reply (fun result -> Msg.ModelsLoaded(id, result)) (services.models source token))
             | Effect.CancelModelDiscovery id -> cancel id
             | Effect.WriteKey(id, provider, secret) ->
                 work (fun () -> Task.FromResult(Msg.KeyWritten(id, services.writeKey provider secret)))
@@ -282,7 +259,7 @@ module internal SetupWizardRunner =
                         return Msg.Saved(id, result, cleanupNote)
                     })
             | Effect.Download(id, release) ->
-                cancellable id (fun token ->
+                cancellable (guidKey id) (fun token ->
                     let progress value =
                         token.ThrowIfCancellationRequested()
                         tryPost (fun () -> dispatch (Msg.DownloadProgress(id, value))) |> ignore
@@ -295,7 +272,7 @@ module internal SetupWizardRunner =
                         with :? OperationCanceledException when token.IsCancellationRequested ->
                             return Msg.DownloadFinished(id, Error "Download cancelled.")
                     })
-            | Effect.CancelDownload id -> cancel id
+            | Effect.CancelDownload id -> cancel (guidKey id)
             | Effect.SaveCompanion(id, baseline, options) ->
                 let deliver result =
                     task {
@@ -319,12 +296,14 @@ module internal SetupWizardRunner =
                 |> fst
                 |> VsCodeTheme.catalog
 
-            let mutable snapshot =
-                { ClientState.create "" "setup" with
+            let mutable data =
+                {
+                    settings = None
                     preferences = preferences
+                    packs = []
                 }
 
-            let initial, effects = SetupWizard.start false snapshot.setupData
+            let initial, effects = SetupWizard.start false data
             let mutable wizard = initial
             let mutable finished = false
             let mutable palette = TerminalTheme.createForBackground None
@@ -378,20 +357,13 @@ module internal SetupWizardRunner =
                     preferenceWriter
                 )
 
-            let createDispatcher () =
+            let dispatch =
                 let rec dispatch message =
                     if not finished then
                         let old = wizard
-                        let next, data, work, outcome = SetupWizard.update snapshot.setupData message wizard
+                        let next, updated, work, outcome = SetupWizard.update data message wizard
                         wizard <- next
-
-                        snapshot <-
-                            { snapshot with
-                                conversationDefaults = data.settings
-                                preferences = data.preferences
-                                companionPacks = data.packs
-                                setupModels = data.models
-                            }
+                        data <- updated
 
                         match outcome with
                         | Continue -> ()
@@ -418,7 +390,7 @@ module internal SetupWizardRunner =
                         if finished then
                             ui.Stop()
                         else
-                            SetupWizard.focusAfter snapshot.setupData (Some message) (Some old) next
+                            SetupWizard.focusAfter data (Some message) (Some old) next
                             |> Option.iter ui.Focus
 
                             for effect in work do
@@ -428,8 +400,6 @@ module internal SetupWizardRunner =
 
                 dispatch
 
-            let dispatch = createDispatcher ()
-
             let ui =
                 UiApp(
                     device,
@@ -437,7 +407,7 @@ module internal SetupWizardRunner =
                         let struct (columns, rows) = device.Size
 
                         {
-                            Element = view columns rows palette companion dispatch snapshot wizard
+                            Element = view id columns rows palette companion dispatch data wizard
                             Theme = TerminalTheme.theme palette
                             SelectionStyle = TerminalTheme.selectionStyle palette
                             LayoutPrepared = ignore
@@ -446,7 +416,7 @@ module internal SetupWizardRunner =
                     pointerScope = (fun () -> SetupWizard.pointerScope wizard),
                     capabilitiesChanged =
                         (fun capabilities ->
-                            palette <- TerminalTheme.resolveWith themes snapshot.preferences.theme capabilities
+                            palette <- TerminalTheme.resolveWith themes data.preferences.theme capabilities
                             companion.ConfigureTerminal capabilities),
                     userActivity = director.NotifyUserActivity,
                     beforeFrame =
@@ -454,10 +424,9 @@ module internal SetupWizardRunner =
                             companion.BeforeFrame() |> Option.iter (Msg.OperationNotice >> dispatch)
                             let struct (columns, rows) = device.Size
 
-                            let performance =
-                                director.Publish(DirectorInput.project { snapshot with setup = Some wizard })
+                            let performance = director.Publish(DirectorInput.setup wizard)
 
-                            prepare columns rows palette companion performance snapshot wizard
+                            prepare columns rows palette companion performance data wizard
                             true),
                     frameCommitted = snd attach
                 )

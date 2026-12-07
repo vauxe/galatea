@@ -19,25 +19,7 @@ module internal SettingsActions =
             not (String.IsNullOrWhiteSpace model)
             && (providerDefinition state.conversationDefaults provider).IsSome
             ->
-            let existing =
-                snapshot.config.model
-                |> Option.filter (fun value -> value.provider = provider)
-                |> Option.defaultValue
-                    {
-                        provider = provider
-                        model = model
-                        reasoning_effort = None
-                        reasoning_summary = None
-                        max_tokens = None
-                        context_window = None
-                    }
-
-            let updated =
-                { existing with
-                    model = model
-                    reasoning_effort = effort
-                }
-
+            let updated = ModelDto.select provider model (Some effort) snapshot.config.model
             Some(snapshot.version, ConfigurationSection.Model(Some updated))
         | _ -> None
 
@@ -54,6 +36,44 @@ module internal SettingsActions =
                 (Request.Control(id, control))
                 next
         | None -> sendControlRequest scope control state
+
+    let applyModel bind provider model effort (state: ClientSnapshot) =
+        let effort = Change.replace effort
+
+        match (conversation state).session with
+        | Some session ->
+            bind
+                session
+                { BindingRequest.empty with
+                    provider = provider
+                    model = Some model
+                    reasoning_effort = effort
+                }
+                state
+        | None ->
+            change
+                state.selected
+                (ConversationState.editDraft (fun draft ->
+                    { draft with
+                        provider = Option.orElse draft.provider provider
+                        model = Some model
+                        effort = effort
+                    }))
+                state,
+            []
+
+    let bindSetupModel provider model effort state =
+        let bind session binding (state: ClientSnapshot) =
+            let id, next = requestId state
+
+            sendAs
+                state.selected
+                None
+                RequestContext.SetupBind
+                (Request.Control(id, ControlRequest.Bind(session, binding)))
+                next
+
+        applyModel bind (Some provider) model effort state
 
     let private setBinding scope workdir model effort defaults (state: ClientSnapshot) =
         let state = resolveLocal ClientOperation.Binding state
@@ -138,7 +158,10 @@ module internal SettingsActions =
         let provider, _ = modelNavigationHint state
         let _, activeModel, current = activeModelBinding state
         let support = reasoningSupport settings provider (Some model) state
-        let effort = reconcileEffort support (activeModel = Some model) current
+
+        let effort =
+            AvailableModels.reconcileEffort support (activeModel = Some model) current
+
         let defaults = modelDefault provider (Some model) effort state
         setBinding None None (Some model) (Some effort) defaults state
 
@@ -229,17 +252,16 @@ module internal SettingsActions =
             | _ -> state, []
         | _ -> state, []
 
-    let private applyAvatarField field value (state: ClientSnapshot) =
+    let private applyAvatarModel value (state: ClientSnapshot) =
         if state.preferencesPending.IsSome then
             ClientState.savingPreferences state
         else
-            match AvatarSettingFields.apply field value state.preferences with
+            match AvatarSettingFields.applyModel value state.preferences with
             | Error reason -> reportValidation ClientOperation.Preferences reason state
             | Ok updated ->
                 if updated = state.preferences then
                     let retry =
-                        field = AvatarSettingField.Model
-                        && updated.avatar.IsSome
+                        updated.avatar.IsSome
                         && (state.feedback.conditions
                             |> Map.exists (fun owner _ ->
                                 match owner with
@@ -251,11 +273,7 @@ module internal SettingsActions =
                     else
                         resolveLocal ClientOperation.Preferences state, []
                 else
-                    savePreferences
-                        (configOrigin state)
-                        (field = AvatarSettingField.Model && updated.avatar.IsSome)
-                        updated
-                        state
+                    savePreferences (configOrigin state) updated.avatar.IsSome updated state
 
     let onPreferencesLoaded (result: Result<ClientPreferences, string>) (state: ClientSnapshot) =
         match result with
@@ -401,7 +419,7 @@ module internal SettingsActions =
     let applyPickedPath target value state =
         match target with
         | FormField.Session SettingField.Workdir -> actSetBinding (Some value) None None state
-        | FormField.Avatar AvatarSettingField.Model -> applyAvatarField AvatarSettingField.Model value state
+        | FormField.Avatar AvatarSettingField.Model -> applyAvatarModel value state
         | _ -> state, []
 
 
@@ -701,7 +719,7 @@ module internal SettingsActions =
         else
             match settingChoices field state with
             | Some(current, values) ->
-                match SettingFields.cycleChoice values current delta with
+                match ChoicePicker.cycleChoice values current delta with
                 | Some value when value <> current -> applyChoice field value state
                 | _ -> state, []
             | None -> state, []

@@ -250,11 +250,11 @@ module internal Hub =
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
-            match groups, state.groupListError with
-            | [], _ when ClientGroups.groupListPending state -> [ None, "Loading groups…", [] ]
+            match groups, state.groupList with
+            | [], GroupListState.Loading _ -> [ None, "Loading groups…", [] ]
             | [], _ when not state.connected -> [ None, "Reconnect to load groups", [] ]
-            | [], Some reason -> [ None, "Group search failed · " + reason, [] ]
-            | [], None when query = "" -> [ newGroup; presets ]
+            | [], GroupListState.Failed(_, reason) -> [ None, "Group search failed · " + reason, [] ]
+            | [], _ when query = "" -> [ newGroup; presets ]
             | _ ->
                 [
                     for group in groups do

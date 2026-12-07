@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 [<RequireQualifiedAccess>]
 type PanelKind =
+    | Setup
     | Settings
     | SettingsDetail
     | Profiles
@@ -29,6 +30,7 @@ type PanelKind =
 
     member this.key =
         match this with
+        | PanelKind.Setup -> "setup"
         | PanelKind.Settings -> "settings"
         | PanelKind.SettingsDetail -> "settings-detail"
         | PanelKind.Profiles -> "profiles"

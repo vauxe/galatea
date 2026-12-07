@@ -303,7 +303,7 @@ module internal PanelRouter =
         }
         |> evictClosed
 
-    let switch page (state: ClientSnapshot) =
+    let replaceTop page (state: ClientSnapshot) =
         let next =
             if (FocusReturns.search state.interaction.focusReturns).IsSome then
                 showConversation state
@@ -337,9 +337,7 @@ module internal PanelRouter =
         let sequence = state.panelSequence + 1L
         activate (ClientPanel.create (PanelId sequence) state.selected page) { next with panelSequence = sequence }
 
-    let replaceTop page state = switch page state
-
-    let openPanel page state = switch page (cover state)
+    let openPanel page state = replaceTop page (cover state)
 
     let map transform (state: ClientSnapshot) =
         let next = update transform state

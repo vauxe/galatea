@@ -244,19 +244,14 @@ module internal StageController =
                     act (ClientAction.AvatarNotice("Avatar disabled: " + error.Message))
 
         let setupPalette (state: ClientSnapshot) (wizard: SetupWizard.Model) =
-            let preview = SetupWizard.preview state.setupData wizard
+            let data = state.setupData
 
             let active =
                 match wizard.step with
-                | SetupWizard.Companion _ -> SetupWizard.hasRelease state.setupData
+                | SetupWizard.Companion _ -> SetupWizard.hasRelease data
                 | _ ->
                     let struct (columns, rows) = device.Size
-
-                    let layout = SetupWizardView.layout columns rows true
-
-                    match SetupWizardView.viewport columns rows layout, preview with
-                    | Some(width, height), Some(options, pack) -> companion.CanPreview(width, height, options, pack)
-                    | _ -> false
+                    (SetupWizardRunner.preview companion columns rows data wizard).IsSome
 
             if active then
                 { backdropPalette.Value with
@@ -284,11 +279,11 @@ module internal StageController =
             companion.ConfigureTerminal capabilities
             avatar |> Option.iter (fun view -> view.ConfigureTerminal capabilities)
 
-        member _.PrepareSetup(dispatch, state, wizard) =
+        member _.PrepareSetup(dispatch, scope: PanelKeyScope, state, wizard) =
             let struct (columns, rows) = device.Size
             let current = setupPalette state wizard
 
-            current, SetupWizardRunner.view columns rows current companion dispatch state wizard
+            current, SetupWizardRunner.view scope.key columns rows current companion dispatch state.setupData wizard
 
         member _.PrepareFrame(state: ClientSnapshot) =
             refreshPalette state |> ignore
@@ -361,7 +356,7 @@ module internal StageController =
             | Some wizard ->
                 let current = setupPalette state wizard
                 let struct (columns, rows) = device.Size
-                SetupWizardRunner.prepare columns rows current companion performance state wizard
+                SetupWizardRunner.prepare columns rows current companion performance state.setupData wizard
 
             avatar
             |> Option.bind (fun view -> view.BeforeFrame())

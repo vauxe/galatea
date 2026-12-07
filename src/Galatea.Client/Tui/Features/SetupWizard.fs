@@ -4,35 +4,12 @@ open System
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 
 module SetupWizard =
-    type ChatGptState =
-        | Unregistered
-        | SignedOut
-        | ConsentRequired
-        | Refreshable
-        | Expired
-        | RefreshPending
-        | Invalid
-        | Ready
-
-    type Registration =
-        {
-            state: ChatGptState
-            description: string
-            email: string option
-        }
-
-    type LoginPrompt =
-        {
-            url: string
-            sshCommand: string option
-            browserOpened: bool
-        }
-
     [<RequireQualifiedAccess>]
     type LoginOutcome =
         | SignedIn of restartRequired: bool
@@ -61,7 +38,7 @@ module SetupWizard =
             settings: CancellationToken -> Task<Result<SettingsSnapshot, string>>
             writeKey: string -> string -> Result<string, string>
             discardKey: string -> Result<unit, string>
-            chatGptStatus: string option -> Registration
+            chatGptStatus: string option -> LocalStatus
             chatGptLogin:
                 (LoginPrompt -> unit)
                     -> string option
@@ -120,19 +97,13 @@ module SetupWizard =
 
     type ChatGptPhase =
         | Checking of Guid
-        | Registered of Registration
-        | SigningIn of id: Guid * status: Registration * prompt: LoginPrompt option * cancelling: bool
+        | Registered of LocalStatus
+        | SigningIn of id: Guid * status: LocalStatus * prompt: LoginPrompt option * cancelling: bool
 
     [<NoComparison>]
     type Credential<'Registration> =
         | ApiKey of ApiProvider * ApiCredential
         | ChatGpt of ChatGptProvider * 'Registration
-
-    type Discovery =
-        | Unrequested
-        | Discovering of Guid
-        | Discovered
-        | DiscoveryFailed of string
 
     type ModelSave =
         | Editing
@@ -162,15 +133,17 @@ module SetupWizard =
     [<NoComparison>]
     type ModelForm =
         {
-            credential: Credential<Registration>
+            credential: Credential<LocalStatus>
             query: TextEditor
             selected: ModelChoice option
             modelEdited: bool
             reasoningEffort: string option
             reasoningEdited: bool
-            discovery: Discovery
+            discovery: AvailableModelState option
             save: ModelSave
         }
+
+        member this.models = this.discovery |> Option.bind _.models
 
     [<NoComparison>]
     type DownloadScope =
@@ -303,7 +276,6 @@ module SetupWizard =
             settings: SettingsSnapshot option
             preferences: ClientPreferences
             packs: CompanionPack list
-            models: AvailableModel list option
         }
 
     let baseline (data: Data) (state: Model) =
@@ -323,10 +295,6 @@ module SetupWizard =
         | Paste
         | ExistingFile
 
-    type private SavePlan =
-        | PrivateKey of provider: string * secret: string
-        | SettingsUpdate of version: string * sections: ConfigurationSection list
-
     [<RequireQualifiedAccess>]
     [<NoComparison>]
     type Effect =
@@ -337,8 +305,8 @@ module SetupWizard =
         | Login of Guid * path: string option * consent: bool * configuredPaths: string option list
         | CancelLogin of Guid
         | Copy of attemptId: Guid * text: string
-        | DiscoverModels of Guid * ModelDiscoverySource
-        | CancelModelDiscovery of Guid
+        | DiscoverModels of string * ModelDiscoverySource
+        | CancelModelDiscovery of string
         | WriteKey of Guid * provider: string * secret: string
         | Save of Guid * version: string * sections: ConfigurationSection list * pendingKey: string option
         | Download of Guid * PackReleaseSpec
@@ -377,13 +345,13 @@ module SetupWizard =
         | OperationNotice of string
         | PackScanFailed of Guid * string
         | RegistrationFailed of Guid * string
-        | RegistrationChecked of Guid * Registration
+        | RegistrationChecked of Guid * LocalStatus
         | LoginPromptReady of Guid * LoginPrompt
         | CancelLogin
         | CopyFrameText of text: string
         | CopyFinished of attemptId: Guid * Result<ClipboardDelivery, string>
-        | LoginFinished of Guid * Registration * LoginOutcome
-        | ModelsLoaded of Guid * Result<AvailableModel list, string>
+        | LoginFinished of Guid * LocalStatus * LoginOutcome
+        | ModelsLoaded of string * Result<AvailableModel list, string>
         | KeyWritten of Guid * Result<string, string>
         | Saved of Guid * Result<SettingsSnapshot, SaveFailure> * cleanupNote: string option
         | DownloadProgress of Guid * CompanionDownloadProgress
@@ -408,15 +376,6 @@ module SetupWizard =
         |> Option.bind (fun snapshot -> snapshot.config.providers)
         |> Option.defaultValue Map.empty
 
-    let private unusedName existing (preset: ProviderPreset) =
-        let rec available name suffix =
-            if Map.containsKey name existing then
-                available $"{preset.name}-{suffix}" (suffix + 1)
-            else
-                name
-
-        available preset.name 2
-
     let private providerForm baseline choice =
         let existing = providers baseline
 
@@ -425,7 +384,7 @@ module SetupWizard =
             | ProviderChoice.Existing name ->
                 let found = existing[name]
                 name, found.base_url
-            | ProviderChoice.Preset preset -> unusedName existing preset, preset.baseUrl
+            | ProviderChoice.Preset preset -> ProviderPresets.unusedName preset.name existing, preset.baseUrl
 
         {
             choice = choice
@@ -461,7 +420,6 @@ module SetupWizard =
         let preferences = data.preferences
         let baseline = data.settings
         let form = providerForm baseline choice
-        let packScan = Guid.NewGuid()
 
         {
             mode = mode
@@ -469,7 +427,7 @@ module SetupWizard =
                 match baseline with
                 | Some _ -> ReadySettings
                 | None -> Loading(Guid.NewGuid())
-            packScan = Some packScan
+            packScan = None
             companionSync = None
             providerHint = ProviderHint.Keep
             providerDraft = None
@@ -485,42 +443,32 @@ module SetupWizard =
             sandbox = None
             restart = false
             retryModel = None
-        },
-        Effect.DiscoverPacks packScan
+        }
 
     let start attached (data: Data) =
-        let model, scan =
+        let model =
             initial Onboarding attached data (providerChoices data.settings |> List.head)
 
-        model,
+        let scan = Guid.NewGuid()
+
+        { model with packScan = Some scan },
         [
             for id in Option.toList model.loading do
                 Effect.Load id
-            scan
+            Effect.DiscoverPacks scan
             Effect.CheckSandbox
         ]
-
-    let private validEndpoint (value: string) =
-        match Uri.TryCreate(value, UriKind.Absolute) with
-        | true, NonNull url ->
-            (url.Scheme = Uri.UriSchemeHttps || url.Scheme = Uri.UriSchemeHttp)
-            && url.Host.Length > 0
-            && url.UserInfo = ""
-            && url.Query = ""
-            && url.Fragment = ""
-        | _ -> false
 
     let private compatiblePreset name (dto: ProviderDto) (release: PackReleaseSpec option) =
         ProviderPresets.savedCompatible name dto.base_url
         |> Option.orElseWith (fun () ->
-            release
-            |> Option.filter (fun spec ->
-                spec.ModelMatch
-                |> List.exists (fun hint ->
-                    name.Contains(hint, StringComparison.OrdinalIgnoreCase)
-                    || (dto.base_url
-                        |> Option.exists (fun url -> url.Contains(hint, StringComparison.OrdinalIgnoreCase)))))
-            |> Option.bind (fun spec -> ProviderPresets.forCharacter spec.Id))
+            let releases = Option.toList release
+            let matching = CompanionValidation.matching _.ModelMatch releases
+
+            matching (Some name)
+            |> Option.orElseWith (fun () -> matching dto.base_url)
+            |> Option.bind (fun spec -> ProviderPresets.forCharacter spec.Id)
+            |> Option.filter (fun preset -> preset.kind = ProviderKind.OpenAiCompat))
 
     let private presetFor name dto release =
         function
@@ -590,29 +538,40 @@ module SetupWizard =
                 Error "That provider name is already in use. Choose another name under Custom provider name."
             elif preset.kind = ProviderKind.OpenAiCompat && endpoint.IsNone then
                 Error "Enter the Base URL for the compatible endpoint."
-            elif endpoint |> Option.exists (validEndpoint >> not) then
+            elif endpoint |> Option.exists (ProviderKind.normalizeEndpoint >> Option.isNone) then
                 Error "Enter an HTTP or HTTPS Base URL without credentials, a query, or a fragment."
             else
                 choose false None preset
 
-    let private ready registration =
-        registration.state = Ready || registration.state = Refreshable
+    let internal ready (registration: LocalStatus) =
+        registration.state = LocalState.Ready
+        || registration.state = LocalState.Refreshable
+
+    let internal statusLabel =
+        function
+        | LocalState.Unregistered
+        | LocalState.SignedOut -> "Signed out"
+        | LocalState.ConsentRequired -> "Plan access needed"
+        | LocalState.Refreshable
+        | LocalState.Ready -> "Signed in"
+        | LocalState.Expired -> "Sign-in expired"
+        | LocalState.RefreshPending -> "Account refresh pending"
+        | LocalState.Invalid -> "Couldn’t read saved sign-in"
+
+    let private show step state =
+        { state with
+            step = step
+            feedback = None
+        }
 
     let private checkRegistration (provider: ChatGptProvider) state =
         let id = Guid.NewGuid()
 
-        { state with
-            step = Credential(ChatGpt(provider, Checking id))
-            feedback = None
-        },
-        [ Effect.CheckRegistration(id, provider.path) ]
+        show (Credential(ChatGpt(provider, Checking id))) state, [ Effect.CheckRegistration(id, provider.path) ]
 
     let manageChatGpt (data: Data) provider =
-        let state, scan =
-            initial ManageChatGpt true data (ProviderChoice.Existing provider.name)
-
-        let checking, work = checkRegistration provider state
-        checking, work @ [ scan ]
+        initial ManageChatGpt true data (ProviderChoice.Existing provider.name)
+        |> checkRegistration provider
 
     let private registrationSource attached (provider: ChatGptProvider) =
         match attached, provider.existing, provider.path with
@@ -623,7 +582,7 @@ module SetupWizard =
     let private cancelModelDiscovery form =
         [
             match form.discovery with
-            | Discovering id -> Effect.CancelModelDiscovery id
+            | Some(AvailableModelState.Loading(id, _)) -> Effect.CancelModelDiscovery id
             | _ -> ()
         ]
 
@@ -649,10 +608,14 @@ module SetupWizard =
     let private discover state form =
         match discoverySource state form.credential with
         | Some source ->
-            let id = Guid.NewGuid()
+            let id = Guid.NewGuid().ToString("N")
 
             { state with
-                step = Model { form with discovery = Discovering id }
+                step =
+                    Model
+                        { form with
+                            discovery = Some(AvailableModelState.Loading(id, form.models))
+                        }
             },
             cancelModelDiscovery form @ [ Effect.DiscoverModels(id, source) ]
         | None -> { state with step = Model form }, []
@@ -677,20 +640,20 @@ module SetupWizard =
     let private suggestions data state credential =
         List.distinct (configuredModels data state credential @ Option.toList (presetModel credential))
 
-    let private catalogModels (data: Data) state credential =
+    let private catalogModels data state (form: ModelForm) =
         [
-            for item in Option.defaultValue [] data.models do
+            for item in Option.defaultValue [] form.models do
                 item.slug, item.display_name
-            for slug in suggestions data state credential do
+            for slug in suggestions data state form.credential do
                 slug, slug
         ]
         |> List.distinctBy fst
 
-    let hasCatalogModels (data: Data) state credential =
-        not (catalogModels data state credential).IsEmpty
+    let hasCatalogModels data state form =
+        not (catalogModels data state form).IsEmpty
 
     let modelCandidates (data: Data) state (form: ModelForm) =
-        let catalog = catalogModels data state form.credential
+        let catalog = catalogModels data state form
 
         if catalog.IsEmpty then
             []
@@ -753,20 +716,23 @@ module SetupWizard =
                 |> Option.map _.slug
                 |> Option.defaultValue ""
 
-    let reasoning (data: Data) state (form: ModelForm) =
-        let slug = resolvedModel data state form
+    let private credentialEndpoint =
+        function
+        | ApiKey(provider, _) -> provider.kind, provider.endpoint
+        | ChatGpt _ -> ProviderKind.ChatGpt, None
 
-        let kind, endpoint =
-            match form.credential with
-            | ApiKey(provider, _) -> provider.kind, provider.endpoint
-            | ChatGpt _ -> ProviderKind.ChatGpt, None
+    let private modelReasoning (form: ModelForm) slug =
+        let kind, endpoint = credentialEndpoint form.credential
 
         let live =
-            data.models |> Option.bind (List.tryFind (fun model -> model.slug = slug))
+            form.models |> Option.bind (List.tryFind (fun model -> model.slug = slug))
 
         AvailableModel.reasoning live kind endpoint slug
 
-    let private selectReasoning data state form =
+    let reasoning data state form =
+        modelReasoning form (resolvedModel data state form)
+
+    let private reconcileModelEffort data state form =
         let slug = resolvedModel data state form
 
         let saved =
@@ -776,17 +742,16 @@ module SetupWizard =
             |> Option.bind _.reasoning_effort
             |> Option.filter ModelReasoning.isEffort
 
-        let effort =
-            match reasoning data state form with
-            | ReasoningSupport.Supported(levels, preferred) ->
-                (if form.reasoningEdited then form.reasoningEffort else saved)
-                |> Option.filter (fun value -> List.contains value levels)
-                |> Option.defaultValue preferred
-                |> Some
-            | ReasoningSupport.Unknown -> saved
-            | ReasoningSupport.Unsupported -> None
+        let support = modelReasoning form slug
 
-        { form with reasoningEffort = effort }
+        let current =
+            match support with
+            | ReasoningSupport.Supported _ when form.reasoningEdited -> form.reasoningEffort
+            | _ -> saved
+
+        { form with
+            reasoningEffort = AvailableModels.reconcileEffort support true current
+        }
 
     let modelBadge data state credential slug =
         let starter =
@@ -802,7 +767,7 @@ module SetupWizard =
             ""
 
     let private restoreModel data state model (form: ModelForm) =
-        let catalog = catalogModels data state form.credential
+        let catalog = catalogModels data state form
         let filter = text form.query
 
         let query, selected =
@@ -848,7 +813,7 @@ module SetupWizard =
                 modelEdited = state.retryModel.IsSome
                 reasoningEffort = None
                 reasoningEdited = false
-                discovery = Unrequested
+                discovery = None
                 save = Editing
             }
 
@@ -879,13 +844,9 @@ module SetupWizard =
 
     let private suggestedProvider baseline (release: PackReleaseSpec option) =
         let preset =
-            match release |> Option.map _.Id with
-            | Some "claude" -> ProviderPresets.anthropic
-            | Some "gpt" -> ProviderPresets.chatGpt
-            | Some id ->
-                ProviderPresets.forCharacter id
-                |> Option.defaultValue ProviderPresets.compatible
-            | _ -> ProviderPresets.compatible
+            release
+            |> Option.bind (fun spec -> ProviderPresets.forCharacter spec.Id)
+            |> Option.defaultValue ProviderPresets.compatible
 
         let matches (name: string, dto: ProviderDto) =
             match release with
@@ -901,13 +862,20 @@ module SetupWizard =
         saved
         |> List.tryFind matches
         |> Option.orElseWith (fun () ->
-            match release with
-            | Some spec when spec.Id = "gpt" ->
-                saved
-                |> List.tryFind (fun (_, dto) -> dto.kind = ProviderKind.OpenAi || dto.kind = ProviderKind.ChatGpt)
-            | _ -> None)
+            if preset = ProviderPresets.chatGpt then
+                saved |> List.tryFind (fun (_, dto) -> dto.kind = ProviderKind.OpenAi)
+            else
+                None)
         |> Option.map (fst >> ProviderChoice.Existing)
         |> Option.defaultValue (ProviderChoice.Preset preset)
+
+    let private suggestedForm settings hint =
+        let choice =
+            match hint with
+            | ProviderHint.Keep -> List.head (providerChoices settings)
+            | hint -> suggestedProvider settings (ProviderHint.release hint)
+
+        providerForm settings choice
 
     let private characterForChoice
         (baseline: SettingsSnapshot option)
@@ -937,18 +905,14 @@ module SetupWizard =
         let options = desiredCompanion data state
         let withOptions pack = options, pack
 
-        let resolve model provider fallback =
-            CompanionCatalog.resolve options.Mode model (Some provider) fallback data.packs
-
         let credentialPreview model credential =
-            let kind, endpoint =
-                match credential with
-                | ApiKey(provider, _) -> provider.kind, provider.endpoint
-                | ChatGpt _ -> ProviderKind.ChatGpt, None
+            let kind, endpoint = credentialEndpoint credential
 
-            let name = providerName credential
-
-            resolve model name (ProviderPresets.characterForKindAndEndpoint kind name endpoint)
+            CompanionCatalog.resolveForProvider
+                options.Mode
+                model
+                (Some(providerName credential, Some(kind, endpoint)))
+                data.packs
             |> Option.map withOptions
 
         match state.step with
@@ -968,7 +932,7 @@ module SetupWizard =
                     | ProviderChoice.Preset preset -> preset.model
                     | ProviderChoice.Existing _ -> None
 
-                resolve model (text form.name) None)
+                CompanionCatalog.resolve options.Mode model (Some(text form.name)) None data.packs)
             |> Option.map withOptions
         | Credential credential -> credentialPreview (presetModel credential) credential
         | Model form -> credentialPreview (optional (resolvedModel data state form)) form.credential
@@ -979,7 +943,9 @@ module SetupWizard =
             || (match state.step with
                 | Credential(ChatGpt(_, (Checking _ | SigningIn _))) -> true
                 | Model { save = WritingKey _ | SavingConfig _ }
-                | Model { discovery = Discovering _ } -> true
+                | Model {
+                            discovery = Some(AvailableModelState.Loading _)
+                        } -> true
                 | Companion {
                                 activity = SavingCompanion _ | Downloading _
                             } -> true
@@ -991,11 +957,13 @@ module SetupWizard =
             Reaction.Error
         else
             match state.step with
-            | Model { discovery = DiscoveryFailed _ }
+            | Model {
+                        discovery = Some(AvailableModelState.Failed _)
+                    }
             | Credential(ApiKey(_, (File(_, false) | ExistingEnv(_, false))))
             | Credential(ChatGpt(_,
                                  Registered {
-                                                state = Invalid | Expired | RefreshPending
+                                                state = LocalState.Invalid | LocalState.Expired | LocalState.RefreshPending
                                             })) -> Reaction.Error
             | _ -> Reaction.Idle
 
@@ -1081,7 +1049,7 @@ module SetupWizard =
             Some(focusKey data next)
         | _ -> None
 
-    let private prepareSave (baseline: SettingsSnapshot) (model: string) (form: ModelForm) =
+    let private prepareSave id pendingKey (baseline: SettingsSnapshot) (model: string) (form: ModelForm) =
         let name = providerName form.credential
         let existing = providers (Some baseline)
 
@@ -1101,33 +1069,15 @@ module SetupWizard =
         else
             let setProvider provider =
                 let binding =
-                    baseline.config.model
-                    |> Option.filter (fun binding -> binding.provider = name)
-                    |> Option.map (fun binding -> { binding with model = model })
-                    |> Option.defaultValue
-                        {
-                            provider = name
-                            model = model
-                            max_tokens = None
-                            context_window = None
-                            reasoning_effort = None
-                            reasoning_summary = None
-                        }
+                    ModelDto.select name model (Some form.reasoningEffort) baseline.config.model
 
-                Ok(
-                    SettingsUpdate(
-                        baseline.version,
-                        [
-                            ConfigurationSection.Providers(Some(existing.Add(name, provider)))
-                            ConfigurationSection.Model(
-                                Some
-                                    { binding with
-                                        reasoning_effort = form.reasoningEffort
-                                    }
-                            )
-                        ]
-                    )
-                )
+                let sections =
+                    [
+                        ConfigurationSection.Providers(Some(existing.Add(name, provider)))
+                        ConfigurationSection.Model(Some binding)
+                    ]
+
+                Ok(SavingConfig(id, model, pendingKey), Effect.Save(id, baseline.version, sections, pendingKey))
 
             RequestChecks.modelOptions (Some name) (Some model) None
             |> Result.bind (fun () ->
@@ -1147,15 +1097,16 @@ module SetupWizard =
                     match credential with
                     | ExistingEnv(variable, _) -> saveCredential (CredentialSource.Environment variable)
                     | File(path, _) -> saveCredential (CredentialSource.File path)
-                    | Paste value -> Ok(PrivateKey(name, value.Text))
+                    | Paste value -> Ok(WritingKey(id, model), Effect.WriteKey(id, name, value.Text))
                 | ChatGpt(provider, _) -> setProvider (ProviderDto.ChatGpt provider.path))
 
     let private startSave data pendingKey state form =
         let model = resolvedModel data state form
+        let id = Guid.NewGuid()
 
         let plan =
             match baseline data state with
-            | Some baseline -> prepareSave baseline model form
+            | Some baseline -> prepareSave id pendingKey baseline model form
             | _ -> Error "Load settings before saving a model."
 
         match plan with
@@ -1165,30 +1116,7 @@ module SetupWizard =
                 feedback = Some(Problem reason)
             },
             []
-        | Ok(PrivateKey(provider, secret)) ->
-            let id = Guid.NewGuid()
-
-            { state with
-                step =
-                    Model
-                        { form with
-                            save = WritingKey(id, model)
-                        }
-                feedback = None
-            },
-            [ Effect.WriteKey(id, provider, secret) ]
-        | Ok(SettingsUpdate(version, sections)) ->
-            let id = Guid.NewGuid()
-
-            { state with
-                step =
-                    Model
-                        { form with
-                            save = SavingConfig(id, model, pendingKey)
-                        }
-                feedback = None
-            },
-            [ Effect.Save(id, version, sections, pendingKey) ]
+        | Ok(save, effect) -> show (Model { form with save = save }) state, [ effect ]
 
     let discardPendingKey path failure =
         match failure with
@@ -1219,17 +1147,8 @@ module SetupWizard =
         let stay next = next, [], Continue
         let effects (next, commands) = next, commands, Continue
 
-        let selectCandidate (form: ModelForm) (candidate: ModelCandidate) =
-            stay
-                { state with
-                    step =
-                        Model
-                            { form with
-                                selected = Some candidate.choice
-                                modelEdited = true
-                            }
-                    feedback = None
-                }
+        let showStep step = show step state |> stay
+        let keepStep step = stay { state with step = step }
 
         let error message =
             stay
@@ -1237,17 +1156,18 @@ module SetupWizard =
                     feedback = Some(Problem message)
                 }
 
+        let selectCandidate form (candidate: ModelCandidate) =
+            showStep (
+                Model
+                    { form with
+                        selected = Some candidate.choice
+                        modelEdited = true
+                    }
+            )
+
         let providerForReturn (current: Model) =
             current.providerDraft
-            |> Option.defaultWith (fun () ->
-                let settings = baseline data current
-
-                let choice =
-                    match current.providerHint with
-                    | ProviderHint.Keep -> List.head (providerChoices settings)
-                    | hint -> suggestedProvider settings (ProviderHint.release hint)
-
-                providerForm settings choice)
+            |> Option.defaultWith (fun () -> suggestedForm (baseline data current) current.providerHint)
 
         let saveSelectionFrom current form hint =
             let id = Guid.NewGuid()
@@ -1271,6 +1191,13 @@ module SetupWizard =
             )
 
         let saveSelection = saveSelectionFrom state
+
+        let selectMode mode form =
+            let options = { form.options with Mode = mode }
+            saveSelection { form with options = options } ProviderHint.Keep
+
+        let editOptions options form =
+            keepStep (Companion { form with options = options })
 
         let download (current: Model) form job slots =
             effects (
@@ -1305,12 +1232,6 @@ module SetupWizard =
         | Msg.SettingsLoaded(id, result), _ when state.loading = Some id ->
             match result with
             | Ok snapshot ->
-                let form =
-                    match state.providerHint with
-                    | ProviderHint.Keep -> providerChoices (Some snapshot) |> List.head
-                    | hint -> suggestedProvider (Some snapshot) (ProviderHint.release hint)
-                    |> providerForm (Some snapshot)
-
                 setData { data with settings = Some snapshot }
 
                 stay
@@ -1318,7 +1239,7 @@ module SetupWizard =
                         settings = ReadySettings
                         step =
                             (match state.step with
-                             | Provider _ -> Provider form
+                             | Provider _ -> Provider(suggestedForm (Some snapshot) state.providerHint)
                              | other -> other)
                     }
             | Error reason ->
@@ -1377,15 +1298,12 @@ module SetupWizard =
                 }
 
             match next.step with
-            | Companion({ activity = OfferDownload } as form) when hasRelease data ->
+            | Companion({ activity = OfferDownload | Idle } as form) ->
+                let activity = if hasRelease data then Idle else OfferDownload
+
                 stay
                     { next with
-                        step = Companion { form with activity = Idle }
-                    }
-            | Companion({ activity = Idle } as form) when not (hasRelease data) ->
-                stay
-                    { next with
-                        step = Companion { form with activity = OfferDownload }
+                        step = Companion { form with activity = activity }
                     }
             | _ -> stay next
         | Msg.SelectProvider choice, Provider form when
@@ -1412,11 +1330,7 @@ module SetupWizard =
 
                 let form = { form with endpoint = editor target }
 
-                stay
-                    { state with
-                        step = Provider form
-                        feedback = None
-                    }
+                showStep (Provider form)
             | _ -> stay state
         | Msg.ToggleAdvanced, Provider form ->
             let form =
@@ -1432,11 +1346,7 @@ module SetupWizard =
                 | Field.Endpoint -> { form with endpoint = value }
                 | _ -> form
 
-            stay
-                { state with
-                    step = Provider next
-                    feedback = None
-                }
+            showStep (Provider next)
         | Msg.Advance, Provider _ when (baseline data state).IsNone && state.loading.IsNone ->
             let id = Guid.NewGuid()
 
@@ -1460,12 +1370,7 @@ module SetupWizard =
                 let next, work =
                     match credential with
                     | ChatGpt(provider, _) -> checkRegistration provider leaving
-                    | ApiKey(provider, key) ->
-                        { leaving with
-                            step = Credential(ApiKey(provider, key))
-                            feedback = None
-                        },
-                        []
+                    | ApiKey(provider, key) -> show (Credential(ApiKey(provider, key))) leaving, []
 
                 let companion = desiredCompanion data state
 
@@ -1497,26 +1402,15 @@ module SetupWizard =
                     |> Option.bind (fun baseline -> savedCredential baseline provider)
                     |> Option.defaultValue current
 
-            stay
-                { state with
-                    step = Credential(ApiKey(provider, next))
-                    feedback = None
-                }
+            showStep (Credential(ApiKey(provider, next)))
         | Msg.Edit(Field.Key, value), Credential(ApiKey(provider, Paste _)) ->
-            stay
-                { state with
-                    step = Credential(ApiKey(provider, Paste value))
-                    feedback = None
-                }
+            showStep (Credential(ApiKey(provider, Paste value)))
         | Msg.Advance, Credential(ApiKey(_, Paste value)) when String.IsNullOrWhiteSpace value.Text ->
             error "Paste an API key."
         | Msg.Advance, Credential(ApiKey(provider, apiKey)) ->
             modelEntry data state (ApiKey(provider, apiKey)) |> effects
         | Msg.RegistrationChecked(id, registration), Credential(ChatGpt(provider, Checking pending)) when id = pending ->
-            stay
-                { state with
-                    step = Credential(ChatGpt(provider, Registered registration))
-                }
+            keepStep (Credential(ChatGpt(provider, Registered registration)))
         | Msg.ChooseChatGptModel, Credential(ChatGpt(provider, Registered registration)) when
             state.mode = ManageChatGpt && ready registration
             ->
@@ -1535,10 +1429,7 @@ module SetupWizard =
             let id = Guid.NewGuid()
 
             effects (
-                { state with
-                    step = Credential(ChatGpt(provider, SigningIn(id, registration, None, false)))
-                    feedback = None
-                },
+                show (Credential(ChatGpt(provider, SigningIn(id, registration, None, false)))) state,
                 [
                     let configuredPaths =
                         [
@@ -1547,16 +1438,13 @@ module SetupWizard =
                                     yield dto.auth_file
                         ]
 
-                    Effect.Login(id, provider.path, registration.state = ConsentRequired, configuredPaths)
+                    Effect.Login(id, provider.path, registration.state = LocalState.ConsentRequired, configuredPaths)
                 ]
             )
         | Msg.LoginPromptReady(id, prompt), Credential(ChatGpt(provider, SigningIn(active, status, _, cancelling))) when
             id = active
             ->
-            stay
-                { state with
-                    step = Credential(ChatGpt(provider, SigningIn(id, status, Some prompt, cancelling)))
-                }
+            keepStep (Credential(ChatGpt(provider, SigningIn(id, status, Some prompt, cancelling))))
         | (Msg.Escape | Msg.Cancel | Msg.CancelLogin),
           Credential(ChatGpt(provider, SigningIn(id, status, prompt, false))) ->
             effects (
@@ -1602,10 +1490,10 @@ module SetupWizard =
                 else
                     registered
                         next
-                        (if registration.state = ConsentRequired then
+                        (if registration.state = LocalState.ConsentRequired then
                              None
                          else
-                             Some(Problem registration.description))
+                             Some(Problem(statusLabel registration.state)))
         | (Msg.Back | Msg.Escape), Credential(ApiKey _ | ChatGpt(_, (Checking _ | Registered _))) ->
             stay
                 { state with
@@ -1614,53 +1502,36 @@ module SetupWizard =
                     retryModel = None
                     feedback = None
                 }
-        | Msg.Escape, Model form when
-            form.save = Editing
-            && form.query.Text <> ""
-            && hasCatalogModels data state form.credential
-            ->
+        | Msg.Escape, Model form when form.save = Editing && form.query.Text <> "" && hasCatalogModels data state form ->
             let cleared = { form with query = editor "" }
             let candidates = modelCandidates data state cleared
 
-            stay
-                { state with
-                    step =
-                        Model
-                            { cleared with
-                                selected = selectionForQuery candidates "" form.selected
-                            }
-                    feedback = None
-                }
+            showStep (
+                Model
+                    { cleared with
+                        selected = selectionForQuery candidates "" form.selected
+                    }
+            )
         | (Msg.Back | Msg.Escape), Model form when form.save = Editing ->
             let credential =
                 match form.credential with
                 | ApiKey(provider, apiKey) -> ApiKey(provider, apiKey)
                 | ChatGpt(provider, registration) -> ChatGpt(provider, Registered registration)
 
-            effects (
-                { state with
-                    step = Credential credential
-                    feedback = None
-                },
-                cancelModelDiscovery form
-            )
+            effects (show (Credential credential) state, cancelModelDiscovery form)
         | Msg.CycleReasoning delta, Model form when form.save = Editing ->
             match reasoning data state form with
             | ReasoningSupport.Supported(levels, preferred) ->
-                let index =
-                    levels |> List.findIndex ((=) (defaultArg form.reasoningEffort preferred))
+                let value =
+                    ChoicePicker.cycleChoice levels (defaultArg form.reasoningEffort preferred) delta
 
-                let value = levels[(index + delta % levels.Length + levels.Length) % levels.Length]
-
-                stay
-                    { state with
-                        step =
-                            Model
-                                { form with
-                                    reasoningEffort = Some value
-                                    reasoningEdited = true
-                                }
-                    }
+                keepStep (
+                    Model
+                        { form with
+                            reasoningEffort = value
+                            reasoningEdited = true
+                        }
+                )
             | _ -> stay state
         | Msg.Edit(Field.ModelId, value), Model form when form.save = Editing ->
             let textChanged = form.query.Text <> value.Text
@@ -1673,16 +1544,13 @@ module SetupWizard =
                 else
                     form.selected
 
-            stay
-                { state with
-                    step =
-                        Model
-                            { updated with
-                                selected = selected
-                                modelEdited = form.modelEdited || textChanged
-                            }
-                    feedback = None
-                }
+            showStep (
+                Model
+                    { updated with
+                        selected = selected
+                        modelEdited = form.modelEdited || textChanged
+                    }
+            )
         | Msg.MoveModel delta, Model form when form.save = Editing ->
             let candidates = modelCandidates data state form
 
@@ -1702,18 +1570,14 @@ module SetupWizard =
             | None -> stay state
         | Msg.RefreshModels, Model form when form.save = Editing ->
             discover { state with feedback = None } form |> effects
-        | Msg.ModelsLoaded(id, result), Model form when form.discovery = Discovering id ->
-            let discovery =
-                match result with
-                | Ok _ -> Discovered
-                | Error reason -> DiscoveryFailed reason
-
-            let updatedData =
-                { data with
-                    models = result |> Result.toOption |> Option.orElse data.models
+        | Msg.ModelsLoaded(id, result),
+          Model({
+                    discovery = Some(AvailableModelState.Loading(current, previous))
+                } as form) when id = current ->
+            let updated =
+                { form with
+                    discovery = Some(AvailableModels.finish previous result)
                 }
-
-            setData updatedData
 
             let nextForm =
                 match result, form.save with
@@ -1728,26 +1592,22 @@ module SetupWizard =
                         else
                             first.slug
 
-                    { form with
-                        discovery = discovery
+                    { updated with
                         query = editor ""
                         selected = Some(ModelChoice.Catalog preferred)
                     }
                 | Ok _, Editing ->
-                    let candidates = modelCandidates updatedData state form
+                    let candidates = modelCandidates data state updated
 
                     let selected =
                         match form.selected, List.tryLast candidates with
                         | Some ModelChoice.Custom, Some(ModelCandidate.Custom _) -> form.selected
                         | _ -> selectionForQuery candidates (text form.query) form.selected
 
-                    { form with
-                        discovery = discovery
-                        selected = selected
-                    }
-                | _ -> { form with discovery = discovery }
+                    { updated with selected = selected }
+                | _ -> updated
 
-            stay { state with step = Model nextForm }
+            keepStep (Model nextForm)
         | Msg.Advance, Model form when form.save = Editing -> startSave data None state form |> effects
         | Msg.KeyWritten(id, result),
           Model({
@@ -1875,29 +1735,15 @@ module SetupWizard =
                     step = roster (if hasRelease data then Idle else OfferDownload) (desiredCompanion data state)
                     feedback = None
                 }
-        | Msg.SkipCharacter, Companion({ activity = Idle | OfferDownload } as form) ->
-            saveSelection
-                { form with
-                    options =
-                        { form.options with
-                            Mode = CompanionMode.Off
-                        }
-                }
-                ProviderHint.Keep
+        | Msg.SkipCharacter, Companion({ activity = Idle | OfferDownload } as form) -> selectMode CompanionMode.Off form
         | Msg.ScrollTiles delta, Companion({ activity = Idle } as form) ->
             let index = (form.focus + sign delta + tiles.Length) % tiles.Length
 
-            stay
-                { state with
-                    step = Companion { form with focus = index }
-                }
+            keepStep (Companion { form with focus = index })
         | Msg.FocusTile index, Companion({ activity = Idle | Downloading _ } as form) when
             index >= 0 && index < tiles.Length && index <> form.focus
             ->
-            stay
-                { state with
-                    step = Companion { form with focus = index }
-                }
+            keepStep (Companion { form with focus = index })
         | Msg.PickTile index, Companion({ activity = Idle } as form) when index >= 0 && index < tiles.Length ->
             let release = tiles[index]
 
@@ -1914,15 +1760,12 @@ module SetupWizard =
 
             match release with
             | Some spec when (installed data spec).IsNone ->
-                stay
-                    { state with
-                        step =
-                            Companion
-                                { form with
-                                    activity = ConfirmDownload spec
-                                }
-                        feedback = None
-                    }
+                showStep (
+                    Companion
+                        { form with
+                            activity = ConfirmDownload spec
+                        }
+                )
             | _ ->
                 saveSelection
                     form
@@ -1930,38 +1773,19 @@ module SetupWizard =
                      |> Option.map ProviderHint.Character
                      |> Option.defaultValue ProviderHint.Custom)
         | Msg.SelectCompanion(CompanionMode.Auto | CompanionMode.Off as mode), Companion({ activity = Idle } as form) ->
-            saveSelection
-                { form with
-                    options = { form.options with Mode = mode }
-                }
-                ProviderHint.Keep
+            selectMode mode form
         | Msg.ChangeDisplay delta, Companion({ activity = Idle } as form) ->
-            let displays = CellDisplay.Ordered
-            let index = List.findIndex ((=) form.options.Display) displays
-
             let display =
-                displays[(index + (delta % displays.Length) + displays.Length) % displays.Length]
+                ChoicePicker.cycleChoice CellDisplay.Ordered form.options.Display delta
+                |> Option.defaultValue form.options.Display
 
-            stay
-                { state with
-                    step =
-                        Companion
-                            { form with
-                                options = { form.options with Display = display }
-                            }
-                }
+            editOptions { form.options with Display = display } form
         | Msg.ChangeColor, Companion({ activity = Idle } as form) ->
-            stay
-                { state with
-                    step =
-                        Companion
-                            { form with
-                                options =
-                                    { form.options with
-                                        Color = form.options.Color.Next
-                                    }
-                            }
+            editOptions
+                { form.options with
+                    Color = form.options.Color.Next
                 }
+                form
         | Msg.Download, Companion form ->
             match form.activity with
             | ConfirmDownload spec ->
@@ -1999,10 +1823,7 @@ module SetupWizard =
                         progress = job.progress.Add(spec.Id, progress)
                     }
 
-                stay
-                    { state with
-                        step = Companion { form with activity = Downloading job }
-                    }
+                keepStep (Companion { form with activity = Downloading job })
         | Msg.DownloadFinished(id, result), Companion({ activity = Downloading job } as form) ->
             match job.tryRelease id with
             | None -> stay state
@@ -2081,11 +1902,7 @@ module SetupWizard =
                         feedback = Some(Problem("Couldn't save companion preferences. " + reason))
                     }
         | (Msg.Back | Msg.Escape), Companion({ activity = ConfirmDownload _ } as form) ->
-            stay
-                { state with
-                    step = Companion { form with activity = Idle }
-                    feedback = None
-                }
+            showStep (Companion { form with activity = Idle })
         | (Msg.Escape | Msg.Cancel), Companion({ activity = Downloading job } as form) when not job.cancelling ->
             effects (
                 { state with
@@ -2120,17 +1937,11 @@ module SetupWizard =
         let next, work, outcome =
             transition data message state (fun data -> updated <- data)
 
-        let updated =
-            match state.step, next.step, outcome with
-            | Model _, Model _, _ -> updated
-            | _ when updated.models.IsSome -> { updated with models = None }
-            | _ -> updated
-
         let next =
             match next.step with
             | Model form when form.save = Editing ->
                 { next with
-                    step = Model(selectReasoning updated next form)
+                    step = Model(reconcileModelEffort updated next form)
                 }
             | _ -> next
 

@@ -653,10 +653,17 @@ let private downloadTests =
                         None, Some "Moonshot", "kimi"
                         Some "unknown", None, "deepseek"
                     ] do
-                    Expect.equal
-                        (CompanionReleaseCatalog.resolveRecommended model provider).Id
-                        expectedId
-                        "recommendation"
+                    let resolved =
+                        CompanionCatalog.resolveWith
+                            (fun (spec: PackReleaseSpec) -> spec.Id)
+                            _.ModelMatch
+                            CompanionMode.Auto
+                            model
+                            provider
+                            None
+                            CompanionReleaseCatalog.all
+
+                    Expect.equal (resolved |> Option.map _.Id) (Some expectedId) "release pattern matching"
 
             testCaseTask "HTTPS redirects stream progress and verify the digest before installing"
             <| fun () ->

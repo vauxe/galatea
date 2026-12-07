@@ -171,7 +171,7 @@ module Config =
                     match endpoint with
                     | None -> Ok dialect.kind.defaultBaseUrl
                     | Some endpoint ->
-                        ProviderKinds.normalizeEndpoint endpoint
+                        ProviderKind.normalizeEndpoint endpoint
                         |> ofOption (
                             path
                             + ".base_url must be an HTTP(S) endpoint without credentials, query, or fragment."

@@ -69,7 +69,6 @@ type ProfileDetail =
 [<NoComparison>]
 type SettingsModel =
     {
-        fields: Map<FormField, TextEditor>
         filter: TextEditor
         selected: string option
     }
@@ -78,7 +77,6 @@ type SettingsModel =
 
     static member Empty =
         {
-            fields = Map.empty
             filter = EmptyEditor.value
             selected = None
         }

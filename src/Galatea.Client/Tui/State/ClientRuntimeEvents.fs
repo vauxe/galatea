@@ -19,7 +19,7 @@ module internal ClientRuntimeEvents =
             let focus =
                 if
                     key = state.readerKey
-                    && canReturnFocusToComposer state
+                    && composerClear state
                     && state.focusOrigin.region = FocusRegion.Conversation
                     && reader.Selection.IsSome
                     && cleared.Selection.IsNone

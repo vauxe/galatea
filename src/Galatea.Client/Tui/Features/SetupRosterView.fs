@@ -6,16 +6,55 @@ open Galatea.Avatar
 open Galatea.Terminal
 open SetupWizard
 
-module internal SetupRosterView =
-    let private color = TerminalTheme.foreground
+module internal SetupControls =
+    let color = TerminalTheme.foreground
 
-    let private bold tone =
+    let bold tone =
         color tone |> Style.withAttributes TextAttributes.Bold
 
-    let private note tone value =
+    let note tone value =
         Ui.spans Wrap [ [ Ui.span value (color tone) ] ]
 
-    let private key id = "setup:" + id
+    let fieldNote palette label value tone =
+        Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan palette label; Ui.span value (color tone) ] ]
+
+    let key id = "setup:" + id
+
+    let frame tone title =
+        Ui.border
+            {
+                Style = color tone
+                FocusedStyle = None
+                Title = title
+            }
+
+    let cardFrame tone padX padY =
+        Ui.pad padX padX padY padY >> frame tone "◇ Galatea"
+
+    let button key dispatch id title message =
+        Ui.button title (fun () -> dispatch message) |> Ui.key (key id)
+
+    let primary key (palette: TerminalPalette) dispatch id title message =
+        Ui.styledButton (bold palette.Accent) title (fun () -> dispatch message)
+        |> Ui.key (key id)
+
+    let rule (palette: TerminalPalette) width =
+        Ui.styled (color palette.Hairline) (String.replicate width "─")
+
+    let keybar width full short fallback =
+        if TextWidth.measure full <= width then full
+        elif TextWidth.measure short <= width then short
+        else fallback
+
+    let feedback (palette: TerminalPalette) =
+        function
+        | Confirm text -> note palette.Accent text
+        | Problem reason
+        | CopyProblem reason -> note palette.Attention reason
+        | Notice text -> note palette.Muted text
+
+module internal SetupRosterView =
+    open SetupControls
 
     let private mib (bytes: int64) = float bytes / (1024. * 1024.)
 
@@ -49,14 +88,6 @@ module internal SetupRosterView =
         elif columns >= 60 && rows >= 26 then Grid
         else Compact
 
-    let private frame tone title =
-        Ui.border
-            {
-                Style = color tone
-                FocusedStyle = None
-                Title = title
-            }
-
     let private centered columns rows width content =
         let height = min rows (UiMeasure.height content width)
 
@@ -65,14 +96,16 @@ module internal SetupRosterView =
         |> Ui.fixedHeight height
         |> Ui.placed ((columns - width) / 2) ((rows - height) / 2)
 
-    let private feedback (palette: TerminalPalette) (state: Model) =
+    let private rosterFeedback palette (state: Model) =
         let confirm, notice =
-            match state.feedback with
-            | Some(Confirm text) -> Some(note palette.Accent text), []
-            | Some(Problem reason)
-            | Some(CopyProblem reason) -> None, [ note palette.Attention reason ]
-            | Some(Notice text) -> None, [ note palette.Muted text ]
-            | None -> None, []
+            state.feedback
+            |> Option.map (fun message ->
+                let banner = feedback palette message
+
+                match message with
+                | Confirm _ -> Some banner, []
+                | _ -> None, [ banner ])
+            |> Option.defaultValue (None, [])
 
         let scanWarning =
             match state.packDiagnostics with
@@ -84,6 +117,7 @@ module internal SetupRosterView =
         confirm, notice, scanWarning
 
     let private rosterFooter
+        key
         (palette: TerminalPalette)
         dispatch
         columns
@@ -92,8 +126,7 @@ module internal SetupRosterView =
         scanWarning
         (downloading: Download option)
         =
-        let btn id label msg =
-            Ui.button label (fun () -> dispatch msg) |> Ui.key (key id)
+        let btn = button key dispatch
 
         let toggle label value =
             if columns >= 76 then
@@ -132,35 +165,11 @@ module internal SetupRosterView =
                     controls
                     match confirm with
                     | Some message -> message
-                    | None ->
-                        Ui.styled
-                            (color palette.Muted)
-                            (if columns >= TextWidth.measure wallKeys then
-                                 wallKeys
-                             elif columns >= TextWidth.measure shortWallKeys then
-                                 shortWallKeys
-                             else
-                                 "Enter · Esc skip")
+                    | None -> Ui.styled (color palette.Muted) (keybar columns wallKeys shortWallKeys "Enter · Esc skip")
                 ]
 
     let private pairingCaption (palette: TerminalPalette) (spec: PackReleaseSpec) =
-        let pairing =
-            match spec.Id with
-            | "claude" -> "Anthropic"
-            | "gpt" -> "OpenAI / ChatGPT"
-            | id ->
-                ProviderPresets.forCharacter id
-                |> Option.defaultValue ProviderPresets.compatible
-                |> _.label
-
-        Ui.spans
-            Wrap
-            [
-                [
-                    TerminalTheme.fieldLabelSpan palette "Pairs with "
-                    Ui.span pairing (color palette.Foreground)
-                ]
-            ]
+        fieldNote palette "Pairs with " (ProviderPresets.pairingLabel spec.Id) palette.Foreground
 
     let private highlighted data form index =
         index = form.focus
@@ -187,11 +196,11 @@ module internal SetupRosterView =
 
     let gallerySlots data palette (state: Model) form columns rows =
         let layout = geometry columns rows
-        let confirm, _, scanWarning = feedback palette state
+        let confirm, _, scanWarning = rosterFeedback palette state
 
         let slots downloading =
             let footer =
-                rosterFooter palette ignore columns form confirm scanWarning downloading
+                rosterFooter key palette ignore columns form confirm scanWarning downloading
 
             let height = rows - UiMeasure.height footer columns
 
@@ -218,13 +227,10 @@ module internal SetupRosterView =
         | Downloading job when layout <> Compact -> slots (Some job)
         | _ -> []
 
-    let render (data: Data) (palette: TerminalPalette) dispatch (state: Model) form columns rows tileFrame =
-        let btn id label msg =
-            Ui.button label (fun () -> dispatch msg) |> Ui.key (key id)
+    let render key (data: Data) (palette: TerminalPalette) dispatch (state: Model) form columns rows tileFrame =
+        let btn = button key dispatch
 
-        let primary id label msg =
-            Ui.styledButton (bold palette.Accent) label (fun () -> dispatch msg)
-            |> Ui.key (key id)
+        let primary = primary key palette dispatch
 
         let cardWidth = min 68 (columns - 2)
         let spacious = rows >= 22
@@ -237,7 +243,7 @@ module internal SetupRosterView =
             else
                 short
 
-        let confirm, notice, scanWarning = feedback palette state
+        let confirm, notice, scanWarning = rosterFeedback palette state
 
         let size (spec: PackReleaseSpec) = $"↓ {mib spec.Bytes:F1} MiB"
 
@@ -274,7 +280,7 @@ module internal SetupRosterView =
                     [
                         if spacious then
                             blank
-                        Ui.styled (color palette.Hairline) (String.replicate innerWidth "─")
+                        rule palette innerWidth
                         if spacious then
                             blank
                         Ui.flow [ download |> Ui.pad 0 extraGap 0 0; secondary ]
@@ -282,13 +288,7 @@ module internal SetupRosterView =
                             blank
                         match confirm with
                         | Some message -> message
-                        | None ->
-                            Ui.styled
-                                (color palette.Muted)
-                                (if TextWidth.measure keys <= innerWidth then
-                                     keys
-                                 else
-                                     "Enter · Esc")
+                        | None -> Ui.styled (color palette.Muted) (keybar innerWidth keys "Enter · Esc" "Enter · Esc")
                     ]
 
             let available = rows - 2 - 2 * padY - UiMeasure.height footer innerWidth
@@ -300,9 +300,19 @@ module internal SetupRosterView =
                     |> Ui.fixedHeight (min (UiMeasure.height body innerWidth) available)
                     footer
                 ]
-            |> Ui.pad padX padX padY padY
-            |> frame palette.Hairline "◇ Galatea"
+            |> cardFrame palette.Hairline padX padY
             |> centered columns rows cardWidth
+
+        let statusCard width message footer =
+            Ui.vertical
+                [
+                    Ui.wrapped message
+                    yield! notice
+                    yield! Option.toList confirm
+                    yield! footer
+                ]
+            |> cardFrame palette.Hairline 1 0
+            |> centered columns rows (min width (columns - 2))
 
         match form.activity with
         | ConfirmDownload spec ->
@@ -313,27 +323,9 @@ module internal SetupRosterView =
                 (primary "download" (label "Download companion" "Download") Msg.Download)
                 (btn "back" "Back" Msg.Escape)
                 "Enter confirm · Tab switch · Esc back"
-        | SavingCompanion _ ->
-            Ui.vertical
-                [
-                    Ui.wrapped "Saving companion preferences…"
-                    yield! notice
-                    yield! Option.toList confirm
-                ]
-            |> Ui.pad 1 1 0 0
-            |> frame palette.Hairline "◇ Galatea"
-            |> centered columns rows (min 36 (columns - 2))
+        | SavingCompanion _ -> statusCard 36 "Saving companion preferences…" []
         | OfferDownload when state.packScan.IsSome ->
-            Ui.vertical
-                [
-                    Ui.wrapped "Checking local companions…"
-                    yield! notice
-                    yield! Option.toList confirm
-                    note palette.Muted "Esc skip · Ctrl+C exit"
-                ]
-            |> Ui.pad 1 1 0 0
-            |> frame palette.Hairline "◇ Galatea"
-            |> centered columns rows (min 32 (columns - 2))
+            statusCard 32 "Checking local companions…" [ note palette.Muted "Esc skip · Ctrl+C exit" ]
         | OfferDownload ->
             let caption =
                 if not form.failures.IsEmpty then
@@ -372,7 +364,7 @@ module internal SetupRosterView =
             let highlighted = highlighted data form
 
             let footer =
-                rosterFooter palette dispatch columns form confirm scanWarning downloading
+                rosterFooter key palette dispatch columns form confirm scanWarning downloading
 
             let height = rows - UiMeasure.height footer columns
 

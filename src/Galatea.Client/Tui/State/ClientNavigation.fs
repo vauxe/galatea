@@ -144,7 +144,7 @@ module ClientNavigation =
                 |> Option.defaultValue result
             | Some(ClientAction.FocusRegion target) -> region target result
             | _ when stageFocus.IsSome -> setFocus true stageFocus.Value result
-            | _ when jumpsToLatest && ClientState.canReturnFocusToComposer before ->
+            | _ when jumpsToLatest && ClientState.composerClear before ->
                 let reader = before.interaction.reader before.readerKey
 
                 if reader.Selection.IsNone && not reader.KeyboardSelecting then

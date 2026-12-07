@@ -1,7 +1,7 @@
 namespace Galatea.Tui
 
 open Galatea.Protocol
-open Galatea.App.Common
+open Galatea.Avatar
 
 [<NoComparison>]
 type internal DirectorInput =
@@ -24,12 +24,40 @@ type internal DirectorInput =
         hasDestructiveConfirm: bool
         hasSetupPrompt: bool
         setupReaction: SetupWizard.Reaction option
-        setupCompletedAt: int64 option
         typingComposer: bool
         browsing: bool
     }
 
 module internal DirectorInput =
+    let private standalone =
+        {
+            surface = ActiveSurface.Session "setup"
+            transitionMs = 0L
+            session = None
+            sessionRefreshed = false
+            signals = DirectorSignals.empty
+            transportConnected = true
+            calls = []
+            items = DirectorItems.empty
+            historyRequest = None
+            shellRunning = false
+            sending = false
+            compactRequest = None
+            cancelled = false
+            conditionError = false
+            hasQuestion = false
+            hasDestructiveConfirm = false
+            hasSetupPrompt = true
+            setupReaction = None
+            typingComposer = false
+            browsing = false
+        }
+
+    let setup wizard =
+        { standalone with
+            setupReaction = Some(SetupWizard.reaction wizard)
+        }
+
     let private activeSession (snapshot: ClientSnapshot) =
         match snapshot.activeGroup with
         | Some group ->
@@ -63,20 +91,16 @@ module internal DirectorInput =
     let resolveCompanion (snapshot: ClientSnapshot) =
         let model, provider = activeCharacterHint snapshot
 
-        let hint =
+        let provider =
             provider
-            |> Option.bind (fun name ->
+            |> Option.map (fun name ->
+                name,
                 snapshot.conversationDefaults
                 |> Option.bind _.config.providers
                 |> Option.bind (Map.tryFind name)
-                |> Option.bind (fun dto -> ProviderPresets.characterForKindAndEndpoint dto.kind name dto.base_url))
+                |> Option.map (fun dto -> dto.kind, dto.base_url))
 
-        Galatea.Avatar.CompanionCatalog.resolve
-            snapshot.preferences.companion.Mode
-            model
-            provider
-            hint
-            snapshot.companionPacks
+        CompanionCatalog.resolveForProvider snapshot.preferences.companion.Mode model provider snapshot.companionPacks
 
     let private sessionFor (snapshot: ClientSnapshot) =
         activeSession snapshot
@@ -168,7 +192,6 @@ module internal DirectorInput =
                     |> List.exists (fun (_, _, question) -> QuestionSnapshot.isApproval question))
             hasSetupPrompt = snapshot.setup.IsSome || ClientState.modelUnconfigured snapshot
             setupReaction = snapshot.setup |> Option.map SetupWizard.reaction
-            setupCompletedAt = snapshot.setupCompletedAt
             typingComposer =
                 (ClientState.composerEditor snapshot).Length > 0
                 || (snapshot.activeGroup.IsNone && not conversation.attachments.IsEmpty)

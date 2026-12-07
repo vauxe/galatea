@@ -2,11 +2,14 @@ namespace Galatea.Tui
 
 open System.Collections.Immutable
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
 open Galatea.Avatar
 open Galatea.Terminal
 open SetupWizard
 
 module internal SetupWizardView =
+    open SetupControls
+
     type Layout =
         | Tiny
         | Compact
@@ -30,19 +33,7 @@ module internal SetupWizardView =
         | Portrait height -> Some(columns, height)
         | _ -> None
 
-    let key id = "setup:" + id
-    let private color = TerminalTheme.foreground
-
-    let private bold tone =
-        color tone |> Style.withAttributes TextAttributes.Bold
-
-    let private note tone text =
-        Ui.spans Wrap [ [ Ui.span text (color tone) ] ]
-
-    let private button dispatch id title message =
-        Ui.button title (fun () -> dispatch message) |> Ui.key (key id)
-
-    let private entryInput (palette: TerminalPalette) dispatch field (value: TextEditor) placeholder masked =
+    let private entryInput key (palette: TerminalPalette) dispatch field (value: TextEditor) placeholder masked =
         let value = if masked then value.WithoutUndo() else value
         let change next = dispatch (Msg.Edit(field, next))
 
@@ -90,15 +81,15 @@ module internal SetupWizardView =
                 Title = label
             }
 
-    let private entry palette dispatch field value label placeholder masked =
-        entryInput palette dispatch field value placeholder masked
+    let private entry key palette dispatch field value label placeholder masked =
+        entryInput key palette dispatch field value placeholder masked
         |> entryFrame palette label
 
     type private ChoiceRow<'a> =
         | Heading of string
         | Item of 'a * label: string * badge: string * ListValueTone
 
-    let private choices focusable width id rows selected pointerKeys onFocus onActivate =
+    let private choices key focusable width id rows selected pointerKeys onFocus onActivate =
         let format =
             function
             | Heading title -> title, None
@@ -155,8 +146,8 @@ module internal SetupWizardView =
 
         if focusable then element |> Ui.key (key id) else element
 
-    let private providerControls width (palette: TerminalPalette) dispatch (form: ProviderForm) =
-        let entry = entry palette dispatch
+    let private providerControls key width (palette: TerminalPalette) dispatch (form: ProviderForm) =
+        let entry = entry key palette dispatch
         let customName, shortName = "Custom provider name", "Custom name"
 
         let regionTitle narrow region short =
@@ -175,15 +166,7 @@ module internal SetupWizardView =
                 | ProviderChoice.Existing _ -> ()
                 | ProviderChoice.Preset preset ->
                     if preset.kind = ProviderKind.ChatGpt then
-                        yield
-                            Ui.spans
-                                Wrap
-                                [
-                                    [
-                                        TerminalTheme.fieldLabelSpan palette "Sign-in "
-                                        Ui.span "Browser OAuth · no API key needed" (color palette.Foreground)
-                                    ]
-                                ]
+                        yield fieldNote palette "Sign-in " "Browser OAuth · no API key needed" palette.Foreground
                     else
                         let placeholder =
                             match preset.kind with
@@ -222,12 +205,18 @@ module internal SetupWizardView =
                                     let title = regionTitle narrow region short
 
                                     yield
-                                        button dispatch "region" title Msg.ToggleRegion
+                                        button key dispatch "region" title Msg.ToggleRegion
                                         |> Ui.bind (fun bindings ->
                                             for key in [ "Left"; "Right" ] do
                                                 bindings.Bind(key, fun () -> dispatch Msg.ToggleRegion))
                                 | _ -> ()
-                                yield button dispatch "advanced" (if narrow then compact else label) Msg.ToggleAdvanced
+                                yield
+                                    button
+                                        key
+                                        dispatch
+                                        "advanced"
+                                        (if narrow then compact else label)
+                                        Msg.ToggleAdvanced
                             ]
 
                     if form.advanced then
@@ -242,7 +231,7 @@ module internal SetupWizardView =
         controls
         |> Ui.fixedHeight (max (fieldRows + buttonRows) (UiMeasure.height controls width))
 
-    let private providerBody settings width (palette: TerminalPalette) dispatch (state: Model) form =
+    let private providerBody key settings width (palette: TerminalPalette) dispatch (state: Model) form =
         [
             match settings with
             | None ->
@@ -292,18 +281,18 @@ module internal SetupWizardView =
                 let choose = Msg.SelectProvider >> dispatch
 
                 yield
-                    choices true width "providers" rows form.choice [] choose (fun choice ->
+                    choices key true width "providers" rows form.choice [] choose (fun choice ->
                         choose choice
                         dispatch Msg.Advance)
 
-                yield providerControls width palette dispatch form
+                yield providerControls key width palette dispatch form
         ]
 
-    let private credentialBody (data: Data) (palette: TerminalPalette) dispatch (state: Model) credential =
+    let private credentialBody key (data: Data) (palette: TerminalPalette) dispatch (state: Model) credential =
         let switch id label choice =
-            button dispatch id label (Msg.SelectCredential choice)
+            button key dispatch id label (Msg.SelectCredential choice)
 
-        let entry = entry palette dispatch
+        let entry = entry key palette dispatch
 
         match credential with
         | ApiKey(provider, credential) ->
@@ -342,6 +331,9 @@ module internal SetupWizardView =
             let label text =
                 Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan palette text ] ] |> Ui.noSelect
 
+            let copyable text =
+                Ui.bind (fun bindings -> bindings.DoubleClick <- Some(fun _ -> dispatch (Msg.CopyFrameText text)))
+
             [
                 if not cancelling then
                     (match prompt with
@@ -354,58 +346,34 @@ module internal SetupWizardView =
                     | Some ssh ->
                         label "1. SSH tunnel"
 
-                        note palette.Foreground ssh
-                        |> Ui.bind (fun bindings ->
-                            bindings.DoubleClick <- Some(fun _ -> dispatch (Msg.CopyFrameText ssh)))
+                        note palette.Foreground ssh |> copyable ssh
 
                         label "2. Sign-in link"
                     | None -> label "Sign-in link"
 
-                    Ui.spans
-                        Wrap
-                        [
-                            [
-                                Ui.span
-                                    prompt.url
-                                    { color palette.Link with
-                                        Link = prompt.url
-                                    }
-                            ]
-                        ]
-                    |> Ui.bind (fun bindings ->
-                        bindings.DoubleClick <- Some(fun _ -> dispatch (Msg.CopyFrameText prompt.url)))
+                    let link =
+                        { color palette.Link with
+                            Link = prompt.url
+                        }
 
+                    Ui.spans Wrap [ [ Ui.span prompt.url link ] ] |> copyable prompt.url
                     note palette.Muted "Expires in 5 minutes." |> Ui.noSelect
             ]
         | ChatGpt(_, Registered status) ->
             let tone =
                 match status.state with
-                | Ready
-                | Refreshable -> palette.Accent
-                | Unregistered
-                | SignedOut -> palette.Muted
+                | LocalState.Ready
+                | LocalState.Refreshable -> palette.Accent
+                | LocalState.Unregistered
+                | LocalState.SignedOut -> palette.Muted
                 | _ -> palette.Attention
 
             [
-                Ui.spans
-                    Wrap
-                    [
-                        [
-                            TerminalTheme.fieldLabelSpan palette "● ChatGPT · "
-                            Ui.span status.description (color tone)
-                        ]
-                    ]
+                fieldNote palette "● ChatGPT · " (statusLabel status.state) tone
                 for email in Option.toList status.email do
-                    Ui.spans
-                        Wrap
-                        [
-                            [
-                                TerminalTheme.fieldLabelSpan palette "Account "
-                                Ui.span email (color palette.Foreground)
-                            ]
-                        ]
-                if status.state = Ready || status.state = Refreshable then
-                    button dispatch "sign-in-again" "Sign in again" Msg.Login
+                    fieldNote palette "Account " email palette.Foreground
+                if ready status then
+                    button key dispatch "sign-in-again" "Sign in again" Msg.Login
             ]
 
     let private modelSummary width (palette: TerminalPalette) (form: ModelForm) =
@@ -448,6 +416,7 @@ module internal SetupWizardView =
             ]
 
     let private modelBody
+        key
         (data: Data)
         width
         availableBodyRows
@@ -483,17 +452,20 @@ module internal SetupWizardView =
 
             let status =
                 [
-                    match form.discovery, data.models with
-                    | Discovering _, None ->
-                        let detail = if hasCatalog then "…" else "… Enter a model ID."
+                    match form.discovery with
+                    | Some(AvailableModelState.Loading(_, previous)) ->
+                        let detail =
+                            if previous.IsNone && not hasCatalog then
+                                " Enter a model ID."
+                            else
+                                ""
 
-                        yield note palette.Muted ("Loading models from " + target + detail)
-                    | Discovering _, Some _ -> yield note palette.Muted ("Refreshing models from " + target + "…")
-                    | Discovered, Some [] ->
-                        yield note palette.Muted ("No models returned by " + target + ". Enter a model ID.")
-                    | DiscoveryFailed reason, _ ->
+                        yield note palette.Muted (ModelControls.loadingModels target previous.IsSome + detail)
+                    | Some(AvailableModelState.Ready []) ->
+                        yield note palette.Muted (ModelControls.emptyCatalog target + ". Enter a model ID.")
+                    | Some(AvailableModelState.Failed(reason, _)) ->
                         yield note palette.Attention ("Could not fetch models (" + reason + "). Enter a model ID.")
-                    | Discovered, _ when hasCatalog && query <> "" ->
+                    | Some(AvailableModelState.Ready _) when hasCatalog && query <> "" ->
                         let catalogMatches =
                             candidates
                             |> List.filter (function
@@ -510,7 +482,7 @@ module internal SetupWizardView =
                                      "1 matching model"
                                  else
                                      $"{catalogMatches} matching models")
-                    | Unrequested, _ when not hasCatalog -> yield note palette.Muted "Enter a model ID."
+                    | None when not hasCatalog -> yield note palette.Muted "Enter a model ID."
                     | _ -> ()
 
                     for hint in Option.toList state.sandbox do
@@ -526,7 +498,9 @@ module internal SetupWizardView =
                 else
                     "Model ID", "Enter a model ID"
 
-            let input = entryInput palette dispatch Field.ModelId form.query placeholder false
+            let input =
+                entryInput key palette dispatch Field.ModelId form.query placeholder false
+
             let height element = UiMeasure.height element width
             let editorHeight = height (entryFrame palette label input)
 
@@ -535,14 +509,13 @@ module internal SetupWizardView =
                 | ReasoningSupport.Supported(_, preferred), effort ->
                     let value = defaultArg effort preferred
 
-                    Ui.inlineButton
-                        (TerminalTheme.reasoningEffortStyle palette value)
+                    ModelControls.effort
+                        palette
+                        (key "reasoning")
                         ("Reasoning ‹ " + value + " ›")
-                        (fun () -> dispatch (Msg.CycleReasoning 1))
-                    |> Ui.key (key "reasoning")
+                        value
+                        (Msg.CycleReasoning >> dispatch)
                     |> Ui.bind (fun bindings ->
-                        bindings.Bind("Left", fun () -> dispatch (Msg.CycleReasoning -1))
-                        bindings.Bind("Right", fun () -> dispatch (Msg.CycleReasoning 1))
                         bindings.Bind(KeyPress.Of Key.Space, fun () -> dispatch (Msg.CycleReasoning 1)))
                 | ReasoningSupport.Unknown, Some value ->
                     note palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
@@ -550,8 +523,7 @@ module internal SetupWizardView =
 
             let retry =
                 match form.discovery with
-                | DiscoveryFailed _ -> true
-                | Discovered -> data.models = Some []
+                | Some(AvailableModelState.Failed _ | AvailableModelState.Ready []) -> true
                 | _ -> false
 
             let belowList =
@@ -565,7 +537,7 @@ module internal SetupWizardView =
                         yield reasoningControl
 
                     if retry then
-                        yield button dispatch "refresh" "Refresh models" Msg.RefreshModels
+                        yield button key dispatch "refresh" "Refresh models" Msg.RefreshModels
 
                     yield summary
                 ]
@@ -633,6 +605,7 @@ module internal SetupWizardView =
                             | ModelCandidate.Custom slug -> Some("custom:" + slug))
 
                     choices
+                        key
                         false
                         width
                         "models"
@@ -728,7 +701,10 @@ module internal SetupWizardView =
         | ApiKey(_, File(_, false)) -> "Saved key file is unavailable. Paste a new key."
         | ApiKey(_, ExistingEnv(_, true)) -> "Configured environment key is ready."
         | ApiKey(_, ExistingEnv(_, false)) -> "Configured environment key is not set. Paste a local key to use now."
-        | ChatGpt(_, Registered { state = Ready | Refreshable }) -> "ChatGPT connected."
+        | ChatGpt(_,
+                  Registered {
+                                 state = LocalState.Ready | LocalState.Refreshable
+                             }) -> "ChatGPT connected."
         | ChatGpt(_, Checking _) -> "Checking your sign-in…"
         | ChatGpt(_, SigningIn(_, _, _, true)) -> "Cancelling sign-in…"
         | ChatGpt(_, SigningIn(_, _, None, false)) -> "Starting sign-in…"
@@ -736,52 +712,37 @@ module internal SetupWizardView =
             "Forward the port from your local machine, then open the link."
         | ChatGpt(_, SigningIn(_, _, Some { browserOpened = true }, false)) -> "Finish sign-in in your browser."
         | ChatGpt(_, SigningIn _) -> "Open this link in your browser to sign in."
-        | ChatGpt(_, Registered { state = ConsentRequired }) -> "Allow Galatea to use your ChatGPT plan."
+        | ChatGpt(_, Registered { state = LocalState.ConsentRequired }) -> "Allow Galatea to use your ChatGPT plan."
         | ChatGpt _ -> "Sign in with ChatGPT to continue."
 
-    let private keybar width full short =
-        if TextWidth.measure full <= width then full
-        elif TextWidth.measure short <= width then short
-        else "Enter · Esc"
-
-    let private card (data: Data) (palette: TerminalPalette) dispatch state width availableRows =
+    let private card key (data: Data) (palette: TerminalPalette) dispatch state width availableRows =
         let innerWidth = width - 4
 
-        let primary id title message =
-            Ui.styledButton (bold palette.Accent) title (fun () -> dispatch message)
-            |> Ui.key (key id)
+        let primary = primary key palette dispatch
+        let keybar width full short = keybar width full short "Enter · Esc"
 
         let back =
-            button dispatch "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
+            button key dispatch "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
 
         let dialogue, keys, actions =
             match state.step with
             | Provider _ ->
                 let settings = baseline data state
 
+                let canGoBack = data.preferences.avatar.IsNone
+                let backKey = if canGoBack then "back" else "skip"
+
                 (if settings.IsSome then "Choose a provider."
                  elif state.loading.IsSome then "Loading settings…"
                  else "Settings unavailable."),
-                (if settings.IsNone && state.loading.IsSome then
-                     if data.preferences.avatar.IsNone then
-                         "Esc back · Ctrl+C exit"
-                     else
-                         "Esc skip · Ctrl+C exit"
-                 elif settings.IsNone then
-                     if data.preferences.avatar.IsNone then
-                         "Enter retry · Esc back · Ctrl+C exit"
-                     else
-                         "Enter retry · Esc skip · Ctrl+C exit"
-                 elif data.preferences.avatar.IsNone then
-                     keybar
-                         innerWidth
-                         "↑↓ select · Tab fields · Enter continue · Esc back"
-                         "↑↓ · Tab · Enter · Esc back · ^C exit"
+                (if settings.IsNone then
+                     let prefix = if state.loading.IsSome then "" else "Enter retry · "
+                     prefix + "Esc " + backKey + " · Ctrl+C exit"
                  else
-                     keybar
-                         innerWidth
-                         "↑↓ select · Tab fields · Enter continue · Esc skip"
-                         "↑↓ · Tab · Enter · Esc skip"),
+                     let short =
+                         "↑↓ · Tab · Enter · Esc " + backKey + (if canGoBack then " · ^C exit" else "")
+
+                     keybar innerWidth ("↑↓ select · Tab fields · Enter continue · Esc " + backKey) short),
                 [
                     if state.loading.IsNone then
                         yield primary "advance" (if settings.IsSome then "Continue" else "Retry") Msg.Advance
@@ -789,103 +750,73 @@ module internal SetupWizardView =
                         yield back
                 ]
             | Credential credential ->
-                credentialDialogue credential,
-                (match credential with
-                 | ChatGpt(_, Checking _) -> "Esc back · Ctrl+C exit"
-                 | ChatGpt(_, SigningIn(_, _, _, true)) -> ""
-                 | ChatGpt(_, SigningIn _) -> keybar innerWidth "Select text to copy · Esc cancel" "Esc cancel"
-                 | _ ->
-                     keybar
-                         innerWidth
-                         "Enter continue · Tab switch · Esc back · Ctrl+C exit"
-                         "Enter · Tab · Esc back · ^C exit"),
-                [
+                let keys, actions =
                     match credential with
-                    | ChatGpt(_, SigningIn(_, _, _, true)) -> ()
-                    | ChatGpt(_, SigningIn _) -> yield button dispatch "cancel-login" "Cancel sign-in" Msg.CancelLogin
-                    | ChatGpt(_, Checking _) -> yield back
+                    | ChatGpt(_, Checking _) -> "Esc back · Ctrl+C exit", [ back ]
+                    | ChatGpt(_, SigningIn(_, _, _, true)) -> "", []
+                    | ChatGpt(_, SigningIn _) ->
+                        keybar innerWidth "Select text to copy · Esc cancel" "Esc cancel",
+                        [ button key dispatch "cancel-login" "Cancel sign-in" Msg.CancelLogin ]
                     | _ ->
-                        let label =
+                        let label, secondary =
                             match credential with
-                            | ChatGpt(_, Registered { state = ConsentRequired }) -> "Allow plan access"
-                            | ChatGpt(_, Registered status) when status.state <> Ready && status.state <> Refreshable ->
-                                "Sign in with ChatGPT"
-                            | ChatGpt _ when state.mode = ManageChatGpt -> "Done"
-                            | ApiKey(_, (File(_, false) | ExistingEnv(_, false))) -> "Continue anyway"
-                            | _ -> "Continue"
+                            | ChatGpt(_, Registered { state = LocalState.ConsentRequired }) -> "Allow plan access", back
+                            | ChatGpt(_, Registered status) when not (ready status) -> "Sign in with ChatGPT", back
+                            | ChatGpt _ when state.mode = ManageChatGpt ->
+                                "Done", button key dispatch "choose-model" "Choose model…" Msg.ChooseChatGptModel
+                            | ApiKey(_, (File(_, false) | ExistingEnv(_, false))) -> "Continue anyway", back
+                            | _ -> "Continue", back
 
-                        yield primary "advance" label Msg.Advance
+                        keybar
+                            innerWidth
+                            "Enter continue · Tab switch · Esc back · Ctrl+C exit"
+                            "Enter · Tab · Esc back · ^C exit",
+                        [ primary "advance" label Msg.Advance; secondary ]
 
-                        match credential with
-                        | ChatGpt(_, Registered { state = Ready | Refreshable }) when state.mode = ManageChatGpt ->
-                            yield button dispatch "choose-model" "Choose model…" Msg.ChooseChatGptModel
-                        | _ -> yield back
-                ]
+                credentialDialogue credential, keys, actions
+            | Model { save = WritingKey _ } -> "Saving API key…", "", []
+            | Model { save = SavingConfig _ } -> "Saving configuration…", "", []
             | Model form ->
-                let hasCatalog = hasCatalogModels data state form.credential
+                let keys =
+                    if hasCatalogModels data state form then
+                        match reasoning data state form with
+                        | ReasoningSupport.Supported _ when form.query.Text = "" ->
+                            keybar
+                                innerWidth
+                                "↑↓ select · ←→ effort · Tab · Enter save · Esc back"
+                                "↑↓ · ←→ effort · Tab · Enter · Esc"
+                        | _ ->
+                            let esc = if form.query.Text = "" then "Esc back" else "Esc clear"
 
-                let hasReasoning =
-                    match reasoning data state form with
-                    | ReasoningSupport.Supported _ -> true
-                    | _ -> false
-
-                let escHint =
-                    if hasCatalog && form.query.Text <> "" then
-                        "Esc clear"
+                            keybar
+                                innerWidth
+                                ("↑↓ select · Tab switch · Enter save · " + esc)
+                                ("↑↓ · Tab · Enter · " + esc)
                     else
-                        "Esc back"
+                        let refresh =
+                            if (discoverySource state form.credential).IsSome then
+                                "Ctrl+R refresh · "
+                            else
+                                ""
 
-                (match form.save with
-                 | Editing -> "Choose a default model."
-                 | WritingKey _ -> "Saving API key…"
-                 | SavingConfig _ -> "Saving configuration…"),
-                (if form.save = Editing then
-                     if hasCatalog && hasReasoning && form.query.Text = "" then
-                         keybar
-                             innerWidth
-                             "↑↓ select · ←→ effort · Tab · Enter save · Esc back"
-                             "↑↓ · ←→ effort · Tab · Enter · Esc"
-                     elif hasCatalog then
-                         keybar
-                             innerWidth
-                             ("↑↓ select · Tab switch · Enter save · " + escHint)
-                             ("↑↓ · Tab · Enter · " + escHint)
-                     elif (discoverySource state form.credential).IsSome then
-                         keybar
-                             innerWidth
-                             "Enter save · Tab switch · Ctrl+R refresh · Esc back"
-                             "Enter · Tab · Esc back"
-                     else
-                         keybar innerWidth "Enter save · Tab switch · Esc back" "Enter · Tab · Esc back"
-                 else
-                     ""),
-                (if form.save <> Editing then
-                     []
-                 else
-                     [
-                         primary "advance" (if state.attached then "Save & launch" else "Save & finish") Msg.Advance
-                         back
-                     ])
+                        keybar innerWidth ("Enter save · Tab switch · " + refresh + "Esc back") "Enter · Tab · Esc back"
+
+                "Choose a default model.",
+                keys,
+                [
+                    primary "advance" (if state.attached then "Save & launch" else "Save & finish") Msg.Advance
+                    back
+                ]
             | Companion _ -> "", "", []
 
         let step = stepNumber state
-
-        let rule =
-            Ui.styled (color palette.Hairline) (String.replicate innerWidth "─")
-            |> Ui.noSelect
 
         let hint element =
             match state.step with
             | Credential(ChatGpt(_, SigningIn _)) -> Ui.noSelect element
             | _ -> element
 
-        let feedback =
-            state.feedback
-            |> Option.map (function
-                | Confirm text -> note palette.Accent text
-                | Problem reason
-                | CopyProblem reason -> note palette.Attention reason
-                | Notice text -> note palette.Muted text)
+        let feedback = Option.map (feedback palette) state.feedback
 
         let editingModel =
             match state.step with
@@ -897,7 +828,7 @@ module internal SetupWizardView =
         let navigation =
             Ui.vertical
                 [
-                    rule
+                    rule palette innerWidth |> Ui.noSelect
                     if not actions.IsEmpty then
                         Ui.flow actions
                     if footerFeedback.IsNone && keys <> "" then
@@ -948,9 +879,10 @@ module internal SetupWizardView =
 
         let body =
             match state.step with
-            | Provider form -> providerBody (baseline data state) innerWidth palette dispatch state form
-            | Credential credential -> credentialBody data palette dispatch state credential
-            | Model form -> modelBody data innerWidth (maxScrollRows - headerRows) palette dispatch feedback state form
+            | Provider form -> providerBody key (baseline data state) innerWidth palette dispatch state form
+            | Credential credential -> credentialBody key data palette dispatch state credential
+            | Model form ->
+                modelBody key data innerWidth (maxScrollRows - headerRows) palette dispatch feedback state form
             | Companion _ -> []
 
         let elements = headerElements @ body
@@ -1002,13 +934,7 @@ module internal SetupWizardView =
                     body
                     footer
                 ]
-            |> Ui.pad 1 1 0 0
-            |> Ui.border
-                {
-                    Style = color palette.Hairline
-                    FocusedStyle = None
-                    Title = "◇ Galatea"
-                }
+            |> cardFrame palette.Hairline 1 0
             |> Ui.paint Style.Default
             |> Ui.fixedWidth width
             |> Ui.fixedHeight cardHeight
@@ -1035,8 +961,20 @@ module internal SetupWizardView =
 
         Ui.layers [ Ui.backdrop backdrop; Ui.layer plate ]
 
-    let renderWithGallery tileFrame (data: Data) (palette: TerminalPalette) dispatch state columns rows layout stage =
-        let card = card data palette dispatch state
+    let renderWithGallery
+        scope
+        tileFrame
+        (data: Data)
+        (palette: TerminalPalette)
+        dispatch
+        state
+        columns
+        rows
+        layout
+        stage
+        =
+        let key = scope << SetupControls.key
+        let card = card key data palette dispatch state
 
         let centered paneWidth paneRows width =
             let form, height = card width paneRows
@@ -1054,7 +992,7 @@ module internal SetupWizardView =
 
                 label
                 |> Ui.placed ((columns - width) / 2) (max 0 ((rows - UiMeasure.height label width) / 2))
-            | Companion form, _ -> SetupRosterView.render data palette dispatch state form columns rows tileFrame
+            | Companion form, _ -> SetupRosterView.render key data palette dispatch state form columns rows tileFrame
             | _, Landscape(width, _) ->
                 Ui.horizontal
                     [
@@ -1075,7 +1013,7 @@ module internal SetupWizardView =
             | _ -> centered columns rows (min 66 (max 20 (columns - 2)))
 
         screen
-        |> Ui.region "setup"
+        |> Ui.inRegion FocusRegion.Panel
         |> Ui.focusScope
         |> Ui.bind (fun bindings ->
             bindings.Bind("Esc", fun () -> dispatch Msg.Escape)
@@ -1091,4 +1029,4 @@ module internal SetupWizardView =
             bindings.Bind("Ctrl+C", fun () -> dispatch Msg.Cancel))
 
     let render data palette dispatch state columns rows layout stage =
-        renderWithGallery (fun _ _ _ _ -> None) data palette dispatch state columns rows layout stage
+        renderWithGallery id (fun _ _ _ _ -> None) data palette dispatch state columns rows layout stage

@@ -10,20 +10,6 @@ open Galatea.Avatar
 open Galatea.Protocol
 
 module internal SettingFields =
-    let cycleChoice (choices: 'T list) (currentVal: 'T) (delta: int) =
-        if choices.IsEmpty then
-            None
-        else
-            let ring =
-                if List.contains currentVal choices then
-                    choices
-                else
-                    currentVal :: choices
-
-            let idx = List.findIndex ((=) currentVal) ring
-            let nextIdx = (idx + delta + ring.Length) % ring.Length
-            Some ring[nextIdx]
-
     let providerChoices settings =
         settings
         |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
@@ -128,29 +114,15 @@ module internal AvatarSettingFields =
         | None, _ -> "not set"
         | _ -> rawValue field avatar
 
-    let apply field (draft: string) (preferences: ClientPreferences) =
-        let validate options =
-            AvatarOptions.tryValidate options
-            |> Result.map (fun valid -> { preferences with avatar = Some valid })
+    let applyModel draft (preferences: ClientPreferences) =
+        if draft = "" then
+            Ok { preferences with avatar = None }
+        else
+            let options =
+                preferences.avatar |> Option.defaultWith (fun () -> defaultsForModel draft)
 
-        match field, preferences.avatar with
-        | AvatarSettingField.Model, _ when draft = "" -> Ok { preferences with avatar = None }
-        | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
-        | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
-        | (AvatarSettingField.Display | AvatarSettingField.Color), None ->
-            Error "Choose a PMX file in the Avatar Model row first."
-        | AvatarSettingField.Display, Some options ->
-            AvatarOptions.parseDisplay draft
-            |> Result.map (fun display ->
-                { preferences with
-                    avatar = Some { options with Display = display }
-                })
-        | AvatarSettingField.Color, Some options ->
-            StageColor.Parse draft
-            |> Result.map (fun color ->
-                { preferences with
-                    avatar = Some { options with Color = color }
-                })
+            AvatarOptions.tryValidate { options with Model = draft }
+            |> Result.map (fun valid -> { preferences with avatar = Some valid })
 
 module internal ConfigForms =
     open DetailForms
@@ -425,21 +397,13 @@ module internal ConfigForms =
                 (saved |> Option.bind _.base_url)
                 (saved |> Option.bind _.auth_file)
         | SettingsDetail.AddProvider preset, Some config ->
-            let configured = providers config
-
-            let rec unused index =
-                let candidate =
-                    if index = 1 then
-                        preset.name
-                    else
-                        preset.name + "-" + string<int> index
-
-                if configured.ContainsKey candidate then
-                    unused (index + 1)
-                else
-                    candidate
-
-            providerValues (unused 1) preset.kind preset.keyEnvironment None preset.baseUrl None
+            providerValues
+                (ProviderPresets.unusedName preset.name (providers config))
+                preset.kind
+                preset.keyEnvironment
+                None
+                preset.baseUrl
+                None
         | SettingsDetail.Model classifier, Some config ->
             let value = if classifier then config.classifier_model else config.model
 

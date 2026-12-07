@@ -5,6 +5,8 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
+open Galatea.App.Common.ResultWorkflow
 open Galatea.App.Providers
 open Galatea.App.Tools
 open Galatea.App.Transport
@@ -48,20 +50,55 @@ module internal SetupCommand =
             else
                 ClientSettings.initial directory)
 
-    let private withRunning directory (cancellation: CancellationToken) work =
+    let withRunning directory cancellation refuse work =
         task {
-            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            deadline.CancelAfter(TimeSpan.FromSeconds 20.)
-
-            match! SocketClientConnection.AttachRunning(directory, deadline.Token) with
-            | Error reason -> return Error reason
+            match! SocketClientConnection.AttachRunning(directory, cancellation) with
+            | Error reason -> return Error(refuse reason)
             | Ok connection ->
                 use _owned =
                     { new IAsyncDisposable with
                         member _.DisposeAsync() = ValueTask(connection.Close())
                     }
 
-                return! work connection deadline.Token
+                return! work connection cancellation
+        }
+
+    let private withSetupHost directory (cancellation: CancellationToken) refuse work =
+        task {
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter(TimeSpan.FromSeconds 20.)
+            return! withRunning directory deadline.Token refuse work
+        }
+
+    let updateOnHost connection cancellation version sections =
+        CliRequest.exchangeTracked
+            connection
+            cancellation
+            cancellation
+            ignore
+            (Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections)))
+
+    let updateOffline directory prepare =
+        AgentDirectory.initialize directory
+
+        result {
+            let! config, version =
+                Config.read directory |> Result.mapError SettingsWriteError.Refused
+
+            let! expected, sections =
+                prepare config version |> Result.mapError SettingsWriteError.Refused
+
+            return! ClientSettings.State(directory, config).Update(expected, sections, [])
+        }
+
+    let withSettingsWriter directory refuse offline online =
+        task {
+            match BackendDiscovery.claimSupervisor directory with
+            | Error reason when reason = BackendDiscovery.supervisorBusy -> return! online ()
+            | Error reason -> return Error(refuse reason)
+            | Ok claim ->
+                use _claim = claim
+                return offline ()
         }
 
     let private classifySave refresh =
@@ -71,79 +108,44 @@ module internal SetupCommand =
         | Ok settings -> Ok settings
 
     let private saveOnHost directory version sections cancellation =
-        task {
-            let! result =
-                withRunning directory cancellation (fun connection cancellation ->
-                    task {
-                        let request =
-                            Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections))
-
-                        match! CliRequest.exchangeTracked connection cancellation cancellation ignore request with
-                        | Ok(ServerFrame.Reply(_, HostReply.Settings(settings))) -> return Ok(Ok settings)
-                        | Ok _ -> return Ok(Error(SaveFailure.Uncertain "Expected a settings reply."))
-                        | Error(CliRequest.ExchangeError.HostProblem problem) when problem.code = ProblemCode.Conflict ->
-                            let! refreshed = getSettings connection cancellation
-                            return Ok(Error(SaveFailure.Conflict refreshed))
-                        | Error(CliRequest.ExchangeError.HostProblem {
-                                                                         code = ProblemCode.Refused | ProblemCode.InvalidRequest | ProblemCode.TooLarge
-                                                                         text = reason
-                                                                     })
-                        | Error(CliRequest.ExchangeError.NotSent reason) ->
-                            return Ok(Error(SaveFailure.Refused reason))
-                        | Error failure -> return Ok(Error(SaveFailure.Uncertain failure.text))
-                    })
-
-            return result |> Result.mapError SaveFailure.Refused |> Result.bind id
-        }
+        withSetupHost directory cancellation SaveFailure.Refused (fun connection cancellation ->
+            task {
+                match! updateOnHost connection cancellation version sections with
+                | Ok(ServerFrame.Reply(_, HostReply.Settings(settings))) -> return Ok settings
+                | Ok _ -> return Error(SaveFailure.Uncertain "Expected a settings reply.")
+                | Error(CliRequest.ExchangeError.HostProblem problem) ->
+                    match problem.code with
+                    | ProblemCode.Conflict ->
+                        let! refreshed = getSettings connection cancellation
+                        return Error(SaveFailure.Conflict refreshed)
+                    | ProblemCode.Refused
+                    | ProblemCode.InvalidRequest
+                    | ProblemCode.TooLarge -> return Error(SaveFailure.Refused problem.text)
+                    | _ -> return Error(SaveFailure.Uncertain problem.text)
+                | Error(CliRequest.ExchangeError.NotSent reason) -> return Error(SaveFailure.Refused reason)
+                | Error failure -> return Error(SaveFailure.Uncertain failure.text)
+            })
 
     let saveOfflineOrHost directory version sections (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            match BackendDiscovery.claimSupervisor directory with
-            | Error reason when reason = BackendDiscovery.supervisorBusy ->
-                return! saveOnHost directory version sections cancellation
-            | Error reason -> return Error(SaveFailure.Refused reason)
-            | Ok claim ->
-                use _claim = claim
-
-                let outcome =
-                    io SettingsWriteError.Refused (fun () ->
-                        AgentDirectory.initialize directory
-
-                        Config.load directory
-                        |> Result.mapError SettingsWriteError.Refused
-                        |> Result.bind (fun config ->
-                            ClientSettings.State(directory, config).Update(version, sections, [])))
-
-                return classifySave (fun () -> offlineSettings directory) outcome
+            return!
+                withSettingsWriter
+                    directory
+                    SaveFailure.Refused
+                    (fun () ->
+                        io SettingsWriteError.Refused (fun () ->
+                            updateOffline directory (fun _ _ -> Ok(version, sections)))
+                        |> classifySave (fun () -> offlineSettings directory))
+                    (fun () -> saveOnHost directory version sections cancellation)
         }
 
     let private read directory attached cancellation =
         if attached then
-            withRunning directory cancellation getSettings
+            withSetupHost directory cancellation id getSettings
         else
             Task.FromResult(offlineSettings directory)
-
-    let private chatGptStatus path =
-        let status = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
-
-        let state, description =
-            match status.state with
-            | ChatGptCredentials.LocalState.Unregistered -> Unregistered, "Signed out"
-            | ChatGptCredentials.LocalState.SignedOut -> SignedOut, "Signed out"
-            | ChatGptCredentials.LocalState.ConsentRequired -> ConsentRequired, "Plan access needed"
-            | ChatGptCredentials.LocalState.Refreshable -> Refreshable, "Signed in"
-            | ChatGptCredentials.LocalState.Expired -> Expired, "Sign-in expired"
-            | ChatGptCredentials.LocalState.RefreshPending -> RefreshPending, "Account refresh pending"
-            | ChatGptCredentials.LocalState.Invalid -> Invalid, "Couldn’t read saved sign-in"
-            | ChatGptCredentials.LocalState.Ready -> Ready, "Signed in"
-
-        {
-            state = state
-            description = description
-            email = status.email
-        }
 
     let private registrationPath directory custom =
         defaultArg custom (AgentDirectory.chatGptAuthPath directory)
@@ -158,7 +160,7 @@ module internal SetupCommand =
 
     let loginWith
         signIn
-        (onPrompt: ChatGptLogin.LoginPrompt -> unit)
+        (onPrompt: LoginPrompt -> unit)
         directory
         path
         consent
@@ -205,7 +207,7 @@ module internal SetupCommand =
                     | Error reason -> return Error reason
                     | Ok provider ->
                         return!
-                            withRunning directory deadline.Token (fun connection cancellation ->
+                            withSetupHost directory deadline.Token id (fun connection cancellation ->
                                 task {
                                     let! reply =
                                         querySettings
@@ -249,18 +251,9 @@ module internal SetupCommand =
             settings = read directory attached
             writeKey = ApiKeyStore.write directory
             discardKey = ApiKeyStore.discard
-            chatGptStatus = registration >> chatGptStatus
+            chatGptStatus = fun path -> ChatGptCredentials.localStatus DateTimeOffset.UtcNow (registration path)
             chatGptLogin =
-                fun onPrompt path ->
-                    let show (prompt: ChatGptLogin.LoginPrompt) =
-                        onPrompt
-                            {
-                                url = prompt.url
-                                sshCommand = prompt.sshCommand
-                                browserOpened = prompt.browserOpened
-                            }
-
-                    loginWith ChatGptLogin.loginInteractive show directory (registration path)
+                fun onPrompt path -> loginWith ChatGptLogin.loginInteractive onPrompt directory (registration path)
             models = discoverModels directory registration
             companionPacks = fun () -> CompanionCatalog.discover CancellationToken.None companions
             install = CompanionPackInstaller.installFromReleaseWithProgress companions

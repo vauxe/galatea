@@ -41,27 +41,13 @@ module internal ModelPicker =
                     let defaults = SettingsActions.modelDefault provider (Some model) effort state
 
                     let next, effects =
-                        match view.session with
-                        | Some session ->
-                            let binding =
-                                { BindingRequest.empty with
-                                    provider = provider
-                                    model = Some model
-                                    reasoning_effort = Change.replace effort
-                                }
-
-                            SettingsActions.bindWithDefault (Some scope) session binding defaults state
-                        | None ->
-                            change
-                                state.selected
-                                (ConversationState.editDraft (fun draft ->
-                                    { draft with
-                                        provider = Option.orElse draft.provider provider
-                                        model = Some model
-                                        effort = Change.replace effort
-                                    }))
-                                state,
-                            []
+                        SettingsActions.applyModel
+                            (fun session binding ->
+                                SettingsActions.bindWithDefault (Some scope) session binding defaults)
+                            provider
+                            model
+                            effort
+                            state
 
                     if view.session.IsSome && effects.IsEmpty then
                         next, effects
@@ -95,7 +81,7 @@ module internal ModelPicker =
                 match pickerEffort local provider model state with
                 | ReasoningSupport.Supported(levels, _), Some effort ->
                     let value =
-                        SettingFields.cycleChoice levels effort delta |> Option.defaultValue effort
+                        ChoicePicker.cycleChoice levels effort delta |> Option.defaultValue effort
 
                     PanelRouter.update
                         (fun panel ->
@@ -141,14 +127,8 @@ module internal ModelPicker =
 
     let discoveryActivity panel state =
         match discovery panel state with
-        | Some(label, AvailableModelState.Loading(_, previous)) ->
-            let activity =
-                if previous.IsSome then
-                    "Refreshing models from "
-                else
-                    "Loading models from "
-
-            Some(safeDisplay (activity + label + "…"))
+        | Some(target, AvailableModelState.Loading(_, previous)) ->
+            Some(safeDisplay (ModelControls.loadingModels target previous.IsSome))
         | _ -> None
 
     let view (frame: PanelRenderFrame) (local: ModelPickerModel) =
@@ -236,15 +216,13 @@ module internal ModelPicker =
                     match effort with
                     | Some(slug, value) ->
                         yield
-                            Ui.inlineButton
-                                (TerminalTheme.reasoningEffortStyle frame.palette value)
+                            ModelControls.effort
+                                frame.palette
+                                (buttonKey panel "reasoning")
                                 ("Reasoning effort  ‹ " + value + " ›  (←/→)")
-                                (fun () -> act (ModelPickerAction.StepEffort 1))
-                            |> Ui.key (buttonKey panel "reasoning")
+                                value
+                                (ModelPickerAction.StepEffort >> act)
                             |> Ui.bind (fun bindings ->
-                                bindings.Bind("Left", fun () -> act (ModelPickerAction.StepEffort -1))
-                                bindings.Bind("Right", fun () -> act (ModelPickerAction.StepEffort 1))
-
                                 bindings.Bind(
                                     KeyPress.Of Key.Enter,
                                     fun () -> act (ModelPickerAction.ApplyProvider(provider, slug))
@@ -256,7 +234,7 @@ module internal ModelPicker =
                 | Some(label, AvailableModelState.Failed(reason, _)) ->
                     yield PanelWidgets.attentionNote frame.palette (label + ": " + reason + " · R refresh")
                 | Some(label, AvailableModelState.Ready []) ->
-                    yield mutedNote frame ("No models returned by " + label + " · R refresh")
+                    yield mutedNote frame (ModelControls.emptyCatalog label + " · R refresh")
                 | _ -> ()
 
                 let settingsHint =

@@ -299,7 +299,6 @@ module Composer =
             ClientState.conversationBinding state (ClientState.conversation state)
 
         not state.starterDismissed
-        && state.setup.IsNone
         && state.panel.IsNone
         && not (ClientState.omniPaletteVisible state)
         && (ClientState.composerEditor state).Length = 0
@@ -569,17 +568,13 @@ module Composer =
             bindings.Bind(KeyPress.Of Key.Tab, fun () -> dispatch ClientAction.ComposerTab)
 
             if
-                ClientState.canChangeComposerSettings snapshot
+                ClientState.composerClear snapshot
                 && editor.Length = 0
                 && not (snapshot.interaction.reader snapshot.readerKey).Follow
             then
                 bindings.Bind(KeyPress.Of Key.End, fun () -> dispatch ClientAction.JumpToLatest)
 
-            if
-                ClientState.canChangeComposerSettings snapshot
-                && snapshot.activeGroup.IsNone
-                && not shell
-            then
+            if ClientState.composerClear snapshot && snapshot.activeGroup.IsNone && not shell then
                 bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
                     dispatch ClientAction.CyclePermissionMode)
 

@@ -140,7 +140,7 @@ let reflectionDisabledProbe () =
         |> Result.defaultWith (fst >> _.message >> failtest)
 
         let state = ChatGptCredentials.localStatus DateTimeOffset.UtcNow registered
-        Expect.equal state.state ChatGptCredentials.LocalState.SignedOut "registration without tokens"
+        Expect.equal state.state ChatGptLocal.LocalState.SignedOut "registration without tokens"
 
         let pack =
             Galatea.Avatar.CompanionPack.load

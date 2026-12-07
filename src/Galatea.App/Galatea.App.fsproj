@@ -40,8 +40,8 @@
     <Compile Include="Transport/SocketClientConnection.fs" />
     <Compile Include="CliArgs.fs" />
     <Compile Include="PrintClient.fs" />
-    <Compile Include="AuthCommands.fs" />
     <Compile Include="SetupCommand.fs" />
+    <Compile Include="AuthCommands.fs" />
     <Compile Include="DebugRequest.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

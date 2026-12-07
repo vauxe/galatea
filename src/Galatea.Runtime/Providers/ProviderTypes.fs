@@ -36,11 +36,7 @@ module internal ProviderKinds =
         | ProviderKind.Anthropic -> ProviderDialect.Messages
         | ProviderKind.OpenAiCompat -> ProviderDialect.Chat
 
-    let defaultBaseUrl (kind: ProviderKind) = kind.defaultBaseUrl
-
-    let normalizeEndpoint = ProviderKind.normalizeEndpoint
-
-    let isDefaultEndpoint kind endpoint = endpoint = defaultBaseUrl kind
+    let isDefaultEndpoint (kind: ProviderKind) endpoint = endpoint = kind.defaultBaseUrl
 
     let apiBase kind endpoint =
         if

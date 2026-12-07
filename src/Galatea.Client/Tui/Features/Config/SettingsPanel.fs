@@ -392,10 +392,10 @@ module internal SettingsPanel =
             ]
         ]
 
-    let private filtered frame settings =
+    let private filter frame rows =
         let query = (ClientEditors.pageText frame.panel FormField.SettingsFilter "").Trim()
 
-        groups frame settings
+        rows
         |> List.map (fun (title, rows) ->
             title,
             rows
@@ -409,114 +409,10 @@ module internal SettingsPanel =
                 ]
                 |> List.exists (fun text -> text.Contains(query, StringComparison.OrdinalIgnoreCase))))
 
-    let heading frame settings =
-        let all = groups frame settings |> List.sumBy (snd >> List.length)
-        let matched = filtered frame settings |> List.sumBy (snd >> List.length)
-        let field = FormField.SettingsFilter
-        let editor = ClientEditors.pageEditor frame.panel field ""
-
-        let slot = PanelList.SettingsFields
-        let title = "◇ Config"
-
-        let editing = frame.state.focusOrigin.key = Some(entryKey frame.panel field)
-
-        if not editing then
-            let label =
-                if editor.Text = "" then
-                    $"◇ Config · {all} items"
-                else
-                    $"◇ Config · ⌕ {editor.Text} ({matched}/{all})"
-
-            let hint = "/ filter"
-
-            (if
-                 editor.Text <> ""
-                 && TextWidth.measure label + TextWidth.measure ("[" + hint + "]") + 4 > frame.width
-             then
-                 Ui.spans
-                     Clip
-                     [
-                         [
-                             Ui.span (title + " ") (TerminalTheme.foreground frame.palette.Accent)
-                             Ui.span (safeDisplay ("⌕ " + editor.Text)) Style.Default
-                         ]
-                     ]
-                 |> Ui.fixedHeight 1
-             else
-                 renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } label ""))
-            |> Ui.key (frame.panel.ControlKey "settings:heading")
-        else
-            let titleWidth = TextWidth.measure title
-            let desiredInput = TextWidth.measure editor.Text + 3
-            let remaining = frame.width - titleWidth - desiredInput
-            let leftRule = if remaining >= 6 then "── " else ""
-            let separator = if remaining >= 3 then " · " else " "
-
-            let prefixWidth =
-                min (max 0 (frame.width - 3)) (titleWidth + TextWidth.measure (leftRule + separator))
-
-            let hairline = TerminalTheme.foreground frame.palette.Hairline
-            let inputWidth = max 1 (min desiredInput (frame.width - prefixWidth))
-            let remaining = max 0 (frame.width - prefixWidth - inputWidth)
-            let count = $"({matched}/{all})"
-            let suffix = if TextWidth.measure count <= remaining then count else ""
-            let gap = remaining - TextWidth.measure suffix
-
-            let change next =
-                renderChangePage frame (PanelAction.SetField(field, next))
-
-            Ui.horizontal
-                [
-                    if prefixWidth > 0 then
-                        yield
-                            Ui.spans
-                                Clip
-                                [
-                                    [ Ui.decoration leftRule hairline; Ui.span (title + separator) Style.Default ]
-                                ]
-                            |> Ui.fixedWidth prefixWidth
-                    yield
-                        Ui.editor
-                            {
-                                Editor = editor
-                                OnChange = change
-                                Prompt = "⌕ "
-                                PromptStyle = TerminalTheme.foreground frame.palette.Accent
-                                ShowPlaceholderWhenFocused = false
-                                Placeholder = ""
-                                Wrap = false
-                                Multiline = false
-                                MinimumRows = 1
-                                MaximumRows = 1
-                            }
-                        |> Ui.key (entryKey frame.panel field)
-                        |> Ui.bind (fun bindings ->
-                            renderConfigurePanelEditor frame editor change bindings
-
-                            bindings.Bind(
-                                KeyPress.Of Key.Down,
-                                fun () -> renderDispatch frame (ClientAction.FocusPanelList slot)
-                            )
-
-                            TerminalKeys.configureEditorAccept
-                                (fun () -> renderDispatch frame (ClientAction.FocusPanelList slot))
-                                bindings)
-                        |> TerminalTheme.inputWell frame.palette
-                        |> Ui.fixedWidth inputWidth
-                    if suffix <> "" then
-                        yield text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
-                    if gap > 1 then
-                        yield
-                            Ui.spans Clip [ [ Ui.decoration (" " + String.replicate (gap - 1) "─") hairline ] ]
-                            |> Ui.fillWidth
-                ]
-            |> Ui.fixedHeight 1
-
-    let view (frame: PanelRenderFrame) (local: SettingsModel) =
-        let settings = frame.state.conversationDefaults
+    let private view (frame: PanelRenderFrame) (local: SettingsModel) rows =
         let select = ListInput.Select >> PanelMsg.Config >> send frame
         let slot = PanelList.SettingsFields
-        let rows = filtered frame settings |> flattenMenuGroups
+        let rows = flattenMenuGroups rows
 
         let tryRow =
             function
@@ -666,7 +562,22 @@ module internal SettingsPanel =
         }
 
     let presentation (frame: PanelRenderFrame) width (local: SettingsModel) =
-        let settings = frame.state.conversationDefaults
-        let header = PanelHeader.FilterBar(heading { frame with width = width } settings)
+        let groups = groups frame frame.state.conversationDefaults
+        let rows = filter frame groups
+        let count = List.sumBy (snd >> List.length)
+        let total = count groups
+        let slot = PanelList.SettingsFields
 
-        view frame local |> PanelWidgets.present PanelSurface.Sheet header "" ignore
+        let header =
+            renderFilterHeading
+                { frame with width = width }
+                "Config"
+                (Some $"{total} items")
+                (Some(count rows, total))
+                FormField.SettingsFilter
+                "/ filter"
+                (fun () -> renderDispatch frame (ClientAction.FocusPanelList slot))
+                slot
+            |> PanelHeader.FilterBar
+
+        view frame local rows |> present PanelSurface.Sheet header "" ignore

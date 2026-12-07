@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.App.Common
 open Galatea.Protocol
 
 [<RequireQualifiedAccess>]
@@ -19,3 +20,19 @@ type AvailableModelEntry =
         definition: ProviderDto option
         state: AvailableModelState
     }
+
+module internal AvailableModels =
+    let finish previous =
+        function
+        | Ok models -> AvailableModelState.Ready models
+        | Error reason -> AvailableModelState.Failed(reason, previous)
+
+    let reconcileEffort support sameModel current =
+        match support with
+        | ReasoningSupport.Supported(levels, preferred) ->
+            current
+            |> Option.filter (fun value -> List.contains value levels)
+            |> Option.defaultValue preferred
+            |> Some
+        | ReasoningSupport.Unknown when sameModel -> current
+        | _ -> None

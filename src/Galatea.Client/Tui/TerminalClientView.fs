@@ -115,24 +115,20 @@ module internal TerminalClientView =
             | Some panel when TerminalLayout.isBottomSheet panel.state -> Some panel
             | _ -> None
 
-        let drawerWidth = columns
         let drawerLimit = TerminalLayout.sheetHeight lines
 
-        let panelWidget (panel: ClientPanel) =
-            let width =
-                match TerminalLayout.panelSurface panel.state with
-                | PanelSurface.Dock _ -> columns
-                | PanelSurface.Sheet -> drawerWidth
+        let preparedPanel =
+            visiblePanel
+            |> Option.bind (fun panel ->
+                let prepare height =
+                    Some(PanelView.prepare dispatch inputs.palette inputs.terminalLink snapshot panel columns height)
 
-            let height =
-                match TerminalLayout.panelSurface panel.state with
-                | PanelSurface.Dock(Some limit) -> min limit effectiveWorkRows
-                | PanelSurface.Dock None -> dockedGateLimit
-                | PanelSurface.Sheet -> drawerLimit
+                match panel.state.surface with
+                | PanelSurface.Fullscreen -> None
+                | PanelSurface.Sheet -> prepare drawerLimit
+                | PanelSurface.Dock None -> prepare dockedGateLimit
+                | PanelSurface.Dock(Some limit) -> prepare (min limit effectiveWorkRows))
 
-            PanelView.prepare dispatch inputs.palette inputs.terminalLink snapshot panel width height
-
-        let preparedPanel = visiblePanel |> Option.map panelWidget
         let panelWidget (_panel: ClientPanel) = preparedPanel.Value.element
 
         let dockedGate =

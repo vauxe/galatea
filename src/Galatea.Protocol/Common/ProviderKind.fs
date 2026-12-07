@@ -1,7 +1,6 @@
 namespace Galatea.App.Common
 
 open System
-open System.Text.Json.Serialization
 
 [<RequireQualifiedAccess>]
 type ProviderKind =
@@ -43,6 +42,7 @@ module ProviderKind =
         match Uri.TryCreate(endpoint.Trim(), UriKind.Absolute) with
         | true, NonNull uri when
             (uri.Scheme = "http" || uri.Scheme = "https")
+            && uri.Host.Length > 0
             && uri.UserInfo = ""
             && uri.Query = ""
             && uri.Fragment = ""
@@ -148,3 +148,28 @@ module ReasoningSummary =
         function
         | Some(ReasoningSummary.None | ReasoningSummary.Omitted) -> false
         | _ -> true
+
+module ChatGptLocal =
+    [<RequireQualifiedAccess>]
+    type LocalState =
+        | Unregistered
+        | SignedOut
+        | ConsentRequired
+        | Refreshable
+        | Expired
+        | RefreshPending
+        | Invalid
+        | Ready
+
+    type LocalStatus =
+        {
+            state: LocalState
+            email: string option
+        }
+
+    type LoginPrompt =
+        {
+            url: string
+            sshCommand: string option
+            browserOpened: bool
+        }

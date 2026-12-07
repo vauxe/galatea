@@ -742,7 +742,15 @@ let tests =
                     invoke "Enter" (panelKey (PanelList.SettingsFields.terminalKey) filtered) filtered
 
                 Expect.equal opened.setup.Value.mode SetupWizard.Onboarding "full wizard"
-                Expect.equal opened.panel.Value.scope config.panel.Value.scope "Config stays underneath"
+                Expect.equal opened.panel.Value.state.surface PanelSurface.Fullscreen "Setup owns the visible panel"
+
+                Expect.equal
+                    (opened.coveredPanels |> List.map (fst >> _.scope))
+                    [ config.panel.Value.scope ]
+                    "Config stays underneath"
+
+                let returned = opened |> apply ClientAction.Escape
+                Expect.equal returned.panel.Value.scope config.panel.Value.scope "Escape restores Config"
 
             testCase "Setup covers Config directly when opened from its model picker"
             <| fun () ->
@@ -751,16 +759,31 @@ let tests =
                     |> openPanel PanelKind.Settings
                     |> set FormField.SettingsFilter "model"
 
+                let configScroll = config.panel.Value.ControlKey "scroll"
+                let config = config |> withScroll configScroll 3
                 let model = config |> apply ClientAction.OpenModelSettings
 
                 let setup =
                     model |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.Setup) model)
 
                 Expect.isSome setup.setup "Setup opens"
-                Expect.equal setup.panel.Value.scope config.panel.Value.scope "Config remains underneath the wizard"
+                Expect.equal setup.panel.Value.name PanelKind.Setup "Setup replaces the picker"
+
+                Expect.equal
+                    (setup.coveredPanels |> List.map (fst >> _.scope))
+                    [ config.panel.Value.scope ]
+                    "Config remains underneath the wizard"
+
+                Expect.equal setup.focusOrigin.region FocusRegion.Panel "Setup uses the panel focus region"
+
+                Expect.equal
+                    (setup.focusOrigin.key |> Option.bind PanelKeyScope.tryOwner)
+                    (Some setup.panel.Value.scope)
+                    "focus belongs to Setup"
 
                 let returned = setup |> apply ClientAction.Escape
                 Expect.equal returned.panel.Value.scope config.panel.Value.scope "Escape restores the original Config"
+                Expect.equal returned.interaction.terminal.View.Scrolls[configScroll] 3 "Config scroll survives"
 
                 Expect.equal
                     (ClientState.pageText FormField.SettingsFilter "" returned)
@@ -887,7 +910,7 @@ let tests =
                 Expect.sequenceEqual (Map.keys restored.interaction.readers) [ parentReader ] "closed reader is evicted"
 
                 let replacement =
-                    PanelRouter.switch (PanelPage.Status StatusPanelState.init) restored
+                    PanelRouter.replaceTop (PanelPage.Status StatusPanelState.init) restored
 
                 Expect.notEqual replacement.panel.Value.scope parent.scope "replacement gets its own ID"
 
@@ -1666,7 +1689,7 @@ let tests =
                 Expect.isFalse (TranscriptPane.showsLanding reference) "a reference popup uses the work area"
                 Expect.isTrue (TranscriptPane.canEmptyBack draft) "Left on an empty composer opens Hub"
                 Expect.isFalse (TranscriptPane.canEmptyBack shortcuts) "Left in Shortcuts reaches the composer editor"
-                Expect.isFalse (ClientState.canNavigateHub reference) "spatial keys stay out of a live reference"
+                Expect.isFalse (ClientState.composerClear reference) "spatial keys stay out of a live reference"
 
                 let blocked = reference |> apply (ClientAction.Navigate SpatialNavigation.Back)
 

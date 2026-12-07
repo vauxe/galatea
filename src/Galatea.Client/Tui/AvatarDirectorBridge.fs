@@ -363,6 +363,7 @@ module internal AvatarDirectorBridge =
                 | Some turn -> turn.tools.Count
                 | None -> memory.lastTurnToolCount
             lastModelActivityMs = lastActivity
+            setupCompletedAt = snapshot.signals.setupCompletedAt
         }
 
     let observe nowMs now clickRevision inactivitySeconds sleepSeconds (snapshot: Galatea.Tui.DirectorInput) =
@@ -411,7 +412,7 @@ module internal AvatarDirectorBridge =
                 | Some SetupWizard.Reaction.Error -> Some SetupCue.Error
                 | Some SetupWizard.Reaction.Idle -> None
                 | None ->
-                    snapshot.setupCompletedAt
+                    snapshot.signals.setupCompletedAt
                     |> Option.map (fun completed -> 2.5 - float (max 0L (nowMs - completed)) / 1000.)
                     |> Option.filter (fun remaining -> remaining > 0.)
                     |> Option.map SetupCue.Completed

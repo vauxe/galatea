@@ -40,6 +40,20 @@ type ChoiceOutcome =
     | Cancelled
 
 module internal ChoicePicker =
+    let cycleChoice choices current delta =
+        match choices with
+        | [] -> None
+        | _ ->
+            let ring =
+                if List.contains current choices then
+                    choices
+                else
+                    current :: choices
+
+            let index = List.findIndex ((=) current) ring
+            let length = ring.Length
+            Some ring[(index + delta % length + length) % length]
+
     let init destination title options selected =
         {
             destination = destination

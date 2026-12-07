@@ -33,6 +33,7 @@ module PanelKeyScope =
 
 [<RequireQualifiedAccess>]
 type PanelSurface =
+    | Fullscreen
     | Sheet
     | Dock of compactMaxRows: int option
 

@@ -90,21 +90,22 @@ type GroupDirectoryEntry =
         | GroupDirectoryEntry.Unlisted view -> GroupDirectoryEntry.Unlisted(change view)
         | GroupDirectoryEntry.Deleted -> this
 
-type GroupListRead =
-    {
-        members: Set<string>
-        changed: Set<string>
-    }
+[<RequireQualifiedAccess; NoComparison>]
+type GroupListState =
+    | Idle of query: string option
+    | Loading of query: string option * members: Set<string> * changed: Set<string>
+    | Failed of query: string option * reason: string
 
-    static member Empty =
-        {
-            members = Set.empty
-            changed = Set.empty
-        }
+    member this.query =
+        match this with
+        | GroupListState.Idle query
+        | GroupListState.Loading(query, _, _)
+        | GroupListState.Failed(query, _) -> query
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]
 type PanelPage =
+    | Setup of SetupWizard.Model
     | Hub of HubModel
     | GroupEditor of GroupDetail
     | Question of QuestionModel
@@ -131,6 +132,7 @@ type PanelPage =
 
     member this.kind =
         match this with
+        | PanelPage.Setup _ -> PanelKind.Setup
         | PanelPage.Hub _ -> PanelKind.Hub
         | PanelPage.GroupEditor _ -> PanelKind.GroupEditor
         | PanelPage.Question _ -> PanelKind.Question
@@ -158,6 +160,7 @@ type PanelPage =
 
     member this.surface =
         match this with
+        | PanelPage.Setup _ -> PanelSurface.Fullscreen
         | PanelPage.Hub _
         | PanelPage.GroupEditor _ -> PanelSurface.Sheet
         | PanelPage.Question _ -> (PanelSurface.Dock None)
@@ -187,6 +190,11 @@ type PanelPage =
         match this with
         | PanelPage.Status _ -> StatusPanelState.meta
         | PanelPage.Rewind local -> RewindState.meta local
+        | PanelPage.Setup _ ->
+            { PanelMeta.standard with
+                browsing = false
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | PanelPage.Context _
         | PanelPage.Call _
         | PanelPage.Item { mode = ItemMode.Diagnostics }
@@ -289,7 +297,6 @@ type ClientPanel =
 
     member this.editors =
         match this.state with
-        | PanelPage.Settings model -> model.fields
         | PanelPage.SettingsDetail model -> model.fields
         | PanelPage.ProfileDetail model -> model.fields
         | _ -> Map.empty
@@ -339,10 +346,6 @@ module ClientPanel =
 
     let withEditors editors panel =
         match panel.state with
-        | PanelPage.Settings model ->
-            { panel with
-                state = PanelPage.Settings { model with fields = editors }
-            }
         | PanelPage.SettingsDetail model ->
             { panel with
                 state = PanelPage.SettingsDetail { model with fields = editors }
@@ -1347,6 +1350,7 @@ type DirectorSignals =
         lastTurnDurationSeconds: float
         lastTurnToolCount: int
         lastModelActivityMs: int64 option
+        setupCompletedAt: int64 option
     }
 
 module DirectorSignals =
@@ -1364,6 +1368,7 @@ module DirectorSignals =
             lastTurnDurationSeconds = 0.
             lastTurnToolCount = 0
             lastModelActivityMs = None
+            setupCompletedAt = None
         }
 
 [<NoComparison>]
@@ -1437,9 +1442,7 @@ type ClientSnapshot =
         lastSession: string
         groupReturn: GroupReturn option
         groupDirectory: Map<string, GroupDirectoryEntry>
-        groupRead: GroupListRead option
-        groupListQuery: string option
-        groupListError: string option
+        groupList: GroupListState
         sessionSubscription: SessionSubscription option
         groupSubscription: GroupSubscription
         requestPrefix: string
@@ -1469,10 +1472,7 @@ type ClientSnapshot =
         terminalGraphics: AvatarDisplay option
         preferences: ClientPreferences
         preferencesPending: PreferencesPending option
-        setup: SetupWizard.Model option
-        setupModels: AvailableModel list option
         setupAutoOpen: bool
-        setupCompletedAt: int64 option
         starterDismissed: bool
         panelStack: PanelStack
         interaction: TerminalInteractionState
@@ -1493,7 +1493,6 @@ type ClientSnapshot =
             settings = this.conversationDefaults
             preferences = this.preferences
             packs = this.companionPacks
-            models = this.setupModels
         }
 
     member this.stageDisplay =
@@ -1506,6 +1505,11 @@ type ClientSnapshot =
 
     member this.panel = this.panelStack.panel
     member this.coveredPanels = this.panelStack.covered
+
+    member this.setup =
+        match this.panel with
+        | Some { state = PanelPage.Setup wizard } -> Some wizard
+        | _ -> None
 
     member this.themePicker =
         Option.toList this.panel @ List.map fst this.coveredPanels

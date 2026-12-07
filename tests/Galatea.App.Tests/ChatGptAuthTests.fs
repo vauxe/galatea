@@ -1355,10 +1355,10 @@ let private discoveryTests =
                         let check state =
                             Expect.equal (current ()).state state "local state"
 
-                        check ChatGptCredentials.LocalState.Unregistered
+                        check ChatGptLocal.LocalState.Unregistered
 
                         write path { saved with tokens = None }
-                        check ChatGptCredentials.LocalState.SignedOut
+                        check ChatGptLocal.LocalState.SignedOut
                         let tokens = saved.tokens.Value
 
                         write
@@ -1367,7 +1367,7 @@ let private discoveryTests =
                                 tokens = Some { tokens with scopes = [] }
                             }
 
-                        check ChatGptCredentials.LocalState.ConsentRequired
+                        check ChatGptLocal.LocalState.ConsentRequired
 
                         let expired =
                             { tokens with
@@ -1375,7 +1375,7 @@ let private discoveryTests =
                             }
 
                         write path { saved with tokens = Some expired }
-                        check ChatGptCredentials.LocalState.Refreshable
+                        check ChatGptLocal.LocalState.Refreshable
 
                         write
                             path
@@ -1383,20 +1383,20 @@ let private discoveryTests =
                                 tokens = Some { expired with refreshToken = None }
                             }
 
-                        check ChatGptCredentials.LocalState.Expired
+                        check ChatGptLocal.LocalState.Expired
                         write path saved
-                        check ChatGptCredentials.LocalState.Ready
+                        check ChatGptLocal.LocalState.Ready
                         Expect.equal (current ()).email (Some "person@example.test") "control characters stripped"
 
                         use! _held = acquire path CancellationToken.None
                         writeText (path + ".refreshing") "pending"
-                        check ChatGptCredentials.LocalState.RefreshPending
+                        check ChatGptLocal.LocalState.RefreshPending
                         File.Delete(path + ".refreshing")
                         File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
-                        check ChatGptCredentials.LocalState.Invalid
+                        check ChatGptLocal.LocalState.Invalid
                         File.Delete path
                         File.CreateSymbolicLink(path, "missing") |> ignore
-                        check ChatGptCredentials.LocalState.Invalid
+                        check ChatGptLocal.LocalState.Invalid
                     })
 
             testCaseTask "discovered ChatGPT windows follow the registration, exact slug and provider revision"
@@ -1717,21 +1717,17 @@ let private runningHostSettings () =
             let exercise connection cancellation =
                 task {
                     let apply slug =
-                        let sections = AuthCommands.modelSections path slug config |> valid
+                        AuthCommands.configureModel directory path slug (Some(config, version)) cancellation
 
-                        CliRequest.send
-                            connection
-                            cancellation
-                            (Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections)))
+                    let! raced = AuthCommands.configureModel directory path "raced" None cancellation
+
+                    Expect.equal
+                        raced
+                        (Error "A host started during model selection. Open /config to apply your selection.")
+                        "a missing baseline never writes through a newly started Host"
 
                     let! saved = apply "first"
-
-                    match valid saved with
-                    | ServerFrame.Reply(_, HostReply.Settings(settings)) ->
-                        Expect.notEqual settings.version version "running Host accepted the new version"
-                        Expect.equal settings.saved.Value.model "first" "running Host publishes the selected model"
-                        Expect.equal settings.config.shell config.document.shell "unrelated settings preserved"
-                    | other -> failtestf "Expected updated Host settings, got %O" other
+                    Expect.isOk saved "running Host accepted the new version"
 
                     match! apply "stale" with
                     | Error detail -> Expect.stringContains detail "Configuration changed" "Host rejects stale version"
@@ -1749,6 +1745,9 @@ let private runningHostSettings () =
                             settings.saved.Value.model
                             "first"
                             "stale update cannot overwrite in-memory settings"
+
+                        Expect.notEqual settings.version version "the Host published the new version"
+                        Expect.equal settings.config.shell config.document.shell "unrelated settings preserved"
                     | other -> failtestf "Expected current Host settings, got %O" other
 
                     return Ok()

@@ -16,87 +16,39 @@ module ClientTransition =
     open SettingsActions
     open ClientState
 
-    let private openSetup (state: ClientSnapshot) =
-        if state.setup.IsSome then
-            state, []
-        else
+    let private startSetup (state: ClientSnapshot) =
+        match state.panel, state.coveredPanels with
+        | Some { state = PanelPage.Setup _ }, _ -> state, []
+        | panel, covered ->
             let wizard, work = SetupWizard.start true state.setupData
 
-            let next =
-                match state.active, state.panel, state.coveredPanels with
-                | ActiveSurface.Group _, _, _ -> PanelRouter.showConversation state
-                | _, Some { state = PanelPage.ModelPicker _ }, ({ state = PanelPage.Settings _ }, _) :: _ ->
-                    PanelRouter.pop state
-                | _ -> state
+            let openPage =
+                match panel, covered with
+                | Some { state = PanelPage.ModelPicker _ }, ({ state = PanelPage.Settings _ }, _) :: _ ->
+                    PanelRouter.replaceTop
+                | _ -> PanelRouter.openPanel
 
-            let next = OmniPalette.clear next
+            let next =
+                match state.active with
+                | ActiveSurface.Group _ ->
+                    let closed = PanelRouter.showConversation state
+
+                    { closed with
+                        interaction =
+                            { closed.interaction with
+                                focusIntent = FocusIntent.Composer
+                            }
+                    }
+                | ActiveSurface.Session _ -> state
 
             { next with
                 active = ActiveSurface.Session next.selected
                 groupReturn = None
-                setup = Some wizard
                 setupAutoOpen = false
-            },
+            }
+            |> OmniPalette.clear
+            |> openPage (PanelPage.Setup wizard),
             List.map ClientEffect.Setup work
-
-    let private closeSetup completed (state: ClientSnapshot) =
-        let state =
-            if completed then
-                PanelRouter.showConversation state
-            else
-                state
-
-        let focus =
-            match state.panel with
-            | Some panel -> FocusIntent.PanelOpened panel.name
-            | None -> FocusIntent.Composer
-
-        { state with
-            setup = None
-            setupModels = None
-            setupCompletedAt =
-                if completed then
-                    Some state.nowMs
-                else
-                    state.setupCompletedAt
-            starterDismissed = if completed then false else state.starterDismissed
-            interaction =
-                { state.interaction with
-                    focusIntent = focus
-                }
-        }
-
-    let private applyModel provider model effort (state: ClientSnapshot) =
-        let view = conversation state
-
-        match view.session with
-        | None ->
-            change
-                state.selected
-                (ConversationState.editDraft (fun draft ->
-                    { draft with
-                        provider = Some provider
-                        model = Some model
-                        effort = Change.replace effort
-                    }))
-                state,
-            []
-        | Some session ->
-            let binding =
-                { BindingRequest.empty with
-                    provider = Some provider
-                    model = Some model
-                    reasoning_effort = Change.replace effort
-                }
-
-            let id, next = ClientRequests.requestId state
-
-            sendAs
-                state.selected
-                None
-                RequestContext.SetupBind
-                (Request.Control(id, ControlRequest.Bind(session, binding)))
-                next
 
     let private closeCredentials
         (provider: SetupWizard.ChatGptProvider)
@@ -104,7 +56,7 @@ module ClientTransition =
         (wizard: SetupWizard.Model)
         (state: ClientSnapshot)
         =
-        let state = closeSetup false state
+        let state = PanelRouter.pop state
 
         let settings = state.conversationDefaults
         // Registration paths can alias the same file. A host read reports readiness, not file identity.
@@ -177,10 +129,16 @@ module ClientTransition =
 
             let next =
                 { next with
-                    setup = Some wizard
-                    setupModels = data.models
                     companionPacks = data.packs
                 }
+                |> PanelRouter.update (fun panel ->
+                    { panel with
+                        state = PanelPage.Setup wizard
+                    })
+
+            let next =
+                SetupWizard.focusAfter data (Some message) (Some prior) wizard
+                |> Option.fold (fun next key -> PanelRouter.requestFocus (fun _ -> key) next) next
 
             let effects = reload @ List.map ClientEffect.Setup work
 
@@ -189,7 +147,7 @@ module ClientTransition =
             | SetupWizard.CredentialClosed(provider, destination) ->
                 let closed, read = closeCredentials provider destination wizard next
                 closed, effects @ read
-            | SetupWizard.Outcome.Cancel -> closeSetup false next, effects
+            | SetupWizard.Outcome.Cancel -> PanelRouter.pop next, effects
             | SetupWizard.PreferencesSaved preferences ->
                 let applied, refresh = onPreferencesLoaded (Ok preferences) next
                 applied, effects @ refresh
@@ -207,14 +165,30 @@ module ClientTransition =
                         ClientFeedback.confirm notice next.feedback
 
                 let next =
-                    data.models
-                    |> Option.fold (fun next models -> cacheModels (Some settings) provider models next) next
+                    match wizard.step with
+                    | SetupWizard.Model form ->
+                        form.models
+                        |> Option.fold (fun next models -> cacheModels (Some settings) provider models next) next
+                    | _ -> next
 
                 let next = { next with feedback = feedback }
 
-                let next, bind = applyModel provider model effort next
+                let next, bind = bindSetupModel provider model effort next
 
-                closeSetup true next, effects @ bind
+                let closed = PanelRouter.showConversation next
+
+                { closed with
+                    starterDismissed = false
+                    director =
+                        { closed.director with
+                            setupCompletedAt = Some closed.nowMs
+                        }
+                    interaction =
+                        { closed.interaction with
+                            focusIntent = FocusIntent.Composer
+                        }
+                },
+                effects @ bind
 
     let private finalize event (state: ClientSnapshot) changed effects =
         let gitTarget snapshot =
@@ -228,7 +202,7 @@ module ClientTransition =
                 let checkedSetup = { changed with setupAutoOpen = false }
 
                 match changed.active with
-                | ActiveSurface.Session _ when modelUnconfigured changed -> openSetup checkedSetup
+                | ActiveSurface.Session _ when modelUnconfigured changed -> startSetup checkedSetup
                 | _ -> checkedSetup, []
             else
                 changed, []
@@ -256,7 +230,8 @@ module ClientTransition =
 
         let changed =
             if
-                changed.panel.IsSome
+                (changed.panel
+                 |> Option.exists (fun panel -> panel.state.surface <> PanelSurface.Fullscreen))
                 || changed.interaction.omniPalette.IsSome
                 || (changed.interaction.editor (composerKey changed)).Text <> ""
             then
@@ -274,33 +249,6 @@ module ClientTransition =
         let changed = changed.retainSessions state
 
         let navigated = ClientNavigation.afterPrepared state event changed
-
-        let setupMessage =
-            match event with
-            | ClientEvent.Setup message -> Some message
-            | _ -> None
-
-        let navigated =
-            let terminal = navigated.interaction.terminal
-
-            match
-                navigated.setup
-                |> Option.bind (SetupWizard.focusAfter navigated.setupData setupMessage state.setup)
-            with
-            | Some key when key <> terminal.FocusedKey || terminal.FocusedRegion <> "setup" ->
-                { navigated with
-                    interaction =
-                        { navigated.interaction with
-                            terminal =
-                                { terminal with
-                                    FocusedKey = key
-                                    FocusedRegion = "setup"
-                                    View = terminal.View.ClearManualScrolls()
-                                    FocusedBounds = { Rect.Empty with X = -1; Y = -1 }
-                                }
-                        }
-                }
-            | _ -> navigated
 
         let next, effects =
             if gitTarget state = gitTarget navigated then
@@ -361,7 +309,7 @@ module ClientTransition =
             | _ -> None
 
         match event with
-        | ClientEvent.Act ClientAction.OpenSetup -> finish openSetup
+        | ClientEvent.Act ClientAction.OpenSetup -> finish startSetup
         | ClientEvent.Setup message -> finish (updateSetup message)
         | ClientEvent.Act ClientAction.Escape when state.setup.IsSome -> finish (updateSetup SetupWizard.Msg.Escape)
         | ClientEvent.Act ClientAction.DismissOrInterrupt when state.setup.IsSome ->
@@ -410,8 +358,8 @@ module ClientTransition =
                 | _ -> ()
             ]
         | ClientEvent.Act(ClientAction.NewSession id) -> finish (actNewSession id)
-        | ClientEvent.Act(ClientAction.SelectSession id) -> finish (actSelectSession id)
-        | ClientEvent.Act ClientAction.RefreshSelectedSessionMetadata -> finish actRefreshSelectedSessionMetadata
+        | ClientEvent.Act(ClientAction.SelectSession id) -> finish (selectSession true id)
+        | ClientEvent.Act ClientAction.RefreshSelectedSessionMetadata -> finish (refreshSelectedSessionMetadata true)
         | ClientEvent.Act ClientAction.RefreshGitBranch -> finish refreshGitBranch
         | ClientEvent.Act(ClientAction.VisitSession(session, destination)) ->
             finish (actVisitSession session destination)
@@ -480,7 +428,7 @@ module ClientTransition =
                     && previous.DragPoint.IsNone
                     && not previous.KeyboardSelecting
                     && key = state.readerKey
-                    && canReturnFocusToComposer state
+                    && composerClear state
                     && (CommandRegistry.slash state).IsNone
                 | _ -> false
 

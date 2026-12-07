@@ -7,7 +7,6 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Providers
-open Galatea.App.Transport
 open Galatea.Protocol
 open ChatGptOAuth
 open ResultWorkflow
@@ -62,14 +61,6 @@ module internal AuthCommands =
     let internal modelSections path slug (config: HostConfiguration) =
         let existing = defaultArg config.document.providers Map.empty
 
-        let rec unused index =
-            let name = if index = 1 then "chatgpt" else $"chatgpt-%d{index}"
-
-            if existing.ContainsKey name then
-                unused (index + 1)
-            else
-                name
-
         let reusable =
             config.providers
             |> Map.toSeq
@@ -78,7 +69,9 @@ module internal AuthCommands =
                 | ProviderDefinition.ChatGpt(_, file) when ChatGptCredentials.canonicalPath file = Ok path -> Some name
                 | _ -> None)
 
-        let name = reusable |> Option.defaultWith (fun () -> unused 1)
+        let name =
+            reusable
+            |> Option.defaultWith (fun () -> ProviderPresets.unusedName ProviderPresets.chatGpt.name existing)
 
         let providers =
             match reusable with
@@ -86,18 +79,8 @@ module internal AuthCommands =
             | None -> existing.Add(name, ProviderDto.ChatGpt(Some path))
 
         let model =
-            config.document.model
-            |> Option.filter (fun binding -> binding.provider = name && reusable.IsSome)
-            |> Option.map (fun binding -> { binding with model = slug })
-            |> Option.defaultValue
-                {
-                    provider = name
-                    model = slug
-                    context_window = None
-                    max_tokens = None
-                    reasoning_effort = None
-                    reasoning_summary = None
-                }
+            let previous = reusable |> Option.bind (fun _ -> config.document.model)
+            ModelDto.select name slug None previous
 
         Config.validate
             { config.document with
@@ -120,54 +103,36 @@ module internal AuthCommands =
             Ok None
 
     let internal configureModel directory path slug (baseline: (HostConfiguration * string) option) cancellation =
-        task {
-            let changes config version =
-                modelSections path slug config |> Result.map (fun sections -> version, sections)
+        let changes config version =
+            modelSections path slug config |> Result.map (fun sections -> version, sections)
 
-            match BackendDiscovery.claimSupervisor directory with
-            | Ok claim ->
-                use _held = claim
-
+        SetupCommand.withSettingsWriter
+            directory
+            id
+            (fun () ->
                 if baseline.IsNone && File.Exists(Config.configurationPath directory) then
-                    return Error "Configuration changed during model selection."
+                    Error "Configuration changed during model selection."
                 else
-                    AgentDirectory.initialize directory
-
-                    return
-                        result {
-                            let! config, version = Config.read directory
-                            let expected = baseline |> Option.map snd |> Option.defaultValue version
-                            let! expected, sections = changes config expected
-                            let state = ClientSettings.State(directory, config)
-                            let! _ = state.Update(expected, sections, []) |> Result.mapError _.text
-                            return ()
-                        }
-            | Error detail when detail = BackendDiscovery.supervisorBusy ->
-                match baseline with
-                | None -> return Error "A host started during model selection. Open /config to apply your selection."
-                | Some(config, version) ->
-                    match changes config version with
-                    | Error reason -> return Error reason
-                    | Ok(expected, sections) ->
-                        match! SocketClientConnection.AttachRunning(directory, cancellation) with
-                        | Error detail -> return Error detail
-                        | Ok connection ->
-                            use _connection =
-                                { new IAsyncDisposable with
-                                    member _.DisposeAsync() = ValueTask(connection.Close())
-                                }
-
-                            let! outcome =
-                                CliRequest.exchange
-                                    connection
-                                    cancellation
-                                    cancellation
-                                    ignore
-                                    (Request.Settings(CliRequest.id (), SettingsRequest.Update(expected, sections)))
-
-                            return outcome |> Result.map ignore
-            | Error detail -> return Error detail
-        }
+                    SetupCommand.updateOffline directory (fun config version ->
+                        changes config (baseline |> Option.map snd |> Option.defaultValue version))
+                    |> Result.map ignore
+                    |> Result.mapError _.text)
+            (fun () ->
+                task {
+                    match baseline with
+                    | None ->
+                        return Error "A host started during model selection. Open /config to apply your selection."
+                    | Some(config, version) ->
+                        match changes config version with
+                        | Error reason -> return Error reason
+                        | Ok(expected, sections) ->
+                            return!
+                                SetupCommand.withRunning directory cancellation id (fun connection token ->
+                                    task {
+                                        let! outcome = SetupCommand.updateOnHost connection token expected sections
+                                        return outcome |> Result.map ignore |> Result.mapError _.text
+                                    })
+                })
 
     let internal chooseModel
         interactive

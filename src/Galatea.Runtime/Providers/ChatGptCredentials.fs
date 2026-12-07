@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
 open ChatGptOAuth
 
 /// One protected registration per file. A stable sidecar locks the complete read/exchange/write transaction.
@@ -144,23 +145,6 @@ module internal ChatGptCredentials =
         | :? Text.DecoderFallbackException
         | :? NotSupportedException
         | :? UnauthorizedAccessException -> Error(localError "ChatGPT credentials could not be read.")
-
-    [<RequireQualifiedAccess>]
-    type LocalState =
-        | Unregistered
-        | SignedOut
-        | ConsentRequired
-        | Refreshable
-        | Expired
-        | RefreshPending
-        | Invalid
-        | Ready
-
-    type LocalStatus =
-        {
-            state: LocalState
-            email: string option
-        }
 
     let localStatus now path =
         match tryRead path with

@@ -10,6 +10,7 @@ module internal PanelFocus =
         let button name = PanelKeys.button panel.name name
 
         match panel.state with
+        | PanelPage.Setup wizard -> [ SetupWizard.focusKey state.setupData wizard ]
         | PanelPage.Hub { confirmation = Some _ } -> [ HubModel.cancelKey ]
         | PanelPage.Hub _ -> [ PanelList.Hub.terminalKey ]
         | PanelPage.GroupEditor(GroupDetail.Edit _) ->

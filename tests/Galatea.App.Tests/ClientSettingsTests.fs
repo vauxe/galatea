@@ -2364,9 +2364,7 @@ let private unitTests =
                 let moved = Galatea.Terminal.TextEditor("echo").SetCursor(1)
 
                 let edited =
-                    act
-                        (ClientAction.UpdatePanel(PanelAction.SetField(FormField.Default SettingField.Model, moved)))
-                        ready
+                    act (ClientAction.UpdatePanel(PanelAction.SetField(FormField.SettingsFilter, moved))) ready
                     |> fst
 
                 let duplicate =
@@ -2380,9 +2378,9 @@ let private unitTests =
                 Expect.equal (panelSettings duplicate) (Some SettingsFixtures.defaults) "a retired reply cannot reapply"
 
                 Expect.equal
-                    (ClientEditors.pageEditor duplicate.panel.Value (FormField.Default SettingField.Model) "").Cursor
+                    (ClientEditors.pageEditor duplicate.panel.Value (FormField.SettingsFilter) "").Cursor
                     1
-                    "a retired reply does not reset a field"
+                    "a retired reply does not reset the filter"
 
             testCase "disconnect ends loading on visible and covered pages without losing drafts"
             <| fun () ->

@@ -36,7 +36,4 @@ let find key tree =
 let text text state =
     apply (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
 
-let edit field value state =
-    apply (ClientAction.UpdatePanel(PanelAction.SetField(FormField.Default field, TextEditor value))) state
-
 let configured = ClientViewTestFixture.configured

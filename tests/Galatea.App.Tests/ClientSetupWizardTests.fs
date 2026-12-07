@@ -7,6 +7,7 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
@@ -53,7 +54,7 @@ let private startScenario attached preferences settings =
             settings = settings
             preferences = preferences
             packs = []
-            models = None
+
         }
 
     let model, effects = SetupWizard.start attached data
@@ -74,7 +75,7 @@ let private renderScenario palette dispatch (wizard: WizardScenario) columns row
     SetupWizardView.render wizard.data palette dispatch wizard.model columns rows layout stage
 
 let private renderScenarioGallery tileFrame palette dispatch (wizard: WizardScenario) columns rows layout stage =
-    SetupWizardView.renderWithGallery tileFrame wizard.data palette dispatch wizard.model columns rows layout stage
+    SetupWizardView.renderWithGallery id tileFrame wizard.data palette dispatch wizard.model columns rows layout stage
 
 let private focusScenario (wizard: WizardScenario) =
     SetupWizard.focusKey wizard.data wizard.model
@@ -90,12 +91,11 @@ let private scenario (snapshot: ClientSnapshot) =
 
 let private attachWizard (wizard: WizardScenario) (snapshot: ClientSnapshot) =
     { snapshot with
-        setup = Some wizard.model
-        setupModels = wizard.data.models
         conversationDefaults = wizard.data.settings
         preferences = wizard.data.preferences
         companionPacks = wizard.data.packs
     }
+    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
 let private stepIndex (wizard: WizardScenario) = SetupWizard.stepNumber wizard.model
 
@@ -146,10 +146,10 @@ let private prepareWizardFrame
             palette
             companion
             (director.Publish(DirectorInput.project snapshot))
-            snapshot
+            wizard.data
             wizard.model
 
-    SetupWizardRunner.view width height palette companion dispatch snapshot wizard.model
+    SetupWizardRunner.view id width height palette companion dispatch wizard.data wizard.model
 
 let private step message wizard =
     let next, _, _ = advanceWizard message wizard
@@ -199,7 +199,9 @@ let private completeModelDiscovery slugs (wizard: WizardScenario) =
         [ for slug in slugs -> SettingsFixtures.availableModel slug slug None None ]
 
     match wizard.step with
-    | Model { discovery = Discovering id } -> step (Msg.ModelsLoaded(id, Ok models)) wizard
+    | Model {
+                discovery = Some(AvailableModelState.Loading(id, _))
+            } -> step (Msg.ModelsLoaded(id, Ok models)) wizard
     | _ -> failtest "Expected model discovery"
 
 let private expectModelDraft query selected model (wizard: WizardScenario) =
@@ -211,10 +213,9 @@ let private expectModelDraft query selected model (wizard: WizardScenario) =
             "model draft"
     | _ -> failtest "Expected the model editor"
 
-let private registration state =
+let private registration state : LocalStatus =
     {
         state = state
-        description = string<ChatGptState> state
         email = Some "tester@example.test"
     }
 
@@ -1014,8 +1015,8 @@ let private unitTests =
 
             for message in
                 [
-                    Msg.RegistrationChecked(Guid.NewGuid(), registration Ready)
-                    Msg.LoginFinished(Guid.NewGuid(), registration Ready, LoginOutcome.SignedIn false)
+                    Msg.RegistrationChecked(Guid.NewGuid(), registration LocalState.Ready)
+                    Msg.LoginFinished(Guid.NewGuid(), registration LocalState.Ready, LoginOutcome.SignedIn false)
                     Msg.SettingsLoaded(Guid.NewGuid(), Ok initial)
                     Msg.DownloadFinished(Guid.NewGuid(), Error "old reply")
                 ] do
@@ -1046,14 +1047,14 @@ let private unitTests =
         <| fun () ->
             for state in
                 [
-                    Unregistered
-                    SignedOut
-                    Expired
-                    Invalid
-                    RefreshPending
-                    ConsentRequired
-                    Ready
-                    Refreshable
+                    LocalState.Unregistered
+                    LocalState.SignedOut
+                    LocalState.Expired
+                    LocalState.Invalid
+                    LocalState.RefreshPending
+                    LocalState.ConsentRequired
+                    LocalState.Ready
+                    LocalState.Refreshable
                 ] do
                 let chat = enter initial |> step (choose ProviderPresets.chatGpt)
 
@@ -1067,10 +1068,13 @@ let private unitTests =
                 let model, discovery =
                     match advanceWizard Msg.Advance credential with
                     | next, [ Effect.DiscoverModels(id, HostRegistration None) ], Continue ->
-                        Expect.isTrue (state = Ready || state = Refreshable) "ready without login"
+                        Expect.isTrue (state = LocalState.Ready || state = LocalState.Refreshable) "ready without login"
                         next, id
                     | signing, [ Effect.Login(id, None, consent, _) ], Continue ->
-                        Expect.equal consent (state = ConsentRequired) "only missing consent requests plan permission"
+                        Expect.equal
+                            consent
+                            (state = LocalState.ConsentRequired)
+                            "only missing consent requests plan permission"
 
                         let cancelled =
                             step (Msg.LoginFinished(id, registration state, LoginOutcome.Failed "Cancelled")) signing
@@ -1080,7 +1084,7 @@ let private unitTests =
 
                         match
                             advanceWizard
-                                (Msg.LoginFinished(id, registration Ready, LoginOutcome.SignedIn true))
+                                (Msg.LoginFinished(id, registration LocalState.Ready, LoginOutcome.SignedIn true))
                                 signing
                         with
                         | next, [ Effect.DiscoverModels(id, HostRegistration None) ], Continue ->
@@ -1142,7 +1146,9 @@ let private unitTests =
                 match advanceWizard Msg.Advance custom with
                 | pending, [ Effect.CheckRegistration(id, selected) ], _ ->
                     Expect.equal selected (Some path) "Step 3 checks the saved account"
-                    let ready = step (Msg.RegistrationChecked(id, registration Ready)) pending
+
+                    let ready =
+                        step (Msg.RegistrationChecked(id, registration LocalState.Ready)) pending
 
                     match advanceWizard Msg.Advance ready with
                     | model, [ Effect.DiscoverModels(_, source) ], _ ->
@@ -1275,7 +1281,14 @@ let private unitTests =
             Expect.isNone refused.setup "conflict cannot start OAuth"
             Expect.equal refused.panel.Value.scope form.panel.Value.scope "preserve draft"
             Expect.stringContains (screen refused) path "field survives the refusal"
-            let managing, _ = apply (settings id saved) saving
+            let managing, effects = apply (settings id saved) saving
+
+            Expect.isFalse
+                (effects
+                 |> List.exists (function
+                     | ClientEffect.Setup(Effect.DiscoverPacks _) -> true
+                     | _ -> false))
+                "credential management opens without scanning companion packs"
 
             let checking =
                 match managing.setup.Value.step with
@@ -1303,7 +1316,7 @@ let private unitTests =
                 }
 
             let signedOut =
-                send (Msg.RegistrationChecked(checking, registration SignedOut)) managing
+                send (Msg.RegistrationChecked(checking, registration LocalState.SignedOut)) managing
 
             let pending, login = apply (ClientEvent.Setup Msg.Login) signedOut
 
@@ -1377,14 +1390,18 @@ let private unitTests =
             Expect.equal cancel [ ClientEffect.Setup(Effect.CancelLogin operation) ] "wait for worker cleanup"
 
             apply
-                (ClientEvent.Setup(Msg.LoginFinished(operation, registration SignedOut, LoginOutcome.Cancelled)))
+                (ClientEvent.Setup(
+                    Msg.LoginFinished(operation, registration LocalState.SignedOut, LoginOutcome.Cancelled)
+                ))
                 cancelling
             |> verifyClosed false
             |> ignore
 
             let raced =
                 apply
-                    (ClientEvent.Setup(Msg.LoginFinished(operation, registration Ready, LoginOutcome.SignedIn true)))
+                    (ClientEvent.Setup(
+                        Msg.LoginFinished(operation, registration LocalState.Ready, LoginOutcome.SignedIn true)
+                    ))
                     cancelling
                 |> verifyClosed true
 
@@ -1394,7 +1411,7 @@ let private unitTests =
                 "successful exchange racing cancellation retains restart notice"
 
             let connected =
-                send (Msg.LoginFinished(operation, registration Ready, LoginOutcome.SignedIn false)) pending
+                send (Msg.LoginFinished(operation, registration LocalState.Ready, LoginOutcome.SignedIn false)) pending
 
             Expect.stringContains
                 (wizardScreen 100 30 (scenario connected))
@@ -1419,7 +1436,9 @@ let private unitTests =
 
             match again.setup.Value.step with
             | Credential(ChatGpt(_, Checking id)) ->
-                let ready = send (Msg.RegistrationChecked(id, registration Refreshable)) again
+                let ready =
+                    send (Msg.RegistrationChecked(id, registration LocalState.Refreshable)) again
+
                 let picker, effects = apply (ClientEvent.Setup Msg.ChooseChatGptModel) ready
 
                 match picker.panel.Value.state with
@@ -1483,9 +1502,14 @@ let private unitTests =
                         }
                 }
 
-            let completed, effects = modelSaved withSession
-            Expect.isNone completed.setup "PMX skips companion"
-            Expect.isSome completed.setupCompletedAt "completion reaction can start"
+            let completed, effects =
+                withSession
+                |> PanelRouter.openPanel (PanelPage.Settings SettingsModel.Empty)
+                |> modelSaved
+
+            Expect.isNone completed.panel "saving returns to the workspace"
+            Expect.isEmpty completed.coveredPanels "the covered Settings panel also closes"
+            Expect.isSome completed.director.setupCompletedAt "completion reaction can start"
             Expect.equal completed.focusOrigin.region FocusRegion.Composer "workspace composer is focused"
 
             let id =
@@ -1897,6 +1921,34 @@ let private unitTests =
                 Expect.equal switched.providers.endpoint.Text target "provider draft follows normalized endpoint"
                 Expect.isNone switched.feedback "successful toggle clears the notice"
 
+        testCase "Provider endpoint validation rejects unsupported URL parts"
+        <| fun () ->
+            let wizard = enter initial |> step (choose ProviderPresets.compatible)
+
+            for endpoint in
+                [
+                    "https://"
+                    "http:///v1"
+                    "ftp://example.test/v1"
+                    "https://user@example.test/v1"
+                    "https://example.test/v1?query"
+                    "https://example.test/v1#part"
+                ] do
+                Expect.isNone (ProviderKind.normalizeEndpoint endpoint) endpoint
+
+                let rejected = wizard |> step (edit Field.Endpoint endpoint) |> step Msg.Advance
+                Expect.stringContains rejected.error.Value "HTTP or HTTPS Base URL" endpoint
+
+            let endpoint = "  HTTPS://EXAMPLE.TEST:443/v1///  "
+            Expect.equal (ProviderKind.normalizeEndpoint endpoint) (Some "https://example.test/v1") endpoint
+
+            let accepted = wizard |> step (edit Field.Endpoint endpoint) |> step Msg.Advance
+
+            match accepted.step with
+            | Credential(ApiKey(provider, _)) ->
+                Expect.equal provider.endpoint (Some(endpoint.Trim())) "the wizard keeps the trimmed draft"
+            | _ -> failtest "Expected to advance with a valid endpoint."
+
         testCase "An invalid Base URL is visible in the provider card at twelve rows"
         <| fun () ->
             let wizard =
@@ -2156,11 +2208,10 @@ let private unitTests =
             for current in [ credential; model; back ] do
                 let client =
                     { ClientState.create "" "setup" with
-                        setup = Some current.model
-                        setupModels = current.data.models
                         companionPacks = current.data.packs
                         preferences = grok.preferences
                     }
+                    |> PanelRouter.openPanel (PanelPage.Setup current.model)
 
                 let applied, _ = apply (ClientEvent.Setup saved) client
                 Expect.equal applied.preferences confirmed "confirmed preferences reach the workspace"
@@ -2171,11 +2222,10 @@ let private unitTests =
 
             let launching =
                 { ClientState.create "" "setup" with
-                    setup = Some saving.model
-                    setupModels = saving.data.models
                     companionPacks = saving.data.packs
                     preferences = grok.preferences
                 }
+                |> PanelRouter.openPanel (PanelPage.Setup saving.model)
 
             let launched, _ =
                 apply (ClientEvent.Setup(Msg.Saved(id, Ok SettingsFixtures.defaults, None))) launching
@@ -2187,13 +2237,11 @@ let private unitTests =
             for closed in
                 [
                     launched
-                    send
-                        Msg.Cancel
-                        { launching with
-                            setup = Some credential.model
-                            setupModels = credential.data.models
-                            companionPacks = credential.data.packs
-                        }
+                    { launching with
+                        companionPacks = credential.data.packs
+                    }
+                    |> PanelRouter.replaceTop (PanelPage.Setup credential.model)
+                    |> send Msg.Cancel
                 ] do
                 Expect.isNone closed.setup "wizard closed before the reply"
                 Expect.equal (send saved closed).preferences confirmed "late confirmation reaches workspace"
@@ -2333,7 +2381,7 @@ let private unitTests =
                 let view () =
                     renderScenario palette dispatch wizard 100 36 SetupWizardView.Compact None
 
-                let key = SetupWizardView.key (string<Field> field)
+                let key = SetupControls.key (string<Field> field)
                 let _, tree = draw 100 36 key (view ())
                 let node = ClientPanelScreenTestFixture.find key tree
                 let bindings = ClientPanelScreenTestFixture.configured node
@@ -2433,7 +2481,7 @@ let private unitTests =
 
                 Expect.equal
                     state.interaction.terminal.FocusedKey
-                    (focusScenario (scenario state))
+                    (state.panel.Value.ControlKey(focusScenario (scenario state)))
                     "focus follows the step"
 
             Expect.isNone (act ClientAction.Escape state).setup "Escape skips at the roster"
@@ -2558,7 +2606,7 @@ let private unitTests =
             | pending, [ Effect.CheckRegistration(id, None) ], _ ->
                 let modelStep =
                     pending
-                    |> step (Msg.RegistrationChecked(id, registration Ready))
+                    |> step (Msg.RegistrationChecked(id, registration LocalState.Ready))
                     |> step Msg.Advance
 
                 match modelStep.step with
@@ -2674,7 +2722,9 @@ let private unitTests =
 
             let discoveryId =
                 match wizard.step with
-                | Model { discovery = Discovering id } -> id
+                | Model {
+                            discovery = Some(AvailableModelState.Loading(id, _))
+                        } -> id
                 | _ -> failtest "Expected discovery"
 
             use response =
@@ -2743,7 +2793,7 @@ let private unitTests =
                 let frame =
                     renderScenario palette actions.Add partial 110 40 SetupWizardView.Compact None
 
-                let key = SetupWizardView.key "ModelId"
+                let key = SetupControls.key "ModelId"
                 let _, tree = draw 110 40 key frame
 
                 let bindings =
@@ -3010,7 +3060,9 @@ let private unitTests =
 
             let id =
                 match waiting.step with
-                | Model { discovery = Discovering id } -> id
+                | Model {
+                            discovery = Some(AvailableModelState.Loading(id, _))
+                        } -> id
                 | _ -> failtest "Expected discovery"
 
             let models =
@@ -3126,7 +3178,9 @@ let private unitTests =
 
                 let complete result (wizard: WizardScenario) =
                     match wizard.step with
-                    | Model { discovery = Discovering id } -> step (Msg.ModelsLoaded(id, result)) wizard
+                    | Model {
+                                discovery = Some(AvailableModelState.Loading(id, _))
+                            } -> step (Msg.ModelsLoaded(id, result)) wizard
                     | _ -> failtest "Expected model discovery"
 
                 for waiting in [ gateway; apiModel initial ] do
@@ -3273,7 +3327,7 @@ let private unitTests =
                     modelEdited = false
                     reasoningEffort = None
                     reasoningEdited = false
-                    discovery = Unrequested
+                    discovery = None
                     save = Editing
                 }
 
@@ -3493,14 +3547,17 @@ let private unitTests =
 
             let credential =
                 match checking.step with
-                | Credential(ChatGpt(_, Checking id)) -> step (Msg.RegistrationChecked(id, registration Ready)) checking
+                | Credential(ChatGpt(_, Checking id)) ->
+                    step (Msg.RegistrationChecked(id, registration LocalState.Ready)) checking
                 | _ -> failtest "Expected ChatGPT registration check"
 
             let discovering = step Msg.Advance credential
 
             let form, id =
                 match discovering.step with
-                | Model({ discovery = Discovering id } as form) -> form, id
+                | Model({
+                            discovery = Some(AvailableModelState.Loading(id, _))
+                        } as form) -> form, id
                 | _ -> failtest "Expected visible model discovery"
 
             let retryVisible wizard =
@@ -3658,13 +3715,15 @@ let private unitTests =
                 |> act ClientAction.OpenSetup
                 |> skipInClient
 
+            let panel = state.panel.Value
+            let key = panel.ControlKey << SetupControls.key
             let terminal = state.interaction.terminal
 
             let scrolled =
                 { terminal with
-                    FocusedKey = "setup:advanced"
+                    FocusedKey = key "advanced"
                     FocusedBounds = { X = 2; Y = 4; Width = 12; Height = 1 }
-                    View = terminal.View.WithManualScroll("setup:body-2", 0)
+                    View = terminal.View.WithManualScroll(key "body-2", 0)
                 }
 
             let expanded =
@@ -3674,7 +3733,7 @@ let private unitTests =
 
             Expect.equal
                 (focus.FocusedKey, focus.FocusedRegion)
-                ("setup:Name", "setup")
+                (key "Name", FocusRegion.Panel.key)
                 "advanced action focuses the new input"
 
             Expect.equal focus.FocusedBounds { Rect.Empty with X = -1; Y = -1 } "discard prior control geometry"
@@ -3689,10 +3748,13 @@ let private unitTests =
                 }
 
             let frame =
-                renderScenario
+                SetupWizardView.renderWithGallery
+                    panel.ControlKey
+                    (fun _ _ _ _ -> None)
+                    expanded.setupData
                     palette
                     ignore
-                    (scenario expanded)
+                    expanded.setup.Value
                     bounds.Width
                     bounds.Height
                     SetupWizardView.Compact
@@ -3808,7 +3870,7 @@ let private unitTests =
                 match checking.step with
                 | Credential(ChatGpt(_, Checking id)) ->
                     checking
-                    |> step (Msg.RegistrationChecked(id, registration SignedOut))
+                    |> step (Msg.RegistrationChecked(id, registration LocalState.SignedOut))
                     |> step Msg.Advance
                 | _ -> failtest "Expected a registration check"
 
@@ -3848,10 +3910,9 @@ let private unitTests =
 
             let state =
                 { ClientState.create "" "setup" with
-                    setup = Some wizard.model
-                    setupModels = wizard.data.models
                     companionPacks = wizard.data.packs
                 }
+                |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
             let id, spec = job.active |> Map.toSeq |> Seq.head
             let pack = { fixture.Load() with Id = spec.Id }
@@ -3874,7 +3935,7 @@ let private unitTests =
                 |> Map.fold (fun state key _ -> send (Msg.DownloadFinished(key, Error "cancelled")) state) partial
 
             Expect.isNone (send Msg.Escape partial).setup "the roster can now close"
-            Expect.equal (apply complete { state with setup = None } |> snd |> count) 1 "late success also reloads"
+            Expect.equal (apply complete (PanelRouter.pop state) |> snd |> count) 1 "late success also reloads"
 
             Expect.equal
                 (apply (ClientEvent.Setup(Msg.DownloadFinished(id, Error "cancelled"))) cancelled
@@ -3891,7 +3952,7 @@ let private unitTests =
             let credential =
                 match checking.step with
                 | Credential(ChatGpt(_, Checking id)) ->
-                    step (Msg.RegistrationChecked(id, registration SignedOut)) checking
+                    step (Msg.RegistrationChecked(id, registration LocalState.SignedOut)) checking
                 | _ -> failtest "Expected registration check"
 
             let signing, effects, _ = advanceWizard Msg.Advance credential
@@ -3993,7 +4054,7 @@ let private unitTests =
                 [
                     Msg.LoginPromptReady(Guid.NewGuid(), prompt)
                     Msg.CopyFinished(Guid.NewGuid(), Ok ClipboardDelivery.Native)
-                    Msg.LoginFinished(Guid.NewGuid(), registration Ready, LoginOutcome.SignedIn true)
+                    Msg.LoginFinished(Guid.NewGuid(), registration LocalState.Ready, LoginOutcome.SignedIn true)
                 ] do
                 let next, work, _ = advanceWizard stale signing
                 Expect.isTrue (obj.ReferenceEquals(signing, next)) "no state change"
@@ -4007,7 +4068,7 @@ let private unitTests =
                 Expect.isEmpty work "cancel only once"
 
                 let settled =
-                    step (Msg.LoginFinished(id, registration SignedOut, LoginOutcome.Cancelled)) again
+                    step (Msg.LoginFinished(id, registration LocalState.SignedOut, LoginOutcome.Cancelled)) again
 
                 Expect.equal settled.step credential.step "restore retry"
                 Expect.equal settled.feedback (Some(Notice "Sign-in cancelled.")) "informational feedback"
@@ -4017,7 +4078,7 @@ let private unitTests =
                     step
                         (Msg.LoginFinished(
                             id,
-                            registration SignedOut,
+                            registration LocalState.SignedOut,
                             LoginOutcome.Failed "Could not store redemption."
                         ))
                         cancelling
@@ -4031,13 +4092,18 @@ let private unitTests =
 
                 Expect.equal lateCopy.error failed.error "late delivery cannot erase the sign-in failure"
 
-                for status in [ SignedOut; Expired; Invalid ] do
+                for status, label in
+                    [
+                        LocalState.SignedOut, "Signed out"
+                        LocalState.Expired, "Sign-in expired"
+                        LocalState.Invalid, "Couldn’t read saved sign-in"
+                    ] do
                     let observed = registration status
 
                     let next, work, _ =
                         advanceWizard (Msg.LoginFinished(id, observed, LoginOutcome.SignedIn false)) signing
 
-                    Expect.equal next.error (Some observed.description) "surface the status actually read"
+                    Expect.equal next.error (Some label) "surface the status actually read"
 
                     match next.step with
                     | Credential(ChatGpt(_, Registered current)) -> Expect.equal current observed "remain on Step 3"
@@ -4046,13 +4112,17 @@ let private unitTests =
                     Expect.isEmpty work "unready status does not start discovery"
 
                 let consent =
-                    step (Msg.LoginFinished(id, registration ConsentRequired, LoginOutcome.SignedIn false)) cancelling
+                    step
+                        (Msg.LoginFinished(id, registration LocalState.ConsentRequired, LoginOutcome.SignedIn false))
+                        cancelling
 
                 Expect.equal (stepIndex consent) 3 "keep the consent action"
                 Expect.isNone consent.feedback "completed exchange wins"
 
                 match
-                    advanceWizard (Msg.LoginFinished(id, registration Ready, LoginOutcome.SignedIn true)) cancelling
+                    advanceWizard
+                        (Msg.LoginFinished(id, registration LocalState.Ready, LoginOutcome.SignedIn true))
+                        cancelling
                 with
                 | model, [ Effect.DiscoverModels _ ], Continue ->
                     Expect.equal (stepIndex model) 4 "successful redemption advances"
@@ -4084,7 +4154,7 @@ let private unitTests =
 
                 let services =
                     { fixtureServices initial with
-                        chatGptStatus = fun _ -> registration SignedOut
+                        chatGptStatus = fun _ -> registration LocalState.SignedOut
                         chatGptLogin =
                             fun show _ _ _ token ->
                                 task {
@@ -4169,7 +4239,7 @@ let private unitTests =
 
                             let services =
                                 { fixtureServices initial with
-                                    chatGptStatus = fun _ -> registration SignedOut
+                                    chatGptStatus = fun _ -> registration LocalState.SignedOut
                                     chatGptLogin = fun _ _ -> SetupCommand.loginWith login ignore directory config
                                 }
 
@@ -4195,7 +4265,7 @@ let private unitTests =
                             let credential =
                                 match checking.step with
                                 | Credential(ChatGpt(_, Checking id)) ->
-                                    step (Msg.RegistrationChecked(id, registration SignedOut)) checking
+                                    step (Msg.RegistrationChecked(id, registration LocalState.SignedOut)) checking
                                 | _ -> failtest "Expected registration check"
 
                             let signing, work, _ = advanceWizard Msg.Advance credential
@@ -4287,7 +4357,12 @@ let private unitTests =
                         |> updateWizard (fun model ->
                             { model with
                                 step =
-                                    Credential(ChatGpt(provider, SigningIn(id, registration SignedOut, None, false)))
+                                    Credential(
+                                        ChatGpt(
+                                            provider,
+                                            SigningIn(id, registration LocalState.SignedOut, None, false)
+                                        )
+                                    )
                             })
                     | _ -> failtest "Expected ChatGPT"
 
@@ -4431,10 +4506,9 @@ let private unitTests =
 
             let client =
                 { ClientState.create "" "setup" with
-                    setup = Some original.model
-                    setupModels = original.data.models
                     companionPacks = original.data.packs
                 }
+                |> PanelRouter.openPanel (PanelPage.Setup original.model)
 
             let copying, effects =
                 apply (ClientEvent.Setup(Msg.CopyFrameText "selected")) client
@@ -4954,7 +5028,7 @@ let private unitTests =
                 |> step (edit Field.Endpoint "https://example.test/v1")
 
             let palette = TerminalTheme.createForBackground None
-            let key = SetupWizardView.key "Endpoint"
+            let key = SetupControls.key "Endpoint"
 
             for width, height in [ 120, 36; 80, 24; 60, 42; 50, 18 ] do
                 let layout = SetupWizardView.layout width height true
@@ -4997,7 +5071,7 @@ let private unitTests =
         <| fun () ->
             let model = apiModel initial
             let width, height = 50, 16
-            let focus = SetupWizardView.key "ModelId"
+            let focus = SetupControls.key "ModelId"
 
             let narrow =
                 (wizardScreen 38 height model).Split('\n')
@@ -5357,14 +5431,16 @@ let private unitTests =
             Expect.equal (pose 1500L waiting).Pose PoseSlot.Ponder "loading settings"
 
             let failed =
-                { waiting with
-                    setup =
-                        Some
-                            { waiting.setup.Value with
-                                settings = LoadFailed "Unavailable"
-                                feedback = Some(Problem "Unavailable")
-                            }
-                }
+                waiting
+                |> PanelRouter.update (fun panel ->
+                    { panel with
+                        state =
+                            PanelPage.Setup
+                                { waiting.setup.Value with
+                                    settings = LoadFailed "Unavailable"
+                                    feedback = Some(Problem "Unavailable")
+                                }
+                    })
 
             let error = pose 1500L failed
             Expect.equal (error.Pose, error.Emote) (PoseSlot.Fluster, EmoteOverlay.Sweatdrop) "actionable error"
@@ -5448,23 +5524,29 @@ let private terminalTests =
 
                 let exercise () =
                     task {
+                        let key local =
+                            owner.State.panel.Value.ControlKey(SetupControls.key local)
+
+                        let tile = key "tile-0"
+                        let display = key "display"
+
                         let mouse code focusedKey =
                             terminal.WaitForFrame(
                                 $"roster tile under pointer with {focusedKey} focused",
                                 (fun frame ->
                                     frame.FocusedNode
                                     |> Option.filter (fun node -> node.MetricName = focusedKey)
-                                    |> Option.bind (fun _ -> frame.ClickPoint "setup:tile-0")
+                                    |> Option.bind (fun _ -> frame.ClickPoint tile)
                                     |> Option.map (fun (x, y) -> sprintf "\u001b[<%d;%d;%dM" code (x + 1) (y + 1))),
                                 stop.Token
                             )
 
-                        let! scroll = mouse 65 "setup:tile-4"
+                        let! scroll = mouse 65 (key "tile-4")
                         terminal.Push(String.replicate 3 scroll)
-                        do! terminal.WaitForFocusedMetric("setup:tile-7", stop.Token)
+                        do! terminal.WaitForFocusedMetric(key "tile-7", stop.Token)
 
                         terminal.Push "\t"
-                        let! hover = mouse 35 "setup:display"
+                        let! hover = mouse 35 display
                         terminal.Push hover
 
                         let! focused =
@@ -5480,11 +5562,11 @@ let private terminalTests =
 
                         Expect.equal
                             (focused |> Option.map _.MetricName)
-                            (Some "setup:display")
+                            (Some display)
                             "passive preview keeps Tab focus"
 
                         terminal.Push "\u0003"
-                        do! terminal.WaitForNoBounds("setup:display", stop.Token)
+                        do! terminal.WaitForNoBounds(display, stop.Token)
                     }
 
                 do!
@@ -5660,8 +5742,17 @@ let private terminalTests =
 
                 let exercise () =
                     task {
-                        do! terminal.ClickControl("setup:tile-6", stop.Token)
-                        do! terminal.WaitForFocusedMetric("setup:providers", stop.Token)
+                        let! scope =
+                            terminal.WaitForFrame(
+                                "a focused Setup roster control",
+                                (fun frame -> frame.FocusedNode |> Option.bind (_.MetricName >> PanelKeyScope.tryOwner)),
+                                stop.Token
+                            )
+
+                        let key = { id = scope }.key << SetupControls.key
+
+                        do! terminal.ClickControl(key "tile-6", stop.Token)
+                        do! terminal.WaitForFocusedMetric(key "providers", stop.Token)
                         terminal.Push "\u001b[H\r"
                         do! started.Task.WaitAsync stop.Token
 
@@ -6104,10 +6195,9 @@ let private terminalTests =
 
                 let snapshot =
                     { ClientState.create "" "setup" with
-                        setup = Some wizard.model
-                        setupModels = wizard.data.models
                         companionPacks = wizard.data.packs
                     }
+                    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
                 use companion = new CompanionView(ignore)
                 let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
@@ -6139,7 +6229,7 @@ let private terminalTests =
                             "compact has no stage"
 
                     for key in [ "providers"; "advance"; "back" ] do
-                        let node = ClientPanelScreenTestFixture.find (SetupWizardView.key key) tree
+                        let node = ClientPanelScreenTestFixture.find (SetupControls.key key) tree
                         Expect.isGreaterThan node.Clip.Height 0 "controls remain visible after resize"
             }
 
@@ -6171,7 +6261,7 @@ let private terminalTests =
                             |> withPacks [ pack ]
 
                         let workspace = attachWizard wizard (ClientState.create "" "setup")
-                        let workspace = { workspace with setup = None }
+                        let workspace = PanelRouter.pop workspace
 
                         let workspace =
                             { workspace with
@@ -6184,7 +6274,7 @@ let private terminalTests =
                         let current, _ =
                             let setup = attachWizard wizard workspace
                             stage.BeforeFrame(setup, DirectorInput.project setup) |> ignore
-                            stage.PrepareSetup(ignore, setup, wizard.model)
+                            stage.PrepareSetup(ignore, setup.panel.Value.keyScope, setup, wizard.model)
 
                         stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                         let workspacePalette, _, _, _, _ = stage.PrepareFrame workspace
@@ -6214,7 +6304,7 @@ let private terminalTests =
                         let setup16, _ =
                             let setup = attachWizard wizard workspace
                             stage.BeforeFrame(setup, DirectorInput.project setup) |> ignore
-                            stage.PrepareSetup(ignore, setup, wizard.model)
+                            stage.PrepareSetup(ignore, setup.panel.Value.keyScope, setup, wizard.model)
 
                         stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                         let workspace16, _, _, _, _ = stage.PrepareFrame workspace
@@ -6301,11 +6391,10 @@ let private terminalTests =
 
                     let snapshot =
                         { ClientState.create "" "setup" with
-                            setup = Some wizard.model
-                            setupModels = wizard.data.models
                             companionPacks = wizard.data.packs
                             preferences = wizard.preferences
                         }
+                        |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
                     use gate = new ManualResetEventSlim(false)
                     let mutable launched = false
@@ -6549,12 +6638,13 @@ let private terminalTests =
                                 let view expectNameplate wizard =
                                     let buffer, tree =
                                         SetupWizardRunner.view
+                                            id
                                             width
                                             height
                                             palette
                                             companion
                                             ignore
-                                            (attachWizard wizard snapshot)
+                                            wizard.data
                                             wizard.model
                                         |> draw width height "setup:ModelId"
 
@@ -6590,13 +6680,12 @@ let private terminalTests =
 
                 let snapshot =
                     { ClientState.create "" "setup" with
-                        setup = Some wizard.model
-                        setupModels = wizard.data.models
                         companionPacks = wizard.data.packs
                     }
+                    |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
                 let palette = TerminalTheme.createForBackground None
-                let key = SetupWizardView.key "providers"
+                let key = SetupControls.key "providers"
 
                 use companion =
                     new CompanionView(ignore, renderFrame = (fun _ -> raise (IOException "missing asset")))
@@ -6743,7 +6832,7 @@ let private terminalTests =
 
                 let services =
                     { fixtureServices initial with
-                        chatGptStatus = fun _ -> registration SignedOut
+                        chatGptStatus = fun _ -> registration LocalState.SignedOut
                         chatGptLogin =
                             fun show _ _ _ token ->
                                 task {
@@ -6880,7 +6969,7 @@ let private terminalTests =
 
             let services =
                 { fixtureServices initial with
-                    chatGptStatus = fun _ -> registration Unregistered
+                    chatGptStatus = fun _ -> registration LocalState.Unregistered
                     chatGptLogin =
                         fun _ _ ->
                             SetupCommand.loginWith signIn ignore fixture.Root (Path.Combine(fixture.Root, "auth.json"))
@@ -6909,7 +6998,7 @@ let private terminalTests =
         }
         testCaseAsync "In-card OAuth requests consent then advances automatically"
         <| async {
-            let mutable state = Unregistered
+            let mutable state = LocalState.Unregistered
             let consentRequests = ResizeArray<bool>()
             let mutable discoveries = 0
 
@@ -6919,7 +7008,13 @@ let private terminalTests =
                     chatGptLogin =
                         fun _ _ consent _ _ ->
                             consentRequests.Add consent
-                            state <- if consent then Ready else ConsentRequired
+
+                            state <-
+                                if consent then
+                                    LocalState.Ready
+                                else
+                                    LocalState.ConsentRequired
+
                             Task.FromResult(LoginOutcome.SignedIn false)
                     models =
                         fun source _ ->

@@ -14,39 +14,21 @@ type SettingsCollection =
 
 [<RequireQualifiedAccess>]
 type SettingField =
-    | Provider
     | Model
-    | BaseUrl
-    | KeyEnvironment
-    | AuthFile
-    | ContextWindow
-    | MaxTokens
     | ReasoningEffort
     | Workdir
     | Tools
 
     member this.key =
         match this with
-        | SettingField.Provider -> "provider"
         | SettingField.Model -> "model"
-        | SettingField.BaseUrl -> "base_url"
-        | SettingField.KeyEnvironment -> "key_env"
-        | SettingField.AuthFile -> "auth_file"
-        | SettingField.ContextWindow -> "context_window"
-        | SettingField.MaxTokens -> "max_tokens"
         | SettingField.ReasoningEffort -> "reasoning_effort"
         | SettingField.Workdir -> "workdir"
         | SettingField.Tools -> "tools"
 
     member this.label =
         match this with
-        | SettingField.Provider -> "Provider"
         | SettingField.Model -> "Model"
-        | SettingField.BaseUrl -> "Base URL"
-        | SettingField.KeyEnvironment -> "API key variable"
-        | SettingField.AuthFile -> "Auth file"
-        | SettingField.ContextWindow -> "Context window"
-        | SettingField.MaxTokens -> "Max output tokens"
         | SettingField.ReasoningEffort -> "Reasoning effort"
         | SettingField.Workdir -> "Working directory"
         | SettingField.Tools -> "Allowed tools"
@@ -89,13 +71,6 @@ type CapabilityStatus =
     | Loading
     | Ready
     | Failed
-
-    member this.label =
-        match this with
-        | CapabilityStatus.Unavailable -> "unavailable"
-        | CapabilityStatus.Loading -> "loading"
-        | CapabilityStatus.Ready -> "ready"
-        | CapabilityStatus.Failed -> "failed"
 
 [<RequireQualifiedAccess>]
 type ProviderField =
@@ -246,7 +221,6 @@ type SettingsRowId =
 
 [<RequireQualifiedAccess>]
 type FormField =
-    | Default of SettingField
     | Session of SettingField
     | Avatar of AvatarSettingField
     | Notifications
@@ -269,7 +243,6 @@ type FormField =
 
     member this.key =
         match this with
-        | FormField.Default field -> "default:" + field.key
         | FormField.Session field -> "session:" + field.key
         | FormField.Avatar field -> "avatar:" + field.key
         | FormField.Theme -> "theme"

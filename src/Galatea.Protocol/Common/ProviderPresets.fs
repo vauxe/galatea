@@ -13,45 +13,34 @@ type ProviderPreset =
     }
 
 module ProviderPresets =
-    let anthropic =
+    let unusedName name existing =
+        let rec available candidate suffix =
+            if Map.containsKey candidate existing then
+                available $"{name}-{suffix}" (suffix + 1)
+            else
+                candidate
+
+        available name 2
+
+    let private standard (kind: ProviderKind) label environment model =
         {
-            name = "anthropic"
-            label = "Anthropic"
-            kind = ProviderKind.Anthropic
-            keyEnvironment = Some "ANTHROPIC_API_KEY"
+            name = kind.key
+            label = label
+            kind = kind
+            keyEnvironment = environment
             baseUrl = None
-            model = Some "claude-opus-5-5"
+            model = model
         }
+
+    let anthropic =
+        standard ProviderKind.Anthropic "Anthropic" (Some "ANTHROPIC_API_KEY") (Some "claude-opus-5-5")
 
     let openAi =
-        {
-            name = "openai"
-            label = "OpenAI"
-            kind = ProviderKind.OpenAi
-            keyEnvironment = Some "OPENAI_API_KEY"
-            baseUrl = None
-            model = Some "gpt-6.2-astra"
-        }
+        standard ProviderKind.OpenAi "OpenAI" (Some "OPENAI_API_KEY") (Some "gpt-6.2-astra")
 
-    let compatible =
-        {
-            name = "openai-compat"
-            label = "OpenAI-Compatible"
-            kind = ProviderKind.OpenAiCompat
-            keyEnvironment = None
-            baseUrl = None
-            model = None
-        }
+    let compatible = standard ProviderKind.OpenAiCompat "OpenAI-Compatible" None None
 
-    let chatGpt =
-        {
-            name = "chatgpt"
-            label = "ChatGPT"
-            kind = ProviderKind.ChatGpt
-            keyEnvironment = None
-            baseUrl = None
-            model = Some "gpt-6.2-astra"
-        }
+    let chatGpt = standard ProviderKind.ChatGpt "ChatGPT" None (Some "gpt-6.2-astra")
 
     let private compatiblePreset name label endpoint environment model =
         {
@@ -109,9 +98,6 @@ module ProviderPresets =
         all
         |> List.filter (fun preset -> preset.kind = ProviderKind.OpenAiCompat && preset.baseUrl.IsSome)
 
-    let forCharacter id =
-        officialCompatible |> List.tryFind (fun preset -> preset.name = id)
-
     let internationalEndpoint preset =
         if preset = qwen then
             Some "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
@@ -138,9 +124,52 @@ module ProviderPresets =
             officialCompatible
             |> List.tryFind (fun preset -> String.Equals(name, preset.name, StringComparison.OrdinalIgnoreCase)))
 
+    let private characterId preset =
+        match preset.kind with
+        | ProviderKind.Anthropic -> "claude"
+        | ProviderKind.OpenAi
+        | ProviderKind.ChatGpt -> "gpt"
+        | ProviderKind.OpenAiCompat -> preset.name
+
+    let forCharacter id =
+        anthropic :: chatGpt :: officialCompatible
+        |> List.tryFind (fun preset -> characterId preset = id)
+
+    let pairingLabel id =
+        match forCharacter id with
+        | Some preset when preset = chatGpt -> openAi.label + " / " + chatGpt.label
+        | preset -> (defaultArg preset compatible).label
+
     let characterForKindAndEndpoint kind name endpoint =
         match kind with
-        | ProviderKind.Anthropic -> Some "claude"
+        | ProviderKind.Anthropic -> Some(characterId anthropic)
         | ProviderKind.OpenAi
-        | ProviderKind.ChatGpt -> Some "gpt"
-        | ProviderKind.OpenAiCompat -> savedCompatible name endpoint |> Option.map _.name
+        | ProviderKind.ChatGpt -> Some(characterId chatGpt)
+        | ProviderKind.OpenAiCompat -> savedCompatible name endpoint |> Option.map characterId
+
+namespace Galatea.Protocol
+
+open Galatea.App.Common
+
+type ModelDto =
+    {
+        provider: string
+        model: string
+        max_tokens: int64 option
+        context_window: int64 option
+        reasoning_effort: string option
+        reasoning_summary: ReasoningSummary option
+    }
+
+module internal ModelDto =
+    let select provider model effort previous =
+        let existing = previous |> Option.filter (fun value -> value.provider = provider)
+
+        {
+            provider = provider
+            model = model
+            max_tokens = existing |> Option.bind _.max_tokens
+            context_window = existing |> Option.bind _.context_window
+            reasoning_effort = defaultArg effort (existing |> Option.bind _.reasoning_effort)
+            reasoning_summary = existing |> Option.bind _.reasoning_summary
+        }

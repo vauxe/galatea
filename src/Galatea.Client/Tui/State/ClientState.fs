@@ -112,9 +112,7 @@ module internal ClientState =
             lastSession = selector
             groupReturn = None
             groupDirectory = Map.empty
-            groupRead = None
-            groupListQuery = None
-            groupListError = None
+            groupList = GroupListState.Idle None
             sessionSubscription = None
             groupSubscription = GroupSubscription.Inactive
             requestPrefix = Guid.NewGuid().ToString("N")
@@ -142,10 +140,7 @@ module internal ClientState =
             terminalGraphics = None
             preferences = ClientPreferences.defaults
             preferencesPending = None
-            setup = None
-            setupModels = None
             setupAutoOpen = false
-            setupCompletedAt = None
             starterDismissed = false
             panelStack = PanelStack.empty
             interaction = TerminalInteractionState.empty
@@ -395,13 +390,8 @@ module internal ClientState =
         && state.interaction.omniPalette.IsNone
         && not (state.interaction.shortcutsOpen)
 
-    let private composerClear state =
+    let composerClear state =
         canSubmitInput state && state.interaction.reference.IsNone
-
-    let canNavigateHub state = composerClear state
-    let canReturnFocusToComposer state = composerClear state
-    let canAutoOpenQuestion state = composerClear state
-    let canChangeComposerSettings state = composerClear state
 
     let gitBranch state =
         let view = conversation state
@@ -530,16 +520,6 @@ module internal ClientState =
             | None -> ReasoningSupport.Unknown
         | _ -> ReasoningSupport.Unknown
 
-    let reconcileEffort support sameModel current =
-        match support with
-        | ReasoningSupport.Supported(levels, preferred) ->
-            current
-            |> Option.filter (fun value -> List.contains value levels)
-            |> Option.defaultValue preferred
-            |> Some
-        | ReasoningSupport.Unknown when sameModel -> current
-        | _ -> None
-
     let pickerEffort (local: ModelPickerModel) provider model (state: ClientSnapshot) =
         let activeProvider, activeModel, activeEffort = modelPickerBinding state
         let activeEffort = Option.filter ModelReasoning.isEffort activeEffort
@@ -552,7 +532,7 @@ module internal ClientState =
             | ReasoningSupport.Supported _ -> local.effort |> Option.orElse activeEffort
             | _ -> activeEffort
 
-        support, reconcileEffort support sameModel effort
+        support, AvailableModels.reconcileEffort support sameModel effort
 
     let pickerHighlight local (state: ClientSnapshot) =
         let provider, model, _ = modelPickerBinding state
@@ -629,13 +609,6 @@ module internal ClientState =
             Some snapshot
         else
             state.sessions.detail snapshot.root
-
-    /// The tokens left in the budget that a Session charges: its root's limit less the root's spend.
-    let balance snapshot state =
-        budgetOwner snapshot state
-        |> Option.bind (fun root ->
-            root.budget_limit
-            |> Option.map (fun limit -> max 0L (limit - root.tokens_charged)))
 
     /// Whether the host's head for a Session is a message this client has not read.
     let missingHead (snapshot: SessionDetail) (state: ClientSnapshot) =
@@ -1507,10 +1480,7 @@ module internal ClientState =
                     pending = state.pending.Remove id
                 }
 
-            let result =
-                match outcome with
-                | Ok models -> AvailableModelState.Ready models
-                | Error reason -> AvailableModelState.Failed(reason, previous)
+            let result = AvailableModels.finish previous outcome
 
             let next =
                 { next with
@@ -2034,17 +2004,18 @@ module internal ClientState =
                         existing = true
                     }
 
-            let closed, cleanup = closePanel state
+            let parent = state.coveredPanels |> List.tryHead |> Option.map (fst >> _.scope)
 
-            let selected =
-                applySettings settings closed
-                |> PanelRouter.update (PanelRouter.selectRow PanelMsg.ConfigDetail ("provider:" + name))
-
-            { selected with
-                setup = Some wizard
-                setupAutoOpen = false
-            },
-            cleanup @ List.map ClientEffect.Setup work
+            applySettings settings { state with setupAutoOpen = false }
+            |> PanelRouter.replaceTop (PanelPage.Setup wizard)
+            |> PanelRouter.mapConfiguration (fun panel ->
+                match panel.state with
+                | PanelPage.SettingsDetail {
+                                               detail = SettingsDetail.Collection SettingsCollection.Providers
+                                           } when Some panel.scope = parent ->
+                    PanelRouter.selectRow PanelMsg.ConfigDetail ("provider:" + name) panel
+                | _ -> panel),
+            List.map ClientEffect.Setup work
         | _ -> PanelRouter.notify (PanelNotice.Attention "The saved ChatGPT provider is unavailable.") state
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.

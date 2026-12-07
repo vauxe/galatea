@@ -474,7 +474,7 @@ module BottomChrome =
             if
                 state.interaction.avatar.IsSome
                 && not state.interaction.exiting
-                && ClientState.canNavigateHub state
+                && ClientState.composerClear state
             then
                 hints @ [ "Alt+V Hide UI" ]
             else
@@ -482,7 +482,7 @@ module BottomChrome =
 
         let hints =
             if
-                ClientState.canNavigateHub state
+                ClientState.composerClear state
                 && state.groupReturn.IsNone
                 && (ClientState.selectedSession state
                     |> Option.forall (fun session -> session.parent.IsNone))
@@ -571,7 +571,7 @@ module BottomChrome =
                     if mode <> "" then
                         let action =
                             if
-                                ClientState.canChangeComposerSettings snapshot
+                                ClientState.composerClear snapshot
                                 && snapshot.activeGroup.IsNone
                                 && not (ClientState.shellMode snapshot)
                             then
@@ -586,7 +586,7 @@ module BottomChrome =
 
                         let action =
                             if
-                                ClientState.canChangeComposerSettings snapshot
+                                ClientState.composerClear snapshot
                                 && (CommandRegistry.reason snapshot browse).IsNone
                             then
                                 Some("footer.workdir", browse)

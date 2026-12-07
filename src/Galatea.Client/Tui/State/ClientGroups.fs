@@ -38,30 +38,6 @@ module internal ClientGroups =
         | Some GroupDirectoryEntry.Deleted -> true
         | _ -> false
 
-    let private updateDirectory id entry (state: ClientSnapshot) =
-        match entry with
-        | GroupDirectoryEntry.Listed _ when
-            deleted id state
-            || (state.groupRead |> Option.exists (fun read -> read.changed.Contains id))
-            ->
-            state
-        | GroupDirectoryEntry.Viewed _ when deleted id state -> state
-        | _ ->
-            let read =
-                match entry with
-                | GroupDirectoryEntry.Viewed _ ->
-                    state.groupRead
-                    |> Option.map (fun read ->
-                        { read with
-                            changed = read.changed.Add id
-                        })
-                | _ -> state.groupRead
-
-            { state with
-                groupDirectory = state.groupDirectory.Add(id, entry)
-                groupRead = read
-            }
-
     let private settleQuestions cid settled (state: ClientSnapshot) =
         let keep group sid question =
             group <> cid || not (settled (sid, question))
@@ -155,7 +131,15 @@ module internal ClientGroups =
                     }
             }
 
-        updateDirectory cid (GroupDirectoryEntry.Viewed view) state
+        let groupList =
+            match state.groupList with
+            | GroupListState.Loading(query, members, changed) -> GroupListState.Loading(query, members, changed.Add cid)
+            | list -> list
+
+        { state with
+            groupDirectory = state.groupDirectory.Add(cid, GroupDirectoryEntry.Viewed view)
+            groupList = groupList
+        }
 
     let private send cid scope operation state =
         let id, next = requestId state
@@ -169,13 +153,20 @@ module internal ClientGroups =
         | Request.Group(_, GroupRequest.List _) -> true
         | _ -> false
 
-    let groupListPending (state: ClientSnapshot) =
-        state.pending |> Map.exists (fun _ -> isGroupList)
+    let private stopList =
+        function
+        | GroupListState.Loading(query, _, _) -> GroupListState.Idle query
+        | list -> list
 
     let private listFor query (state: ClientSnapshot) =
-        let changed = query <> state.groupListQuery
+        let changed = query <> state.groupList.query
 
-        if state.connected && (changed || not (groupListPending state)) then
+        let loading =
+            match state.groupList with
+            | GroupListState.Loading _ -> true
+            | _ -> false
+
+        if state.connected && (changed || not loading) then
             let state =
                 if changed then
                     let directory =
@@ -203,9 +194,7 @@ module internal ClientGroups =
                 RequestContext.Default
                 (Request.Group(id, GroupRequest.List(query, None)))
                 { next with
-                    groupListQuery = query
-                    groupListError = None
-                    groupRead = Some GroupListRead.Empty
+                    groupList = GroupListState.Loading(query, Set.empty, Set.empty)
                 }
         else
             state, []
@@ -221,7 +210,7 @@ module internal ClientGroups =
         | None -> state, []
 
     let refilter query (state: ClientSnapshot) =
-        if query = state.groupListQuery then
+        if query = state.groupList.query then
             state, []
         else
             listFor query state
@@ -237,7 +226,7 @@ module internal ClientGroups =
         state.groupDirectory.Values
         |> Seq.choose (fun entry ->
             match entry with
-            | GroupDirectoryEntry.Listed(row, _) when query = state.groupListQuery || matchesTitleOrId row -> Some row
+            | GroupDirectoryEntry.Listed(row, _) when query = state.groupList.query || matchesTitleOrId row -> Some row
             | GroupDirectoryEntry.Viewed view when
                 matches view.snapshot.title
                 || matches view.snapshot.group_id
@@ -597,16 +586,15 @@ module internal ClientGroups =
     let fail id request reason (state: ClientSnapshot) =
         match request with
         | GroupRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
-        | GroupRequest.List _ ->
+        | GroupRequest.List(query, _) ->
             { state with
-                groupListError = Some reason
-                groupRead = None
+                groupList = GroupListState.Failed(query, reason)
             }
         | _ -> state
 
     let disconnected (state: ClientSnapshot) =
         { state with
-            groupRead = None
+            groupList = stopList state.groupList
             groupDirectory =
                 state.groupDirectory
                 |> Map.filter (fun _ entry ->
@@ -641,7 +629,8 @@ module internal ClientGroups =
                     }
 
         let next =
-            { updateDirectory cid GroupDirectoryEntry.Deleted state with
+            { state with
+                groupDirectory = state.groupDirectory.Add(cid, GroupDirectoryEntry.Deleted)
                 groupSubscription =
                     if state.subscribedGroup = Some cid then
                         GroupSubscription.Requested cid
@@ -758,36 +747,52 @@ module internal ClientGroups =
             },
             []
 
-    let private listPage (summaries: GroupSummary list) continued (state: ClientSnapshot) =
-        let read = state.groupRead |> Option.defaultValue GroupListRead.Empty
-
-        let next =
-            (state, summaries)
-            ||> List.fold (fun current row ->
-                updateDirectory row.group_id (GroupDirectoryEntry.Listed(row, current.groupView row.group_id)) current)
-
-        let members =
-            (read.members, summaries) ||> List.fold (fun ids row -> ids.Add row.group_id)
-
-        if continued then
-            { next with
-                groupRead = Some { read with members = members }
-            }
-        else
+    let private listPage (summaries: GroupSummary list) nextCursor (state: ClientSnapshot) =
+        match state.groupList with
+        | GroupListState.Loading(query, members, changed) ->
             let directory =
-                next.groupDirectory
-                |> Map.toSeq
-                |> Seq.choose (fun (id, entry) ->
-                    if members.Contains id || read.changed.Contains id || deleted id next then
-                        Some(id, entry)
-                    else
-                        entry.view |> Option.map (fun view -> id, GroupDirectoryEntry.Unlisted view))
-                |> Map.ofSeq
+                (state.groupDirectory, summaries)
+                ||> List.fold (fun entries row ->
+                    let id = row.group_id
 
-            { next with
-                groupDirectory = directory
-                groupRead = None
-            }
+                    if changed.Contains id || deleted id state then
+                        entries
+                    else
+                        entries.Add(id, GroupDirectoryEntry.Listed(row, state.groupView id)))
+
+            let members =
+                (members, summaries) ||> List.fold (fun ids row -> ids.Add row.group_id)
+
+            match nextCursor with
+            | Some cursor ->
+                let id, next = requestId state
+
+                sendBackground
+                    state.selected
+                    None
+                    RequestContext.Default
+                    (Request.Group(id, GroupRequest.List(query, Some cursor)))
+                    { next with
+                        groupDirectory = directory
+                        groupList = GroupListState.Loading(query, members, changed)
+                    }
+            | None ->
+                let directory =
+                    directory
+                    |> Map.toSeq
+                    |> Seq.choose (fun (id, entry) ->
+                        if members.Contains id || changed.Contains id || deleted id state then
+                            Some(id, entry)
+                        else
+                            entry.view |> Option.map (fun view -> id, GroupDirectoryEntry.Unlisted view))
+                    |> Map.ofSeq
+
+                { state with
+                    groupDirectory = directory
+                    groupList = GroupListState.Idle query
+                },
+                []
+        | _ -> state, []
 
     let private reply id response (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -800,20 +805,8 @@ module internal ClientGroups =
             let ownsPage = state.panel |> Option.exists (PanelRouter.matchesRequest pending)
 
             match pending.request, response with
-            | Request.Group(_, GroupRequest.List(query, _)), GroupReply.Listed(summaries, nextCursor) ->
-                let next = listPage summaries nextCursor.IsSome next
-
-                match nextCursor with
-                | None -> next, []
-                | Some cursor ->
-                    let id, next = requestId next
-
-                    sendBackground
-                        next.selected
-                        None
-                        RequestContext.Default
-                        (Request.Group(id, GroupRequest.List(query, Some cursor)))
-                        next
+            | Request.Group(_, GroupRequest.List _), GroupReply.Listed(summaries, nextCursor) ->
+                listPage summaries nextCursor next
             | Request.Group(_, GroupRequest.History(cid, _)), GroupReply.History page when page.group_id = cid ->
                 receiveHistory page next
             | _, GroupReply.Posted message ->
@@ -854,12 +847,8 @@ module internal ClientGroups =
                     []
                 else
                     { next with
-                        pending =
-                            next.pending
-                            |> Map.filter (fun _ pending ->
-                                match pending.request with
-                                | Request.Group(_, GroupRequest.List _) -> false
-                                | _ -> true)
+                        groupList = stopList next.groupList
+                        pending = next.pending |> Map.filter (fun _ -> isGroupList >> not)
                     }
                     |> list
             | _ -> next, []

@@ -60,16 +60,6 @@ module internal ProviderDto =
             CredentialSource.tryOfFields keyEnv keyFile
             |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
 
-type ModelDto =
-    {
-        provider: string
-        model: string
-        max_tokens: int64 option
-        context_window: int64 option
-        reasoning_effort: string option
-        reasoning_summary: ReasoningSummary option
-    }
-
 [<RequireQualifiedAccess>]
 type McpMountDto =
     | Stdio of

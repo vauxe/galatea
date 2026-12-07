@@ -11,7 +11,7 @@ module internal TranscriptPane =
     let canEmptyBack (state: ClientSnapshot) =
         let editor = ClientState.composerEditor state
 
-        ClientState.canNavigateHub state
+        ClientState.composerClear state
         && ClientState.composerFocused state
         && editor.Length = 0
         && not editor.HasSelection
@@ -86,7 +86,7 @@ module internal TranscriptPane =
         match direction, state.panel with
         | SpatialNavigation.Back, Some panel when panel.name = PanelKind.Hub -> ClientState.closePanel state
         | _, Some _ -> state, []
-        | _, None when not (ClientState.canNavigateHub state) -> state, []
+        | _, None when not (ClientState.composerClear state) -> state, []
         | SpatialNavigation.EmptyBack, None when not (canEmptyBack state) -> state, []
         | (SpatialNavigation.Back | SpatialNavigation.EmptyBack), None -> back state
         | SpatialNavigation.Forward, None ->
@@ -293,11 +293,7 @@ module internal TranscriptPane =
         let visible key =
             bounds key |> Option.filter (fun area -> area.Width > 0 && area.Height > 0)
 
-        if
-            state.setup.IsSome
-            || Stage.hidden state
-            || TerminalLayout.hasDrawer (ComposerTray.visiblePanel state)
-        then
+        if Stage.hidden state || TerminalLayout.hasDrawer (ComposerTray.visiblePanel state) then
             0
         elif (visible "horizon.latest").IsSome && ClientChrome.latestSpins state then
             100
@@ -367,7 +363,7 @@ module internal TranscriptPane =
                 TerminalKeys.configureNavigation bindings
 
                 if
-                    ClientState.canChangeComposerSettings snapshot
+                    ClientState.composerClear snapshot
                     && snapshot.activeGroup.IsNone
                     && not (ClientState.shellMode snapshot)
                 then
@@ -633,7 +629,7 @@ module internal TranscriptPane =
         |> (if occupied then scrim else id)
 
     let bindNavigation dispatch (snapshot: ClientSnapshot) bindings =
-        if ClientState.canNavigateHub snapshot then
+        if ClientState.composerClear snapshot then
             for key, direction in
                 [
                     KeyActionId.SpaceBack, SpatialNavigation.Back

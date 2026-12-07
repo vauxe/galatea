@@ -24,11 +24,6 @@ module internal ClientActions =
         },
         []
 
-    let actSelectSession id (state: ClientSnapshot) = selectSession true id state
-
-    let actRefreshSelectedSessionMetadata (state: ClientSnapshot) =
-        refreshSelectedSessionMetadata true state
-
     let actNewSession id (state: ClientSnapshot) =
         let id, state =
             if String.IsNullOrWhiteSpace id then
@@ -245,7 +240,7 @@ module internal ClientActions =
 
     let actVisitSession session destination (state: ClientSnapshot) =
         let covered = PanelRouter.cover state
-        let selected, firstEffects = actSelectSession session covered
+        let selected, firstEffects = selectSession true session covered
 
         let selected =
             { selected with
@@ -1175,14 +1170,18 @@ module internal ClientActions =
 
         let next, refreshEffects = refresh next
 
+        let setupOpen (state: ClientSnapshot) =
+            state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Setup)
+
         let next, projectEffects =
-            match next.active, next.setup, (conversation next).binding with
-            | ActiveSurface.Session _, None, Conversation.Draft draft when
-                next.connected
+            match next.active, (conversation next).binding with
+            | ActiveSurface.Session _, Conversation.Draft draft when
+                not (setupOpen next)
+                && next.connected
                 && (projectResolution next draft.workdir).IsNone
                 && not (readingProjectDefaults next draft.workdir)
                 && (before.active <> next.active
-                    || before.setup.IsSome
+                    || setupOpen before
                     || (conversation before).Workdir(before.sessions) <> draft.workdir
                     || (before.projectDefaults.IsSome && next.projectDefaults.IsNone))
                 ->
@@ -1235,7 +1234,7 @@ module internal ClientActions =
                     route [ ClientAction.Reader(key, action) ] next
                 | None -> next, []
             | HostIntent.Dismiss -> actEscape next
-            | HostIntent.RefreshSessionMetadata -> actRefreshSelectedSessionMetadata next
+            | HostIntent.RefreshSessionMetadata -> refreshSelectedSessionMetadata true next
             | HostIntent.CompactContext -> route [ ClientAction.CompactContext None ] next
             | HostIntent.BrowseTools -> route [ ClientAction.BrowseTools ] next
             | HostIntent.LoadRecordText(id, field) -> route [ ClientAction.LoadRecordText(id, field) ] next

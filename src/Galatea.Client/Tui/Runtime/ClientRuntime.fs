@@ -634,12 +634,20 @@ module internal ClientRuntime =
                     LayoutPrepared = layoutPrepared
                 }
 
-            match state.setup with
-            | Some wizard ->
-                let palette, screen = stage.PrepareSetup(ClientEvent.Setup >> post, state, wizard)
+            match state.panel with
+            | Some {
+                       state = PanelPage.Setup wizard
+                       scope = id
+                   } ->
+                let scope = { id = id }
 
+                let dispatch message =
+                    if state.panel |> Option.exists (fun panel -> panel.scope = scope.id) then
+                        post (ClientEvent.Setup message)
+
+                let palette, screen = stage.PrepareSetup(dispatch, scope, state, wizard)
                 frame palette screen (fun _ -> setPulseInterval 0)
-            | None ->
+            | _ ->
                 let struct (columns, lines) = device.Size
 
                 let palette, terminalLink, displays, character, renderAvatar =

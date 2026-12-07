@@ -1036,11 +1036,11 @@ let tests =
                                 { preview with
                                     preferences = local.preferences
                                     companionPacks = local.companionPacks
-                                    setup = Some wizard
                                 }
+                                |> PanelRouter.openPanel (PanelPage.Setup wizard)
 
                             stage.BeforeFrame(preview, DirectorInput.project preview) |> ignore
-                            stage.PrepareSetup(ignore, preview, wizard)
+                            stage.PrepareSetup(ignore, preview.panel.Value.keyScope, preview, wizard)
 
                         Expect.equal
                             setup.Background
@@ -1293,9 +1293,12 @@ let tests =
                                 let capabilities = caps depth background
                                 stage.ConfigureTerminal capabilities
                                 let original = TerminalTheme.resolve theme capabilities
-                                let setupState = { preview with setup = Some wizard }
+                                let setupState = preview |> PanelRouter.openPanel (PanelPage.Setup wizard)
                                 stage.BeforeFrame(setupState, DirectorInput.project setupState) |> ignore
-                                let setup, _ = stage.PrepareSetup(ignore, setupState, wizard)
+
+                                let setup, _ =
+                                    stage.PrepareSetup(ignore, setupState.panel.Value.keyScope, setupState, wizard)
+
                                 stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
                                 let frame, _, _, _, _ = stage.PrepareFrame workspace
 
@@ -1601,6 +1604,7 @@ let tests =
 
                             let screen =
                                 SetupWizardView.renderWithGallery
+                                    id
                                     (fun _ _ _ _ -> None)
                                     preview.setupData
                                     p
@@ -1649,7 +1653,8 @@ let tests =
                             use companion = new CompanionView(ignore)
                             Expect.isSome (SetupWizard.preview preview.setupData wizard) "runner has an active preview"
 
-                            let runner = SetupWizardRunner.view columns rows p companion ignore preview wizard
+                            let runner =
+                                SetupWizardRunner.view id columns rows p companion ignore preview.setupData wizard
 
                             let buffer = draw columns rows p runner
 
@@ -1734,7 +1739,7 @@ let tests =
                                 }
 
                         let buffer =
-                            draw 80 24 p (SetupWizardRunner.view 80 24 p companion ignore state wizard)
+                            draw 80 24 p (SetupWizardRunner.view id 80 24 p companion ignore state.setupData wizard)
 
                         for y in 0..23 do
                             for x in 0..79 do

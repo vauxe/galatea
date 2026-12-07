@@ -10,6 +10,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ChatGptLocal
 open Galatea.Agent
 open Galatea.App.Common.ResultWorkflow
 open System.Text.Json
@@ -333,13 +334,6 @@ module internal ChatGptLogin =
             path
             consent
             cancellation
-
-    type internal LoginPrompt =
-        {
-            url: string
-            sshCommand: string option
-            browserOpened: bool
-        }
 
     let private resolveOpener () =
         if OperatingSystem.IsLinux() then

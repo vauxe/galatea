@@ -33,6 +33,20 @@ type internal PanelListRow<'item> =
     | Heading of string
     | Divider
 
+module internal ModelControls =
+    let loadingModels target previous =
+        let action = if previous then "Refreshing" else "Loading"
+        action + " models from " + target + "…"
+
+    let emptyCatalog target = "No models returned by " + target
+
+    let effort palette key (label: string) value cycle =
+        Ui.inlineButton (TerminalTheme.reasoningEffortStyle palette value) label (fun () -> cycle 1)
+        |> Ui.key key
+        |> Ui.bind (fun bindings ->
+            bindings.Bind("Left", fun () -> cycle -1)
+            bindings.Bind("Right", fun () -> cycle 1))
+
 module internal PanelWidgets =
     let entryKey (panel: ClientPanel) field =
         panel.ControlKey(PanelKeys.entry panel.name field)
@@ -639,10 +653,12 @@ module internal PanelWidgets =
         slot
         =
         let editor = ClientEditors.pageEditor frame.panel field ""
+        let configFilter = field = FormField.SettingsFilter
+        let title = "◇ " + title
 
         let count =
             counts
-            |> Option.map (fun (shown, total) -> $" ({shown}/{total})")
+            |> Option.map (fun (shown, total) -> $"({shown}/{total})")
             |> Option.defaultValue ""
 
         let editing = frame.state.focusOrigin.key = Some(entryKey frame.panel field)
@@ -651,29 +667,72 @@ module internal PanelWidgets =
             renderDispatch frame (ClientAction.FocusPanelList slot)
 
         if not editing then
-            let title =
-                "◇ "
-                + title
+            let query = "⌕ " + editor.Text
+
+            let label =
+                title
                 + (if editor.Text = "" then
                        summary |> Option.map ((+) " · ") |> Option.defaultValue ""
                    else
-                       " · ⌕ " + editor.Text + count)
+                       " · " + query + (if count = "" then "" else " " + count))
 
-            renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } title "")
+            let heading =
+                if
+                    configFilter
+                    && editor.Text <> ""
+                    && TextWidth.measure label + TextWidth.measure ("[" + hint + "]") + 4 > frame.width
+                then
+                    Ui.spans
+                        Clip
+                        [
+                            [
+                                Ui.span (title + " ") (TerminalTheme.foreground frame.palette.Accent)
+                                Ui.span (safeDisplay query) Style.Default
+                            ]
+                        ]
+                    |> Ui.fixedHeight 1
+                else
+                    renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } label "")
+
+            if configFilter then
+                heading |> Ui.key (frame.panel.ControlKey "settings:heading")
+            else
+                heading
         else
             let hairline = TerminalTheme.foreground frame.palette.Hairline
-            let suffix = count + " ──"
 
-            let prefix =
-                ClientChrome.abbreviate (max 1 (frame.width - TextWidth.measure suffix - 11)) ("◇ " + title + " · ")
+            let leftRule, prefix, prefixWidth, inputWidth, suffix, gap =
+                if configFilter then
+                    let desiredInput = TextWidth.measure editor.Text + 3
+                    let remaining = frame.width - TextWidth.measure title - desiredInput
+                    let leftRule = if remaining >= 6 then "── " else ""
+                    let prefix = title + (if remaining >= 3 then " · " else " ")
+
+                    let prefixWidth =
+                        min (max 0 (frame.width - 3)) (TextWidth.measure (leftRule + prefix))
+
+                    let inputWidth = max 1 (min desiredInput (frame.width - prefixWidth))
+                    let remaining = max 0 (frame.width - prefixWidth - inputWidth)
+                    let suffix = if TextWidth.measure count <= remaining then count else ""
+                    leftRule, prefix, prefixWidth, Some inputWidth, suffix, remaining - TextWidth.measure suffix
+                else
+                    let count = if count = "" then "" else " " + count
+
+                    let prefix =
+                        ClientChrome.abbreviate
+                            (max 1 (frame.width - TextWidth.measure (count + " ──") - 11))
+                            (title + " · ")
+
+                    "── ", prefix, 3 + TextWidth.measure prefix, None, count, 0
 
             let change next =
                 renderChangePage frame (PanelAction.SetField(field, next))
 
             Ui.horizontal
                 [
-                    Ui.spans Clip [ [ Ui.decoration "── " hairline; Ui.span prefix Style.Default ] ]
-                    |> Ui.fixedWidth (3 + TextWidth.measure prefix)
+                    if prefixWidth > 0 then
+                        Ui.spans Clip [ [ Ui.decoration leftRule hairline; Ui.span prefix Style.Default ] ]
+                        |> Ui.fixedWidth prefixWidth
                     Ui.editor
                         {
                             Editor = editor
@@ -688,16 +747,21 @@ module internal PanelWidgets =
                             MaximumRows = 1
                         }
                     |> Ui.key (entryKey frame.panel field)
-                    |> Ui.fillWidth
+                    |> (if configFilter then id else Ui.fillWidth)
                     |> Ui.bind (fun bindings ->
                         renderConfigurePanelEditor frame editor change bindings
-
                         TerminalKeys.configureEditorAccept submit bindings
-
                         bindings.Bind(KeyPress.Of Key.Down, list))
                     |> TerminalTheme.inputWell frame.palette
-                    Ui.spans Clip [ [ Ui.span count Style.Default; Ui.decoration " ──" hairline ] ]
-                    |> Ui.fixedWidth (TextWidth.measure suffix)
+                    |> (inputWidth |> Option.map Ui.fixedWidth |> Option.defaultValue id)
+                    if not configFilter then
+                        Ui.spans Clip [ [ Ui.span suffix Style.Default; Ui.decoration " ──" hairline ] ]
+                        |> Ui.fixedWidth (TextWidth.measure (suffix + " ──"))
+                    elif suffix <> "" then
+                        text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
+                    if gap > 1 then
+                        Ui.spans Clip [ [ Ui.decoration (" " + String.replicate (gap - 1) "─") hairline ] ]
+                        |> Ui.fillWidth
                 ]
             |> Ui.fixedHeight 1
 

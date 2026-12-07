@@ -126,7 +126,7 @@ module internal ClientNotifications =
             next.active = ActiveSurface.Session key
             && question.IsSome
             && previousQuestion <> (question |> Option.map _.id)
-            && canAutoOpenQuestion next
+            && composerClear next
             && next.focusOrigin.region <> FocusRegion.Conversation
             && reader.Follow
             && reader.Selection.IsNone
@@ -705,12 +705,6 @@ module internal ClientNotifications =
 
             { next with
                 feedback = ClientFeedback.attention notice next.feedback
-                setup =
-                    next.setup
-                    |> Option.map (fun wizard ->
-                        { wizard with
-                            feedback = Some(SetupWizard.Problem notice)
-                        })
             },
             []
         | Some {

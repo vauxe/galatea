@@ -658,7 +658,7 @@ let tests =
                                 settings.panel.Value.scope,
                                 [
                                     ClientAction.UpdatePanel(
-                                        PanelAction.SetFieldText((FormField.Session SettingField.Model), "candidate")
+                                        PanelAction.SetFieldText(FormField.SettingsFilter, "candidate")
                                     )
                                 ]
                             )
@@ -666,7 +666,7 @@ let tests =
                         let accepted = settings |> act edit |> fst
 
                         Expect.equal
-                            (ClientState.pageText (FormField.Session SettingField.Model) "" accepted)
+                            (ClientState.pageText FormField.SettingsFilter "" accepted)
                             "candidate"
                             "active Settings accept edits"
 
@@ -677,7 +677,7 @@ let tests =
                         let returned = covered |> act ClientAction.ClosePanel |> fst |> act edit |> fst
 
                         Expect.equal
-                            (ClientState.pageText (FormField.Session SettingField.Model) "" returned)
+                            (ClientState.pageText FormField.SettingsFilter "" returned)
                             "candidate"
                             "return restores the Settings action owner"
 

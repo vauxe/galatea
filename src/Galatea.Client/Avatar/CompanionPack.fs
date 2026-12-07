@@ -636,6 +636,15 @@ module CompanionCatalog =
     let resolve mode activeModel activeProvider defaultCharacterId (packs: CompanionPack list) =
         resolveWith _.Id _.ModelMatch mode activeModel activeProvider defaultCharacterId packs
 
+    let internal resolveForProvider mode model provider packs =
+        let hint =
+            provider
+            |> Option.bind (fun (name, details) ->
+                details
+                |> Option.bind (fun (kind, endpoint) -> ProviderPresets.characterForKindAndEndpoint kind name endpoint))
+
+        resolve mode model (provider |> Option.map fst) hint packs
+
 [<NoComparison>]
 type PackReleaseSpec =
     {
@@ -728,13 +737,6 @@ module CompanionReleaseCatalog =
                 "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6"
                 [ "qwen"; "tongyi"; "dashscope" ]
         ]
-
-    let resolveRecommended activeModel activeProvider =
-        let matching = CompanionValidation.matching _.ModelMatch all
-
-        matching activeModel
-        |> Option.orElseWith (fun () -> matching activeProvider)
-        |> Option.defaultValue deepSeek
 
 type CompanionDownloadProgress =
     {

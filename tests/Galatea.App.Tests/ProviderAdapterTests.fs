@@ -22,7 +22,7 @@ let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
     {
         provider = kind.key
         definition =
-            let endpoint = ProviderKinds.normalizeEndpoint baseUrl |> Option.get
+            let endpoint = ProviderKind.normalizeEndpoint baseUrl |> Option.get
 
             match ApiKeyDialect.tryOfKind kind with
             | Some dialect ->
@@ -555,7 +555,7 @@ let private renderingTests =
                     ] do
                     let model =
                         RequestModel.resolve
-                            (configuration kind (ProviderKinds.defaultBaseUrl kind))
+                            (configuration kind kind.defaultBaseUrl)
                             (settings "fixture-model")
                             fixtureScope
 
@@ -2738,7 +2738,7 @@ let private credentialRegressionTests =
                     task {
                         let path = Path.Combine(directory, "auth.json")
 
-                        let prompt: ChatGptLogin.LoginPrompt =
+                        let prompt: ChatGptLocal.LoginPrompt =
                             {
                                 url = "http://127.0.0.1:1234/continue/test"
                                 sshCommand = None

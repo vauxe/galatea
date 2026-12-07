@@ -13,14 +13,12 @@ type TerminalLayout =
     }
 
 module TerminalLayout =
-    let panelSurface (page: PanelPage) = page.surface
-
-    let isDockedGate page =
-        match panelSurface page with
+    let isDockedGate (page: PanelPage) =
+        match page.surface with
         | PanelSurface.Dock _ -> true
         | _ -> false
 
-    let isBottomSheet page = panelSurface page = PanelSurface.Sheet
+    let isBottomSheet (page: PanelPage) = page.surface = PanelSurface.Sheet
 
     let hasDrawer (panel: ClientPanel option) =
         panel

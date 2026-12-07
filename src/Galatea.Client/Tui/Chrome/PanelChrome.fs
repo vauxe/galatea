@@ -114,6 +114,7 @@ module internal PanelChrome =
 
         let height =
             match presentation.surface with
+            | PanelSurface.Fullscreen
             | PanelSurface.Sheet -> height
             | PanelSurface.Dock compactMaxRows ->
                 min (defaultArg compactMaxRows height) (min height (total + actionHeight + headerHeight + keybarHeight))
