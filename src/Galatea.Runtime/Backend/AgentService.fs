@@ -53,9 +53,6 @@ type internal AgentService
 
     let currentTools = services.tools.snapshot
 
-    let stateOf (agent: Host) id =
-        agent.State id |> Option.defaultValue SessionState.Idle
-
     let fileLength id =
         let folder = store.SessionDirectory id
         fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
@@ -439,13 +436,6 @@ type internal AgentService
 
             GroupProjection.snapshot row wakes facts)
 
-    let primaryHandle (session: Session) =
-        CollaborationChecks.sessionHandle
-            session.settings.profile
-            session.selector
-            (BackendProjection.sessionText session.id)
-
-
     let listingEntries stepping =
         let busy = agent.Value.BusyWorktrees
         let tools = currentTools ()
@@ -687,7 +677,6 @@ type internal AgentService
 
     member _.Context = context
 
-    member _.PrimaryHandle session = primaryHandle session
     member _.AcquireWorktree id path ct = agent.Value.AcquireWorktree id path ct
 
     member _.TrySealIfDrained(seal) = not (agent.Value.Busy()) && seal ()
@@ -842,9 +831,6 @@ type internal AgentService
             | ProfileRequest.Get name -> Profiles.getNamed directory name |> Result.map ProfileReply.Found
             | ProfileRequest.Save profile -> Profiles.save directory profile |> Result.map ProfileReply.Saved
             | ProfileRequest.Delete name -> Profiles.delete directory name |> Result.map ProfileReply.Deleted)
-
-    member _.CancelSession(id, input) =
-        agent.Value.Interrupt(id, ?input = input)
 
     member _.Answer(task, approval) =
         match approval with
@@ -1142,9 +1128,6 @@ type internal AgentService
             return! RequestInspection.page (modelProfile >> Option.map _.provider) mediaLength offset preview
         }
 
-    member _.ContextBreakdown(id) =
-        agent.Value.ContextBreakdown id |> ofOption "Session is unavailable."
-
     member _.SendInput(id, parts, client, contextOnly, requireIdle, binding, budget) =
         if requireIdle then
             let source =
@@ -1377,12 +1360,8 @@ type internal AgentService
                 return! fit 1 (count - 1) None |> ofOption "Host status row exceeds the reply limit."
         }
 
-    member _.FileLength id = fileLength id
-
     member this.ConversationPage(session, query) =
         BackendProjection.readPage historyCursorTag store this.Context (fileLength session) session query
-
-    member _.State id = stateOf agent.Value id
 
     member _.RootInstructionLength(settings, activated) =
         agent.Value.NewRootTools(settings, activated)

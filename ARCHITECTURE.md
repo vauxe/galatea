@@ -20,48 +20,52 @@ Product features that build on these facts—the terminal client, avatar, shared
 ## Storage and compute
 
 ```text
-+-------------------------------------+     +---------------------------------+
-| Interactive Client (TUI, N windows) |     | One-shot Print Client (-p)      |
-|  MVU: Tui -> Terminal               |     |  Text, JSON, or NDJSON output   |
-|  Local: drafts, scroll, selection   |     +----------------+----------------+
-|  Optional: Avatar -> GPU Worker     |                      |
-|            (wgpu over Unix IPC)     |                      |
-+------------------+------------------+                      |
-                   | host.sock (UTF-8 NDJSON)                | host.sock (UTF-8 NDJSON)
-                   v                                         v
++--------------------------------------+ +--------------------+ +-------------+
+| Interactive TUI Client (N windows)   | | Print / CLI (-p)   | | Offline CLI |
+|  MVU: Tui -> Terminal                | |  text | json |     | |  backup,    |
+|  Local: drafts, scroll, selection    | |  stream-json;      | |  restore,   |
+|  Avatar: 2D in-proc / 3D wgpu IPC    | |  list/status/del   | |  setup/auth |
++------------------+-------------------+ +---------+----------+ +------+------+
+                   | host.sock (NDJSON, v5)        |                   |
+                   +--------------+----------------+                   |
+                                  v                                    |
++===================================================================+  |
+| GALATEA HOST  (1 per GALATEA_HOME, exclusive supervisor.lock)     |  |
+|                                                                   |  |
+| +---------------------------------------------------------------+ |  |
+| | Galatea.Runtime: Backend & Transport                          | |  |
+| |  SocketInput -> AgentService / AgentBackend / Projection /    | |  |
+| |  Presentation / Composition / ClientSettings / WorktreeHost   | |  |
+| +-------------------------------+-------------------------------+ |  |
+|                                 | calls Host / injects HostConfig |  |
+| +-------------------------------v-------------------------------+ |  |
+| | Galatea.Agent Core  (SQLite only; no HTTP, Sandbox, Protocol) | |  |
+| |  Host <-> Loop / Context / Permissions / Classifier / Recovery| |  |
+| |  SessionCoordinator / HostTaskRunner / HostWorktrees / Store  | |  |
+| +---------------+---------------+---------------+---------------+ |  |
+|                 | ModelAdapter  |               | ToolAdapter     |  |
+| +---------------v-------------+ | +-------------v---------------+ |  |
+| | Galatea.Runtime: Providers  | | | Galatea.Runtime: Tools/Hooks| |  |
+| |  anthropic / openai /       | | |  read, web_fetch, Skills    | |  |
+| |  openai-compat / chatgpt    | | |  shell (Sandbox), MCP       | |  |
+| +---------------+-------------+ | +-------+-------------+-------+ |  |
++=================|===============|=========|=============|=========+  |
+                  | HTTPS / SSE   | WAL     | Subproc/FS  | HTTP/stdio | lock
+                  v               |         v             v            |
+     +-----------------------+    |   +-----------+ +-----------+      |
+     | External Model APIs   |    |   | Workspace | | Web & MCP |      |
+     +-----------------------+    |   | & Sandbox | | Servers   |      |
+                                  |   +-----------+ +-----------+      |
+                                  v                                    v
 +=============================================================================+
-|  GALATEA HOST  (1 instance per GALATEA_HOME, guarded by OS file lock)       |
-|                                                                             |
-|  +-----------------------------------------------------------------------+  |
-|  | App.Backend (AgentService, Projection, Presentation, Composition)     |  |
-|  +-----------------------------------+-----------------------------------+  |
-|                                      |                                      |
-|  +-----------------------------------v-----------------------------------+  |
-|  | Galatea.Agent Core  (Stateless compute: live handles & session loops) |  |
-|  |   Host <-> Loop / Context / Permissions / Classifier / Recovery       |  |
-|  +---------------+-------------------+-------------------+---------------+  |
-|                  |                   |                   |                  |
-|  +---------------v---------------+   |   +---------------v---------------+  |
-|  | App.Providers (ModelAdapter)  |   |   | App.Tools & Hook Decorators   |  |
-|  |  anthropic / openai /         |   |   |  read, web_fetch              |  |
-|  |  openai-compat / chatgpt      |   |   |  shell (Sandbox), MCP, Skills |  |
-|  +---------------+---------------+   |   +---------------+---------------+  |
-+==================|===================|===================|==================+
-                   | HTTPS Stream      | Store (R/W WAL)   | Subprocess / FS
-                   v                   |                   v
-      +-------------------------+      |      +-------------------------+
-      | External Model APIs     |      |      | Workspace & OS Sandbox  |
-      +-------------------------+      |      | (bubblewrap / Seatbelt) |
-                                       |      +-------------------------+
-                                       v
-+=============================================================================+
-|  STORAGE  (Single Source of Truth, survives host crash or exit)             |
-|   - agent/galatea.sqlite (WAL, split R/W conns, schema v3):                 |
-|       sessions, messages, messages_fts, tasks (with structured facts),      |
-|       worktrees, groups, group_members, group_messages, group_wakes,        |
-|       group_positions                                                       |
-|   - agent/sessions/<id>/: attachments, saved results, task output files     |
-|   - <sibling>-worktrees/<id>/: host-managed Git worktrees (outside data)    |
+| STORAGE  (Single Source of Truth, survives Host crash or exit)              |
+|  - <GALATEA_HOME>/: supervisor.lock, host.sock, config.json, keys/,         |
+|      profiles/, groups/, skills/, memory/, themes/                          |
+|  - agent/galatea.sqlite (WAL, split R/W conns, store.lock, schema v3):      |
+|      sessions, session_cleanup, messages, messages_fts, tasks, worktrees,   |
+|      groups, group_members, group_messages, group_wakes, group_positions    |
+|  - agent/sessions/<id>/: attachments, saved results, task output files      |
+|  - <sibling>-worktrees/<id>/: host-managed Git worktrees (outside data)     |
 +=============================================================================+
 ```
 
@@ -179,7 +183,7 @@ The five production projects declare their compile-time dependencies in their pr
 
 All five production projects link `src/Shared/Sync.fs` for in-process `System.Threading.Lock` helpers; Agent and Protocol also link the shared filesystem, content-limit, and Group handle helpers, and Client and Runtime link `src/Shared/ImageInput.fs`. Runtime delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`. It owns mount configuration, resource bounds, and ChatGPT registration checks.
 
-`Galatea.Agent` has no dependency on App: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`), while `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
+`Galatea.Agent` has no dependency on `Galatea.Runtime`, `Galatea.Protocol`, or `Galatea.App`: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `Scheduling`, `Recovery.plan`), while `SessionCoordinator` owns live scheduling state, `Host` coordinates effects, and `Store` owns SQLite transactions. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
 
 ### Startup path
 

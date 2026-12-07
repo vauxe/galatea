@@ -115,8 +115,11 @@ module internal AgentRequests =
 
                 do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a group."
 
+                let defaultHandle =
+                    CollaborationChecks.sessionHandle session.settings.profile session.selector (text session.id)
+
                 let! handle =
-                    CollaborationChecks.handle "$.handle" (defaultArg requested (service.PrimaryHandle session))
+                    CollaborationChecks.handle "$.handle" (defaultArg requested defaultHandle)
 
                 return
                     prepare
@@ -572,7 +575,7 @@ module internal AgentRequests =
         match request with
         | ControlRequest.Cancel(source, input) ->
             change source [] true (fun session ->
-                service.CancelSession(session.id, Option.map MessageId input)
+                service.Host.Interrupt(session.id, ?input = Option.map MessageId input)
                 Task.FromResult(Ok session))
         | ControlRequest.Close source ->
             update source (fun session ->
@@ -675,7 +678,8 @@ module internal AgentRequests =
                     |> Result.map (HistoryReply.RequestPreview >> reply)
             | HistoryReadView.Context ->
                 return!
-                    service.ContextBreakdown session.id
+                    service.Host.ContextBreakdown session.id
+                    |> ofOption "Session is unavailable."
                     |> Result.map (BackendProjection.contextBreakdown >> HistoryReply.Context >> reply)
             | HistoryReadView.Conversation query ->
                 match service.ConversationPage(session.id, query) with
