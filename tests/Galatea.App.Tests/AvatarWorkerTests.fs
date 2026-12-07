@@ -134,12 +134,21 @@ let tryRun arguments =
             let! awaited1 = (WorkerProcess.run pipe (fake mode marker))
             return Some(awaited1)
         | [| "--avatar-test-parent"; marker |] ->
-            use renderer = new WorkerRenderer(options, launch = launch "startup" marker)
+            let pipe =
+                TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let start name =
+                pipe.TrySetResult name |> ignore
+                launch "startup" marker name
+
+            use renderer = new WorkerRenderer(options, launch = start)
 
             renderOnce renderer |> WorkerProcess.observe
 
             do! Fixtures.eventually watchdog.TotalSeconds "worker started" (fun () -> File.Exists marker)
-            Console.WriteLine "ready"
+            let! name = pipe.Task
+            // The test removes the socket file that this abrupt exit leaves behind.
+            Console.WriteLine("ready " + name)
             Console.ReadLine() |> ignore
             Environment.Exit 0
             return Some 0
@@ -1059,6 +1068,7 @@ let tests =
                                         use parent =
                                             new Process(StartInfo = startInfo [ "--avatar-test-parent"; marker ])
 
+                                        let pipe = ref None
                                         Expect.isTrue (parent.Start()) "parent starts"
 
                                         return!
@@ -1070,7 +1080,17 @@ let tests =
                                                                 .ReadLineAsync()
                                                                 .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                                        Expect.equal ready "ready" "parent holds a live worker"
+                                                        match ready with
+                                                        | null ->
+                                                            failtest
+                                                                "The parent closed its output before reporting its worker."
+                                                        | line ->
+                                                            Expect.isTrue
+                                                                (line.StartsWith("ready ", StringComparison.Ordinal))
+                                                                "parent holds a live worker"
+
+                                                            pipe.Value <- Some(line.Substring "ready ".Length)
+
                                                         let! pid = workerPid marker
                                                         parent.StandardInput.WriteLine "exit"
                                                         parent.StandardInput.Flush()
@@ -1093,11 +1113,23 @@ let tests =
                                                         if not parent.HasExited then
                                                             parent.StandardInput.Close()
 
-                                                            return!
+                                                            do!
                                                                 parent
                                                                     .WaitForExitAsync()
                                                                     .WaitAsync(TimeSpan.FromSeconds 5.)
 
+                                                        // Environment.Exit skipped the renderer disposal that deletes its socket file.
+                                                        pipe.Value
+                                                        |> Option.iter (fun name ->
+                                                            File.Delete(
+                                                                if Path.IsPathRooted name then
+                                                                    name
+                                                                else
+                                                                    Path.Combine(
+                                                                        Path.GetTempPath(),
+                                                                        "CoreFxPipe_" + name
+                                                                    )
+                                                            ))
                                                     }))
                                     })
 
