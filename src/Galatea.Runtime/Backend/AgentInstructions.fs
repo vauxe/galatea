@@ -262,9 +262,6 @@ module internal AgentInstructions =
             ]
             |> String.concat separator
 
-    let build directory settings tools =
-        buildKey directory (Galatea.Agent.InstructionKey.create settings tools)
-
     let forMode mode instructions =
         if mode = Galatea.Agent.PermissionMode.Plan then
             instructions + "\n\n## plan_mode\n\n" + operating.Value["plan_mode"]

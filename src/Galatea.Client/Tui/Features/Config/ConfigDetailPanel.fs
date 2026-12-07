@@ -10,13 +10,12 @@ open FormWidgets
 
 module internal ConfigDetailPanel =
     let private action frame value =
-        send frame (PanelMsg.ConfigDetail(ListInput.Invoke value))
+        renderDispatch frame (ClientAction.Detail value)
 
     let private command frame key label value =
         renderButton frame key label (fun () -> action frame value)
 
-    let private select frame =
-        ListInput.Select >> PanelMsg.ConfigDetail >> send frame
+    let private select frame = PanelMsg.SelectRow >> send frame
 
     let private collection (frame: PanelRenderFrame) selected collection (settings: SettingsSnapshot) =
         let entry id label value detail =
@@ -82,7 +81,7 @@ module internal ConfigDetailPanel =
 
         PanelContent.build {
             if reloadPending then
-                yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
+                yield blastRadiusBanner frame.palette "Saved MCP mounts are pending. Use /reload to apply them."
 
             let listFrame =
                 { frame with
@@ -100,7 +99,7 @@ module internal ConfigDetailPanel =
                     (standardListHeight listFrame)
                     id
 
-            yield renderMenuHint frame "↑↓ move · Enter open"
+            yield menuHint "↑↓ move · Enter open"
         }
 
     let settings (frame: PanelRenderFrame) (local: ConfigDetailModel) =
@@ -145,7 +144,7 @@ module internal ConfigDetailPanel =
                                 activate (Some name)
                         ]
 
-                yield renderMenuHint frame "↑↓ select · Enter open"
+                yield menuHint "↑↓ select · Enter open"
             }
         | _ ->
             let actions =

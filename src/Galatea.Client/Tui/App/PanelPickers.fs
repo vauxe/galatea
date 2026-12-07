@@ -129,7 +129,7 @@ module internal PanelPickers =
             match setting with
             | Some current ->
                 state
-                |> PanelRouter.update (PanelRouter.selectRow PanelMsg.Config field.key)
+                |> PanelRouter.update (PanelRouter.selectRow field.key)
                 |> openPicker target current
             | None -> state, []
         | _ -> state, []

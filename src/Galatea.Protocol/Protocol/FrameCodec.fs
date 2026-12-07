@@ -18,7 +18,7 @@ let private objectField key (element: JsonElement) =
 let private textField key =
     objectField key >> Option.bind StrictJson.text
 
-let version = 5
+let version = 6
 
 let private envelope family fields =
     fields
@@ -98,10 +98,10 @@ let request: J.Codec<Request> =
                         attachments = attachments
                         context_only = context_only
                         admission =
-                            match require_idle with
-                            | None -> MessageAdmission.Default
-                            | Some false -> MessageAdmission.Queue
-                            | Some true -> MessageAdmission.RequireIdle idle_overrides
+                            if require_idle = Some true then
+                                MessageAdmission.RequireIdle idle_overrides
+                            else
+                                MessageAdmission.Default
                         target = target
                     })
 
@@ -211,7 +211,6 @@ let request: J.Codec<Request> =
              let idle, overrides =
                  match m.admission with
                  | MessageAdmission.Default -> None, None
-                 | MessageAdmission.Queue -> Some false, None
                  | MessageAdmission.RequireIdle overrides -> Some true, overrides
 
              writeMessage (m.id, (m.text, m.attachments, m.context_only, idle, overrides, m.target))

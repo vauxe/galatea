@@ -81,8 +81,6 @@ Remaining tasks in order.
 
 Keep exact file paths, identifiers, commands, and short code snippets where they matter. Respond with the summary text only and do not call any tools."""
 
-    let textOf parts = Part.text parts
-
     let internal recentTouchedFiles limit target (path: Message list) =
         path
         |> List.rev
@@ -157,7 +155,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         path
         |> List.choose (fun message ->
             match message.body with
-            | MessageBody.Input(Source.User, parts) -> Some(textOf parts)
+            | MessageBody.Input(Source.User, parts) -> Some(Part.text parts)
             | _ -> None)
         |> List.rev
         |> List.truncate count
@@ -195,9 +193,6 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | Outcome.Denied text -> [ header; Part.Text("Denied: " + text) ]
         | Outcome.Cancelled -> [ header; Part.Text "Cancelled before it started." ]
         | Outcome.Unknown text -> [ header; Part.Text("Result unknown: " + text) ]
-
-    /// A finished child Session's answer, from the last message of its path.
-    let childOutcome last = ChildReport.outcome last
 
     /// The question and optional choices of an `ask_user` call, within the bounds clients can display.
     let askUser (arguments: string) =

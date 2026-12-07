@@ -544,7 +544,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
         let running =
-            TerminalClient.runWithAvatar
+            TestTerminalClient.runWithAvatar
                 factory
                 device
                 terminal.Attachments
@@ -3402,7 +3402,15 @@ let tests =
                                 { X = 0; Y = 0; Width = 10; Height = 4 }
                             )
 
-                        bigPainter.PlaceGraphics(42, 0, 0, 4, 2, bigBase64, GraphicsFormat.KittyPng)
+                        bigPainter.PlaceGraphics(
+                            42,
+                            0,
+                            0,
+                            4,
+                            2,
+                            Ascii(Text.Encoding.ASCII.GetBytes bigBase64),
+                            GraphicsFormat.KittyPng
+                        )
 
                         let syncOpts =
                             { OutputOptions.Conservative with
@@ -5252,7 +5260,8 @@ let tests =
                                         avatar = Some current
                                     }
 
-                                ClientPreferences.save path defaults |> Result.defaultWith failtest
+                                ClientPresentationFixture.savePreferences path defaults
+                                |> Result.defaultWith failtest
 
                                 let savedAvatar () =
                                     (ClientPreferences.load path |> Result.defaultWith failtest).avatar.Value
@@ -5540,7 +5549,7 @@ let tests =
                                             cancellation.Cancel()
 
                                         do!
-                                            (TerminalClient.runWithAvatar
+                                            (TestTerminalClient.runWithAvatar
                                                 (fun _ _ -> failtest "disabled avatar must not initialize")
                                                 device
                                                 (ignore, frameCommitted)
@@ -6331,7 +6340,7 @@ let tests =
                                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
                                         let running =
-                                            TerminalClient.runWithAvatar
+                                            TestTerminalClient.runWithAvatar
                                                 factory
                                                 device
                                                 presentation.Attachments

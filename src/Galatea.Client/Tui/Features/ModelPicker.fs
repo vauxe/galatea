@@ -138,7 +138,7 @@ module internal ModelPicker =
         let editing = panel.settingField = Some FormField.CustomModel
 
         let act action =
-            send frame (PanelMsg.ModelPicker(ModelPickerMsg.Edit action))
+            renderDispatch frame (ClientAction.ModelPicker action)
 
         let select selection =
             send frame (PanelMsg.SelectModel selection)
@@ -190,7 +190,8 @@ module internal ModelPicker =
                     [
                         ModelSelection.Advanced,
                         PanelRowText.Plain "Model limits & advanced…",
-                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                        fun () ->
+                            renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false)))
                     ]
             ]
 
@@ -290,15 +291,15 @@ module internal ModelPicker =
                             None
                             [
                                 if noProviders then
-                                    yield
-                                        "setup",
-                                        "Setup…",
-                                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
+                                    yield "setup", "Setup…", fun () -> renderDispatch frame ClientAction.OpenSetup
 
                                     yield
                                         "advanced",
                                         "Model limits & advanced…",
-                                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                                        fun () ->
+                                            renderDispatch
+                                                frame
+                                                (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false)))
                                 else
                                     yield "custom", "Custom model…", fun () -> act (ModelPickerAction.EditCustom None)
                             ]
@@ -358,12 +359,12 @@ module internal ModelPicker =
             let refresh = " · R refresh"
 
             yield
-                renderMenuHint
-                    frame
-                    (if hasModels && hint.Length + refresh.Length + 4 <= frame.width then
-                         hint + refresh
-                     else
-                         hint)
+                menuHint (
+                    if hasModels && hint.Length + refresh.Length + 4 <= frame.width then
+                        hint + refresh
+                    else
+                        hint
+                )
         }
 
     let presentation (frame: PanelRenderFrame) (local: ModelPickerModel) =
@@ -420,7 +421,7 @@ module internal ModelPicker =
                 | Some provider ->
                     match frame.state.availableModels.TryFind provider |> Option.map _.state with
                     | Some(AvailableModelState.Loading _) -> ()
-                    | _ -> bindings.Bind("R", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Refresh))
+                    | _ -> bindings.Bind("R", fun () -> renderDispatch frame ClientAction.RefreshAvailableModels)
                 | _ -> ()
 
         view frame local

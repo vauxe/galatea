@@ -10,7 +10,7 @@ open FormWidgets
 
 module internal Profiles =
     let private action frame value =
-        send frame (PanelMsg.Profiles(ListInput.Invoke value))
+        renderDispatch frame (ClientAction.Detail value)
 
     let private command frame key label value =
         renderButton frame key label (fun () -> action frame value)
@@ -70,7 +70,7 @@ module internal Profiles =
                     frame
                     PanelList.Profiles
                     local.selected
-                    (ListInput.Select >> PanelMsg.Profiles >> send frame)
+                    (PanelMsg.SelectRow >> send frame)
                     frame.height
                     (Some empty)
                     [
@@ -91,7 +91,7 @@ module internal Profiles =
             PanelContent.build { yield mutedNote frame "Deleting…" }
         | ProfileDetail.ConfirmDelete name ->
             PanelContent.build {
-                renderBlastRadiusBanner frame ("Delete " + name + "?") ""
+                blastRadiusBanner frame.palette ("Delete " + name + "?")
 
                 buttons
                     [
@@ -100,7 +100,7 @@ module internal Profiles =
                         command frame "detail:confirm-delete" "Delete profile" DetailAction.DeleteProfile
                     ]
 
-                renderMenuHint frame "Tab switch · Enter confirm focused"
+                menuHint "Tab switch · Enter confirm focused"
             }
         | (ProfileDetail.New | ProfileDetail.Edit _) ->
             let isNew = detail = ProfileDetail.New

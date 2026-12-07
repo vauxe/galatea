@@ -340,7 +340,7 @@ module private TranscriptSnapshot =
 
     let textOf (entry: TranscriptEntry) region =
         match region with
-        | TranscriptRegion.Summary -> TranscriptSummaryLayout.summarySource entry
+        | TranscriptRegion.Summary -> entry.label
         | TranscriptRegion.Body -> entry.text
 
     let regionOf =
@@ -975,7 +975,7 @@ module private TranscriptSnapshot =
                 match findEntry snapshot position.entryId with
                 | None -> TranscriptPosition.Summary position
                 | Some entry ->
-                    let summary = TranscriptSummaryLayout.summarySource entry
+                    let summary = entry.label
 
                     let finish =
                         if position.offset >= summary.Length then
@@ -1200,7 +1200,7 @@ module private TranscriptSnapshot =
                             entryId = row.entryId
                             offset =
                                 findEntry snapshot row.entryId
-                                |> Option.map (fun entry -> (TranscriptSummaryLayout.summarySource entry).Length)
+                                |> Option.map (fun entry -> entry.label.Length)
                                 |> Option.defaultValue 0
                         }
                 else
@@ -1249,12 +1249,10 @@ module private TranscriptSnapshot =
         match current with
         | Some(TranscriptPosition.Summary source as currentPosition) when
             (findEntry snapshot source.entryId
-             |> Option.exists (fun entry ->
-                 source.offset < (TranscriptSummaryLayout.summarySource entry).Length
-                 || delta < 0))
+             |> Option.exists (fun entry -> source.offset < entry.label.Length || delta < 0))
             ->
             let entry = snapshot.entryIndex[source.entryId]
-            let summary = TranscriptSummaryLayout.summarySource entry
+            let summary = entry.label
             let mutable offset = source.offset
 
             for _ = 1 to abs delta do

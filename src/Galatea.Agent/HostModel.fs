@@ -63,7 +63,7 @@ module internal HostModel =
         }
 
     let private summaryText (turn: AssistantTurn) =
-        let text = Loop.textOf turn.parts
+        let text = Part.text turn.parts
 
         if not turn.calls.IsEmpty then
             Error "The model requested tools while summarizing."
@@ -183,7 +183,7 @@ module internal HostModel =
                 | Error error -> return Error error.message
                 | Ok turn ->
                     cancellation.ThrowIfCancellationRequested()
-                    let text = Loop.textOf turn.parts
+                    let text = Part.text turn.parts
 
                     if not turn.calls.IsEmpty then
                         return Error "The model requested tools for a text-only side question."

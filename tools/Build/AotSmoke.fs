@@ -32,7 +32,7 @@ let private verifyMcpRequests marker =
 
     require (calls = 3) $"Expected three stdio MCP tool calls, got {calls}"
 
-let private configure repo root data url terminal =
+let private configure token repo root data url terminal cli =
     task {
         let cfg = path data "config.json"
 
@@ -54,9 +54,22 @@ let private configure repo root data url terminal =
                 term.Send "\r"
                 do! term.Expect(@"environment\s*key\s*is\s*ready", 12.)
                 term.Send "\r"
-                do! term.Expect(@"Save\s*&\s*finish", 12.)
+                do! term.Expect(@"Save\s*&\s*launch", 12.)
                 term.Send "\u0013"
+                do! term.Expect(@"Model\s*saved", 12.)
+                let! status = cli [ "status"; "--json" ]
+                let host = (status |> parse |> field "pid").GetInt32()
+                term.Send "\u0003"
                 do! term.Finish()
+
+                // Setup attaches through the background host, which exits once its last client leaves.
+                do!
+                    until token 12. "Setup host did not exit" (fun () ->
+                        match waitPid host 1 with
+                        | Some(0, _) -> None
+                        | Some(_, 0) -> Some()
+                        | Some(_, status) -> failwithf "Setup host wait status %d" status
+                        | None -> invalidOp "Lost setup host wait status")
             }
 
         let config = readJson cfg
@@ -250,9 +263,13 @@ let run token repo binary root =
         let terminal args =
             new Terminal(executable, args, work, env, token)
 
-        do! configure repo root data server.Url terminal
+        do! configure token repo root data server.Url terminal cli
         let store = path data "agent/galatea.sqlite"
         Directory.CreateDirectory(path data "agent") |> ignore
+
+        // Replace the empty store the setup host created with the frozen golden store.
+        for suffix in [ "-wal"; "-shm" ] do
+            File.Delete(store + suffix)
 
         do
             use file = File.OpenRead(path repo "tests/Galatea.Agent.Tests/Golden/v3.sqlite.gz")

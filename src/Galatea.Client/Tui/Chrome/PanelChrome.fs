@@ -76,7 +76,7 @@ module internal PanelChrome =
                     yield key, fun () -> copyText text
                 for KeyValue(key, reader) in presentation.readers do
                     match key with
-                    | ReaderKey.Panel(_, _, _, Some slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
+                    | ReaderKey.Panel(_, _, slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
                         yield scope.key (PanelWidgets.readerKey slot), fun () -> copyReader key
                     | _ -> ()
             ]

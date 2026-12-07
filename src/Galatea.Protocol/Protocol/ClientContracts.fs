@@ -173,27 +173,19 @@ module HostStatusSnapshot =
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =
     {
-        session_id: string option
         query: string option
-        directory: string option
-        state: SessionRunState option
         include_ended: bool
         attention_only: bool
         cursor: string option
-        page_size: int option
     }
 
 module SessionsQuery =
     let empty =
         {
-            session_id = None
             query = None
-            directory = None
-            state = None
             include_ended = false
             attention_only = false
             cursor = None
-            page_size = None
         }
 
     let normalize (query: SessionsQuery) =
@@ -241,7 +233,6 @@ module ConversationQuery =
 type HistoryReadView =
     | InputDraft of RecordId
     | Context
-    | RequestPreview of offset: int
     | RecordText of record: RecordId * field: RecordField * range: HistoryRange
     | Conversation of ConversationQuery
 

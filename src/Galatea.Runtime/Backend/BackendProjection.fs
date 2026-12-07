@@ -84,13 +84,10 @@ module internal BackendProjection =
     /// Display text that introduces a compaction summary.
     let compactionPrefix = "Conversation summary through position "
 
-    let approveAnswer = QuestionSnapshot.approveAnswer
-    let denyAnswer = QuestionSnapshot.denyAnswer
-    let alwaysAnswer = QuestionSnapshot.alwaysAnswer
-
     let sessionText (SessionId id) = id
     let messageText (MessageId id) = id
     let taskText (TaskId id) = id
+    let groupText (GroupId id) = id
 
     let groupWorkspace =
         function
@@ -145,7 +142,6 @@ module internal BackendProjection =
                 value.topConsumers
                 |> List.map (fun consumer ->
                     {
-                        kind = consumer.kind
                         label = UnicodeText.prefixUtf8Bytes 256L consumer.label
                         estimated_tokens = consumer.estimatedTokens
                     })
@@ -193,8 +189,6 @@ module internal BackendProjection =
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
 
-    let textOf = Part.displayText
-
     let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
         | Part.TodoList items -> HistoryPart.Text(TodoItem.confirmation items), false
@@ -229,7 +223,7 @@ module internal BackendProjection =
 
     let private outcomeText =
         function
-        | Outcome.Returned parts -> textOf parts
+        | Outcome.Returned parts -> Part.displayText parts
         | Outcome.Failed text -> text
         | Outcome.Denied text -> "Denied: " + text
         | Outcome.Cancelled -> "Cancelled before it started."
@@ -576,7 +570,12 @@ module internal BackendProjection =
                     id = questionId task
                     kind = QuestionKind.Approval
                     text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
-                    options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else [])
+                    options =
+                        [ QuestionSnapshot.denyAnswer; QuestionSnapshot.approveAnswer ]
+                        @ (if rules.IsSome then
+                               [ QuestionSnapshot.alwaysAnswer ]
+                           else
+                               [])
                 }
         | _ -> None
 
@@ -587,11 +586,9 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ -> SessionRunState.Waiting
         | SessionState.Closed -> SessionRunState.Closed
 
-    let previewText = Part.previewText
-
     let preview firstUserParts =
         firstUserParts
-        |> Option.map (fun parts -> fst (capped 256L (previewText parts)))
+        |> Option.map (fun parts -> fst (capped 256L (Part.previewText parts)))
         |> Option.defaultValue ""
 
     let binding provider (settings: Settings) : BindingSnapshot =
@@ -628,7 +625,7 @@ module internal BackendProjection =
             revision = 0L
             instance = instance
             session = sessionText session.id
-            group_id = group |> Option.map (fun (GroupId id) -> id)
+            group_id = group |> Option.map groupText
             selector = session.selector |> Option.defaultValue (sessionText session.id)
             title =
                 session.title
@@ -859,9 +856,9 @@ module internal BackendProjection =
 
     let private searchable (stored: StoredMessage) =
         match stored.message.body with
-        | MessageBody.Input(_, parts) -> [ textOf parts ]
+        | MessageBody.Input(_, parts) -> [ Part.displayText parts ]
         | MessageBody.Assistant turn ->
-            textOf turn.parts :: (turn.reasoning |> Option.toList)
+            Part.displayText turn.parts :: (turn.reasoning |> Option.toList)
             @ (turn.calls |> List.collect (fun call -> [ call.name; call.arguments ]))
         | MessageBody.Result(_, TaskReply.Finished outcome) -> [ outcomeText outcome ]
         | MessageBody.Result _ -> []
@@ -1012,8 +1009,8 @@ module internal BackendProjection =
                 | None -> return! Error "This call has no retained diff."
             | RecordField.Reasoning, None, MessageBody.Assistant turn ->
                 return FieldText.Inline(defaultArg turn.reasoning "")
-            | RecordField.Text, None, MessageBody.Assistant turn -> return FieldText.Inline(textOf turn.parts)
-            | RecordField.Text, None, MessageBody.Input(_, parts) -> return FieldText.Inline(textOf parts)
+            | RecordField.Text, None, MessageBody.Assistant turn -> return FieldText.Inline(Part.displayText turn.parts)
+            | RecordField.Text, None, MessageBody.Input(_, parts) -> return FieldText.Inline(Part.displayText parts)
             | RecordField.Text, None, MessageBody.Summary text ->
                 return FieldText.Inline(compactionPrefix + string<int64> stored.sequence + ".\n\n" + text)
             | RecordField.Text, None, MessageBody.Notice text -> return FieldText.Inline text
@@ -1072,17 +1069,6 @@ module internal BackendProjection =
                     complete = next = total
                     text = text
                 }
-        }
-
-    /// A UTF-8 byte range of text that starts and ends on character boundaries.
-    let slice record field (text: string) (offset: int64) (maximum: int) =
-        result {
-            do! validTextRange offset maximum
-            let bytes = Encoding.UTF8.GetBytes text
-            let total = int64 bytes.Length
-            do! check (offset <= total) "Record text offset exceeds its length."
-            let start = int offset
-            return! sliceWindow record field offset maximum total bytes start (bytes.Length - start)
         }
 
     /// The text of a user input on the active chain, for restoring it to the composer.

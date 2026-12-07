@@ -38,12 +38,8 @@ module AgentDirectory =
             Path.Combine(directory, "keys", name.value + "-" + Guid.NewGuid().ToString("N") + ".key"))
         |> Result.mapError (fun _ -> "Invalid provider name for an API key file.")
 
-    type private ResourceAnchor = ResourceAnchor
-
-    let internal openDefaultConfig () =
-        typeof<ResourceAnchor>.Assembly.GetManifestResourceStream "Galatea.default-config.json"
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp "Missing bundled configuration.")
+    /// The `config.json` a new application directory starts with.
+    let internal defaultConfig = "{}\n"
 
     let internal installDefaults path =
         Directory.CreateDirectory(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
@@ -56,12 +52,10 @@ module AgentDirectory =
 
             try
                 do
-                    use source = openDefaultConfig ()
-
                     use output =
                         new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
-                    source.CopyTo output
+                    output.Write(Utf8.encode defaultConfig)
                     output.Flush true
 
                 try

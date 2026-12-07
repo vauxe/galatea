@@ -55,7 +55,18 @@ module internal PanelFocus =
             | ProfileDetail.ConfirmDelete _ -> [ button "detail:cancel-delete" ]
             | ProfileDetail.Loading _ -> []
         | PanelPage.Tools _ -> [ PanelList.Capabilities.terminalKey; entry FormField.CapabilityQuery ]
-        | _ -> PanelRouter.focusCandidates panel |> List.map _.local
+        | PanelPage.Status _ -> StatusPanelState.focusCandidates
+        | PanelPage.Rename _ -> Dialogs.Rename.focusCandidates
+        | PanelPage.Close -> Dialogs.Close.focusCandidates
+        | PanelPage.Leave -> Dialogs.Leave.focusCandidates
+        | PanelPage.Btw _ -> Dialogs.Btw.focusCandidates
+        | PanelPage.Context _ -> ContextPanelState.focusCandidates
+        | PanelPage.Call _ -> CallPanelState.focusCandidates
+        | PanelPage.Item item -> ItemPanelState.focusCandidates item
+        | PanelPage.Alerts -> AlertsPanelState.focusCandidates
+        | PanelPage.Rewind _ -> RewindState.focusCandidates
+        | PanelPage.Search _ -> SearchState.focusCandidates
+        | PanelPage.GroupEditor _ -> []
 
     let private candidates state (panel: ClientPanel) =
         localKeys state panel

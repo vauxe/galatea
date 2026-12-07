@@ -41,7 +41,7 @@ let hookTests =
                     [ "revise before tools"; "revise 1"; "revise 2"; "revise 3" ]
                     "each block feeds another request until the cap"
 
-                Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the fourth natural turn ends"
+                Expect.equal (sessionState f s.id) (Some SessionState.Idle) "the fourth natural turn ends"
             }
 
         testCaseTask "incomplete turns store partial output without replaying or executing tool calls"
@@ -82,7 +82,7 @@ let hookTests =
                     do! settle f
                     Expect.equal hooks 0 "incomplete turns do not run Stop hooks"
                     Expect.isEmpty (f.store.Tasks session.id) "no task was admitted"
-                    Expect.equal (f.host.State session.id) (Some SessionState.Idle) "the step ends cleanly"
+                    Expect.equal (sessionState f session.id) (Some SessionState.Idle) "the step ends cleanly"
 
                     match f.Bodies session.id with
                     | [ MessageBody.Input _; MessageBody.Assistant stored; MessageBody.Notice notice ] ->
@@ -103,7 +103,7 @@ let hookTests =
 
                         Expect.stringContains notice reason "visible incomplete-stop reason"
 
-                        match Loop.childOutcome (Some(MessageBody.Assistant stored)) with
+                        match ChildReport.outcome (Some(MessageBody.Assistant stored)) with
                         | Outcome.Failed text ->
                             Expect.stringContains text reason "child fails with the stop reason"
                             Expect.stringContains text "partial answer" "child keeps useful partial text"

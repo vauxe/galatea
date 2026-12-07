@@ -37,18 +37,7 @@ module internal PathPickerView =
         let controlKey = PanelKeys.button PanelKind.PathPicker >> context.scope.key
         let select = PathPickerAction.Select >> dispatch
 
-        let bindTree (bindings: Bindings) =
-            bindings.Bind("/", focusFilter)
-            let up = bindings.TryFind(KeyPress.Of Key.Up)
-
-            bindings.Bind(
-                KeyPress.Of Key.Up,
-                fun () ->
-                    if bindings.SelectedListIndex() |> Option.forall ((=) 0) then
-                        focusFilter ()
-                    else
-                        up |> Option.iter (fun run -> run ())
-            )
+        let bindTree = PanelWidgets.bindFilterKeys focusFilter
 
         let rows = PathPicker.tree picker.filter.Text picker |> List.toArray
 
@@ -177,11 +166,13 @@ module internal PathPickerView =
                         ]
 
                     yield
-                        PanelWidgets.listWithKey
+                        PanelWidgets.list
                             key
                             (max 1 (context.height - reserved))
                             picker.selectedPath
                             select
+                            Map.empty
+                            []
                             entries
                         |> Ui.bind (fun bindings ->
                             bindTree bindings

@@ -220,14 +220,14 @@ module internal Answers =
             | ActiveTaskState.WaitingForAnswer ->
                 do! check (not (String.IsNullOrWhiteSpace reply)) "The answer must not be empty."
                 return task.id, Approval.Reply reply
-            | ActiveTaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
+            | ActiveTaskState.WaitingForPermission directory when equals QuestionSnapshot.alwaysAnswer ->
                 let! rules =
                     BackendProjection.persistableRules context session task directory
                     |> ofOption "This call cannot be saved as a rule; approve it once instead."
 
                 return task.id, Approval.Always rules
-            | _ when equals BackendProjection.approveAnswer || equals "yes" -> return task.id, Approval.Once
-            | _ when equals BackendProjection.denyAnswer || equals "no" -> return task.id, Approval.Deny
+            | _ when equals QuestionSnapshot.approveAnswer || equals "yes" -> return task.id, Approval.Once
+            | _ when equals QuestionSnapshot.denyAnswer || equals "no" -> return task.id, Approval.Deny
             | _ -> return! Error "Unrecognized permission answer."
         }
 

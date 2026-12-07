@@ -89,7 +89,6 @@ let private group members : GroupSnapshot =
         title = "Review"
 
         archived = false
-        created_at = 0L
         updated_at = 0L
         latest_seq = 0L
         members = members
@@ -105,7 +104,6 @@ let private post (group: GroupSnapshot) seq sid handle content : GroupMessage =
             | None -> GroupSender.User
             | Some sid -> GroupSender.Agent(sid, GroupHandle.tryCreate handle |> Result.defaultWith failwith)
         content = content
-        created_at = seq
     }
 
 let private receipt message = GroupReply.Posted message
@@ -207,9 +205,12 @@ let private waiting handle prompt =
 let private manageGroup snapshot state =
     enter snapshot state |> fst |> manage (GroupAction.Manage snapshot.group_id)
 
+let private groupSummaries (state: ClientSnapshot) =
+    state.groupDirectory.Values |> Seq.choose _.summary |> List.ofSeq
+
 let private browserIds (state: ClientSnapshot) =
     match state.panel |> Option.map _.state with
-    | Some(PanelPage.Hub _) -> state.groupSummaries |> List.map _.group_id
+    | Some(PanelPage.Hub _) -> groupSummaries state |> List.map _.group_id
     | other -> failtestf "Expected Group list, got %O" other
 
 let private withPrivateRecovery (state: ClientSnapshot) =
@@ -448,7 +449,7 @@ let private unitTests =
                         ))
                         hub
 
-                Expect.equal (complete.groupSummaries |> List.map _.title) [ "Renamed" ] "Hub keeps the new title"
+                Expect.equal (groupSummaries complete |> List.map _.title) [ "Renamed" ] "Hub keeps the new title"
                 Expect.equal (complete.groupView original.group_id).Value.snapshot.title "Renamed" "detail agrees"
 
             testCase "Group deletion on Host A does not hide the same ID on Host B"
@@ -501,7 +502,7 @@ let private unitTests =
                 let complete =
                     note (ServerFrame.Reply(next, HostReply.Group(GroupReply.Listed([ summary ], None)))) partial
 
-                Expect.sequenceEqual (complete.groupSummaries |> List.map _.member_count) [ 2L ] "one complete row"
+                Expect.sequenceEqual (groupSummaries complete |> List.map _.member_count) [ 2L ] "one complete row"
             testCase "idle Group Ctrl+C clears a draft and exits on an empty composer"
             <| fun () ->
                 let group, _ =
@@ -639,7 +640,8 @@ let private unitTests =
                 let _, latest = act ClientAction.CopyLatest opened
                 Expect.contains latest (ClientEffect.Copy("group", "copied reply")) "latest reply targets the group"
 
-                let selected = (TextEditor "composer selection").SelectAll()
+                let selected =
+                    (TextEditor "composer selection").MoveDocumentStart().MoveDocumentEnd(true)
 
                 let opened =
                     apply (ClientAction.SetEditor(ClientState.composerKey opened, selected)) opened
@@ -1067,13 +1069,12 @@ let private unitTests =
 
 
                             terminalLink = None
-                            nextCompanionDisplay = fun display -> display.Next
                             nextCompanionCharacter = None
                             renderAvatar = None
                         }
 
                     let render () =
-                        TerminalClientView.render inputs state
+                        ClientPresentationFixture.renderView inputs state
                         |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
 
                     let app, running = startView terminal render token
@@ -1171,13 +1172,12 @@ let private unitTests =
 
 
                             terminalLink = None
-                            nextCompanionDisplay = fun display -> display.Next
                             nextCompanionCharacter = None
                             renderAvatar = None
                         }
 
                     let render () =
-                        TerminalClientView.render inputs state
+                        ClientPresentationFixture.renderView inputs state
                         |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
 
                     let app, running = startView terminal render token
@@ -2558,7 +2558,7 @@ let private exitJourney =
                         }
 
                     let running =
-                        TerminalClient.runWith
+                        TestTerminalClient.runWith
                             terminal.Device
                             terminal.Attachments
                             (fun _ -> Ok())
@@ -2694,7 +2694,7 @@ let private interactions =
                     let view = TestPresentation(132, 34)
 
                     let running =
-                        TerminalClient.runWith
+                        TestTerminalClient.runWith
                             view.Device
                             view.Attachments
                             (fun _ -> Ok())
@@ -3117,7 +3117,7 @@ let private managementJourney =
                     let cwd = Directory.GetCurrentDirectory()
 
                     let running =
-                        TerminalClient.runWith
+                        TestTerminalClient.runWith
                             terminal.Device
                             terminal.Attachments
                             (fun _ -> Ok())
@@ -3272,7 +3272,7 @@ let private managementJourney =
                     let cwd = System.IO.Directory.GetCurrentDirectory()
 
                     let running =
-                        TerminalClient.runWith
+                        TestTerminalClient.runWith
                             terminal.Device
                             terminal.Attachments
                             (fun _ -> Ok())
@@ -3502,13 +3502,12 @@ let private permissionFocusJourney =
 
 
                                 terminalLink = None
-                                nextCompanionDisplay = fun display -> display.Next
                                 nextCompanionCharacter = None
                                 renderAvatar = None
                             }
 
                         let app, running =
-                            startView terminal (fun () -> TerminalClientView.render inputs state) token
+                            startView terminal (fun () -> ClientPresentationFixture.renderView inputs state) token
 
                         do!
                             (withAsyncCleanup
@@ -3568,13 +3567,12 @@ let private noticeJourney =
 
 
                             terminalLink = None
-                            nextCompanionDisplay = fun display -> display.Next
                             nextCompanionCharacter = None
                             renderAvatar = None
                         }
 
                     let app, running =
-                        startView terminal (fun () -> TerminalClientView.render inputs state) token
+                        startView terminal (fun () -> ClientPresentationFixture.renderView inputs state) token
 
                     do!
                         withAsyncCleanup
@@ -3846,12 +3844,12 @@ let private workspaceAndCockpit =
                 let subscribed, _ = subscribe refreshed live
 
                 Expect.equal
-                    live.groupSummaries
+                    (groupSummaries live)
                     (List.map GroupSummary.ofSnapshot [ updated; other ])
                     "the live snapshot replaces the matching summary"
 
                 Expect.equal
-                    subscribed.groupSummaries
+                    (groupSummaries subscribed)
                     (List.map GroupSummary.ofSnapshot [ refreshed; other ])
                     "the subscription snapshot also refreshes the matching summary"
 

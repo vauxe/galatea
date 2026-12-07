@@ -57,7 +57,7 @@ module internal StageController =
             enqueue: (unit -> unit) -> Task<unit>,
             post: ClientEvent -> unit,
             createAvatar: AvatarOptions -> (unit -> unit) -> AvatarView,
-            companionGlyphAtlas: Lazy<GlyphFitter.Template array> option,
+            renderCompanion: (CompanionRenderRequest -> TerminalFrame.Image) option,
             cancellation: CancellationToken
         ) =
         let act action = post (ClientEvent.Act action)
@@ -83,7 +83,7 @@ module internal StageController =
             preferencesPath
             |> Option.map (fun path -> Path.Combine(Path.GetDirectoryName path |> nonNull, "companions"))
 
-        let companion = new CompanionView(invalidate, ?glyphAtlas = companionGlyphAtlas)
+        let companion = new CompanionView(invalidate, ?renderFrame = renderCompanion)
 
         let mutable companionDiscoveryProgress: ClientProgress option = None
 
@@ -313,11 +313,6 @@ module internal StageController =
                     ))
                 |> Option.orElseWith (fun () -> companionBackdrop |> Option.map (fun backdrop _ _ _ -> Some backdrop))
 
-            let companionDisplays =
-                CellDisplay.Ordered
-                |> List.map (fun mode -> mode, companion.NextDisplay mode)
-                |> Map.ofList
-
             let nextCompanionCharacter =
                 match state.preferences.avatar, state.interaction.avatar with
                 | None, Some { uiHidden = true } ->
@@ -335,7 +330,7 @@ module internal StageController =
                 | Some caps when caps.RemoteSession -> Some "over SSH/Mosh"
                 | _ -> None
 
-            framePalette, terminalLink, companionDisplays, nextCompanionCharacter, renderAvatar
+            framePalette, terminalLink, nextCompanionCharacter, renderAvatar
 
         member _.NotifyUserActivity() = director.NotifyUserActivity()
 

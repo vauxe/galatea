@@ -73,27 +73,6 @@ let private connectTerminal (connect: unit -> Task<Result<IClientConnection, str
                 return Error detail
     }
 
-let private launchAttached autoSetup selector =
-    let directory = AgentDirectory.defaultPath ()
-
-    let connect () =
-        connectTerminal (fun () -> connectHost true CancellationToken.None) (fun observe connection ->
-            match selector with
-            | None -> Task.FromResult(Ok None)
-            | Some name ->
-                task {
-                    let! session = CliRequest.namedSession observe connection CancellationToken.None name
-                    return Result.map Some session
-                })
-
-    TerminalClient.runWithStartup
-        (SetupCommand.services directory true)
-        autoSetup
-        (Path.Combine(directory, "tui.json"))
-        (Directory.GetCurrentDirectory())
-        connect
-        CancellationToken.None
-
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
         task {
@@ -213,15 +192,16 @@ let private withShutdownAsync (work: CancellationToken -> Task<'value>) =
         return! work shutdown.Token
     }
 
-let private finish (execution: Task<Result<unit, string>>) =
-    match execution.GetAwaiter().GetResult() with
+let private finish (outcome: Result<unit, string>) =
+    match outcome with
     | Ok() -> 0
     | Error detail ->
         Console.Error.WriteLine($"galatea: {detail}")
         2
 
-let private attachSelected selection =
-    let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
+/// Opens the terminal client on the selected Session in the background host, starting it if needed.
+let private attachTerminal setupLaunch selection =
+    let directory = AgentDirectory.defaultPath ()
 
     let workdir =
         match selection with
@@ -239,12 +219,13 @@ let private attachSelected selection =
             })
 
     TerminalClient.runWithStartup
-        (SetupCommand.services (AgentDirectory.defaultPath ()) true)
-        false
-        preferences
+        (SetupCommand.services directory)
+        setupLaunch
+        (Path.Combine(directory, "tui.json"))
         workdir
         connect
         CancellationToken.None
+    |> _.GetAwaiter().GetResult()
     |> finish
 
 let private print options =
@@ -274,7 +255,7 @@ let private print options =
 
         let outcome = execution.GetAwaiter().GetResult()
         output.Finish outcome
-        Task.FromResult outcome |> finish)
+        finish outcome)
 
 let private printHostStatus (status: HostStatusSnapshot) =
     let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
@@ -389,12 +370,13 @@ let private status watch json =
                     with :? OperationCanceledException when cancellation.IsCancellationRequested ->
                         return Ok()
                 })
+            |> _.GetAwaiter().GetResult()
             |> finish
 
         with :? OperationCanceledException when cancellation.IsCancellationRequested ->
             0)
 
-let private listWorktrees send cursor pageSize json =
+let private listWorktrees send cursor json =
     task {
         let jsonRows = ResizeArray<WorktreeSnapshot>()
         let mutable cursor = cursor
@@ -403,7 +385,7 @@ let private listWorktrees send cursor pageSize json =
         let mutable outcome = None
 
         while outcome.IsNone do
-            match! send (WorktreeRequest.List(cursor, pageSize)) with
+            match! send (WorktreeRequest.List cursor) with
             | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, next)))) ->
                 if json then
                     jsonRows.AddRange rows
@@ -453,7 +435,7 @@ let private worktrees request json =
             CliRequest.send connection CancellationToken.None (Request.Worktree(Guid.NewGuid().ToString("N"), request))
 
         match request with
-        | WorktreeRequest.List(cursor, size) -> listWorktrees send cursor size json
+        | WorktreeRequest.List cursor -> listWorktrees send cursor json
         | _ ->
             task {
                 match! send request with
@@ -496,6 +478,7 @@ let private worktrees request json =
                 | Ok _ -> return Error Response.mismatch
                 | Error reason -> return Error reason
             })
+    |> _.GetAwaiter().GetResult()
     |> finish
 
 let private deleteSession selector force =
@@ -512,6 +495,7 @@ let private deleteSession selector force =
         }
 
     withHost true CancellationToken.None (CliRequest.withNamedSession selector CancellationToken.None delete)
+    |> _.GetAwaiter().GetResult()
     |> finish
 
 let private host background =
@@ -536,7 +520,9 @@ let private host background =
             else
                 None
 
-        finish (AgentBackend.start Composition.services directory idleExit beforeStart ready shutdown))
+        AgentBackend.start Composition.services directory idleExit beforeStart ready shutdown
+        |> _.GetAwaiter().GetResult()
+        |> finish)
 
 let private usage (output: TextWriter) =
     output.WriteLine
@@ -552,7 +538,7 @@ let private usage (output: TextWriter) =
         "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."
 
     output.WriteLine
-        "  galatea setup           Configure a provider, model, and optional companion before opening a workspace."
+        "  galatea setup           Open a new conversation with the setup wizard for a provider, model, and companion."
 
     output.WriteLine "  galatea -c, --continue   Attach to the most recent open root Session in the working directory."
     output.WriteLine "  galatea -r, --resume <selector>  Attach to a specific Session."
@@ -565,7 +551,6 @@ let private usage (output: TextWriter) =
     output.WriteLine "    --workdir <dir>  Override the working directory or the directory searched by --continue."
     output.WriteLine "    --provider <name>  --model <id>  --effort <level>"
     output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
-    output.WriteLine "  galatea debug request <session> [--json]  Preview the request at the current head."
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
     output.WriteLine "  galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]  Apply a sealed checkout."
     output.WriteLine "  galatea worktrees [list] [--json]  Inspect managed checkouts."
@@ -662,25 +647,13 @@ let private printMigration directory (report: WorkspaceMigrationReport) =
             Console.WriteLine($"  permissions.{reminder.section}: {reminder.rule}")
 
 let private run arguments =
-    let complete =
-        function
-        | Ok() -> 0
-        | Error detail ->
-            Console.Error.WriteLine($"galatea: {detail}")
-            2
-
-    let interactive launch =
+    let attach setupLaunch selection =
         if Console.IsInputRedirected || Console.IsOutputRedirected then
-            complete (Error "Use galatea -p for non-interactive runs.")
+            finish (Error "Use galatea -p for non-interactive runs.")
         else
-            launch ()
-
-    let attach autoSetup selector =
-        interactive (fun () -> (launchAttached autoSetup selector).GetAwaiter().GetResult() |> complete)
+            attachTerminal setupLaunch selection
 
     match arguments with
-    | [| "--help" |]
-    | [| "-h" |]
     | [| "help" |]
     | [| "auth" |] ->
         usage Console.Out
@@ -688,15 +661,13 @@ let private run arguments =
     | args when CliArgs.isHelp args ->
         usage Console.Out
         0
-    | args when Array.tryHead args = Some "setup" ->
-        match CliArgs.setup args with
-        | Error reason -> complete (Error reason)
-        | Ok() -> SetupCommand.run CancellationToken.None |> finish
-    | [| "auth"; action |] -> AuthCommands.run action None |> complete
-    | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> complete
+    | [| "setup" |] -> attach SetupLaunch.Always SessionSelection.New
+    | args when Array.tryHead args = Some "setup" -> finish (Error "Usage: galatea setup")
+    | [| "auth"; action |] -> AuthCommands.run action None |> finish
+    | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> finish
     | [| "backup"; destination |] when not (destination.StartsWith("-", StringComparison.Ordinal)) ->
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
-        | Error detail -> complete (Error detail)
+        | Error detail -> finish (Error detail)
         | Ok() ->
             Console.WriteLine($"Backup saved to {Path.GetFullPath destination}.")
             Console.WriteLine("It includes every Session's history and Session files.")
@@ -710,7 +681,7 @@ let private run arguments =
         let directory = AgentDirectory.defaultPath ()
 
         match Maintenance.restore directory source with
-        | Error detail -> complete (Error detail)
+        | Error detail -> finish (Error detail)
         | Ok() ->
             Console.WriteLine($"Backup restored to {directory}.")
 
@@ -726,62 +697,51 @@ let private run arguments =
             )
 
             0
-    | [||] -> attach true None
-    | [| "attach" |] -> attach false None
+    | [||] -> attach SetupLaunch.WhenUnconfigured SessionSelection.New
+    | [| "attach" |] -> attach SetupLaunch.Manual SessionSelection.New
     | [| "attach"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
-        attach false (Some selector)
-    | args when args[0] = "attach" -> complete (Error "Usage: galatea attach [session]")
-    | args when args[0] = "backup" -> complete (Error "Usage: galatea backup <destination>")
-    | args when args[0] = "restore" -> complete (Error "Usage: galatea restore <source>")
+        attach SetupLaunch.Manual (SessionSelection.Resume selector)
+    | args when args[0] = "attach" -> finish (Error "Usage: galatea attach [session]")
+    | args when args[0] = "backup" -> finish (Error "Usage: galatea backup <destination>")
+    | args when args[0] = "restore" -> finish (Error "Usage: galatea restore <source>")
     | args when Array.tryHead args = Some "migrate" ->
         match CliArgs.migrate args with
-        | Error reason -> complete (Error reason)
+        | Error reason -> finish (Error reason)
         | Ok options ->
             let directory = AgentDirectory.defaultPath ()
 
             match Maintenance.migrate directory options.oldDirectory options.newDirectory options.dryRun with
-            | Error detail -> complete (Error detail)
+            | Error detail -> finish (Error detail)
             | Ok report ->
                 printMigration directory report
                 0
-    | args when Array.tryHead args = Some "debug" ->
-        match CliArgs.debugRequest args with
-        | Error reason -> complete (Error reason)
-        | Ok(session, json) ->
-            withShutdown (fun cancellation ->
-                withHost
-                    false
-                    cancellation
-                    (CliRequest.withNamedSession session cancellation (fun id ->
-                        DebugRequest.run id json Console.Out cancellation))
-                |> finish)
     | args when Array.tryHead args = Some "worktrees" ->
         match CliArgs.worktrees args with
         | Ok(request, json) -> worktrees request json
-        | Error reason -> complete (Error reason)
+        | Error reason -> finish (Error reason)
     | [| "status" |] -> status false false
     | [| "status"; "--watch" |] -> status true false
     | [| "status"; "--json" |] -> status false true
     | [| "status"; "--json"; "--watch" |]
     | [| "status"; "--watch"; "--json" |] -> status true true
-    | args when args[0] = "status" -> complete (Error "Usage: galatea status [--watch] [--json]")
+    | args when args[0] = "status" -> finish (Error "Usage: galatea status [--watch] [--json]")
     | [| "delete"; session |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
         deleteSession session false
     | [| "delete"; "--force"; session |]
     | [| "delete"; session; "--force" |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
         deleteSession session true
-    | args when args[0] = "delete" -> complete (Error "Usage: galatea delete <session> [--force]")
-    | [| "list" |] -> listSessions () |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "stop" |] -> stop None |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | args when args[0] = "delete" -> finish (Error "Usage: galatea delete <session> [--force]")
+    | [| "list" |] -> listSessions().GetAwaiter().GetResult() |> finish
+    | [| "stop" |] -> (stop None).GetAwaiter().GetResult() |> finish
     | [| "stop"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
-        stop (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | args when args[0] = "stop" -> complete (Error "Usage: galatea stop [session]")
+        (stop (Some selector)).GetAwaiter().GetResult() |> finish
+    | args when args[0] = "stop" -> finish (Error "Usage: galatea stop [session]")
     | [| "host" |] -> host false
     | [| "host"; "--background" |] -> host true
     | args when args |> Array.exists (fun arg -> arg.StartsWith("-", StringComparison.Ordinal)) ->
         match CliArgs.parse (Directory.GetCurrentDirectory()) args with
-        | Error reason -> complete (Error reason)
-        | Ok(CliInvocation.Attach selection) -> interactive (fun () -> attachSelected selection)
+        | Error reason -> finish (Error reason)
+        | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection
         | Ok(CliInvocation.Print options) -> print options
     | _ ->
         usage Console.Error

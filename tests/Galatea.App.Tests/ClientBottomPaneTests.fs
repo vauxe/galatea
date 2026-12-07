@@ -250,7 +250,6 @@ let private existingTests =
                         }
 
                     let shown = footer 40 state
-                    Expect.equal shown.action (Some FooterAction.Reconnect) "recovery stays actionable"
                     Expect.equal shown.context "Offline" "the footer reports the connection state"
                     Expect.equal (ClientState.composerEditor state).Text "中文 draft" "presentation is read-only"
 
@@ -478,7 +477,7 @@ module private Presentation =
                                 action = ClientAction.OpenShortcuts
                             }
 
-                        let completion = CommandCompletion.updateQuery "" [ choice ] CommandCompletion.empty
+                        let completion = CommandCompletion.ofQuery "" [ choice ]
                         let view = CommandResults.canvas palette true width 1 completion ignore ignore
                         (ClientAvatarFixture.draw width 1 view).RowText 0
 
@@ -508,7 +507,7 @@ module private Presentation =
                         }
 
                     let complete query =
-                        CommandCompletion.updateQuery query [ disabled; active ] CommandCompletion.empty
+                        CommandCompletion.ofQuery query [ disabled; active ]
 
                     let completion = complete "stop"
 

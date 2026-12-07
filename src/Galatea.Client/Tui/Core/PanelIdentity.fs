@@ -105,4 +105,4 @@ type ReaderSlot =
 type ReaderKey =
     | Conversation of conversation: string
     | Group of groupId: string
-    | Panel of scope: PanelId * conversation: string * panel: PanelKind * slot: ReaderSlot option
+    | Panel of scope: PanelId * conversation: string * slot: ReaderSlot

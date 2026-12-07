@@ -112,3 +112,23 @@ module internal StoreRecovery =
 
     let childReport child parts =
         MessageBody.Input(Source.Peer(PeerOrigin.Session child), parts)
+
+    /// Queues the child's unreported final answer to its open parent and returns the parent.
+    let deliverChildReport tx childId now allowClosedAutoClose =
+        match sessionIn tx childId with
+        | Some child when
+            (not child.closed || (allowClosedAutoClose && child.autoClose))
+            && child.parent.IsSome
+            ->
+            match unreportedHead tx childId with
+            | Some head ->
+                ChildReport.parts head.body
+                |> Option.bind (fun parts ->
+                    markChildReported tx childId head.id
+
+                    parentForReport tx child
+                    |> Option.map (fun parent ->
+                        queueMessage tx parent.id 1L None None (childReport childId parts) now |> ignore
+                        parent.id))
+            | None -> None
+        | _ -> None

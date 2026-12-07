@@ -85,8 +85,7 @@ let privateChildTests =
                             tools = Set.add "write" (settings PermissionMode.Bypass).tools
                         }
 
-                let invoke calls =
-                    send f parent.id (StoreJson.encodeCalls calls)
+                let invoke calls = send f parent.id (encodeCalls calls)
 
                 let result id =
                     f.Bodies parent.id
@@ -1201,7 +1200,7 @@ let privateChildTests =
                 let _, parts =
                     reports root.id |> List.filter (fst >> (=) child.id) |> List.exactlyOne
 
-                Expect.stringContains (Loop.textOf parts) "final answer is unknown" "interruption report"
+                Expect.stringContains (Part.text parts) "final answer is unknown" "interruption report"
 
                 let logs () =
                     [ root.id; parent.id; child.id ] |> List.map f.store.Log

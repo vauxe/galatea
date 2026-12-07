@@ -351,7 +351,7 @@ let private existingTests =
 
                         ClientTransition.update
                             0L
-                            (ClientEvent.Act(ClientAction.PanelMessage(scope, PanelMsg.Rename RenameMsg.Submit)))
+                            (ClientEvent.Act(ClientAction.PanelGesture(scope, [ ClientAction.RenameSession ])))
                             edited
 
                     let invalid = rename "title" initial |> fst

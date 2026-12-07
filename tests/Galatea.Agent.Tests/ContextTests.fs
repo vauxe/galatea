@@ -73,9 +73,6 @@ let private auditEntries (messages: Message list) =
         | MessageBody.Assistant turn -> Some(CacheAuditEntry.Assistant(message.id, turn.model, turn.usage))
         | _ -> None)
 
-let private tree messages =
-    messages |> List.map (fun (m: Message) -> m.id, m) |> Map.ofList
-
 let private ids path =
     path |> List.map (fun (m: Message) -> let (MessageId id) = m.id in id)
 
@@ -199,25 +196,6 @@ let tests =
                             (((compose None 1000L |> Result.defaultWith failtest).Contains title))
                             "never-used state is omitted"
 
-                    testCase "path follows parents from the head, oldest first"
-                    <| fun () ->
-                        let messages =
-                            tree
-                                [
-                                    message "a" None (user "one")
-                                    message "b" (Some "a") (assistant 0L "two")
-                                    message "c" (Some "b") (user "three")
-                                    message "x" (Some "a") (user "abandoned branch")
-                                ]
-
-                        Expect.equal
-                            (ids (Context.path messages (Some(MessageId "c"))))
-                            [ "a"; "b"; "c" ]
-                            "active branch"
-
-                        Expect.equal (ids (Context.path messages (Some(MessageId "x")))) [ "a"; "x" ] "other branch"
-                        Expect.isEmpty (Context.path messages None) "empty Session"
-
                     testCase "cache audit compares adjacent reported inputs within summary and model boundaries"
                     <| fun () ->
                         let recorded id model input read write =
@@ -302,20 +280,6 @@ let tests =
                         Expect.isEmpty rows "cold branch"
                         Expect.isNone empty.latestHitRate "no latest usage"
                         Expect.isNone empty.overallHitRate "no overall usage"
-
-                    testCase "path starts at the latest summary"
-                    <| fun () ->
-                        let messages =
-                            tree
-                                [
-                                    message "a" None (user "old")
-                                    message "s1" (Some "a") (MessageBody.Summary "first")
-                                    message "b" (Some "s1") (user "middle")
-                                    message "s2" (Some "b") (MessageBody.Summary "second")
-                                    message "c" (Some "s2") (user "new")
-                                ]
-
-                        Expect.equal (ids (Context.path messages (Some(MessageId "c")))) [ "s2"; "c" ] "latest boundary"
 
                     testCase "a reported input count anchors the estimate"
                     <| fun () ->
@@ -699,7 +663,7 @@ let tests =
                         Expect.isNone (Context.trimForCompaction [ turn ]) "one message"
                         Expect.isNone (Context.trimForCompaction [ turn; reply ]) "only an orphaned result would remain"
 
-                    testCase "the transcript records all message bodies, input sources, and parts in plain text"
+                    testCase "the transcript records all message bodies and parts in plain text"
                     <| fun () ->
                         let text = "雪\nlet path = \"C:\\work\\a.fs\"\t"
                         let preview = "preview\nsecond line"
@@ -751,33 +715,24 @@ let tests =
                                 message "m9" None (MessageBody.Notice "Interrupted.")
                             ]
 
-                        let header number role =
-                            $"### [%d{number}] %s{role} (m%d{number}, 1970-01-01T00:00:00.0000000+00:00)\n"
-
                         let expected =
                             [
-                                header 1 "user"
-                                + text
+                                text
                                 + "\n[saved: results/more.txt]\n"
                                 + preview
                                 + "\n[image: files/test.png (image/png)]"
-                                header 2 "assistant" + text + "\n[tool_call c: read " + arguments + "]"
-                                header 3 "tool"
-                                + "[tool_result c]\n"
-                                + text
-                                + "\n[saved: results/more.txt]\n"
-                                + preview
-                                header 4 "tool" + "[tool_result c]\n[started job: tasks/job.out]"
-                                header 5 "session:child" + "report"
-                                header 6 "task:job" + "finished"
-                                header 7 "system:hook" + "feedback"
-                                header 8 "summary" + "[summary]\n" + earlier
-                                header 9 "notice" + "[notice]\nInterrupted."
+                                text + "\n[tool_call c: read " + arguments + "]"
+                                "[tool_result c]\n" + text + "\n[saved: results/more.txt]\n" + preview
+                                "[tool_result c]\n[started job: tasks/job.out]"
+                                "report"
+                                "finished"
+                                "feedback"
+                                "[summary]\n" + earlier
+                                "[notice]\nInterrupted."
                             ]
-                            |> String.concat "\n\n"
 
                         Expect.equal
-                            (Transcript.formatMessages messages)
+                            (messages |> List.map (fun message -> Transcript.formatBody message.body))
                             expected
                             "message text, arguments, and paths are literal"
 
@@ -797,15 +752,14 @@ let tests =
                             ] do
                             let reply = TaskReply.Finished outcome
 
-                            let transcript =
-                                Transcript.formatMessages [ message "r" None (MessageBody.Result("c", reply)) ]
+                            let transcript = Transcript.formatBody (MessageBody.Result("c", reply))
 
                             let suffix =
                                 expected |> Option.map (fun text -> "\n" + text) |> Option.defaultValue ""
 
-                            Expect.stringEnds
+                            Expect.equal
                                 transcript
-                                ("\n[tool_result c]" + suffix)
+                                ("[tool_result c]" + suffix)
                                 "the transcript uses the same outcome text"
 
                     testCase "history requires one bounded SQL string"
@@ -845,9 +799,7 @@ let tests =
                     testCase "transcripts preserve long multiline message bodies"
                     <| fun () ->
                         let body = String('x', 239) + "😀\n\tend"
-                        let transcript = Transcript.formatMessages [ message "long" None (user body) ]
-                        Expect.stringStarts transcript "### [1] user (long, " "message header"
-                        Expect.stringEnds transcript ("\n" + body) "complete message text"
+                        Expect.equal (Transcript.formatBody (user body)) body "complete message text"
 
                     testCase "offered tools are sorted by ordinal name after selection and child eligibility checks"
                     <| fun () ->

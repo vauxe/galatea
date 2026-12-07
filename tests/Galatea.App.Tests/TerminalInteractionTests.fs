@@ -667,9 +667,9 @@ let private completionTests =
                         }
                     ]
 
-                let original = CommandCompletion.empty |> CommandCompletion.updateQuery "" choices
+                let original = CommandCompletion.ofQuery "" choices
                 let moved = original |> CommandCompletion.select 1
-                let narrowed = original |> CommandCompletion.updateQuery "help" choices
+                let narrowed = CommandCompletion.ofQuery "help" choices
 
                 Expect.equal
                     (CommandCompletion.selected original |> Option.map _.name)
@@ -686,43 +686,6 @@ let private completionTests =
                     [ "Help" ]
                     "querying returns independent filtered matches"
 
-            testCase "completion keeps the selected command when choices reorder"
-            <| fun _ ->
-                let choice name =
-                    {
-                        name = name
-                        description = name
-                        disabledReason = None
-                        action = name
-                    }
-
-                let moved =
-                    CommandCompletion.empty
-                    |> CommandCompletion.updateQuery "" [ choice "new"; choice "sessions"; choice "settings" ]
-                    |> CommandCompletion.select 1
-
-                Expect.equal
-                    (CommandCompletion.selected moved |> Option.map _.name)
-                    (Some "sessions")
-                    "Down selects Sessions"
-
-                let reordered =
-                    moved
-                    |> CommandCompletion.updateQuery "" [ choice "settings"; choice "new"; choice "sessions" ]
-
-                Expect.equal
-                    (CommandCompletion.selected reordered |> Option.map _.name)
-                    (Some "sessions")
-                    "reorder retains selection"
-
-                let removed =
-                    reordered
-                    |> CommandCompletion.updateQuery "" [ choice "settings"; choice "new" ]
-
-                Expect.equal
-                    (CommandCompletion.selected removed |> Option.map _.name)
-                    (Some "new")
-                    "removed choice resets to the alphabetically first item"
             testCase "completion finds actions by name and description"
             <| fun _ ->
                 let choices =
@@ -736,8 +699,7 @@ let private completionTests =
                     ]
 
                 for query in [ "SESSION"; "new"; "conversation" ] do
-                    let completion =
-                        CommandCompletion.empty |> CommandCompletion.updateQuery query choices
+                    let completion = CommandCompletion.ofQuery query choices
 
                     Expect.equal (CommandCompletion.selected completion |> Option.map _.name) (Some "New session") query
 
@@ -862,7 +824,7 @@ let private editorSuspendTest =
                     result.Task.WaitAsync cancellation
 
                 let running =
-                    TerminalClient.runWithEffects
+                    TestTerminalClient.runWithEffects
                         (Some edit)
                         None
                         presentation.Device
@@ -1106,7 +1068,7 @@ let private editorSocketBurstTest =
                     }
 
                 let running =
-                    TerminalClient.runWithEffects
+                    TestTerminalClient.runWithEffects
                         (Some edit)
                         None
                         device
@@ -1713,7 +1675,7 @@ let private pendingImagesTest =
                     Task.FromResult(Ok(Some(path n, Path.GetFileName(path n))))
 
                 let running =
-                    TerminalClient.runWithEffects
+                    TestTerminalClient.runWithEffects
                         None
                         (Some read)
                         presentation.Device
@@ -1869,10 +1831,13 @@ let private committedFrameTests =
                         let x, y = frame.FindText("◇ Galatea").Value
                         frame.Cell(x, y).Value.Foreground
 
-                    Expect.equal (ClientPreferences.save path preferences) (Ok()) "write the initial theme"
+                    Expect.equal
+                        (ClientPresentationFixture.savePreferences path preferences)
+                        (Ok())
+                        "write the initial theme"
 
                     let running =
-                        TerminalClient.runWithPreferences
+                        TestTerminalClient.runWithPreferences
                             presentation.Device
                             presentation.Attachments
                             (fun _ -> Ok())
@@ -2552,7 +2517,7 @@ let tests =
                                 let presentation = TestPresentation(columns, lines)
 
                                 let running =
-                                    TerminalClient.runWith
+                                    TestTerminalClient.runWith
                                         presentation.Device
                                         presentation.Attachments
                                         (fun _ -> Ok())
@@ -2986,7 +2951,7 @@ let tests =
                             let presentation = TestPresentation()
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     presentation.Device
                                     presentation.Attachments
                                     (fun _ -> Ok())
@@ -3099,7 +3064,7 @@ let tests =
                                 let presentation = TestPresentation()
 
                                 let running =
-                                    TerminalClient.runWith
+                                    TestTerminalClient.runWith
                                         presentation.Device
                                         presentation.Attachments
                                         (fun _ -> Error "No graphical clipboard session is available.")
@@ -3333,7 +3298,7 @@ let tests =
                                 let presentation = TestPresentation(background = (0xfauy, 0xf8uy, 0xf5uy))
 
                                 let running =
-                                    TerminalClient.runWithPreferences
+                                    TestTerminalClient.runWithPreferences
                                         presentation.Device
                                         presentation.Attachments
                                         (fun _ -> Ok())
@@ -3777,8 +3742,7 @@ let tests =
                                         cancellation.Token
                                         "filtered sessions"
                                         (function
-                                         | Request.Sessions(_, query) ->
-                                             query.query = Some "src/project" && query.directory.IsNone
+                                         | Request.Sessions(_, query) -> query.query = Some "src/project"
                                          | _ -> false)
 
                                 do!
@@ -3832,7 +3796,7 @@ let tests =
                                     let presentation = TestPresentation()
 
                                     let running =
-                                        TerminalClient.runWith
+                                        TestTerminalClient.runWith
                                             presentation.Device
                                             presentation.Attachments
                                             (fun _ -> Error "No graphical clipboard session is available.")

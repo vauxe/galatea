@@ -17,9 +17,6 @@ type HistoryPage =
 type SearchMsg =
     | Edit of TextEditor
     | Select of string
-    | Submit of cursor: string option
-    | Reveal of RecordId * entry: string
-    | Unavailable
 
 [<NoComparison>]
 type SearchState =
@@ -49,9 +46,5 @@ module internal SearchState =
 
     let update message (state: SearchState) =
         match message with
-        | SearchMsg.Edit editor -> { state with query = editor }, PanelOutcome.Stay
-        | SearchMsg.Select id -> { state with selected = Some id }, PanelOutcome.Stay
-        | SearchMsg.Submit cursor -> state, PanelOutcome.Route(HostIntent.SearchHistory cursor)
-        | SearchMsg.Reveal(record, entry) -> state, PanelOutcome.Route(HostIntent.RevealSearchHit(record, entry))
-        | SearchMsg.Unavailable ->
-            state, PanelOutcome.Route(HostIntent.Notice "The full message for this result is unavailable.")
+        | SearchMsg.Edit editor -> { state with query = editor }
+        | SearchMsg.Select id -> { state with selected = Some id }

@@ -53,7 +53,6 @@ type MessageTarget =
 [<RequireQualifiedAccess>]
 type MessageAdmission =
     | Default
-    | Queue
     | RequireIdle of IdleOverrides option
 
 type Message =
@@ -286,8 +285,6 @@ module Response =
         | ServerFrame.Reply(_, HostReply.History(session, HistoryReply.Conversation page)) ->
             List.forall (fun (row: MessageSnapshot) -> row.session = session) page.messages
             && List.forall (fun (row: TaskSnapshot) -> row.session = session) page.tasks
-        | ServerFrame.Reply(_, HostReply.History(session, HistoryReply.RequestPreview preview)) ->
-            preview.preview_at_current_head.session = session
         | ServerFrame.Reply(_, HostReply.Group(GroupReply.History page)) -> GroupHistory.advances 0L page
         | _ -> true
 
@@ -319,12 +316,7 @@ module Response =
                 target = detail.session
             | Request.Rename(_, rename), ServerFrame.Reply(_, HostReply.Renamed(target)) -> rename.session_id = target
             | Request.DeleteSession(_, name, _), ServerFrame.Reply(_, HostReply.Deleted(target, _)) -> name = target
-            | Request.Sessions(_, query), ServerFrame.Reply(_, HostReply.Sessions(page)) ->
-                match query.session_id, page.entries with
-                | None, _
-                | Some _, [] -> true
-                | Some id, [ entry ] -> entry.snapshot.session = id
-                | Some _, _ -> false
+            | Request.Sessions _, ServerFrame.Reply(_, HostReply.Sessions _)
             | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _ | SettingsRequest.Reload)),
               ServerFrame.Reply(_, HostReply.Settings _)
             | Request.HostStatus _, ServerFrame.Reply(_, HostReply.HostStatus _)

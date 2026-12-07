@@ -20,7 +20,7 @@ module ClientTransition =
         match state.panel, state.coveredPanels with
         | Some { state = PanelPage.Setup _ }, _ -> state, []
         | panel, covered ->
-            let wizard, work = SetupWizard.start true state.setupData
+            let wizard, work = SetupWizard.start state.setupData
 
             let openPage =
                 match panel, covered with
@@ -44,7 +44,7 @@ module ClientTransition =
             { next with
                 active = ActiveSurface.Session next.selected
                 groupReturn = None
-                setupAutoOpen = false
+                setupLaunch = SetupLaunch.Manual
             }
             |> OmniPalette.clear
             |> openPage (PanelPage.Setup wizard),
@@ -198,14 +198,19 @@ module ClientTransition =
         let changed, effects = ClientActions.finish state changed effects
 
         let changed, setupEffects =
-            if changed.setupAutoOpen && configurationReadyForSetup changed then
-                let checkedSetup = { changed with setupAutoOpen = false }
+            match changed.setupLaunch with
+            | SetupLaunch.WhenUnconfigured
+            | SetupLaunch.Always as launch when configurationReadyForSetup changed ->
+                let checkedSetup =
+                    { changed with
+                        setupLaunch = SetupLaunch.Manual
+                    }
 
-                match changed.active with
-                | ActiveSurface.Session _ when modelUnconfigured changed -> startSetup checkedSetup
+                match changed.active, launch with
+                | ActiveSurface.Session _, SetupLaunch.Always -> startSetup checkedSetup
+                | ActiveSurface.Session _, _ when modelUnconfigured changed -> startSetup checkedSetup
                 | _ -> checkedSetup, []
-            else
-                changed, []
+            | _ -> changed, []
 
         let effects = effects @ setupEffects
         let changed = ComposerTray.reconcile state changed |> Stage.reconcile
@@ -325,11 +330,7 @@ module ClientTransition =
         | ClientEvent.PathsFound _ -> composer event |> Option.defaultValue (state, [])
         | ClientEvent.Act(ClientAction.AcceptOmni _ | ClientAction.SetOmniEditor _ | ClientAction.MoveOmni _ | ClientAction.ToggleOmniPalette | ClientAction.OpenOmniPalette | ClientAction.CloseOmniPalette) ->
             OmniPalette.route act finish event state |> Option.defaultValue (state, [])
-        | ClientEvent.Act(ClientAction.PanelMessage(scope, message)) ->
-            let route actions next =
-                List.fold (fun current action -> thenAct action current) (next, []) actions
-
-            finish (actPanelMessage route scope message)
+        | ClientEvent.Act(ClientAction.PanelMessage(scope, message)) -> finish (actPanelMessage scope message)
         | ClientEvent.Act(ClientAction.PanelGesture(scope, actions)) ->
             if
                 ComposerTray.visiblePanel state
@@ -513,7 +514,7 @@ module ClientTransition =
                 let next, effects =
                     querySettings None RequestContext.Default SettingsRequest.Reload state
 
-                next, ClientEffect.ReloadThemes :: effects)
+                next, ClientEffect.ReloadCompanionPacks :: ClientEffect.ReloadThemes :: effects)
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
         | ClientEvent.Act(ClientAction.Detail action) ->
             let apply (state: ClientSnapshot) =
@@ -558,6 +559,10 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.OpenSettingChoice field) -> finish (openSettingChoice field)
         | ClientEvent.Act ClientAction.SubmitBackdropDim -> finish submitBackdropDim
         | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)
+        | ClientEvent.Act ClientAction.RenameSession -> finish actRenameSession
+        | ClientEvent.Act ClientAction.CloseSession -> finish (actSessionControl ControlRequest.Close)
+        | ClientEvent.Act(ClientAction.Leave stop) -> finish (actLeave stop)
+        | ClientEvent.Act(ClientAction.OpenCall call) -> finish (actOpenCall call)
         | ClientEvent.Act ClientAction.SearchCapabilities ->
             finish (fun state -> refreshCapabilities ((pageText FormField.CapabilityQuery "" state).Trim()) state)
         | ClientEvent.Act(ClientAction.ToggleTool name) -> finish (Tools.toggleTool name)
@@ -795,7 +800,7 @@ module ClientTransition =
                         match key with
                         | ReaderKey.Group target
                         | ReaderKey.Conversation target
-                        | ReaderKey.Panel(_, target, _, _) -> target
+                        | ReaderKey.Panel(_, target, _) -> target
 
                     admit target (Some(key, reader)) None effect result
                 | _ -> current, effect :: kept)

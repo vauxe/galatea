@@ -5,12 +5,13 @@ open Galatea.Terminal
 open PanelWidgets
 
 module internal AlertsPanel =
-    let view (context: PanelRenderContext<AlertsMsg>) (state: ClientSnapshot) panel dismiss dispatch =
-        let button key label message =
-            PanelWidgets.button context.scope key label (fun () -> context.dispatch message)
+    let view (frame: PanelRenderFrame) =
+        let state = frame.state
 
-        let display =
-            PanelWidgets.reader state panel context.palette context.width context.height dismiss dispatch ""
+        let button key label action =
+            PanelWidgets.button frame.panel.keyScope key label (fun () -> renderDispatch frame action)
+
+        let display = PanelWidgets.reader frame ""
 
         let unconfirmed =
             state.pending
@@ -39,11 +40,11 @@ module internal AlertsPanel =
             yield display ReaderSlot.Summary "" (ClientState.noticeDetails state)
 
             if state.feedback.notice.IsSome then
-                yield button "dismiss-notice" "Hide notice" AlertsMsg.Hide
+                yield button "dismiss-notice" "Hide notice" ClientAction.DismissNotice
 
             if not otherSurfaces.IsEmpty then
                 yield
-                    (PanelWidgets.note context.palette ("Recovered drafts in " + String.concat ", " otherSurfaces + "."))
+                    (PanelWidgets.note frame.palette ("Recovered drafts in " + String.concat ", " otherSurfaces + "."))
 
             for id, recovered in visible do
                 yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
@@ -53,31 +54,34 @@ module internal AlertsPanel =
                         Wrap
                         [
                             [
-                                TerminalTheme.fieldLabelSpan context.palette "Delivery: "
+                                TerminalTheme.fieldLabelSpan frame.palette "Delivery: "
                                 Ui.span
                                     (safeDisplay recovered.admission.label)
-                                    (TerminalTheme.foreground context.palette.Foreground)
+                                    (TerminalTheme.foreground frame.palette.Foreground)
                             ]
                         ]
 
                 yield
                     buttons
                         [
-                            button ("restore-recovered:" + id) "Restore to empty composer" (AlertsMsg.RestoreDraft id)
-                            button ("copy-recovered:" + id) "Copy" (AlertsMsg.CopyDraft id)
+                            button
+                                ("restore-recovered:" + id)
+                                "Restore to empty composer"
+                                (ClientAction.RestoreRecovered id)
+                            button ("copy-recovered:" + id) "Copy" (ClientAction.CopyRecovered id)
                         ]
 
             if state.connected then
                 for id in unconfirmed do
-                    yield button ("retry-admission:" + id) "Retry message" (AlertsMsg.Retry id)
+                    yield button ("retry-admission:" + id) "Retry message" (ClientAction.RetryPending id)
             elif not unconfirmed.IsEmpty then
-                yield PanelWidgets.note context.palette "Reconnect before retrying unconfirmed messages."
+                yield PanelWidgets.note frame.palette "Reconnect before retrying unconfirmed messages."
 
             if state.reconnecting then
-                yield PanelWidgets.note context.palette "Reconnecting…"
+                yield PanelWidgets.note frame.palette "Reconnecting…"
 
             elif not state.connected then
-                yield button "reconnect" "Reconnect" AlertsMsg.Reconnect
+                yield button "reconnect" "Reconnect" ClientAction.Reconnect
 
         }
         |> PanelWidgets.sheet "Alerts" "Tab actions · Enter run"

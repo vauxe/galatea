@@ -282,7 +282,7 @@ let tests =
                             use host = Host.Start(store, config, cancellation = cancellation.Token)
 
                             let session =
-                                host.CreateSession(settings PermissionMode.Bypass)
+                                host.CreateSession(store, settings PermissionMode.Bypass)
                                 |> Result.defaultWith failtest
 
                             model.Reply(fun _ ->
@@ -297,7 +297,7 @@ let tests =
 
                             try
                                 do! entered[0].Task.WaitAsync within
-                                let! stepsIdle = host.WhenStepsIdle within
+                                let! stepsIdle = whenStepsIdle host store within
                                 Expect.isTrue stepsIdle "the model has received handles for the batch"
                                 let _, running, pending, limit = host.RuntimeMetrics()
                                 Expect.equal (running, pending, limit) (1, 2, 1) "one shared effective capacity"
@@ -427,7 +427,7 @@ let tests =
                     execute
                         "CREATE TRIGGER refuse_settle BEFORE UPDATE OF done ON tasks WHEN NEW.done=1 BEGIN SELECT RAISE(ABORT,'suspended settle fault'); END"
 
-                    let steps = f.host.WhenStepsIdle within
+                    let steps = whenStepsIdle f.host f.store within
                     finish.SetResult()
 
                     try
@@ -748,7 +748,7 @@ let tests =
                             (f.host.SendContext(s.id, Source.System "test", [ Part.Text "late" ]))
                             "no context write"
 
-                        Expect.isError (f.host.CreateSession(settings PermissionMode.Ask)) "no new roots"
+                        Expect.isError (f.host.CreateSession(f.store, settings PermissionMode.Ask)) "no new roots"
                         Expect.isError (f.host.PostGroupMessage(g, "late", GroupDispatch.NoteOnly)) "no post"
 
                         Expect.throwsT<ObjectDisposedException>
@@ -800,7 +800,7 @@ let tests =
                         do! interrupt.WaitAsync within
                         finishModel.SetResult()
 
-                        let! settled = f.host.WhenStepsIdle within
+                        let! settled = whenStepsIdle f.host f.store within
                         Expect.isTrue settled "the interrupted step settled while the callback was held"
 
                         let! idle = f.host.WhenIdle TimeSpan.Zero
@@ -827,7 +827,8 @@ let tests =
                             Host.Start(store, config, shutdownDrainWait = TimeSpan.FromMilliseconds 20.)
 
                         let session =
-                            host.CreateSession(settings PermissionMode.Ask) |> Result.defaultWith failtest
+                            host.CreateSession(store, settings PermissionMode.Ask)
+                            |> Result.defaultWith failtest
 
                         let entered, cancelled, release = signal (), signal (), signal ()
 
@@ -917,7 +918,10 @@ let tests =
 
                         try
                             do! entered.Task.WaitAsync within
-                            let other = Task.Run(fun () -> f.host.CreateSession(settings PermissionMode.Ask))
+
+                            let other =
+                                Task.Run(fun () -> f.host.CreateSession(f.store, settings PermissionMode.Ask))
+
                             let! created = other.WaitAsync(TimeSpan.FromSeconds 2.)
                             Expect.isOk created "another Session does not wait for disk I/O"
 
@@ -1023,7 +1027,9 @@ let tests =
                         do! Task.Delay 50
 
                         let! other =
-                            Task.Run(fun () -> f.host.CreateSession selected).WaitAsync(TimeSpan.FromSeconds 2.)
+                            Task
+                                .Run(fun () -> f.host.CreateSession(f.store, selected))
+                                .WaitAsync(TimeSpan.FromSeconds 2.)
 
                         Expect.isOk
                             other
@@ -1098,7 +1104,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "waiting" [])
                     send f session.id "go"
 
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "both batches answer while the shell is still blocked"
                     do! entered.Task.WaitAsync within
 

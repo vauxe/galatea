@@ -268,6 +268,3 @@ module HttpBody =
             use! stream = withDeadline timeout ct content.ReadAsStreamAsync
             return! withReader timeout ct stream (readEvents maxEventChars maxBytes onData)
         }
-
-    let readSseEvents maxEventChars maxBytes content onData ct =
-        readSseEventsWith None maxEventChars maxBytes content onData ct

@@ -51,7 +51,7 @@ let observationTests =
                         (fun () -> f.host.ObserveSession(s.id) |> ignore)
                         "the oversized preview must be read from SQLite again")
 
-                Expect.equal f.host.CachedObservationCount 1 "the token costs stay cached"
+                Expect.equal f.host.Runtime.CachedObservationCount 1 "the token costs stay cached"
 
             testCaseTask "a cold observation cannot repopulate the cache after a rewind or close"
             <| fun () ->
@@ -85,7 +85,10 @@ let observationTests =
 
                             let invalidate =
                                 task {
-                                    Expect.equal f.host.CachedObservationCount 0 "the cold rebuild is still in flight"
+                                    Expect.equal
+                                        f.host.Runtime.CachedObservationCount
+                                        0
+                                        "the cold rebuild is still in flight"
 
                                     if close then
                                         f.host.Close s.id
@@ -100,12 +103,16 @@ let observationTests =
 
                         let! observed = observing.WaitAsync within
                         Expect.equal observed.Value.summary.session.head (Some head) "the captured snapshot is returned"
-                        Expect.equal f.host.CachedObservationCount 0 "invalidation prevents publishing the capture"
+
+                        Expect.equal
+                            f.host.Runtime.CachedObservationCount
+                            0
+                            "invalidation prevents publishing the capture"
 
                         Expect.isSome (f.host.ObserveSession s.id) "a fresh observation can still run"
 
                         Expect.equal
-                            f.host.CachedObservationCount
+                            f.host.Runtime.CachedObservationCount
                             (if close then 0 else 1)
                             "only an open Session caches"
                 }
@@ -319,13 +326,22 @@ let observationTests =
                                 toolSnapshot = fun () -> tools
                             })
 
+                    // An empty fork is the client root path that caches a prepared instruction length.
+                    let rootId = SessionId "prepared"
+
                     let s =
-                        f.host.CreateSession(
+                        f.host.CreateRootFork(
                             { settings PermissionMode.Ask with
                                 instructions = Some "session prefix"
                                 tools = Set.singleton "probe"
                             },
-                            preparedInstructionLength = 17
+                            rootId,
+                            "prepared",
+                            None,
+                            Set.empty,
+                            rootId,
+                            [],
+                            17
                         )
                         |> Result.defaultWith failtest
 
@@ -438,7 +454,7 @@ let observationTests =
 
                     expectObservation f hot "refresh the active entry" |> ignore
                     create () |> ignore
-                    Expect.equal f.host.CachedObservationCount 256 "the observation cache is bounded"
+                    Expect.equal f.host.Runtime.CachedObservationCount 256 "the observation cache is bounded"
 
                     withUnreadableBody f coldHead (fun () ->
                         Expect.throws
@@ -450,9 +466,13 @@ let observationTests =
 
                     expectObservation f cold "the evicted entry rebuilds from SQLite" |> ignore
                     f.host.Close hot
-                    Expect.equal f.host.CachedObservationCount 255 "close drops the estimate"
+                    Expect.equal f.host.Runtime.CachedObservationCount 255 "close drops the estimate"
                     expectObservation f hot "closed Sessions are still observable" |> ignore
-                    Expect.equal f.host.CachedObservationCount 255 "closed observations never repopulate the cache"
+
+                    Expect.equal
+                        f.host.Runtime.CachedObservationCount
+                        255
+                        "closed observations never repopulate the cache"
 
                     let! deleted = f.host.Delete(hot, false)
                     Expect.equal deleted (Ok [ hot ]) "delete closes out the stored Session"
@@ -461,6 +481,6 @@ let observationTests =
                     let! removed = f.host.Delete(cold, true)
                     Expect.equal removed (Ok [ cold ]) "force delete removes the open session"
                     Expect.isNone (f.host.ObserveSession cold) "deletion removes the stored Session"
-                    Expect.equal f.host.CachedObservationCount 254 "deletion purges its estimate"
+                    Expect.equal f.host.Runtime.CachedObservationCount 254 "deletion purges its estimate"
                 }
         ]

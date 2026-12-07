@@ -140,6 +140,9 @@ let private profileTests =
             testCase "composes only offered tool contracts and supports a byte-exact bare prompt"
             <| fun () ->
                 withDirectorySync "role-instructions-" (fun root ->
+                    let build directory settings tools =
+                        AgentInstructions.buildKey directory (InstructionKey.create settings tools)
+
                     let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
                     File.WriteAllText(Path.Combine(root, "AGENTS.md"), "global guidance")
                     File.WriteAllText(Path.Combine(work, "AGENTS.md"), "workspace guidance")
@@ -150,7 +153,7 @@ let private profileTests =
                     let text = "Speak candidly. \r\n"
 
                     let styled =
-                        AgentInstructions.build
+                        build
                             root
                             { settings work with
                                 profile = Some "editor"
@@ -168,7 +171,7 @@ let private profileTests =
                     Expect.stringContains styled "workspace guidance" "normal workspace load"
 
                     let raw =
-                        AgentInstructions.build
+                        build
                             root
                             { settings work with
                                 rawPrompt = true
@@ -179,7 +182,7 @@ let private profileTests =
                     Expect.equal raw text "bare prompt skips all other text"
 
                     let ordinary =
-                        AgentInstructions.build
+                        build
                             root
                             { settings work with
                                 instructions = Some text
@@ -261,7 +264,7 @@ let private profileServiceTests =
                             mode = PermissionMode.Ask
                         }
 
-                    let source = service.Host.CreateSession(settings) |> ok
+                    let source = service.Host.CreateSession(service.Store, settings) |> ok
 
                     service.Store.ActivateTools(source.id, [ "mounted"; "deselected" ])
                     |> ok
@@ -358,7 +361,12 @@ let private profileServiceTests =
                         }
 
                     let root =
-                        service.Host.CreateSession(settings, id = SessionId "profile-root", selector = "profile-root")
+                        service.Host.CreateSession(
+                            service.Store,
+                            settings,
+                            id = SessionId "profile-root",
+                            selector = "profile-root"
+                        )
                         |> ok
 
                     let child =
@@ -405,7 +413,9 @@ let private profileServiceTests =
             testCase "backend error receipts have the same target over in-process and socket protocols"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let session = service.Host.CreateSession(settings service.Directory) |> ok
+                    let session =
+                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+
                     let id = BackendProjection.sessionText session.id
 
                     let query =
@@ -451,7 +461,8 @@ let private profileServiceTests =
             testCase "host status splits a single Session by task ID and preserves its full waiting state"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+                    let root =
+                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
 
                     service.Store.Append(
                         root.id,
@@ -519,8 +530,15 @@ let private profileServiceTests =
             <| fun () ->
                 withProfileService (fun service _ ->
                     let settings = settings service.Directory
-                    service.Host.CreateSession(settings, id = SessionId "aaa") |> ok |> ignore
-                    let golden = service.Host.CreateSession(settings, id = SessionId "golden") |> ok
+
+                    service.Host.CreateSession(service.Store, settings, id = SessionId "aaa")
+                    |> ok
+                    |> ignore
+
+                    let golden =
+                        service.Host.CreateSession(service.Store, settings, id = SessionId "golden")
+                        |> ok
+
                     let now = DateTimeOffset.UtcNow
                     let turn = service.Store.Append(golden.id, MessageBody.Notice "turn", now)
 
@@ -559,7 +577,10 @@ let private profileServiceTests =
             <| fun () ->
                 withProfileService (fun service _ ->
                     let settings = settings service.Directory
-                    let root = service.Host.CreateSession(settings, id = SessionId "middle") |> ok
+
+                    let root =
+                        service.Host.CreateSession(service.Store, settings, id = SessionId "middle")
+                        |> ok
 
                     let child =
                         service.Store.CreateSession(
@@ -571,7 +592,9 @@ let private profileServiceTests =
                         )
                         |> ok
 
-                    let other = service.Host.CreateSession(settings, id = SessionId "other") |> ok
+                    let other =
+                        service.Host.CreateSession(service.Store, settings, id = SessionId "other")
+                        |> ok
 
                     let next cursor =
                         service.HostStatus(cursor, Some 1, CancellationToken.None) |> ok
@@ -595,7 +618,8 @@ let private profileServiceTests =
                     let settings = settings service.Directory
 
                     let statusSession =
-                        service.Host.CreateSession(settings, title = String('<', 180000)) |> ok
+                        service.Host.CreateSession(service.Store, settings, title = String('<', 180000))
+                        |> ok
 
                     let status = service.HostStatus(None, None, CancellationToken.None) |> ok
 
@@ -621,6 +645,7 @@ let private profileServiceTests =
                 withProfileService (fun service _ ->
                     let create selector =
                         service.Host.CreateSession(
+                            service.Store,
                             settings service.Directory,
                             id = Selectors.session selector,
                             selector = selector
@@ -663,7 +688,9 @@ let private profileServiceTests =
             testCase "deletion waits for an ordinary mutation and observes cancellation while waiting"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+                    let root =
+                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+
                     let target = BackendProjection.sessionText root.id
 
                     let release =
@@ -697,7 +724,10 @@ let private profileServiceTests =
             <| fun () ->
                 withProfileService (fun service _ ->
                     use caller = new CancellationTokenSource()
-                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+
+                    let root =
+                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+
                     let writer = service.Store.ConnectionHandles[0]
                     // closeSession has updated the Session row when it begins sealing owned worktrees.
                     let trace =
@@ -785,7 +815,7 @@ let private profileServiceTests =
                 for fault in [ "copy"; "append" ] do
                     withProfileService (fun service _ ->
                         let settings = settings service.Directory
-                        let source = service.Host.CreateSession(settings) |> ok
+                        let source = service.Host.CreateSession(service.Store, settings) |> ok
 
                         service.Store.Append(
                             source.id,
@@ -1066,7 +1096,7 @@ let private profileServiceTests =
                                 mode = PermissionMode.Ask
                             }
 
-                        let session = service.Host.CreateSession(settings) |> ok
+                        let session = service.Host.CreateSession(service.Store, settings) |> ok
                         service.Host.Send(session.id, [ Part.Text "start" ]) |> ok |> ignore
 
                         try
@@ -1086,13 +1116,17 @@ let private profileServiceTests =
             testCase "side questions refuse a reserved fork target before it receives its history"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let source = service.Host.CreateSession(settings service.Directory) |> ok
+                    let source =
+                        service.Host.CreateSession(service.Store, settings service.Directory) |> ok
+
                     let target = Selectors.session "copying"
 
                     service.ChangeSessions(
                         [ source.id; target ],
                         fun () ->
-                            service.Host.CreateSession(source.settings, id = target) |> ok |> ignore
+                            service.Host.CreateSession(service.Store, source.settings, id = target)
+                            |> ok
+                            |> ignore
 
                             let answer =
                                 AgentRequests.handle
@@ -1265,7 +1299,7 @@ let private input (request: ModelRequest) =
     |> List.rev
     |> List.tryPick (fun message ->
         match message.body with
-        | MessageBody.Input(_, parts) -> Some(BackendProjection.textOf parts)
+        | MessageBody.Input(_, parts) -> Some(Part.displayText parts)
         | _ -> None)
     |> Option.defaultValue ""
 
@@ -1488,7 +1522,7 @@ let private wireTests =
 
                 let invalidNotice =
                     (TestJson.currentFrame
-                        """{"type":"event","event":"group.message","data":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}""")
+                        """{"type":"event","event":"group.message","data":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi"}}""")
 
                 Expect.isError (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes invalidNotice) "old actor"
         ]
@@ -1529,7 +1563,7 @@ let private creationTests =
                                             |> ok
                                             |> ignore
 
-                                        let a = service.Host.CreateSession(settings root) |> ok
+                                        let a = service.Host.CreateSession(service.Store, settings root) |> ok
 
                                         let! saved =
                                             ask service (GroupRequest.Create("Équipe", [ sessionSpec a "Reviewer" ]))
@@ -1569,8 +1603,8 @@ let private creationTests =
                         do!
                             withService store root (fun _ _ _ -> failtest "editing does not wake work") (fun service ->
                                 task {
-                                    let a = service.Host.CreateSession(settings root) |> ok
-                                    let b = service.Host.CreateSession(settings root) |> ok
+                                    let a = service.Host.CreateSession(service.Store, settings root) |> ok
+                                    let b = service.Host.CreateSession(service.Store, settings root) |> ok
 
                                     let! opened =
                                         ask service (GroupRequest.Create("Before", [ sessionSpec a "alpha" ]))
@@ -1878,6 +1912,7 @@ let private routingTests =
                                             for i in 1..17 ->
                                                 let session =
                                                     service.Host.CreateSession(
+                                                        service.Store,
                                                         { settings root with
                                                             tools = Set.singleton BuiltInTool.GroupPost
                                                         }
@@ -2592,8 +2627,8 @@ let private admission =
                 do!
                     withService store directory (fun req _ _ -> Task.FromResult(reply req "done")) (fun service ->
                         task {
-                            let a = service.Host.CreateSession(settings directory) |> ok
-                            let b = service.Host.CreateSession(settings directory) |> ok
+                            let a = service.Host.CreateSession(service.Store, settings directory) |> ok
+                            let b = service.Host.CreateSession(service.Store, settings directory) |> ok
                             let sid = BackendProjection.sessionText a.id
 
                             let! opened =
@@ -2661,12 +2696,12 @@ let private admission =
                                         }
                                     ))
 
-                            service.CloseSession b.id
+                            service.Host.Close b.id
                             let! refused = coordinator ()
                             Expect.isError refused "closed coordinator refuses the original dispatch"
 
                             Expect.isEmpty
-                                (service.Host.GroupHistory(GroupId gid, 0L, 100))
+                                (service.Store.GroupHistory(GroupId gid, 0L, 100))
                                 "failed posts do not reach the timeline"
                         })
             })
@@ -2781,8 +2816,8 @@ exec {{realGit}} "$@"
                                 (fun req _ _ -> Task.FromResult(reply req "done"))
                                 (fun service ->
                                     task {
-                                        let a = service.Host.CreateSession(settings repo) |> ok
-                                        let b = service.Host.CreateSession(settings repo) |> ok
+                                        let a = service.Host.CreateSession(service.Store, settings repo) |> ok
+                                        let b = service.Host.CreateSession(service.Store, settings repo) |> ok
 
                                         let sendId id (session: Session) =
                                             AgentRequests.handle

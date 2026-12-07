@@ -28,7 +28,6 @@ type InputDraft = { input: string; text: string }
 
 type ContextConsumerSnapshot =
     {
-        kind: string
         label: string
         estimated_tokens: int64
     }
@@ -50,82 +49,6 @@ type CacheAuditSnapshot =
         total_usage: ContextSpendSnapshot
         estimated_prior_input_shortfall: int64
         notable_shortfalls: int
-    }
-
-type RedactedContent =
-    {
-        redaction: string
-        bytes: int64
-        sha256: string
-    }
-
-type RequestToolSnapshot =
-    {
-        label: string
-        name_bytes: int64
-        name_sha256: string
-        description: RedactedContent
-        schema: RedactedContent
-    }
-
-type RequestMessageSnapshot =
-    {
-        message: string
-        role: string
-        cleared: bool
-        text_bytes: int64
-        image_parts: int
-        media_bytes: int64 option
-        payload: RedactedContent
-    }
-
-[<RequireQualifiedAccess>]
-type CacheComparisonSnapshot =
-    | Reset of reason: string
-    | Comparable of estimated_prior_input_shortfall: int64
-
-type CacheTurnSnapshot =
-    {
-        message: string
-        model_sha256: string
-        usage: ContextSpendSnapshot
-        hit_rate: float option
-        comparison: CacheComparisonSnapshot
-    }
-
-type RequestPreviewHead =
-    {
-        session: string
-        head: string option
-        model: string
-        provider: string option
-        permission_mode: SessionPermissionMode
-        summary_boundary: string option
-        prefix_frozen: bool
-        instructions: RedactedContent
-        catalog_sha256: string
-        queued_ids_sha256: string
-        queued_count: int
-        suspended_tool_turn: bool
-        prospective_compaction: bool
-        estimated_input: int64
-        anchored_to_reported: bool
-        cutoff: string option
-        reserved_output: int64
-        context_window: int64
-        cache_audit: CacheAuditSnapshot
-    }
-
-type RequestPreviewSnapshot =
-    {
-        preview_at_current_head: RequestPreviewHead
-        offset: int
-        next_offset: int option
-        tools: RequestToolSnapshot list
-        messages: RequestMessageSnapshot list
-        queued: RequestMessageSnapshot list
-        cache_turns: CacheTurnSnapshot list
-        notes: string list
     }
 
 type ContextBreakdownSnapshot =
@@ -152,7 +75,6 @@ type ContextBreakdownSnapshot =
 [<RequireQualifiedAccess>]
 type HistoryReply =
     | InputDraft of draft: InputDraft
-    | RequestPreview of preview: RequestPreviewSnapshot
     | Context of breakdown: ContextBreakdownSnapshot
     | Conversation of page: ConversationPage
     | RecordText of slice: RecordTextSlice
@@ -160,7 +82,6 @@ type HistoryReply =
 module HistoryReply =
     let matches request reply =
         match request, reply with
-        | HistoryReadView.RequestPreview offset, HistoryReply.RequestPreview preview -> preview.offset = offset
         | HistoryReadView.InputDraft record, HistoryReply.InputDraft draft -> record.value = draft.input
         | HistoryReadView.Context, HistoryReply.Context _
         | HistoryReadView.Conversation _, HistoryReply.Conversation _ -> true

@@ -191,19 +191,6 @@ module Context =
     let microcompactThresholdChars = 1_000
     let microcompactTargetPercent = 80L
 
-    /// The active path: from the head back to the latest Summary, oldest first.
-    /// Queued input is not part of the tree until it is attached.
-    let path (messages: Map<MessageId, Message>) (head: MessageId option) =
-        let rec walk current acc =
-            match current |> Option.bind (fun id -> Map.tryFind id messages) with
-            | None -> acc
-            | Some message ->
-                match message.body with
-                | MessageBody.Summary _ -> message :: acc
-                | _ -> walk message.parent (message :: acc)
-
-        walk head []
-
     let build settings instructions tools path =
         {
             settings = settings

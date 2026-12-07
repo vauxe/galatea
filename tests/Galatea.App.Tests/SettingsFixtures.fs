@@ -39,9 +39,7 @@ let defaults: SettingsSnapshot =
                 )
             model = "echo"
             context_window = 32_768L
-            max_tokens = 4096L
             reasoning_effort = None
-            reasoning_summary = None
         }
 
     let config =
@@ -56,7 +54,6 @@ let defaults: SettingsSnapshot =
         config = config
         provider_models = Map.empty
         provider_readiness = Map.empty
-        default_chatgpt = None
         project = None
         restart_required = false
         notices = None
@@ -96,10 +93,10 @@ let snapshot (overrides: JsonElement) =
             {
                 provider = provider.provider
                 model = provider.model
-                max_tokens = Some provider.max_tokens
+                max_tokens = defaults.config.model |> Option.bind _.max_tokens
                 context_window = Some provider.context_window
                 reasoning_effort = provider.reasoning_effort
-                reasoning_summary = provider.reasoning_summary
+                reasoning_summary = None
             })
 
     { snapshot with

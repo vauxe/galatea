@@ -10,7 +10,6 @@ let private full =
         ColorDepth = TrueColor
         SynchronizedOutput = true
         Hyperlinks = true
-        StyledUnderlines = true
     }
 
 let private frame (cells: CellBuffer) cursor = Frame.Create(cells, cursor)
@@ -93,8 +92,6 @@ let randomFrames seed count =
                     Foreground = pick colors
                     Background = pick colors
                     Attributes = attributes
-                    Underline = pick [| UnderlineStyle.Single; UnderlineStyle.Curly |]
-                    UnderlineColor = pick colors
                     Link = pick links
                 }
         }
@@ -332,22 +329,17 @@ let tests =
                                 }
 
                             let painter = Painter(cells, rect, rect)
+                            let bytes = System.Buffers.ArrayPool<byte>.Shared.Rent payload.Length
 
-                            if System.Text.Ascii.IsValid(payload.AsSpan()) then
-                                let bytes = System.Buffers.ArrayPool<byte>.Shared.Rent payload.Length
+                            let image =
+                                use source = new Galatea.Avatar.CellFrame(6, 2, graphicsFormat = format)
+                                let length = System.Text.Encoding.ASCII.GetBytes(payload.AsSpan(), bytes.AsSpan())
+                                source.SetGraphicsUtf8(bytes, length)
+                                let snapshot = Galatea.Avatar.TerminalFrame.Image source
+                                bytes.AsSpan(0, length).Fill(0uy)
+                                snapshot
 
-                                let image =
-                                    use source = new Galatea.Avatar.CellFrame(6, 2, graphicsFormat = format)
-                                    let length = System.Text.Encoding.ASCII.GetBytes(payload.AsSpan(), bytes.AsSpan())
-                                    source.SetGraphicsUtf8(bytes, length)
-                                    let snapshot = Galatea.Avatar.TerminalFrame.Image source
-                                    bytes.AsSpan(0, length).Fill(0uy)
-                                    snapshot
-
-                                image.Draw(painter, enableGraphics = true)
-                            else
-                                painter.PlaceGraphics(42, 0, 0, 6, 2, payload, format)
-
+                            image.Draw(painter, enableGraphics = true)
                             frame cells (ValueSome(struct (2, 1)))
 
                         let check previous next (expected: string) =
@@ -360,7 +352,6 @@ let tests =
                         let chunk = String('A', 2048)
                         let middle = st + "\u001b_Gq=2,m=1;"
                         let last = st + "\u001b_Gq=2,m=0;"
-                        let splitPair = String('a', 2047) + "🙂"
                         let kitty = make GraphicsFormat.KittyPng 1 "界"
 
                         for payload, commands in
@@ -370,7 +361,6 @@ let tests =
                                 chunk + "b", "1;" + chunk + last + "b"
                                 chunk + chunk, "1;" + chunk + last + chunk
                                 chunk + chunk + "c", "1;" + chunk + middle + chunk + last + "c"
-                                splitPair, "1;" + splitPair.Substring(0, 2048) + last + splitPair.Substring(2048)
                             ] do
                             check ValueNone (kitty payload) (reset + placement + commands + st + overlay)
                             check (ValueSome(kitty payload)) (kitty payload) ""
@@ -403,7 +393,7 @@ let tests =
                         let kitty text =
                             let cells = written 8 2 [ 1, 0, text, Style.Default ]
 
-                            cells.Graphics <-
+                            cells.Raster <-
                                 ValueSome
                                     {
                                         Id = 42
@@ -412,7 +402,7 @@ let tests =
                                         Row = 0
                                         Columns = 8
                                         Rows = 2
-                                        Payload = "image"
+                                        Payload = Ascii "image"B
                                     }
 
                             frame cells ValueNone
@@ -432,7 +422,7 @@ let tests =
                         let sixel payload text =
                             let cells = written 8 2 [ 1, 0, text, Style.Default; 1, 1, "keep", Style.Default ]
 
-                            cells.Graphics <-
+                            cells.Raster <-
                                 ValueSome
                                     {
                                         Id = 42
@@ -441,7 +431,7 @@ let tests =
                                         Row = 0
                                         Columns = 8
                                         Rows = 2
-                                        Payload = payload
+                                        Payload = Ascii(Text.Encoding.ASCII.GetBytes(payload: string))
                                     }
 
                             frame cells ValueNone
@@ -527,8 +517,6 @@ let tests =
                                 Foreground = Rgb(10uy, 20uy, 30uy)
                                 Background = Rgb(40uy, 50uy, 60uy)
                                 Attributes = TextAttributes.Bold ||| TextAttributes.Underline
-                                Underline = UnderlineStyle.Curly
-                                UnderlineColor = Indexed 3uy
                                 Link = "https://example.test/"
                             }
 
@@ -650,7 +638,7 @@ let tests =
                                             Style = { cell.Style with Link = link }
                                         }
 
-                                    if canonical shown <> canonical wanted then
+                                    if shown <> wanted then
                                         failtestf "frame %d: cell (%d, %d) shows %O, expected %O" index x y shown wanted
 
                             match next.Cursor with

@@ -6,6 +6,13 @@ open Expecto
 open Galatea.Terminal
 open Galatea.Tui
 
+let private mapChord chord =
+    match KeyChord.tryParse chord with
+    | Some press ->
+        let mapped = TerminalInput.mapPress press
+        if mapped = press then chord else KeyChord.format mapped
+    | None -> chord
+
 let private decode (chunks: byte array list) =
     let decoder = InputDecoder()
 
@@ -41,15 +48,15 @@ let tests =
                         })
                     "preference chord"
 
-                Expect.equal (TerminalInput.mapChord "Ctrl+A") "Ctrl+A" "other shortcuts unchanged"
-                Expect.equal (TerminalInput.mapChord "Ctrl+I") "Tab" "legacy Ctrl+I is Tab"
-                Expect.equal (TerminalInput.mapChord "Ctrl+M") "Enter" "legacy Ctrl+M is Enter"
-                Expect.equal (TerminalInput.mapChord "Ctrl+i") "Tab" "lowercase Ctrl+i is Tab"
-                Expect.equal (TerminalInput.mapChord "Ctrl+m") "Enter" "lowercase Ctrl+m is Enter"
-                Expect.equal (TerminalInput.mapChord "Ctrl+J") "Enter" "legacy Ctrl+J is Enter"
-                Expect.equal (TerminalInput.mapChord "Ctrl+j") "Enter" "lowercase Ctrl+j is Enter"
-                Expect.equal (TerminalInput.mapChord "Ctrl+H") "Backspace" "legacy Ctrl+H is Backspace"
-                Expect.equal (TerminalInput.mapChord "Ctrl+h") "Backspace" "lowercase Ctrl+h is Backspace"
+                Expect.equal (mapChord "Ctrl+A") "Ctrl+A" "other shortcuts unchanged"
+                Expect.equal (mapChord "Ctrl+I") "Tab" "legacy Ctrl+I is Tab"
+                Expect.equal (mapChord "Ctrl+M") "Enter" "legacy Ctrl+M is Enter"
+                Expect.equal (mapChord "Ctrl+i") "Tab" "lowercase Ctrl+i is Tab"
+                Expect.equal (mapChord "Ctrl+m") "Enter" "lowercase Ctrl+m is Enter"
+                Expect.equal (mapChord "Ctrl+J") "Enter" "legacy Ctrl+J is Enter"
+                Expect.equal (mapChord "Ctrl+j") "Enter" "lowercase Ctrl+j is Enter"
+                Expect.equal (mapChord "Ctrl+H") "Backspace" "legacy Ctrl+H is Backspace"
+                Expect.equal (mapChord "Ctrl+h") "Backspace" "lowercase Ctrl+h is Backspace"
             testCase "split paste markers keep a pasted Ctrl+_ as text and the later key as a key"
             <| fun () ->
                 let events =

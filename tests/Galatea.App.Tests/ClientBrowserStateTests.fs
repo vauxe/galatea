@@ -13,6 +13,8 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.App.ClientPresentationFixture
 open Galatea.TestSupport
 
+let private recordOnly record : HistoryTarget = { record = record; entry = None }
+
 let private json value = TestJson.element value
 
 let private transition event state = ClientTransition.update 0L event state
@@ -83,7 +85,7 @@ let private referenceList state dispatch =
             palette = TerminalTheme.createForBackground None
         }
 
-    TerminalClientView.render
+    ClientPresentationFixture.renderView
         {
             columns = 68
             lines = 18
@@ -91,7 +93,6 @@ let private referenceList state dispatch =
             terminalLink = None
             pulse = 0
             dispatch = actions.dispatch
-            nextCompanionDisplay = _.Next
             nextCompanionCharacter = None
             renderAvatar = None
         }
@@ -345,7 +346,7 @@ let tests =
                             }
 
                         let loadMore =
-                            PanelView.render
+                            ClientPresentationFixture.renderPanel
                                 actions.dispatch
                                 actions.palette
                                 None
@@ -980,9 +981,7 @@ let tests =
 
                         let evidence =
                             search
-                            |> act (
-                                ClientAction.RevealSearchResult(HistoryTarget.recordOnly (RecordId.create "record"))
-                            )
+                            |> act (ClientAction.RevealSearchResult(recordOnly (RecordId.create "record")))
                             |> fst
 
                         Expect.isNone evidence.panel "evidence reads conversation"
@@ -1023,7 +1022,6 @@ let tests =
                             ClientEffect.Send(Request.Group(_, GroupRequest.List(Some "project/sub", None))) ] ->
                             Expect.equal query.query (Some "project/sub") "the host receives the trimmed directory text"
                             Expect.isNone query.cursor "the search starts at the first page"
-                            Expect.isNone query.directory "the host uses text search for directories"
                         | _ -> failtestf "Expected a Sessions query, got %O" effects
 
                     testCase "opening Sessions omits inactive filters and starts fresh after dismissal"
@@ -1038,8 +1036,8 @@ let tests =
 
                         let opened, effects = act (ClientAction.OpenPanel PanelKind.Hub) initial
                         let first = payload effects
-                        Expect.isNone (first.state) "all states means no state filter"
-                        Expect.isNone (first.directory) "all directories means no exact path filter"
+                        Expect.isNone first.query "no initial search"
+                        Expect.isFalse first.attention_only "all states means no attention filter"
 
                         let filtered =
                             opened
@@ -1051,7 +1049,5 @@ let tests =
                         let _, effects = act (ClientAction.OpenPanel PanelKind.Hub) filtered
                         let reopened = payload effects
                         Expect.isNone reopened.query "clears the dismissed query"
-                        Expect.isNone reopened.directory "clears the dismissed directory"
-                        Expect.isNone reopened.state "clears the dismissed state filter"
                 ]
         ]

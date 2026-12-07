@@ -30,8 +30,7 @@ module internal AbsolutePath =
     let private pattern =
         @"^(?:/|[a-zA-Z]:[/\\]|[/\\]{2})[^\u0000-\u001F\u007F-\u009F]*(?![\s\S])"
 
-    let codec =
-        JsonCodec.patternedValue pattern JsonCodec.string AbsolutePath.tryCreate _.value
+    let codec = JsonCodec.tryMap AbsolutePath.tryCreate _.value JsonCodec.string
 
     let refine schemaBase =
         schemaBase
@@ -54,8 +53,7 @@ type ProviderName =
             Error "must be a 1–64 character ASCII provider identifier."
 
 module internal ProviderName =
-    let codec =
-        JsonCodec.patternedValue ProviderName.pattern JsonCodec.string ProviderName.tryCreate _.value
+    let codec = JsonCodec.tryMap ProviderName.tryCreate _.value JsonCodec.string
 
     let tryOption = ResultWorkflow.traverseOption ProviderName.tryCreate
 
@@ -78,8 +76,7 @@ type ProfileName =
         ProfileName.tryCreate value |> Result.defaultWith (invalidArg (nameof value))
 
 module internal ProfileName =
-    let codec =
-        JsonCodec.patternedValue ProfileName.pattern JsonCodec.string ProfileName.tryCreate _.value
+    let codec = JsonCodec.tryMap ProfileName.tryCreate _.value JsonCodec.string
 
 [<Struct>]
 type GroupHandle =
@@ -125,9 +122,4 @@ type WorktreeId =
         WorktreeId.tryCreate value |> Result.defaultWith (invalidArg (nameof value))
 
 module internal WorktreeId =
-    let codec =
-        JsonCodec.patternedValue
-            WorktreeId.pattern
-            (JsonCodec.utf8String WorktreeId.maximumBytes)
-            WorktreeId.tryCreate
-            _.value
+    let codec = JsonCodec.tryMap WorktreeId.tryCreate _.value JsonCodec.string

@@ -163,15 +163,10 @@ let configure (node: Arranged) =
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
     bindings
 
-let rec actionsOnly action =
+/// Unwraps scope-gated panel gestures into the actions they dispatch.
+let actionsOnly action =
     match action with
-    | ClientAction.PanelGesture(_, actions) -> List.collect actionsOnly actions
-    | ClientAction.PanelMessage(_, PanelMsg.Config(ListInput.Invoke message)) -> [ PanelCommands.config message ]
-    | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail(ListInput.Invoke message))
-    | ClientAction.PanelMessage(_, PanelMsg.Profiles(ListInput.Invoke message)) -> [ ClientAction.Detail message ]
-    | ClientAction.PanelMessage(_, PanelMsg.BackdropDim message) -> [ PanelCommands.backdropDim message ]
-    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker message) -> [ PanelCommands.modelPicker message ]
-    | ClientAction.PanelMessage(_, PanelMsg.Tools(ListInput.Invoke message)) -> [ PanelCommands.tools message ]
+    | ClientAction.PanelGesture(_, actions) -> actions
     | action -> [ action ]
 
 let press key node =
@@ -197,7 +192,7 @@ let tryPressFocused key focusedKey tree =
     | None -> false
 
 let select key (state: ClientSnapshot) =
-    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Config(ListInput.Select key))) state
+    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.SelectRow key)) state
 
 let settingsSelection (panel: ClientPanel) =
     match panel.state with

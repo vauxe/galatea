@@ -58,8 +58,8 @@ module internal ClientRuntime =
             ?runExternalEditor: (string * string) -> CancellationToken -> Task<Result<string, string>>,
             ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>,
             ?setupServices: SetupWizard.Services,
-            ?autoSetup: bool,
-            ?companionGlyphAtlas: Lazy<GlyphFitter.Template array>,
+            ?setupLaunch: SetupLaunch,
+            ?renderCompanion: CompanionRenderRequest -> TerminalFrame.Image,
             ?loadInitialSession: bool,
             ?render: TerminalClientView.FrameInputs -> ClientSnapshot -> PreparedClientView,
             ?frameCommitted: UiFrameTiming * PresentedLayout -> unit
@@ -130,7 +130,7 @@ module internal ClientRuntime =
         let mutable state =
             let initial =
                 { ClientState.create workdir selector with
-                    setupAutoOpen = defaultArg autoSetup false
+                    setupLaunch = defaultArg setupLaunch SetupLaunch.Manual
                 }
 
             if loadInitialSession then
@@ -220,7 +220,7 @@ module internal ClientRuntime =
                 enqueue cancellation,
                 post,
                 createAvatar,
-                companionGlyphAtlas,
+                renderCompanion,
                 cancellation
             )
 
@@ -597,10 +597,6 @@ module internal ClientRuntime =
                 paths.Reconcile(pathReadId next, next.interaction.reference |> Option.map _.queryId)
                 syncConfirmationTimer ()
 
-                match event with
-                | ClientEvent.Act ClientAction.ReloadSettings -> stage.Reload()
-                | _ -> ()
-
                 if subscriptions |> List.exists (transport.TrySend >> not) then
                     transport.Disconnect(transport.Generation, "Could not synchronize live subscriptions.")
 
@@ -650,8 +646,7 @@ module internal ClientRuntime =
             | _ ->
                 let struct (columns, lines) = device.Size
 
-                let palette, terminalLink, displays, character, renderAvatar =
-                    stage.PrepareFrame state
+                let palette, terminalLink, character, renderAvatar = stage.PrepareFrame state
 
                 let prepared =
                     render
@@ -662,7 +657,6 @@ module internal ClientRuntime =
                             terminalLink = terminalLink
                             pulse = pulseTick
                             dispatch = act
-                            nextCompanionDisplay = fun mode -> displays[mode]
                             nextCompanionCharacter = character
                             renderAvatar = renderAvatar
                         }

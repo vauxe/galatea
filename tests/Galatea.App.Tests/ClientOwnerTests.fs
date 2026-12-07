@@ -344,12 +344,9 @@ let private integrationTests =
                         }
 
                     let error =
-                        Expect.throwsC (fun () -> ClientPreferences.save path preferences |> ignore) (fun failure ->
-                            Expect.isTrue
-                                (failure :? ArgumentException)
-                                "fixture reaches the worker exception boundary"
-
-                            failure.Message)
+                        match ClientPresentationFixture.savePreferences path preferences with
+                        | Error message -> message
+                        | Ok() -> failtest "the fixture path is invalid"
 
                     let! initial = client.Snapshot()
                     let owner = FeedbackOwner.Local("source", ClientOperation.Preferences)
@@ -785,7 +782,7 @@ let private copyTests =
                                 }
                         }
 
-                    match ClientPreferences.save preferencesPath preferences with
+                    match ClientPresentationFixture.savePreferences preferencesPath preferences with
                     | Ok() -> ()
                     | Error reason -> failtest reason
 

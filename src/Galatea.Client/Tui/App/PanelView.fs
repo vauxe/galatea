@@ -12,8 +12,6 @@ module internal PanelView =
         let send message =
             dispatch (ClientAction.PanelMessage(panel.scope, message))
 
-        let read slot action = send (PanelMsg.Read(slot, action))
-
         let discoveryActivity = ModelPicker.discoveryActivity panel state
 
         let request =
@@ -74,10 +72,10 @@ module internal PanelView =
         let noticeRows = notices |> List.sumBy (fun row -> UiMeasure.height row bodyWidth)
         let bodyHeight = max 1 (height - 2 - occupied - noticeRows)
 
-        let context wrap =
+        let context dispatch =
             {
                 scope = panel.keyScope
-                dispatch = wrap >> send
+                dispatch = dispatch
                 palette = palette
                 width = bodyWidth
                 height = bodyHeight
@@ -145,12 +143,13 @@ module internal PanelView =
         | PanelPage.SettingsDetail local -> ConfigDetailPanel.presentation frame local |> render
         | PanelPage.ModelPicker local -> ModelPicker.presentation frame local |> render
         | PanelPage.BackdropDim _ -> BackdropDimPanel.presentation frame |> render
-        | PanelPage.ChoicePicker picker -> ChoicePickerView.view (context PanelMsg.ChoicePicker) picker |> render
+        | PanelPage.ChoicePicker picker ->
+            ChoicePickerView.view (context (PanelMsg.ChoicePicker >> send)) picker |> render
         | PanelPage.Profiles local -> Profiles.listPresentation frame width local |> render
         | PanelPage.ProfileDetail local -> Profiles.detailPresentation frame local.mode |> render
         | PanelPage.PathPicker picker ->
             PathPickerView.view
-                (context PanelMsg.PathPicker)
+                (context (PanelMsg.PathPicker >> send))
                 width
                 state.focusOrigin.key
                 dismiss
@@ -158,31 +157,29 @@ module internal PanelView =
                 picker
             |> render
         | PanelPage.Tools local -> ToolsView.presentation frame width local |> render
-        | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state request.IsSome local |> render
+        | PanelPage.Status local -> StatusPanel.view frame state request.IsSome local |> render
         | PanelPage.Rename local ->
             let session =
                 ClientState.selectedSession state
                 |> Option.map SessionDisplay.snapshot
                 |> Option.defaultValue "New session"
 
-            Dialogs.Rename.view (context PanelMsg.Rename) session local |> render
+            Dialogs.Rename.view
+                (context (PanelMsg.Rename >> send))
+                (fun () -> scoped ClientAction.RenameSession)
+                (ClientAction.Copy >> scoped)
+                dismiss
+                session
+                local
+            |> render
         | PanelPage.Close ->
-            Dialogs.Close.view (context PanelMsg.Close) (ClientChrome.identity 48 state)
+            Dialogs.Close.view (context scoped) ClientAction.CloseSession (ClientChrome.identity 48 state)
             |> render
-        | PanelPage.Leave -> Dialogs.Leave.view (context PanelMsg.Leave) |> render
-        | PanelPage.Context local ->
-            ContextPanel.view (context PanelMsg.Context) state request.IsSome local
-            |> render
-        | PanelPage.Call local ->
-            CallPanel.view palette bodyWidth bodyHeight state panel dismiss read local
-            |> render
-        | PanelPage.Item local -> ItemPanel.view (context PanelMsg.Item) state panel dismiss read local |> render
-        | PanelPage.Alerts -> AlertsPanel.view (context PanelMsg.Alerts) state panel dismiss read |> render
-        | PanelPage.Rewind local -> Rewind.view (context PanelMsg.Rewind) state local |> render
-        | PanelPage.Search local ->
-            Search.view (context PanelMsg.Search) request.IsSome dismiss (ClientAction.Copy >> scoped) local
-            |> render
+        | PanelPage.Leave -> Dialogs.Leave.view (context scoped) ClientAction.Leave |> render
+        | PanelPage.Context local -> ContextPanel.view frame state request.IsSome local |> render
+        | PanelPage.Call local -> CallPanel.view frame local |> render
+        | PanelPage.Item local -> ItemPanel.view frame local |> render
+        | PanelPage.Alerts -> AlertsPanel.view frame |> render
+        | PanelPage.Rewind local -> Rewind.view frame local |> render
+        | PanelPage.Search local -> Search.view frame request.IsSome local |> render
         | PanelPage.Btw local -> Dialogs.Btw.view local |> render
-
-    let render dispatch palette terminalLink state panel width height =
-        (prepare dispatch palette terminalLink state panel width height).element

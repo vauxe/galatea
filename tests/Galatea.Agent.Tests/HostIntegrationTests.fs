@@ -32,12 +32,12 @@ let tests =
                             TimeSpan.FromMilliseconds 10.
                         ] do
                         let! idle = f.host.WhenIdle timeout
-                        let! stepsIdle = f.host.WhenStepsIdle timeout
+                        let! stepsIdle = whenStepsIdle f.host f.store timeout
                         Expect.isFalse idle "the host still has work at the deadline"
                         Expect.isFalse stepsIdle "a step is still in flight at the deadline"
 
-                    let first = f.host.WhenStepsIdle within
-                    let second = f.host.WhenStepsIdle within
+                    let first = whenStepsIdle f.host f.store within
+                    let second = whenStepsIdle f.host f.store within
                     f.host.Interrupt s.id
                     let! steps = Task.WhenAll [ first; second ]
                     Expect.equal steps [| true; true |] "all waiters observe the step end"
@@ -48,7 +48,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "task finished" [])
                     send f s.id "start a background task"
 
-                    let! stepsIdle = f.host.WhenStepsIdle within
+                    let! stepsIdle = whenStepsIdle f.host f.store within
                     let! idle = f.host.WhenIdle TimeSpan.Zero
                     Expect.isTrue stepsIdle "a later step gets its own completion signal"
                     Expect.isFalse idle "the background task is still running"

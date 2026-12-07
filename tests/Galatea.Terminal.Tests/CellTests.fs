@@ -3,7 +3,7 @@ module Galatea.Terminal.CellTests
 open Expecto
 open Galatea.Terminal
 
-let private softWrapped (cell: Cell) = cell.SoftWrapped
+let private softWrapped (cell: Cell) = ValueOption.isSome cell.SoftWrap
 
 let private row (buffer: CellBuffer) y =
     [ for x in 0 .. buffer.Width - 1 -> buffer[x, y].Text, buffer[x, y].Width ]
@@ -396,7 +396,7 @@ let tests =
                                                         0,
                                                         bounds.Width,
                                                         bounds.Height,
-                                                        "image",
+                                                        Ascii "image"B,
                                                         format
                                                     )
                                                 | None ->
@@ -589,12 +589,12 @@ let tests =
                                 Row = 0
                                 Columns = 5
                                 Rows = 2
-                                Payload = "image"
+                                Payload = Ascii "image"B
                             }
 
-                        buffer.Graphics <- ValueSome placement
+                        buffer.Raster <- ValueSome placement
                         buffer.DimRect(-1, 1, 7, 1, Rgb(10uy, 30uy, 50uy), 0.5)
-                        Expect.equal buffer.Graphics (ValueSome placement) "graphics remain attached"
+                        Expect.equal buffer.Raster (ValueSome placement) "graphics remain attached"
                         Expect.equal buffer[0, 0].Style backing "the rectangle only dims its target row"
 
                         buffer.Write(0, 1, "ui", Style.Default) |> ignore

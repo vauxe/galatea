@@ -112,7 +112,6 @@ let context: ContextBreakdownSnapshot =
         top_consumers =
             [
                 {
-                    kind = "mcp"
                     label = "fixture"
                     estimated_tokens = 60L
                 }

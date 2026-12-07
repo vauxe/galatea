@@ -54,29 +54,6 @@ module internal PanelRouter =
         | PanelKind.Question -> Some(PanelPage.Question(QuestionModel.Private(None, None)))
         | _ -> None
 
-    let focusCandidates (panel: ClientPanel) =
-        let keys =
-            match panel.state with
-            | PanelPage.Status _ -> StatusPanelState.focusCandidates
-            | PanelPage.Rename _ -> Dialogs.Rename.focusCandidates
-            | PanelPage.Close -> Dialogs.Close.focusCandidates
-            | PanelPage.Leave -> Dialogs.Leave.focusCandidates
-            | PanelPage.Btw _ -> Dialogs.Btw.focusCandidates
-            | PanelPage.Context _ -> ContextPanelState.focusCandidates
-            | PanelPage.Call _ -> CallPanelState.focusCandidates
-            | PanelPage.Item state -> ItemPanelState.focusCandidates state
-            | PanelPage.Alerts -> AlertsPanelState.focusCandidates
-            | PanelPage.Rewind _ -> RewindState.focusCandidates
-            | PanelPage.Search _ -> SearchState.focusCandidates
-            | _ -> []
-
-        keys
-        |> List.map (fun local ->
-            {
-                scope = panel.keyScope
-                local = local
-            })
-
     let private scopedView (panel: ClientPanel) (view: UiViewState) =
         let owns key =
             PanelKeyScope.tryOwner key = Some panel.scope
@@ -161,7 +138,7 @@ module internal PanelRouter =
             panelStack = PanelStack.show ({ panel with view = UiViewState.Empty }, state.coveredPanels)
             interaction =
                 { next.interaction with
-                    focusIntent = FocusIntent.PanelOpened panel.name
+                    focusIntent = FocusIntent.PanelOpened
                 }
         }
 
@@ -180,8 +157,7 @@ module internal PanelRouter =
                 | _ -> panel
 
             let focus =
-                FocusReturns.omni state.interaction.focusReturns
-                |> Option.defaultValue state.focusOrigin
+                state.interaction.focusReturns.omni |> Option.defaultValue state.focusOrigin
 
             { next with
                 panelStack = PanelStack.create None ((panel, focus) :: state.coveredPanels)
@@ -200,7 +176,7 @@ module internal PanelRouter =
             state.interaction.readers
             |> Map.filter (fun key _ ->
                 match key with
-                | ReaderKey.Panel(scope, _, _, _) -> live.Contains scope
+                | ReaderKey.Panel(scope, _, _) -> live.Contains scope
                 | _ -> true)
 
         let view =
@@ -232,7 +208,7 @@ module internal PanelRouter =
         |> evictClosed
 
     let private returnFocus (state: ClientSnapshot) =
-        FocusReturns.surface state.interaction.focusReturns
+        state.interaction.focusReturns.surface
         |> Option.defaultValue
             {
                 key = None
@@ -261,7 +237,7 @@ module internal PanelRouter =
                                 && PanelKeyScope.tryOwner key = Some panel.scope
                                 ->
                                 FocusIntent.Return(focus, true)
-                            | _ -> FocusIntent.PanelOpened panel.name
+                            | _ -> FocusIntent.PanelOpened
                     }
             }
             |> evictClosed
@@ -270,7 +246,10 @@ module internal PanelRouter =
                 interaction =
                     { next.interaction with
                         focusIntent = FocusIntent.Return(returnFocus state, false)
-                        focusReturns = FocusReturns.setSurface None next.interaction.focusReturns
+                        focusReturns =
+                            { next.interaction.focusReturns with
+                                surface = None
+                            }
                     }
             }
             |> evictClosed
@@ -296,16 +275,17 @@ module internal PanelRouter =
                             FocusIntent.Return(returnFocus state, false)
                         | intent -> intent
                     focusReturns =
-                        next.interaction.focusReturns
-                        |> FocusReturns.setSurface None
-                        |> FocusReturns.setSearch None
+                        { next.interaction.focusReturns with
+                            surface = None
+                            search = None
+                        }
                 }
         }
         |> evictClosed
 
     let replaceTop page (state: ClientSnapshot) =
         let next =
-            if (FocusReturns.search state.interaction.focusReturns).IsSome then
+            if (state.interaction.focusReturns.search).IsSome then
                 showConversation state
             else
                 let state =
@@ -318,17 +298,19 @@ module internal PanelRouter =
             if
                 state.panel.IsNone
                 && next.coveredPanels.IsEmpty
-                && (FocusReturns.surface next.interaction.focusReturns).IsNone
+                && (next.interaction.focusReturns.surface).IsNone
                 && state.interaction.focusIntent <> FocusIntent.Composer
             then
                 let origin =
-                    FocusReturns.omni state.interaction.focusReturns
-                    |> Option.defaultValue state.focusOrigin
+                    state.interaction.focusReturns.omni |> Option.defaultValue state.focusOrigin
 
                 { next with
                     interaction =
                         { next.interaction with
-                            focusReturns = FocusReturns.setSurface (Some origin) next.interaction.focusReturns
+                            focusReturns =
+                                { next.interaction.focusReturns with
+                                    surface = Some origin
+                                }
                         }
                 }
             else
@@ -463,28 +445,17 @@ module internal PanelRouter =
 
         active |> Option.fold (fun state (_, outcome) -> applyFocus outcome state) next
 
-    let private reduceList page command local select =
-        function
-        | ListInput.Select row -> page (select row), PanelOutcome.Stay
-        | ListInput.Invoke action -> page local, command action
-
     let private updatePage message page =
         match page, message with
-        | PanelPage.Settings local, PanelMsg.Config input ->
-            reduceList PanelPage.Settings PanelOutcome.Config local (local.Select) input
-        | PanelPage.SettingsDetail local, PanelMsg.ConfigDetail input ->
-            reduceList PanelPage.SettingsDetail PanelOutcome.ConfigDetail local (local.Select) input
-        | PanelPage.Profiles local, PanelMsg.Profiles input ->
-            reduceList PanelPage.Profiles PanelOutcome.Profiles local (local.Select) input
+        | PanelPage.Settings local, PanelMsg.SelectRow row -> PanelPage.Settings(local.Select row), PanelOutcome.Stay
+        | PanelPage.SettingsDetail local, PanelMsg.SelectRow row ->
+            PanelPage.SettingsDetail(local.Select row), PanelOutcome.Stay
+        | PanelPage.Profiles local, PanelMsg.SelectRow row -> PanelPage.Profiles(local.Select row), PanelOutcome.Stay
+        | PanelPage.Tools local, PanelMsg.SelectRow row -> PanelPage.Tools(local.Select row), PanelOutcome.Stay
         | PanelPage.ModelPicker local, PanelMsg.SelectModel value ->
             PanelPage.ModelPicker(ModelPickerModel.select value local), PanelOutcome.Stay
-        | PanelPage.ModelPicker _, PanelMsg.ModelPicker action -> page, PanelOutcome.ModelPicker action
-        | PanelPage.Tools local, PanelMsg.Tools input ->
-            reduceList PanelPage.Tools PanelOutcome.Tools local (local.Select) input
-        | PanelPage.ProfileDetail _, PanelMsg.Profiles(ListInput.Invoke action) -> page, PanelOutcome.Profiles action
         | PanelPage.Question local, PanelMsg.SelectQuestionOption value ->
             PanelPage.Question(QuestionModel.select value local), PanelOutcome.Stay
-        | PanelPage.BackdropDim _, PanelMsg.BackdropDim message -> page, PanelOutcome.BackdropDim message
         | PanelPage.PathPicker picker, PanelMsg.PathPicker action ->
             let next, command = PathPicker.update action picker
             PanelPage.PathPicker next, PanelOutcome.PathPicker command
@@ -496,35 +467,22 @@ module internal PanelRouter =
              |> Option.map PanelOutcome.ChoicePicker
              |> Option.defaultValue PanelOutcome.Stay)
         | PanelPage.Status local, PanelMsg.Status message ->
-            let next, outcome = StatusPanelState.update message local
-            PanelPage.Status next, outcome
+            PanelPage.Status(StatusPanelState.update message local), PanelOutcome.Stay
         | PanelPage.Rename local, PanelMsg.Rename message ->
-            let next, outcome = Dialogs.Rename.update message local
-            PanelPage.Rename next, outcome
-        | PanelPage.Close, PanelMsg.Close message -> page, Dialogs.Close.update message
-        | PanelPage.Leave, PanelMsg.Leave message -> page, Dialogs.Leave.update message
+            PanelPage.Rename(Dialogs.Rename.update message local), PanelOutcome.Stay
         | PanelPage.Btw local, PanelMsg.Btw message ->
             PanelPage.Btw(Dialogs.Btw.update message local), PanelOutcome.Stay
-        | PanelPage.Context _, PanelMsg.Context message -> page, ContextPanelState.update message
         | PanelPage.Item local, PanelMsg.Item message ->
-            let next, outcome = ItemPanelState.update message local
-            PanelPage.Item next, outcome
-        | PanelPage.Alerts, PanelMsg.Alerts message -> page, AlertsPanelState.update message
+            PanelPage.Item(ItemPanelState.update message local), PanelOutcome.Stay
         | PanelPage.Rewind local, PanelMsg.Rewind message ->
-            let next, outcome = RewindState.update message local
-            PanelPage.Rewind next, outcome
+            PanelPage.Rewind(RewindState.update message local), PanelOutcome.Stay
         | PanelPage.Search local, PanelMsg.Search message ->
-            let next, outcome = SearchState.update message local
-            PanelPage.Search next, outcome
-        | (PanelPage.Call _ | PanelPage.Item _ | PanelPage.Alerts | PanelPage.Question _), PanelMsg.Read(slot, action) ->
-            page, PanelOutcome.Route(HostIntent.ReadPanel(slot, action))
+            PanelPage.Search(SearchState.update message local), PanelOutcome.Stay
         | _ -> page, PanelOutcome.Stay
 
-    let selectRow route row (panel: ClientPanel) =
-        let message = route (ListInput.Select row)
-
+    let selectRow row (panel: ClientPanel) =
         { panel with
-            state = updatePage message panel.state |> fst
+            state = updatePage (PanelMsg.SelectRow row) panel.state |> fst
         }
 
     let updateMessage scope message (state: ClientSnapshot) =

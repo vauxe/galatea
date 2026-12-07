@@ -14,17 +14,7 @@ type RenameState =
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]
-type RenameMsg =
-    | Edit of TextEditor
-    | Submit
-    | Copy of string
-    | Dismiss
-
-[<RequireQualifiedAccess>]
-type CloseMsg = Confirm
-
-[<RequireQualifiedAccess>]
-type LeaveMsg = Leave of stopTasks: bool
+type RenameMsg = Edit of TextEditor
 
 [<RequireQualifiedAccess>]
 type BtwMsg = Answer of string
@@ -49,9 +39,9 @@ module internal Dialogs =
             bindShortcuts = ignore
         }
 
-    let private button (context: PanelRenderContext<_>) key label message =
-        Ui.button label (fun () -> context.dispatch message)
-        |> Ui.key (context.scope.key key)
+    let private button (scope: PanelKeyScope) key label activate =
+        Ui.button label activate
+        |> Ui.key (scope.key key)
         |> Ui.bind TerminalKeys.configureControl
 
     module Rename =
@@ -69,39 +59,19 @@ module internal Dialogs =
 
         let focusCandidates = [ "title"; "rename" ]
 
-        let update message state =
-            match message with
-            | RenameMsg.Edit editor ->
-                {
-                    title = editor
-                    original = state.original
-                },
-                PanelOutcome.Stay
-            | RenameMsg.Submit when not state.edited -> state, PanelOutcome.Route HostIntent.Dismiss
-            | RenameMsg.Submit -> state, PanelOutcome.Route(HostIntent.RenameSession state.title.Text)
-            | RenameMsg.Copy text -> state, PanelOutcome.Route(HostIntent.Copy text)
-            | RenameMsg.Dismiss -> state, PanelOutcome.Route HostIntent.Dismiss
+        let update (RenameMsg.Edit editor) (state: RenameState) =
+            {
+                title = editor
+                original = state.original
+            }
 
-        let view (context: PanelRenderContext<RenameMsg>) session state =
-            let submit () = context.dispatch RenameMsg.Submit
+        /// `submit` renames to the current title, or dismisses an unedited one.
+        let view (context: PanelRenderContext<RenameMsg>) submit copy dismiss session state =
             let edit = RenameMsg.Edit >> context.dispatch
-            let dismiss () = context.dispatch RenameMsg.Dismiss
             let editor = state.title
 
             let entry =
-                Ui.editor
-                    {
-                        Editor = editor
-                        OnChange = edit
-                        Prompt = " ▸ "
-                        PromptStyle = TerminalTheme.foreground context.palette.Accent
-                        ShowPlaceholderWhenFocused = false
-                        Placeholder = ""
-                        Wrap = false
-                        Multiline = false
-                        MinimumRows = 1
-                        MaximumRows = 1
-                    }
+                Ui.editor (Ui.lineInput context.palette " ▸ " editor edit)
                 |> Ui.key (context.scope.key "title")
                 |> Ui.fixedHeight 1
                 |> Ui.bind (fun bindings ->
@@ -113,7 +83,7 @@ module internal Dialogs =
                         dismiss
                         bindings
 
-                    TerminalKeys.configurePointerCopy (RenameMsg.Copy >> context.dispatch) bindings
+                    TerminalKeys.configurePointerCopy copy bindings
                     TerminalKeys.configureEditorAccept submit bindings
                     bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
                     bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
@@ -137,7 +107,7 @@ module internal Dialogs =
                       then
                           Ui.text
                               $"Showing up to {SessionDetail.maxTitleBytes} title bytes. Editing replaces the full title."
-                      button context "rename" "Rename" RenameMsg.Submit
+                      button context.scope "rename" "Rename" submit
                   ] with
                 header = PanelHeader.Title("Rename", session)
                 bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit
@@ -151,10 +121,7 @@ module internal Dialogs =
 
         let focusCandidates = [ "confirm" ]
 
-        let update CloseMsg.Confirm =
-            PanelOutcome.Route HostIntent.CloseSession
-
-        let view (context: PanelRenderContext<CloseMsg>) session =
+        let view (context: PanelRenderContext<'msg>) (confirm: 'msg) session =
             let labelWidth = min 12 (max 11 (context.width / 6))
 
             presentation
@@ -185,7 +152,7 @@ module internal Dialogs =
                                     "Stops active work and child Sessions; conversation history stays saved."
                             ]
                         ]
-                    button context "confirm" "Close Session" CloseMsg.Confirm
+                    button context.scope "confirm" "Close Session" (fun () -> context.dispatch confirm)
                 ]
 
     module Leave =
@@ -196,10 +163,7 @@ module internal Dialogs =
 
         let focusCandidates = [ "keep"; "stop" ]
 
-        let update (LeaveMsg.Leave stop) =
-            PanelOutcome.Route(HostIntent.Leave stop)
-
-        let view (context: PanelRenderContext<LeaveMsg>) =
+        let view (context: PanelRenderContext<'msg>) (leave: bool -> 'msg) =
             presentation
                 "Leave"
                 "Enter confirm"
@@ -208,8 +172,8 @@ module internal Dialogs =
                         "Background tasks are running. Rejoin with galatea attach. Stopping tasks stops the host and disconnects other windows."
                     Ui.flow
                         [
-                            button context "keep" "Leave running" (LeaveMsg.Leave false)
-                            button context "stop" "Stop tasks & exit" (LeaveMsg.Leave true)
+                            button context.scope "keep" "Leave running" (fun () -> context.dispatch (leave false))
+                            button context.scope "stop" "Stop tasks & exit" (fun () -> context.dispatch (leave true))
                         ]
                 ]
 

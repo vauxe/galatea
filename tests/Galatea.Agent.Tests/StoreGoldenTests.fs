@@ -81,7 +81,7 @@ let private reply = MessageBody.Result("c1", TaskReply.Finished outcome)
 let private facts = TaskFacts.Shell(Some 7, false)
 
 let private postMessage (store: Store) =
-    store.PostGroupMessage(group, None, post, GroupDispatch.NoteOnly, now, postId = "one")
+    store.PostGroupMessage(group, GroupPoster.User, post, GroupDispatch.NoteOnly, now, postId = "one")
     |> Result.defaultWith failtest
     |> snd
 
@@ -235,7 +235,7 @@ let tests =
                         ]
                         "typed history"
 
-                    let summary = listedSessions store true None |> List.exactlyOne
+                    let summary = listedSessions store true |> List.exactlyOne
                     Expect.equal summary.firstUserParts (Some parts) "typed preview from the first user message"
                     Expect.equal summary.session session "summarized session"
                     Expect.equal summary.lastActivityAt now "last activity"

@@ -137,9 +137,9 @@ module internal SetupRosterView =
         let controls =
             Ui.flow
                 [
-                    btn "display" (toggle "Display" form.options.Display.Key) (Msg.ChangeDisplay 1)
+                    btn "display" (toggle "Display" form.options.Display.Key) Msg.ChangeDisplay
                     btn "color" (toggle "Color" form.options.Color.Key) Msg.ChangeColor
-                    btn "off" "Text only" (Msg.SelectCompanion CompanionMode.Off)
+                    btn "off" "Text only" Msg.SkipCharacter
                 ]
 
         let wallKeys =
@@ -607,5 +607,5 @@ module internal SetupRosterView =
 
             Ui.vertical [ wall |> Ui.fixedHeight height; footer ]
             |> Ui.bind (fun b ->
-                b.Bind("m", fun () -> dispatch (Msg.ChangeDisplay 1))
+                b.Bind("m", fun () -> dispatch Msg.ChangeDisplay)
                 b.Bind("c", fun () -> dispatch Msg.ChangeColor))

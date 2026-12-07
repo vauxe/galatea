@@ -171,17 +171,6 @@ module internal ProviderJson =
 
     let text value : JsonNode = JsonValue.Create(value: string)
 
-    let number value : JsonNode = JsonValue.Create(value: int64)
-    let boolean value : JsonNode = JsonValue.Create(value: bool)
-
-    let array (values: JsonNode list) : JsonNode =
-        let array = JsonArray()
-
-        for value in values do
-            array.Add value
-
-        array
-
     let objectNode (value: JsonElement) = JsonObject.Create value |> nonNull
 
     let valueNode (value: JsonElement) : JsonNode | null =

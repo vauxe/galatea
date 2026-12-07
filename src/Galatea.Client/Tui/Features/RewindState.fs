@@ -1,10 +1,7 @@
 namespace Galatea.Tui
 
 [<RequireQualifiedAccess>]
-type RewindMsg =
-    | Select of string
-    | Confirm of string
-    | Fork of string
+type RewindMsg = Select of string
 
 type RewindState =
     {
@@ -39,12 +36,7 @@ module internal RewindState =
         |> List.tryFind (fun (input, _) -> Some input = state.selectedPrompt)
         |> Option.orElseWith (fun () -> List.tryLast candidates)
 
-    let update message state =
-        match message with
-        | RewindMsg.Select input ->
-            { state with
-                selectedPrompt = Some input
-            },
-            PanelOutcome.Stay
-        | RewindMsg.Confirm input -> state, PanelOutcome.Route(HostIntent.Rewind input)
-        | RewindMsg.Fork input -> state, PanelOutcome.Route(HostIntent.ForkBefore(input, true))
+    let update (RewindMsg.Select input) state =
+        { state with
+            selectedPrompt = Some input
+        }

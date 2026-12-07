@@ -530,7 +530,7 @@ let private existingTests =
                             }
 
                         let view =
-                            PanelView.render
+                            ClientPresentationFixture.renderPanel
                                 ignore
                                 (TerminalTheme.createForBackground None)
                                 None
@@ -719,7 +719,7 @@ let private existingTests =
                         let key = PanelList.SettingsFields.terminalKey
 
                         let running =
-                            TerminalClient.runWith
+                            TestTerminalClient.runWith
                                 presentation.Device
                                 presentation.Attachments
                                 (fun _ -> Ok())

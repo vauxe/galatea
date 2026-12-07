@@ -236,7 +236,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "" [ call "hold" "slow" "{}" ])
                     f.model.Reply(fun _ -> turn "holding" [])
                     send f holder.id "start"
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the holder returned its background handle"
 
                     do!
@@ -251,7 +251,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "queued" [])
                     let start = Stopwatch.GetTimestamp()
                     send f reader.id "read"
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     let elapsed = Stopwatch.GetElapsedTime start
                     Expect.isTrue idle "the batch returned while the holder kept its slot"
 
@@ -335,7 +335,7 @@ let tests =
                     send f s.id "go"
                     do! entered.Task.WaitAsync within
                     f.host.Interrupt s.id
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "interrupt ends the batch wait"
 
                     let tasks = f.store.Tasks s.id

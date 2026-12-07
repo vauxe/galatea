@@ -6,6 +6,7 @@ open Galatea.App
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open Galatea.Agent.GroupStore
 
 module internal GroupPresets =
     let private target = PresetFiles.target "groups" ".json"
@@ -104,14 +105,13 @@ module internal GroupPresets =
 
     let private fromGroup
         (readModel: Galatea.Agent.Settings -> Result<Galatea.App.Providers.ProviderConfiguration option, string>)
-        (host: Galatea.Agent.Host)
         (store: Galatea.Agent.Store)
         name
         id
         =
         result {
             let! group =
-                host.GetGroup(Galatea.Agent.GroupId id) |> ofOption "Group is unavailable."
+                store.GetGroup(Galatea.Agent.GroupId id) |> ofOption "Group is unavailable."
 
             let memberSpec (member_: Galatea.Agent.GroupMemberRecord) : Result<GroupPresetMember, string> =
                 result {
@@ -154,10 +154,10 @@ module internal GroupPresets =
                 }
         }
 
-    let request readModel data host store =
+    let request readModel data store =
         function
         | GroupPresetRequest.SaveGroup(name, id) ->
-            fromGroup readModel host store name.value id
+            fromGroup readModel store name.value id
             |> Result.bind GroupPreset.validate
             |> Result.bind (save data)
             |> Result.map GroupPresetReply.Saved

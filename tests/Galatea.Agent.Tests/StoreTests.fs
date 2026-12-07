@@ -1707,7 +1707,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 let post names =
-                    store.PostGroupMessage(id, None, "review", GroupDispatch.Handles names, now)
+                    store.PostGroupMessage(id, GroupPoster.User, "review", GroupDispatch.Handles names, now)
 
                 Expect.isError (post [ "a"; "missing" ]) "reject the whole dispatch"
                 Expect.isEmpty (store.GroupHistory(id, 0L, 10)) "no partial append"
@@ -1783,7 +1783,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 let post text dispatch =
-                    store.PostGroupMessage(g, None, text, dispatch, now)
+                    store.PostGroupMessage(g, GroupPoster.User, text, dispatch, now)
                     |> Result.defaultWith failtest
                     |> fst
 
@@ -1833,7 +1833,7 @@ let private unifiedStoreTests =
                      |> List.exists (fun w -> w.triggerSeq = messages[6].seq && w.attachedSeq.IsNone))
                     "newer pending row retained"
 
-                let selected = store.ReadGroupHistory(g, 0L, Some [ messages[6].seq ], 1)
+                let selected = store.GroupHistory(g, 0L, 1, seqs = [ messages[6].seq ])
                 Expect.equal selected [ messages[6] ] "read numbered post"
                 Expect.equal (store.GetGroup g).Value.members.Head.deliveredSeq through "read did not acknowledge"
                 appendGroupReply store first "" |> ignore
@@ -1865,7 +1865,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 let post text dispatch =
-                    store.PostGroupMessage(group, None, text, dispatch, now)
+                    store.PostGroupMessage(group, GroupPoster.User, text, dispatch, now)
                     |> Result.defaultWith failtest
                     |> fst
 
@@ -1911,7 +1911,7 @@ let private unifiedStoreTests =
                 let wake = GroupDispatch.All
 
                 let post time dispatch text =
-                    store.PostGroupMessage(group, None, text, dispatch, time)
+                    store.PostGroupMessage(group, GroupPoster.User, text, dispatch, time)
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -1948,7 +1948,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 for i in 1..70 do
-                    store.PostGroupMessage(g, None, string i, GroupDispatch.All, now)
+                    store.PostGroupMessage(g, GroupPoster.User, string i, GroupDispatch.All, now)
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -2010,7 +2010,7 @@ let private unifiedStoreTests =
                     )
                     |> Result.defaultWith failtest
 
-                store.PostGroupMessage(g, None, "read", GroupDispatch.All, now)
+                store.PostGroupMessage(g, GroupPoster.User, "read", GroupDispatch.All, now)
                 |> Result.defaultWith failtest
                 |> ignore
 
@@ -2077,7 +2077,7 @@ let private unifiedStoreTests =
                 Expect.hasLength group.members 257 "uncapped roster"
 
                 let post dispatch =
-                    store.PostGroupMessage(id, None, "wake", dispatch, now)
+                    store.PostGroupMessage(id, GroupPoster.User, "wake", dispatch, now)
 
                 Expect.isOk (post (GroupDispatch.All)) "all members can receive a wake"
 
@@ -2940,7 +2940,7 @@ let tests =
 
                             let model _ : ModelAdapter = failtest "no model request is expected"
                             use host = Host.Start(store, HostConfig.defaults store model [])
-                            let root = host.CreateSession settings |> Result.defaultWith failtest
+                            let root = host.CreateSession(store, settings) |> Result.defaultWith failtest
                             let child = created store (settings, Some root.id, None, now, None)
                             let closed = created store (settings, Some root.id, None, now, None)
 
@@ -3788,17 +3788,12 @@ let tests =
                                 (set [ child; closed ])
                                 "only direct children"
 
-                            Expect.equal
-                                (store.Descendants root.id |> Set.ofList)
-                                (Set.ofList [ child; closed ])
-                                "subtree"
-
-                            Expect.isEmpty (store.Descendants other.id) "unrelated root has no descendants"
+                            Expect.isEmpty (store.DirectChildren other.id) "unrelated root has no children"
 
                             let append (session: Session) seconds body =
                                 store.Append(session.id, body, now.AddSeconds seconds).message
 
-                            let rows includeClosed = listedSessions store includeClosed None
+                            let rows includeClosed = listedSessions store includeClosed
 
                             let row id = listedSession store id
 
@@ -4010,7 +4005,7 @@ let tests =
                                         HostConfig.defaults store (fun _ -> failtest "unexpected model call") []
                                     )
 
-                                host.CreateSession(settings, selector = "my-selector")
+                                host.CreateSession(store, settings, selector = "my-selector")
                                 |> Result.defaultWith failtest
 
                             use store = Store.Open directory

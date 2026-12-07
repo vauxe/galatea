@@ -24,16 +24,14 @@ type internal PreparedGroupMember =
     }
 
 module internal GroupListing =
-    let page (host: Host) query cursor =
-        let rows, after = host.GroupSummariesFrom(cursor, query, 128)
+    let page (store: Store) query cursor =
+        let rows, after = store.GroupSummariesFrom(cursor, query, 128)
 
         GroupReply.Listed(
             rows
             |> List.map (fun row ->
-                let (GroupId id) = row.id
-
                 {
-                    group_id = id
+                    group_id = BackendProjection.groupText row.id
                     title = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.title
                     archived = row.archived
                     member_count = row.memberCount
@@ -43,23 +41,19 @@ module internal GroupListing =
         )
 
 module internal GroupProjection =
-    let groupKey (GroupId key) = key
-    let sessionKey = BackendProjection.sessionText
-
     let wireMessage (m: GroupMessageRecord) : GroupMessage =
         {
-            group_id = groupKey m.groupId
+            group_id = BackendProjection.groupText m.groupId
             seq = m.seq
             id = m.id
             content = m.content
-            created_at = m.createdAt.ToUnixTimeMilliseconds()
             sender =
                 match m.senderKind, m.sessionId with
                 | Galatea.Agent.GroupActorKind.User, None -> GroupSender.User
                 | Galatea.Agent.GroupActorKind.System, None -> GroupSender.System
                 | Galatea.Agent.GroupActorKind.Agent, Some id ->
                     let handle = GroupHandle.tryCreate m.handle |> Result.defaultWith invalidOp
-                    GroupSender.Agent(sessionKey id, handle)
+                    GroupSender.Agent(BackendProjection.sessionText id, handle)
                 | _ -> invalidOp "Invalid Group message sender in the store."
         }
 
@@ -82,10 +76,9 @@ module internal GroupProjection =
             |> Map.ofList
 
         {
-            group_id = groupKey row.id
+            group_id = BackendProjection.groupText row.id
             title = row.title
             archived = row.archived
-            created_at = row.createdAt.ToUnixTimeMilliseconds()
             updated_at = row.updatedAt.ToUnixTimeMilliseconds()
             latest_seq = row.latestSeq
             members =
@@ -93,7 +86,7 @@ module internal GroupProjection =
                     for (m: GroupMemberRecord), workspace, state, active, question in facts do
                         yield
                             {
-                                session_id = sessionKey m.sessionId
+                                session_id = BackendProjection.sessionText m.sessionId
                                 handle = m.handle
                                 is_coordinator = m.isCoordinator
                                 workspace = BackendProjection.groupWorkspace workspace
@@ -121,8 +114,8 @@ module internal GroupCommands =
         | GroupDispatch.All -> Galatea.Agent.GroupDispatch.All
         | GroupDispatch.Handles names -> Galatea.Agent.GroupDispatch.Handles names
 
-    let private get (host: Host) group =
-        host.GetGroup(GroupId group) |> ofOption "Group is unavailable."
+    let private get (store: Store) group =
+        store.GetGroup(GroupId group) |> ofOption "Group is unavailable."
 
     let private save acquire discard prepareMember (ct: CancellationToken) retained specs commit =
         let acquireMembers planned commit =
@@ -140,7 +133,8 @@ module internal GroupCommands =
 
                         return
                             result
-                            |> Result.map (fun (row: GroupRecord) -> GroupReply.Saved(groupKey row.id))
+                            |> Result.map (fun (row: GroupRecord) ->
+                                GroupReply.Saved(BackendProjection.groupText row.id))
                     | m :: rest ->
                         let add binding () =
                             let binding =
@@ -223,14 +217,14 @@ module internal GroupCommands =
         save acquire discard prepareMember ct [] specs (fun edits ->
             host.CreatePreparedGroup(GroupId(Guid.NewGuid().ToString("N")), title, edits))
 
-    let edit (host: Host) acquire discard prepareMember group (changes: Galatea.Protocol.GroupEdit) ct =
+    let edit (host: Host) (store: Store) acquire discard prepareMember group (changes: Galatea.Protocol.GroupEdit) ct =
         let edits =
             changes.members
             |> List.map (function
                 | GroupMemberEdit.Remove id -> Galatea.Agent.GroupMemberEdit.Remove(SessionId id)
                 | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute))
 
-        match get host group with
+        match get store group with
         | Error reason -> Task.FromResult(Error reason)
         | Ok existing ->
             let removed =
@@ -278,13 +272,13 @@ module internal GroupCommands =
         host.PostGroupMessage(GroupId group, content, coreDispatch dispatch, postId = id)
         |> Result.map (wireMessage >> GroupReply.Posted)
 
-    let history (host: Host) group after =
-        get host group
+    let history (store: Store) group after =
+        get store group
         |> Result.map (fun _ ->
             let limit = GroupLimits.historyPageSize
 
             let rows =
-                host.GroupHistory(GroupId group, defaultArg after 0L, limit + 1)
+                store.GroupHistory(GroupId group, defaultArg after 0L, limit + 1)
                 |> List.map wireMessage
 
             let messages = List.truncate limit rows

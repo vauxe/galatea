@@ -284,33 +284,27 @@ module internal StatusPanel =
         ]
         |> List.filter (fun (_, rows) -> not rows.IsEmpty)
 
-    let private menu (context: PanelRenderContext<StatusMsg>) (local: StatusPanelState) slot rows =
+    let private menu (frame: PanelRenderFrame) (local: StatusPanelState) slot rows =
         let labelWidth =
-            rows
-            |> Seq.map (fun (_, (label, _), _) -> label)
-            |> menuLabelWidth context.width
+            rows |> Seq.map (fun (_, (label, _), _) -> label) |> menuLabelWidth frame.width
 
         let items, columns =
             rows
             |> List.map (fun (key, (label, value), message) ->
-                let label, column = formatMenuRow context.width labelWidth label value
-                (key, label, fun () -> context.dispatch message), column)
+                let label, column = formatMenuRow frame.width labelWidth label value
+                (key, label, fun () -> renderDispatch frame message), column)
             |> List.unzip
 
-        PanelWidgets.listWithColumns
-            (context.scope.key (StatusPanelState.listKey slot))
-            (context.height - 6)
+        PanelWidgets.list
+            (frame.panel.ControlKey(StatusPanelState.listKey slot))
+            (frame.height - 6)
             (local.selected.TryFind slot)
-            (fun key -> context.dispatch (StatusMsg.Select(slot, key)))
+            (fun key -> send frame (PanelMsg.Status(StatusMsg.Select(slot, key))))
+            Map.empty
             columns
             items
 
-    let private host
-        (context: PanelRenderContext<StatusMsg>)
-        pending
-        (local: StatusPanelState)
-        (status: HostStatusSnapshot)
-        =
+    let private host (frame: PanelRenderFrame) pending (local: StatusPanelState) (status: HostStatusSnapshot) =
         let rows =
             [
                 for session in status.sessions do
@@ -327,7 +321,7 @@ module internal StatusPanel =
                             else
                                 "")
                      )),
-                    StatusMsg.VisitSession session.session
+                    ClientAction.VisitSession(session.session, SessionDestination.Panel PanelKind.Status)
 
                     for task in session.tasks do
                         let elapsed =
@@ -337,15 +331,15 @@ module internal StatusPanel =
 
                         session.session + ":" + task.task_id,
                         ("  " + task.name, plain (task.state.key + elapsed)),
-                        StatusMsg.VisitTask(session.session, task.task_id)
+                        ClientAction.VisitSession(session.session, SessionDestination.Call(CallRef.Task task.task_id))
             ]
 
         [
-            yield sectionHeader context.palette context.width "Host"
+            yield sectionHeader frame.palette frame.width "Host"
             yield
                 kvGrid
-                    context.palette
-                    context.width
+                    frame.palette
+                    frame.width
                     [
                         "PID", plain (string<int> status.pid)
                         "Uptime", plain (duration status.uptime_ms)
@@ -363,33 +357,38 @@ module internal StatusPanel =
                             $"{status.leaf_tasks_running} running · {status.leaf_tasks_pending} queued · {status.leaf_tasks_limit} limit"
                         )
                     ]
-            yield sectionHeader context.palette context.width "Active sessions and unfinished tasks"
+            yield sectionHeader frame.palette frame.width "Active sessions and unfinished tasks"
             if status.cursor.IsSome && pending then
-                yield PanelWidgets.note context.palette "Loading more sessions and tasks…"
+                yield PanelWidgets.note frame.palette "Loading more sessions and tasks…"
             if rows.IsEmpty then
-                yield PanelWidgets.note context.palette "No active sessions."
+                yield PanelWidgets.note frame.palette "No active sessions."
             else
-                yield menu context local StatusList.Sessions rows
+                yield menu frame local StatusList.Sessions rows
         ]
 
-    let view (context: PanelRenderContext<StatusMsg>) (state: ClientSnapshot) pending (local: StatusPanelState) =
+    let view (frame: PanelRenderFrame) (state: ClientSnapshot) pending (local: StatusPanelState) =
         let button key label message =
-            Ui.button label (fun () -> context.dispatch message)
-            |> Ui.key (context.scope.key key)
+            Ui.button label (fun () -> renderDispatch frame message)
+            |> Ui.key (frame.panel.ControlKey key)
             |> Ui.bind TerminalKeys.configureControl
 
         let conversation = ClientState.conversation state
         let selectedSession = ClientState.selectedSession state
         let _, model, _ = ClientState.conversationBinding state conversation
 
-        let copy key label value = button key label (StatusMsg.Copy value)
+        let copy key label value =
+            button key label (ClientAction.Copy value)
 
         let actions =
             [
                 for parent in selectedSession |> Option.bind _.parent |> Option.toList do
-                    yield button "open-parent" "Open parent" (StatusMsg.VisitSession parent)
+                    yield
+                        button
+                            "open-parent"
+                            "Open parent"
+                            (ClientAction.VisitSession(parent, SessionDestination.Panel PanelKind.Status))
                 if not state.connected then
-                    yield button "reconnect" "Reconnect" StatusMsg.Reconnect
+                    yield button "reconnect" "Reconnect" ClientAction.Reconnect
                 if (conversation.Workdir(state.sessions)) <> "" then
                     yield copy "copy-path" "Copy full path" (conversation.Workdir(state.sessions))
                 for id in Option.toList conversation.session do
@@ -419,40 +418,44 @@ module internal StatusPanel =
                             ClientState.metadataFailure state.selected state
                             |> Option.defaultValue "Session details are unavailable."
 
-                    yield PanelWidgets.attentionNote context.palette detail
+                    yield PanelWidgets.attentionNote frame.palette detail
 
                     if not loading then
-                        yield button "refresh-metadata" "Refresh Session details" StatusMsg.RefreshSessionMetadata
+                        yield
+                            button
+                                "refresh-metadata"
+                                "Refresh Session details"
+                                ClientAction.RefreshSelectedSessionMetadata
 
                 if not actions.IsEmpty then
                     yield Ui.flow actions
 
-                for heading, rows in sections context.palette state do
-                    yield sectionHeader context.palette context.width heading
-                    yield kvGrid context.palette context.width rows
+                for heading, rows in sections frame.palette state do
+                    yield sectionHeader frame.palette frame.width heading
+                    yield kvGrid frame.palette frame.width rows
 
                 if state.connected then
                     match local.snapshot with
-                    | Some status -> yield! host context pending local status
+                    | Some status -> yield! host frame pending local status
                     | None ->
-                        yield sectionHeader context.palette context.width "Host"
+                        yield sectionHeader frame.palette frame.width "Host"
 
                         yield
                             PanelWidgets.note
-                                context.palette
+                                frame.palette
                                 (if pending then
                                      "Loading host status…"
                                  else
                                      "Host status unavailable.")
 
                 if not blocked.IsEmpty then
-                    yield sectionHeader context.palette context.width "Blocked calls"
+                    yield sectionHeader frame.palette frame.width "Blocked calls"
 
                     yield
                         blocked
                         |> List.map (fun call ->
-                            call.call, (call.target.name, emphasized call.call), StatusMsg.OpenCall call.reference)
-                        |> menu context local StatusList.BlockedCalls
+                            call.call, (call.target.name, emphasized call.call), ClientAction.OpenCall call.reference)
+                        |> menu frame local StatusList.BlockedCalls
             ]
 
         {

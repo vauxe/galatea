@@ -5,6 +5,8 @@ open System.Text.Json
 open Galatea.Protocol
 open Galatea.Tui
 
+let private recordOnly record : HistoryTarget = { record = record; entry = None }
+
 let private apply action state =
     (ClientTransition.update 0L) (ClientEvent.Act action) state
 
@@ -222,7 +224,8 @@ let tests =
                             "newest"
                             "first wrapped row recalls"
 
-                        let selected = set ((Galatea.Terminal.TextEditor "draft").SelectAll()) state
+                        let selected =
+                            set ((Galatea.Terminal.TextEditor "draft").MoveDocumentStart().MoveDocumentEnd(true)) state
 
                         Expect.equal
                             (vertical -1 80 selected |> ClientState.composerEditor).Text
@@ -672,18 +675,13 @@ let tests =
                         Expect.equal around "" "initial page has no around target"
 
                         let queued, effects =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
-                                ))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         Expect.isEmpty effects "the active page is serialized"
 
                         Expect.equal
                             queued.conversations["main"].desiredHistoryTarget
-                            (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                            (Some(recordOnly (RecordId.create "record")))
                             "jump is retained"
 
                         let following, effects = answer first queued
@@ -692,12 +690,12 @@ let tests =
 
                         Expect.equal
                             following.conversations["main"].reveal
-                            (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                            (Some(recordOnly (RecordId.create "record")))
                             "target awaits reveal"
 
                         Expect.equal
                             (ClientRequests.historyRead "main" following)
-                            (Some(second, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
+                            (Some(second, Some(recordOnly (RecordId.create "record"))))
                             "jump is active"
 
                     testCase "a search reveal resumes the remaining history repair"
@@ -714,7 +712,7 @@ let tests =
 
                         let repairing, effects = apply (ClientAction.LoadHistory(None, None)) initial
                         let initialId, _ = sentHistory effects
-                        let jump = HistoryTarget.recordOnly (RecordId.create "record")
+                        let jump = recordOnly (RecordId.create "record")
                         let queued, effects = apply (ClientAction.RevealSearchResult jump) repairing
                         Expect.isEmpty effects "reveal waits for the current repair page"
 
@@ -766,7 +764,7 @@ let tests =
                                     historyThrough = Some 12L
                                 })
 
-                        let jump = HistoryTarget.recordOnly (RecordId.create "old-message")
+                        let jump = recordOnly (RecordId.create "old-message")
                         let revealing, effects = apply (ClientAction.RevealSearchResult jump) loaded
                         let revealId, _ = sentHistory effects
 
@@ -797,27 +795,15 @@ let tests =
                         let initial = seeded "main" "session"
 
                         let loading, effects =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "alpha"))
-                                ))
-                                initial
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
 
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
-                                (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "beta"))))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
 
                         let latest, _ =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "gamma"))
-                                ))
-                                queued
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "gamma")))) queued
 
                         let following, effects = answer first latest
                         let second, around = sentHistory effects
@@ -826,34 +812,22 @@ let tests =
                         Expect.isEmpty effects "completed jump does not retry"
 
                         let loading, effects =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "alpha"))
-                                ))
-                                initial
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) initial
 
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
-                                (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "beta"))))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "beta")))) loading
 
                         let restored, _ =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "alpha"))
-                                ))
-                                queued
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "alpha")))) queued
 
                         let completed, effects = answer first restored
                         Expect.isEmpty effects "returning to active target cancels the queued jump"
 
                         Expect.equal
                             completed.conversations["main"].reveal
-                            (Some(HistoryTarget.recordOnly (RecordId.create "alpha")))
+                            (Some(recordOnly (RecordId.create "alpha")))
                             "active target remains"
 
                     testCase "failure drains the queued jump and a failed jump does not retry"
@@ -863,12 +837,7 @@ let tests =
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
-                                ))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         let following, effects =
                             (ClientTransition.update 0L)
@@ -908,12 +877,7 @@ let tests =
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
-                                ))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         let cleared, _ = apply ClientAction.JumpToLatest queued
 
@@ -929,10 +893,7 @@ let tests =
 
                         let queued, _ =
                             apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record-first"))
-                                ))
+                                (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record-first"))))
                                 loading
 
                         let switched, effects = apply (ClientAction.SelectSession "session-second") queued
@@ -961,12 +922,7 @@ let tests =
                         let first, _ = sentHistory effects
 
                         let queued, _ =
-                            apply
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
-                                ))
-                                loading
+                            apply (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) loading
 
                         let disconnected, _ =
                             (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") queued

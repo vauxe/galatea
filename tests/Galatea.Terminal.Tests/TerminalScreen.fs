@@ -5,20 +5,6 @@ open System.Globalization
 open Expecto
 open Galatea.Terminal
 
-/// A cell as the terminal shows it: underline style and color only matter
-/// while the underline attribute is set.
-let canonical (cell: Cell) =
-    if (cell.Style.Attributes &&& TextAttributes.Underline = TextAttributes.Underline) then
-        cell
-    else
-        { cell with
-            Style =
-                { cell.Style with
-                    Underline = UnderlineStyle.Single
-                    UnderlineColor = Default
-                }
-        }
-
 /// A strict terminal model for renderer output. It accepts only the sequences
 /// the renderer is meant to emit and fails on anything else, including raw
 /// control characters and printing past the last column.
@@ -74,20 +60,7 @@ type Screen(width: int, height: int) =
             | "1" -> add TextAttributes.Bold
             | "2" -> add TextAttributes.Dim
             | "3" -> add TextAttributes.Italic
-            | "4" ->
-                add TextAttributes.Underline
-
-                style <-
-                    { style with
-                        Underline = UnderlineStyle.Single
-                    }
-            | _ when value.StartsWith("4:", StringComparison.Ordinal) ->
-                add TextAttributes.Underline
-
-                style <-
-                    { style with
-                        Underline = enum<UnderlineStyle>(parseInt (value.Substring 2))
-                    }
+            | "4" -> add TextAttributes.Underline
             | "7" -> add TextAttributes.Reverse
             | "9" -> add TextAttributes.Strikethrough
             | "39" -> style <- { style with Foreground = Default }
@@ -101,11 +74,6 @@ type Screen(width: int, height: int) =
                 style <-
                     { style with
                         Background = color parameters &position
-                    }
-            | "58" ->
-                style <-
-                    { style with
-                        UnderlineColor = color parameters &position
                     }
             | _ ->
                 let code = parseInt value
@@ -268,8 +236,8 @@ type Screen(width: int, height: int) =
 
         for y = 0 to height - 1 do
             for x = 0 to width - 1 do
-                let expected = canonical cells[x, y]
-                let actual = canonical this[x, y]
+                let expected = cells[x, y]
+                let actual = this[x, y]
 
                 if actual <> expected then
                     failtestf

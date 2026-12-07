@@ -36,7 +36,6 @@ type HistoryTarget =
         entry: string option
     }
 
-    static member recordOnly record = { record = record; entry = None }
     static member displayed record entry = { record = record; entry = Some entry }
 
 [<RequireQualifiedAccess>]
@@ -234,35 +233,51 @@ type PanelPage =
             }
         | _ -> PanelMeta.standard
 
-[<RequireQualifiedAccess>]
-type ListInput<'command> =
-    | Select of string
-    | Invoke of 'command
+    /// The inline filter of a list page: its field, the list it filters, and its editor.
+    member this.filter =
+        match this with
+        | PanelPage.Hub model -> Some(FormField.HubQuery, PanelList.Hub, model.filter)
+        | PanelPage.ModelPicker model -> Some(FormField.ModelFilter, PanelList.Models, model.filter)
+        | PanelPage.Settings model -> Some(FormField.SettingsFilter, PanelList.SettingsFields, model.filter)
+        | PanelPage.Tools model -> Some(FormField.CapabilityQuery, PanelList.Capabilities, model.filter)
+        | PanelPage.Profiles model -> Some(FormField.ProfileFilter, PanelList.Profiles, model.filter)
+        | PanelPage.PathPicker model -> Some(FormField.PathFilter, PanelList.Paths, model.filter)
+        | _ -> None
 
+    member this.withFilter editor =
+        match this with
+        | PanelPage.Hub model -> PanelPage.Hub { model with filter = editor }
+        | PanelPage.ModelPicker model ->
+            PanelPage.ModelPicker
+                { model with
+                    filter = editor
+                    customModel = None
+                }
+        | PanelPage.Settings model -> PanelPage.Settings { model with filter = editor }
+        | PanelPage.Tools model -> PanelPage.Tools { model with filter = editor }
+        | PanelPage.Profiles model -> PanelPage.Profiles { model with filter = editor }
+        | PanelPage.PathPicker model -> PanelPage.PathPicker { model with filter = editor }
+        | page -> page
+
+    member this.filters field =
+        this.filter |> Option.exists (fun (filter, _, _) -> filter = field)
+
+/// Changes to panel-local state; panel intents dispatch `ClientAction`s directly.
 [<RequireQualifiedAccess>]
 [<NoComparison>]
 type PanelMsg =
+    /// Selects a row in the Config, Config detail, Profiles, or Tools list.
+    | SelectRow of string
     | SelectQuestionOption of string
+    | SelectModel of ModelSelection option
     | Status of StatusMsg
     | Rename of RenameMsg
-    | Close of CloseMsg
-    | Leave of LeaveMsg
     | Btw of BtwMsg
-    | Context of ContextMsg
     | Item of ItemMsg
-    | Alerts of AlertsMsg
     | Rewind of RewindMsg
     | Search of SearchMsg
-    | Config of ListInput<SettingsMsg>
-    | ConfigDetail of ListInput<DetailAction>
-    | BackdropDim of BackdropDimMsg
-    | SelectModel of ModelSelection option
-    | ModelPicker of ModelPickerMsg
-    | Profiles of ListInput<DetailAction>
-    | Tools of ListInput<ToolsMsg>
     | PathPicker of PathPickerAction
     | ChoicePicker of ChoicePickerAction
-    | Read of ReaderSlot * ReaderAction
 
 [<RequireQualifiedAccess>]
 type PanelNotice =
@@ -304,12 +319,7 @@ type ClientPanel =
     member this.tryEditor field =
         match this.state, field with
         | PanelPage.GroupEditor(GroupDetail.Edit model), FormField.Group field -> model.fields.TryFind field
-        | PanelPage.Hub model, FormField.HubQuery -> Some model.filter
-        | PanelPage.ModelPicker model, FormField.ModelFilter -> Some model.filter
-        | PanelPage.Settings model, FormField.SettingsFilter -> Some model.filter
-        | PanelPage.Tools model, FormField.CapabilityQuery -> Some model.filter
-        | PanelPage.Profiles model, FormField.ProfileFilter -> Some model.filter
-        | PanelPage.PathPicker model, FormField.PathFilter -> Some model.filter
+        | page, _ when page.filters field -> page.filter |> Option.map (fun (_, _, editor) -> editor)
         | PanelPage.BackdropDim editor, FormField.BackdropDim -> Some editor
         | PanelPage.ModelPicker model, FormField.CustomModel -> model.customModel |> Option.map snd
         | _ -> this.editors.TryFind field
@@ -368,34 +378,9 @@ module ClientPanel =
                             }
                     )
             }
-        | PanelPage.Hub model, FormField.HubQuery ->
+        | page, _ when page.filters field ->
             { panel with
-                state = PanelPage.Hub { model with filter = editor }
-            }
-        | PanelPage.ModelPicker model, FormField.ModelFilter ->
-            { panel with
-                state =
-                    PanelPage.ModelPicker
-                        { model with
-                            filter = editor
-                            customModel = None
-                        }
-            }
-        | PanelPage.Settings model, FormField.SettingsFilter ->
-            { panel with
-                state = PanelPage.Settings { model with filter = editor }
-            }
-        | PanelPage.Tools model, FormField.CapabilityQuery ->
-            { panel with
-                state = PanelPage.Tools { model with filter = editor }
-            }
-        | PanelPage.Profiles model, FormField.ProfileFilter ->
-            { panel with
-                state = PanelPage.Profiles { model with filter = editor }
-            }
-        | PanelPage.PathPicker model, FormField.PathFilter ->
-            { panel with
-                state = PanelPage.PathPicker { model with filter = editor }
+                state = page.withFilter editor
             }
         | PanelPage.BackdropDim _, FormField.BackdropDim ->
             { panel with
@@ -909,13 +894,12 @@ type ClientFocus =
 [<RequireQualifiedAccess>]
 type FocusIntent =
     | Unchanged
-    | PanelOpened of PanelKind
+    | PanelOpened
     | Return of ClientFocus * preserveScroll: bool
     | Composer
     | ComposerMode
     | OmniOpened
     | OmniClosed
-    | StageVisibility of hidden: bool
 
 [<NoComparison>]
 type SearchReturn =
@@ -944,15 +928,6 @@ module FocusReturns =
             avatarOverlay = None
             search = None
         }
-
-    let surface (returns: FocusReturn) = returns.surface
-    let omni (returns: FocusReturn) = returns.omni
-    let avatarOverlay (returns: FocusReturn) = returns.avatarOverlay
-    let search (returns: FocusReturn) = returns.search
-    let setSurface value (returns: FocusReturn) = { returns with surface = value }
-    let setOmni value (returns: FocusReturn) = { returns with omni = value }
-    let setAvatarOverlay value (returns: FocusReturn) = { returns with avatarOverlay = value }
-    let setSearch value (returns: FocusReturn) = { returns with search = value }
 
 [<NoComparison>]
 type ClipboardPending =
@@ -1043,6 +1018,12 @@ type ClientAction =
     | ToggleTool of string
     | StartEmptyDraftTools
     | StepSetting of FormField * int
+    /// Renames the Session to the visible Rename panel's title, or dismisses an unedited one.
+    | RenameSession
+    | CloseSession
+    /// Leaves from the Leave panel; with `stopTasks`, first stops the host's work.
+    | Leave of stopTasks: bool
+    | OpenCall of CallRef
     | PanelMessage of scope: PanelId * PanelMsg
     | PanelGesture of scope: PanelId * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
@@ -1431,6 +1412,13 @@ type GroupSubscription =
         | GroupSubscription.Requested group
         | GroupSubscription.Confirmed group -> Some group
 
+/// Whether the client still has to open setup once configuration and the active draft are ready.
+[<RequireQualifiedAccess>]
+type SetupLaunch =
+    | Manual
+    | WhenUnconfigured
+    | Always
+
 [<NoComparison>]
 type ClientSnapshot =
     {
@@ -1472,7 +1460,7 @@ type ClientSnapshot =
         terminalGraphics: AvatarDisplay option
         preferences: ClientPreferences
         preferencesPending: PreferencesPending option
-        setupAutoOpen: bool
+        setupLaunch: SetupLaunch
         starterDismissed: bool
         panelStack: PanelStack
         interaction: TerminalInteractionState
@@ -1617,9 +1605,6 @@ type ClientSnapshot =
 
     member this.groupView id =
         this.groupDirectory.TryFind id |> Option.bind _.view
-
-    member this.groupSummaries =
-        this.groupDirectory.Values |> Seq.choose _.summary |> List.ofSeq
 
     member this.activeGroup =
         match this.active with

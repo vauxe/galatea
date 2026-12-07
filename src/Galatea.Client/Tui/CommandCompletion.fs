@@ -20,13 +20,6 @@ type CommandCompletion<'Action> =
         }
 
 module CommandCompletion =
-    let empty =
-        {
-            query = None
-            index = 0
-            matches = []
-        }
-
     let index completion = completion.index
     let matches completion = completion.matches
 
@@ -145,8 +138,6 @@ module CommandCompletion =
                 StringComparer.OrdinalIgnoreCase.Compare(x.name, y.name))
         |> List.map snd
 
-    let filterChoices (query: string) choices = rankChoices true (query.Trim()) choices
-
     let prioritize predicate completion =
         let urgent, rest = completion.matches |> List.partition predicate
 
@@ -154,30 +145,17 @@ module CommandCompletion =
             matches = urgent @ rest
         }
 
-    let private update enabledFirst (rawQuery: string) choices completion =
+    let private create enabledFirst (rawQuery: string) choices =
         let normalized = rawQuery.Trim()
-
-        let previous =
-            if Some normalized = completion.query then
-                selected completion |> Option.map _.action
-            else
-                None
-
-        let found = rankChoices enabledFirst normalized choices
-
-        let index =
-            previous
-            |> Option.bind (fun identity -> found |> List.tryFindIndex (fun item -> item.action = identity))
-            |> Option.defaultValue 0
 
         {
             query = Some normalized
-            index = index
-            matches = found
+            index = 0
+            matches = rankChoices enabledFirst normalized choices
         }
 
-    let updateQuery query choices completion = update true query choices completion
-    let internal updateSlashQuery query choices completion = update false query choices completion
+    let ofQuery query choices = create true query choices
+    let internal ofSlashQuery query choices = create false query choices
 
     let select index completion =
         if index >= 0 && index < List.length completion.matches then

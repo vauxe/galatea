@@ -20,8 +20,6 @@ type OutputOptions =
         SynchronizedOutput: bool
         /// Emit OSC 8 hyperlinks for cells with a `Link`.
         Hyperlinks: bool
-        /// Emit underline styles and colors; otherwise draw a single underline.
-        StyledUnderlines: bool
     }
 
     static member Conservative =
@@ -29,7 +27,6 @@ type OutputOptions =
             ColorDepth = Palette256
             SynchronizedOutput = false
             Hyperlinks = false
-            StyledUnderlines = false
         }
 
 /// A drawn frame: its cells and the terminal cursor, which is shown at the
@@ -331,7 +328,7 @@ module FrameOutput =
     let private appendColor (builder: StringBuilder) (sep: bool) ground color =
         match color with
         | Default -> false
-        | Indexed index when index < 8uy && ground <> 58 ->
+        | Indexed index when index < 8uy ->
             if sep then
                 builder.Append(';') |> ignore
 
@@ -339,7 +336,7 @@ module FrameOutput =
             |> ignore
 
             true
-        | Indexed index when index < 16uy && ground <> 58 ->
+        | Indexed index when index < 16uy ->
             if sep then
                 builder.Append(';') |> ignore
 
@@ -386,10 +383,7 @@ module FrameOutput =
             builder.Append(";3") |> ignore
 
         if has TextAttributes.Underline then
-            if options.StyledUnderlines && style.Underline <> UnderlineStyle.Single then
-                builder.Append(";4:").Append(invariant (int style.Underline)) |> ignore
-            else
-                builder.Append(";4") |> ignore
+            builder.Append(";4") |> ignore
 
         if has TextAttributes.Reverse then
             builder.Append(";7") |> ignore
@@ -403,18 +397,10 @@ module FrameOutput =
         appendColor builder true 48 (reduce options.ColorDepth style.Background)
         |> ignore
 
-        if options.StyledUnderlines && has TextAttributes.Underline then
-            appendColor builder true 58 (reduce options.ColorDepth style.UnderlineColor)
-            |> ignore
-
         builder.Append('m') |> ignore
 
     let private appendStyleChange options (builder: StringBuilder) (previous: Style) (next: Style) =
-        if
-            previous.Attributes = next.Attributes
-            && previous.Underline = next.Underline
-            && previous.UnderlineColor = next.UnderlineColor
-        then
+        if previous.Attributes = next.Attributes then
             let foreground = reduce options.ColorDepth next.Foreground
             let background = reduce options.ColorDepth next.Background
 
@@ -492,7 +478,7 @@ module FrameOutput =
                 finally
                     pool.Return rented
 
-    let inline private coveredBy (placement: GraphicsPlacement<GraphicsPayload> voption) x y =
+    let inline private coveredBy (placement: GraphicsPlacement voption) x y =
         match placement with
         | ValueSome g -> x >= g.Column && x < g.Column + g.Columns && y >= g.Row && y < g.Row + g.Rows
         | ValueNone -> false
@@ -504,7 +490,7 @@ module FrameOutput =
         (options: OutputOptions)
         (previous: Frame voption)
         (previousCursorColor: Color)
-        (staleGraphics: GraphicsPlacement<GraphicsPayload> voption)
+        (staleGraphics: GraphicsPlacement voption)
         (next: Frame)
         =
         let cells = next.Cells
@@ -595,7 +581,7 @@ module FrameOutput =
                     repaint)
 
         if graphicsNeedsUpdate || sixelNeedsUpdate then
-            let deleteKitty (old: GraphicsPlacement<GraphicsPayload>) =
+            let deleteKitty (old: GraphicsPlacement) =
                 if old.Format = GraphicsFormat.KittyPng then
                     startBody ()
 
@@ -610,7 +596,7 @@ module FrameOutput =
 
             // Large Sixel/Kitty streams are emitted outside DEC mode 2026 so terminal
             // synchronized-update buffers never overflow or time out mid-sequence.
-            let placeGraphics (next: GraphicsPlacement<GraphicsPayload>) =
+            let placeGraphics (next: GraphicsPlacement) =
                 if syncOpen then
                     output.Append(escape).Append("[?2026l") |> ignore
                     syncOpen <- false
@@ -622,12 +608,9 @@ module FrameOutput =
                 | GraphicsFormat.KittyPng ->
                     appendMove output next.Column next.Row
 
-                    let length =
-                        match next.Payload with
-                        | Ascii bytes -> bytes.Length
-                        | OtherText text -> text.Length
+                    let (Ascii bytes) = next.Payload
 
-                    if length > 0 then
+                    if bytes.Length > 0 then
                         output
                             .Append(escape)
                             .Append("_Ga=T,f=100,i=")
@@ -637,16 +620,10 @@ module FrameOutput =
                             .Append(",r=")
                             .Append(invariant next.Rows)
                             .Append(",z=-1,C=1,q=2,m=")
-                            .Append(if length > KittyChunks.Size then "1;" else "0;")
+                            .Append(if bytes.Length > KittyChunks.Size then "1;" else "0;")
                         |> ignore
 
-                        match next.Payload with
-                        | Ascii bytes -> splitRaster next.Format bytes
-                        | OtherText text ->
-                            // Preserve UTF-16 chunk boundaries of the public string placement API.
-                            KittyChunks.iter text.Length (fun (header: string) offset count ->
-                                output.Append(header).Append(text, offset, count) |> ignore)
-
+                        splitRaster next.Format bytes
                         output.Append(escape).Append('\\') |> ignore
                 | GraphicsFormat.SixelDcs ->
                     let touchesBottom = next.Row + next.Rows >= height
@@ -656,9 +633,8 @@ module FrameOutput =
 
                     appendMove output next.Column next.Row
 
-                    match next.Payload with
-                    | Ascii bytes -> splitRaster next.Format bytes
-                    | OtherText text -> output.Append(text) |> ignore
+                    let (Ascii bytes) = next.Payload
+                    splitRaster next.Format bytes
 
                     if touchesBottom then
                         output.Append(escape).Append("[?8452l") |> ignore

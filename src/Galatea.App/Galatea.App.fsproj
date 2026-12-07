@@ -42,7 +42,6 @@
     <Compile Include="PrintClient.fs" />
     <Compile Include="SetupCommand.fs" />
     <Compile Include="AuthCommands.fs" />
-    <Compile Include="DebugRequest.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

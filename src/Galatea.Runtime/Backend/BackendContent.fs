@@ -101,11 +101,7 @@ module internal BackendContent =
 
     /// The message parts for client text and attachments.
     let messageParts (text: string) (attachments: Part list) =
-        let parts =
-            (if String.IsNullOrEmpty text then [] else [ Part.Text text ]) @ attachments
-
-        check (not parts.IsEmpty) "A message needs text or an attachment."
-        |> Result.map (fun () -> parts)
+        (if String.IsNullOrEmpty text then [] else [ Part.Text text ]) @ attachments
 
 /// File I/O for attachments and stored Session content.
 module internal BackendFiles =

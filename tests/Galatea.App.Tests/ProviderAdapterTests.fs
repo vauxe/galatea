@@ -104,8 +104,10 @@ let private scopeWithTransport transport =
 let private scopeWithSource config createSource =
     scopeWithTransport ProviderHttpStream.read config noFiles (RegistrationSources createSource)
 
-let private testScope config =
-    scopeWithSource config ChatGptAuth.createSource
+let private createSource path =
+    ChatGptAuth.createTrackedSource (ChatGptAuth.AuthorizationLifetime()) path
+
+let private testScope config = scopeWithSource config createSource
 
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
@@ -133,6 +135,11 @@ let private renderMessages model images request =
     MessagesDialect.render model images request |> decoded
 
 let private element (value: string) = Json.parse value |> decoded
+
+/// Decodes a terminal Responses object the way the stream decoder decodes its final output.
+let private decodeResponses model root =
+    Json.items "output" root
+    |> Result.bind (ResponsesDialect.decodeOutput model "" (Json.peekText "status" root) root)
 
 let private noImages: Images = Map.empty
 
@@ -219,8 +226,7 @@ let private renderingTests =
                                 match kind with
                                 | ProviderKind.OpenAi
                                 | ProviderKind.ChatGpt ->
-                                    ResponsesDialect.render,
-                                    ResponsesDialect.decode model "" (element responsesTurn) |> decoded
+                                    ResponsesDialect.render, decodeResponses model (element responsesTurn) |> decoded
                                 | ProviderKind.Anthropic ->
                                     renderMessages, MessagesDialect.decode model (element messagesTurn) |> decoded
                                 | ProviderKind.OpenAiCompat ->
@@ -253,10 +259,12 @@ let private renderingTests =
                                 )
 
                             let session =
-                                host.CreateSession
+                                host.CreateSession(
+                                    store,
                                     { settings "fixture-model" with
                                         tools = Set.singleton "session_query"
                                     }
+                                )
                                 |> Result.defaultWith failtest
 
                             let append body =
@@ -649,7 +657,7 @@ let private renderingTests =
             testCase "Responses replays native items only for the same provider and model"
             <| fun () ->
                 let model = resolved ProviderKind.OpenAi "fixture-model"
-                let turn = (ResponsesDialect.decode model "" (element responsesTurn) |> decoded)
+                let turn = (decodeResponses model (element responsesTurn) |> decoded)
                 Expect.isSome turn.native "native items are retained"
 
                 let same =
@@ -1029,7 +1037,7 @@ let private renderingTests =
                     let cipher = String('q', 4095) + "🙂" + String('a', 8192)
 
                     let turn =
-                        ResponsesDialect.decode model "" (element (responsesTurn.Replace("cipher", cipher)))
+                        decodeResponses model (element (responsesTurn.Replace("cipher", cipher)))
                         |> decoded
 
                     let body = ResponsesDialect.render model noImages (continuation model.model turn)
@@ -1221,9 +1229,8 @@ let private decodingTests =
                 let model = resolved ProviderKind.OpenAi "fixture-model"
 
                 let decode reason =
-                    ResponsesDialect.decode
+                    decodeResponses
                         model
-                        ""
                         (element (
                             """{"status":"incomplete","incomplete_details":{"reason":"""
                             + TestJson.text (reason: string)
@@ -1811,7 +1818,7 @@ let private propertyTests =
                         let root =
                             element ("""{"status":"completed","output":[""" + String.concat "," items + "]}")
 
-                        let turn = ResponsesDialect.decode model "" root |> decoded
+                        let turn = decodeResponses model root |> decoded
 
                         let replayed =
                             ResponsesDialect.render
@@ -1943,7 +1950,8 @@ let private wireErrorCases =
 
 let private refreshFailure config refresh : Task<ProviderError> =
     task {
-        let scope = scopeWithSource config (ChatGptAuth.createSourceWith refresh)
+        let scope =
+            scopeWithSource config (ChatGptAuth.createTrackedSourceWith (ChatGptAuth.AuthorizationLifetime()) refresh)
 
         let! result =
             (scope (settings "fixture-model")).stream
@@ -1998,7 +2006,7 @@ let private httpTests =
                                     do! respond context 200 "application/json" [] (String(' ', 1_100_000) + body)
                                 }
 
-                            let services = SetupCommand.services directory false
+                            let services = SetupCommand.services directory
 
                             let source =
                                 Galatea.Tui.SetupWizard.LocalApiKey(
@@ -2076,7 +2084,7 @@ let private httpTests =
                                     do! ready.Task.WaitAsync deadline.Token
 
                                     let discover name =
-                                        (SetupCommand.services directory true).models
+                                        (SetupCommand.services directory).models
                                             (Galatea.Tui.SetupWizard.HostRegistration(Some name))
                                             deadline.Token
 
@@ -2110,7 +2118,7 @@ let private httpTests =
 
                                     let window () =
                                         task {
-                                            let! view = (SetupCommand.services directory true).settings deadline.Token
+                                            let! view = (SetupCommand.services directory).settings deadline.Token
                                             return (view |> Result.defaultWith failtest).saved.Value.context_window
                                         }
 
@@ -2604,7 +2612,7 @@ let private httpTests =
                             }
 
                         ChatGptCredentials.write path registration
-                        |> Result.defaultWith (fst >> _.message >> failtest)
+                        |> Result.defaultWith (_.message >> failtest)
 
                         let! notSent =
                             refreshFailure config (fun _ _ _ ->
@@ -2631,7 +2639,7 @@ let private httpTests =
                                                 started = false
                                                 retryAfter = None
                                             },
-                                            Some "invalid_grant"
+                                            "invalid_grant"
                                         )
                                     )
                                 ))
@@ -2640,16 +2648,15 @@ let private httpTests =
                         Expect.isFalse (File.Exists marker) "a rejected refresh leaves no marker"
 
                         Expect.isNone
-                            ((ChatGptCredentials.tryRead path
-                              |> Result.defaultWith (fst >> _.message >> failtest))
+                            ((ChatGptCredentials.tryRead path |> Result.defaultWith (_.message >> failtest))
                              |> Option.bind (fun (saved: ChatGptOAuth.Registration) -> saved.tokens))
                             "revoked tokens are cleared"
 
                         ChatGptCredentials.write path registration
-                        |> Result.defaultWith (fst >> _.message >> failtest)
+                        |> Result.defaultWith (_.message >> failtest)
 
                         ChatGptCredentials.writeText marker "uncertain"
-                        |> Result.defaultWith (fst >> _.message >> failtest)
+                        |> Result.defaultWith (_.message >> failtest)
 
                         let! blocked =
                             refreshFailure config (fun _ _ _ ->
@@ -2672,7 +2679,7 @@ let private credentialRegressionTests =
                     let config = configuration ProviderKind.ChatGpt "https://example.test"
 
                     let scope =
-                        scopeWithSource config (fun _ -> Error(ChatGptOAuth.localError "unsafe credentials"))
+                        scopeWithSource config (fun _ -> Error(ProviderErrors.localError "unsafe credentials"))
 
                     let! result =
                         (scope (settings "fixture")).stream
@@ -2759,9 +2766,7 @@ let private credentialRegressionTests =
 
                                 let deadline = if cancel then token else CancellationToken(true)
 
-                                Task.FromCanceled<Result<ChatGptOAuth.Registration, ProviderError * string option>>(
-                                    deadline
-                                )
+                                Task.FromCanceled<Result<ChatGptOAuth.Registration, ProviderError>>(deadline)
 
                             let! result =
                                 SetupCommand.loginWith
@@ -2840,7 +2845,7 @@ let private testAdapterFor client clock config =
             ProviderHttpStream.responseTimeout)
         config
         noFiles
-        (RegistrationSources ChatGptAuth.createSource)
+        (RegistrationSources createSource)
         (settings config.model)
 
 let private testAdapter client clock key =
@@ -2880,7 +2885,7 @@ let private wireCompatibilityTest =
                             transport
                             config
                             noFiles
-                            (RegistrationSources ChatGptAuth.createSource)
+                            (RegistrationSources createSource)
                             (settings "fixture-model")
 
                     let! result =
@@ -2940,7 +2945,7 @@ let private deadlineTests =
                                 (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
                                 (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
                                 files
-                                (RegistrationSources ChatGptAuth.createSource)
+                                (RegistrationSources createSource)
                                 history.settings
 
                         let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
@@ -3005,7 +3010,8 @@ let private deadlineTests =
                             use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                             let root =
-                                host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
+                                host.CreateSession(store, settings "fixture-model")
+                                |> Result.defaultWith failtest
 
                             host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
                             let! _ = clock.Next() // Total request deadline.
@@ -3874,7 +3880,7 @@ let private persistentScopeTests =
                                 transport
                                 config
                                 noFiles
-                                (RegistrationSources ChatGptAuth.createSource)
+                                (RegistrationSources createSource)
                                 (settings "fixture-model")
 
                         let send request =
@@ -3943,7 +3949,7 @@ let private persistentScopeTests =
                             File.Copy(path, copy)
                             File.SetUnixFileMode(copy, File.GetUnixFileMode path)
 
-                            let source = RegistrationSources ChatGptAuth.createSource
+                            let source = RegistrationSources createSource
 
                             let chat =
                                 chatTurn
@@ -4423,7 +4429,7 @@ let private boundaryRegressionTests =
                         System.Runtime.InteropServices.Marshal.SetLastPInvokeError 95
                         -1
 
-                    let refused = ProviderScope.loadKeyWith publish directory
+                    let refused = ProviderScope.loadKeyUsing publish SafeFs.syncDirectory directory
                     Expect.isError refused "failed publication returns an error"
 
                     Expect.isEmpty
@@ -4464,7 +4470,7 @@ let private boundaryRegressionTests =
                                     transport
                                     config
                                     noFiles
-                                    (RegistrationSources ChatGptAuth.createSource)
+                                    (RegistrationSources createSource)
                                     configured
 
                             let! result =
@@ -4556,7 +4562,7 @@ let private boundaryRegressionTests =
                                     transport
                                     config
                                     noFiles
-                                    (RegistrationSources ChatGptAuth.createSource)
+                                    (RegistrationSources createSource)
                                     (settings "fixture-model")
 
                             let infer req =
@@ -4870,7 +4876,7 @@ let private boundaryRegressionTests =
                                     transport
                                     (apiKeyConfiguration kind endpoint key)
                                     noFiles
-                                    (RegistrationSources ChatGptAuth.createSource)
+                                    (RegistrationSources createSource)
                                     { settings model with effort = effort }
 
                             let! turn =
@@ -4950,10 +4956,12 @@ let private boundaryRegressionTests =
                                 use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
 
                                 let root =
-                                    host.CreateSession
+                                    host.CreateSession(
+                                        store,
                                         { settings config.model with
                                             tools = Set.singleton sumTool.name
                                         }
+                                    )
                                     |> Fixtures.requireOk "session"
 
                                 host.Send(root.id, [ Part.Text "go" ]) |> Fixtures.requireOk "send" |> ignore
@@ -4998,7 +5006,8 @@ let private boundaryRegressionTests =
                             use host = Host.Start(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                             let root =
-                                host.CreateSession(settings "fixture-model") |> Fixtures.requireOk "session"
+                                host.CreateSession(store, settings "fixture-model")
+                                |> Fixtures.requireOk "session"
 
                             store.Append(root.id, user "first turn", DateTimeOffset.UtcNow) |> ignore
 

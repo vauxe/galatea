@@ -6,14 +6,12 @@ open Galatea.Protocol
 open PanelWidgets
 
 module internal CallPanel =
-    let view palette width height state panel dismiss dispatch (local: CallPanelState) =
+    let view (frame: PanelRenderFrame) (local: CallPanelState) =
+        let state = frame.state
         let selectedCall = local.callId
         let view = ClientState.conversation state
-
-        let display =
-            PanelWidgets.reader state panel palette width height dismiss dispatch selectedCall
-
-        let grid = kvGrid palette width
+        let display = PanelWidgets.reader frame selectedCall
+        let grid = kvGrid frame.palette frame.width
 
         let call =
             view.session
@@ -72,7 +70,7 @@ module internal CallPanel =
                     ])
 
             if call.IsNone && retained.IsEmpty then
-                yield PanelWidgets.note palette "Waiting for task details."
+                yield PanelWidgets.note frame.palette "Waiting for task details."
             else
                 let arguments =
                     call
@@ -104,7 +102,7 @@ module internal CallPanel =
             if unknown then
                 yield
                     PanelWidgets.attentionNote
-                        palette
+                        frame.palette
                         "The task outcome is unknown. Tell the agent what you observed or ask it to check again."
 
         }

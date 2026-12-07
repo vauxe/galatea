@@ -614,6 +614,3 @@ module internal WorkerProtocol =
             RenderedViewport.Unavailable
         else
             RenderedViewport.Frame(decodeAvailableFrame kind columns rows bytes)
-
-    let decodeFrame columns rows (bytes: byte array) =
-        decodeAvailableFrame frame columns rows (ReadOnlyMemory bytes)

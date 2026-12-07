@@ -9,6 +9,7 @@ open Galatea.App.Backend
 open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Transport
+open Galatea.Agent.StoreFixture
 
 [<Runtime.InteropServices.DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)>]
 extern int private mkfifo(string path, uint32 mode)
@@ -220,31 +221,6 @@ let tests =
                                     (Directory.EnumerateFileSystemEntries directory)
                                     "the private parent and stage were cleaned"))
 
-                    testCaseTask "offline setup rejects a legacy store even with a valid configuration" (fun () ->
-                        withDirectory "galatea-setup-legacy-" (fun home ->
-                            task {
-                                AgentDirectory.initialize home
-                                let store = Directory.CreateDirectory(Config.storeDirectory home)
-                                File.WriteAllText(Path.Combine(store.FullName, "channels.sqlite"), "legacy")
-
-                                match!
-                                    (SetupCommand.services home false).settings Threading.CancellationToken.None
-                                with
-                                | Error reason -> Expect.stringContains reason "legacy store" "same refusal as save"
-                                | Ok _ -> failtest "incompatible store entered setup"
-                            }))
-
-                    testCaseTask "offline setup recognizes the unified store without configuration" (fun () ->
-                        task {
-                            withDirectorySync "galatea-offline-setup-" (fun directory ->
-                                use _store = Galatea.Agent.Store.Open(Config.storeDirectory directory)
-                                let services = SetupCommand.services directory false
-                                let settings = services.settings Threading.CancellationToken.None
-
-                                Expect.isError
-                                    (settings.GetAwaiter().GetResult())
-                                    "existing store requires configuration")
-                        })
                     testCase "backup and restore preserve Sessions and files and never overwrite data" (fun () ->
                         withDirectorySync "galatea-maintenance-" (fun root ->
                             let source = Path.Combine(root, "source")

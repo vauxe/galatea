@@ -679,8 +679,6 @@ module TerminalTheme =
     let resolve theme capabilities =
         resolveWith Map.empty theme capabilities
 
-    let createForCapabilities capabilities = resolve ClientTheme.Auto capabilities
-
     let createForBackground reportedBackground =
         createPalette TrueColor None ClientTheme.Auto reportedBackground None
 
@@ -845,9 +843,6 @@ module TerminalTheme =
             Attention =
                 foreground palette.Attention
                 |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
-            Error =
-                foreground palette.Error
-                |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
             Selected =
                 { Style.Default with
                     Foreground = palette.SelectedText
@@ -884,9 +879,6 @@ module TerminalTheme =
                     Style.Default |> Style.withAttributes TextAttributes.Dim
                 else
                     foreground palette.Hairline
-            FocusedBorder =
-                foreground palette.SecondaryAccent
-                |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
             Surface = palette.Surface
             Scrim = palette.Scrim
             Placeholder =
@@ -895,9 +887,6 @@ module TerminalTheme =
                 else
                     foreground palette.Placeholder
         }
-
-    let strong palette (text: string) =
-        Ui.span text (foreground palette.Foreground |> Style.withAttributes TextAttributes.Bold)
 
     let secondary palette (text: string) =
         let style =

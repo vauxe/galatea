@@ -83,17 +83,16 @@ module internal SettingsPanel =
         let provider, model, _ = ClientState.conversationBinding state view
         let config = settings |> Option.map _.config
         let dispatch = renderDispatch frame
-        let choose = send frame << PanelMsg.Config << ListInput.Invoke
         let sf = FormField.SettingsRow
         let session = FormField.Session
 
         let openDetail detail =
-            RowMode.Subpage(fun () -> choose (SettingsMsg.OpenDetail detail))
+            RowMode.Subpage(fun () -> dispatch (ClientAction.Detail(DetailAction.Open detail)))
 
-        let picker = RowMode.Subpage(fun () -> choose SettingsMsg.OpenModelPicker)
+        let picker = RowMode.Subpage(fun () -> dispatch ClientAction.OpenModelSettings)
 
         let path field =
-            RowMode.Subpage(fun () -> choose (SettingsMsg.BrowsePath field))
+            RowMode.Subpage(fun () -> dispatch (ClientAction.BrowseSetting field))
 
         let count items =
             items |> Option.map (List.length >> string<int>) |> Option.defaultValue "0"
@@ -139,7 +138,7 @@ module internal SettingsPanel =
                      match ClientState.allowedTools session state with
                      | [] -> "None selected"
                      | tools -> $"{tools.Length} selected")
-                (RowMode.Subpage(fun () -> choose SettingsMsg.OpenTools))
+                (RowMode.Subpage(fun () -> dispatch ClientAction.BrowseTools))
 
         let collection id (target: SettingsCollection) value =
             detail id target.label value (SettingsDetail.Collection target)
@@ -256,7 +255,7 @@ module internal SettingsPanel =
                         (sf SettingsRowId.Setup)
                         "Configure provider & model"
                         ""
-                        (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup))
+                        (RowMode.Subpage(fun () -> dispatch ClientAction.OpenSetup))
                 ]
             "Providers & extensions",
             [
@@ -410,7 +409,11 @@ module internal SettingsPanel =
                 |> List.exists (fun text -> text.Contains(query, StringComparison.OrdinalIgnoreCase))))
 
     let private view (frame: PanelRenderFrame) (local: SettingsModel) rows =
-        let select = ListInput.Select >> PanelMsg.Config >> send frame
+        let select = PanelMsg.SelectRow >> send frame
+
+        let stepSetting field delta =
+            renderDispatch frame (ClientAction.StepSetting(field, delta))
+
         let slot = PanelList.SettingsFields
         let rows = flattenMenuGroups rows
 
@@ -423,7 +426,7 @@ module internal SettingsPanel =
             match row.mode with
             | RowMode.Choice _ ->
                 select row.field.key
-                send frame (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Choose row.field)))
+                renderDispatch frame (ClientAction.OpenSettingChoice row.field)
             | RowMode.Subpage openView
             | RowMode.Unavailable openView ->
                 select row.field.key
@@ -473,15 +476,11 @@ module internal SettingsPanel =
                                         let right = 1 + TextWidth.measure item
 
                                         if args.LocalColumn = left then
-                                            send
-                                                frame
-                                                (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, -1))))
+                                            stepSetting row.field -1
                                         elif
                                             args.LocalColumn = right && item.EndsWith("›", StringComparison.Ordinal)
                                         then
-                                            send
-                                                frame
-                                                (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, 1))))
+                                            stepSetting row.field 1
                                         elif args.LocalColumn > left && args.LocalColumn < right then
                                             activate row
 
@@ -498,8 +497,7 @@ module internal SettingsPanel =
                         selected ()
                         |> Option.iter (fun row ->
                             match row.mode with
-                            | RowMode.Choice _ ->
-                                send frame (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, delta))))
+                            | RowMode.Choice _ -> stepSetting row.field delta
                             | _ -> ())
 
                     bindings.Bind(KeyPress.Of Key.Left, step -1)
@@ -558,7 +556,7 @@ module internal SettingsPanel =
                 | Some { mode = RowMode.ReadOnly }, _, _ -> "Read only · / filter"
                 | _ -> "↑↓ move · Enter open · / filter"
 
-            yield renderMenuHint frame hint
+            yield menuHint hint
         }
 
     let presentation (frame: PanelRenderFrame) width (local: SettingsModel) =

@@ -10,14 +10,11 @@ open Galatea.App.Common
 open Galatea.Avatar
 open Galatea.Terminal
 
-type private CompanionRenderFailure =
-    | GlyphAtlasUnavailable of string
-    | PackAssetReadFailed of string
-
 [<NoComparison>]
 type private RenderResult =
     {
-        frame: Result<TerminalFrame.Image, CompanionRenderFailure>
+        /// A pack asset read failure carries its message.
+        frame: Result<TerminalFrame.Image, string>
         worker: int
         hits: int64
         misses: int64
@@ -106,12 +103,8 @@ type internal CompanionDiscoveryWarning =
 
 /// The UI owns acting state; each render worker owns its bitmap and frame caches.
 type internal CompanionView
-    (
-        invalidate: unit -> unit,
-        ?glyphAtlas: Lazy<GlyphFitter.Template array>,
-        ?renderFrame: CompanionRenderRequest -> TerminalFrame.Image,
-        ?getTimestamp: unit -> int64
-    ) =
+    (invalidate: unit -> unit, ?renderFrame: CompanionRenderRequest -> TerminalFrame.Image, ?getTimestamp: unit -> int64)
+    =
     let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
 
     let mutable discoveryProblems = []
@@ -125,26 +118,20 @@ type internal CompanionView
     let mutable image: (CompanionRenderRequest * TerminalFrame.Image) option = None
     let mutable disposed = false
     let mutable faulted = Set.empty
-    let mutable charsUnavailable = false
     let mutable renderNotice: string option = None
 
     let packKey (pack: CompanionPack) = pack.Identity
     let healthy pack = not (faulted.Contains(packKey pack))
 
-    let supportsDisplay mode =
-        mode <> CellDisplay.Chars || not charsUnavailable
-
-    let renderable width height mode =
-        not disposed
-        && supportsDisplay mode
-        && CompanionRenderer.shouldRender width height
+    let renderable width height =
+        not disposed && CompanionRenderer.shouldRender width height
 
     let backdropAvailable width height =
         output.IsSome
         && width = columns
         && height = rows
         && Option.exists healthy selected
-        && renderable width height options.Display
+        && renderable width height
 
     let matchesSelection (request: CompanionRenderRequest) =
         request.Columns = columns
@@ -249,8 +236,6 @@ type internal CompanionView
                 Ok(job, stage)
             | None -> Error(changed.Task, desired.gallery.IsEmpty))
 
-    let atlas = defaultArg glyphAtlas CompanionEncoder.packagedAtlas
-
     let runWorker worker =
         Task.Run(
             Func<Task>(fun () ->
@@ -276,7 +261,7 @@ type internal CompanionView
                                         match renderer with
                                         | Some cache -> cache
                                         | None ->
-                                            let cache = new CompanionRenderer(64, atlas)
+                                            let cache = new CompanionRenderer()
                                             renderer <- Some cache
                                             cache
 
@@ -290,13 +275,15 @@ type internal CompanionView
 
                                     do! signal.WaitAsync token
                                 | Ok(job, stage) ->
+                                    // A packaged atlas failure faults the pool rather than disabling the pack.
+                                    if renderFrame.IsNone && job.request.Mode = CellDisplay.Chars then
+                                        CompanionEncoder.packagedAtlas.Force() |> ignore
+
                                     let frame =
                                         try
                                             Ok(render job.request)
-                                        with
-                                        | CompanionAtlasUnavailable message -> Error(GlyphAtlasUnavailable message)
-                                        | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
-                                            Error(PackAssetReadFailed error.Message)
+                                        with (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
+                                            Error error.Message
 
                                     let result =
                                         {
@@ -382,14 +369,9 @@ type internal CompanionView
 
     let wakeup = CompanionWakeup(getTimestamp, invalidate)
 
-    let reportFailure request problem =
-        match problem with
-        | GlyphAtlasUnavailable message ->
-            charsUnavailable <- true
-            renderNotice <- Some message
-        | PackAssetReadFailed message ->
-            faulted <- faulted.Add(packKey request.Pack)
-            renderNotice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
+    let reportFailure request message =
+        faulted <- faulted.Add(packKey request.Pack)
+        renderNotice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
 
     let takeCompleted () =
         checkWorker ()
@@ -412,9 +394,9 @@ type internal CompanionView
             then
                 match result.frame with
                 | Ok frame -> image <- Some(request, frame)
-                | Error problem ->
+                | Error message ->
                     resetRender ()
-                    reportFailure request problem
+                    reportFailure request message
                     selected <- None
                     wakeup.Cancel()
         | _ -> ()
@@ -446,12 +428,6 @@ type internal CompanionView
         | None -> wakeup.Cancel()
         | Some at -> wakeup.Schedule(performance.Timeline, at)
 
-    let nextDisplay (mode: CellDisplay) =
-        if supportsDisplay mode.Next then
-            mode.Next
-        else
-            mode.Next.Next
-
     let poke frame column row =
         match frame with
         | Some(request, (value: TerminalFrame.Image)) when
@@ -463,7 +439,7 @@ type internal CompanionView
         | _ -> false
 
     let backdropElement height (avatar: AvatarInteraction) dispatch onPoke draw frame =
-        let nextMode = nextDisplay options.Display
+        let nextMode = options.Display.Next
 
         let configurePointer (bindings: Bindings) =
             bindings.Click <-
@@ -526,10 +502,9 @@ type internal CompanionView
                     recordStats result
 
                     match result.frame with
-                    | Ok image when healthy job.request.Pack && supportsDisplay job.request.Mode ->
-                        Some(job.request, image)
-                    | Error problem when healthy job.request.Pack && supportsDisplay job.request.Mode ->
-                        reportFailure job.request problem
+                    | Ok image when healthy job.request.Pack -> Some(job.request, image)
+                    | Error message when healthy job.request.Pack ->
+                        reportFailure job.request message
                         None
                     | _ -> None
                 | None -> None)
@@ -809,19 +784,13 @@ type internal CompanionView
 
     member _.Hit(column, row) = poke image column row
 
-    member _.NextDisplay(mode: CellDisplay) = nextDisplay mode
+    member _.CanRenderTile(width, height, pack) =
+        not disposed && healthy pack && WorkerProtocol.validDimensions width height
 
-    member _.CanRenderTile(width, height, appearance: CompanionOptions, pack) =
-        not disposed
-        && supportsDisplay appearance.Display
-        && healthy pack
-        && WorkerProtocol.validDimensions width height
-
-    member _.CanPreview(width, height, appearance: CompanionOptions, pack) =
-        healthy pack && renderable width height appearance.Display
+    member _.CanPreview(width, height, pack) = healthy pack && renderable width height
 
     member _.CanRenderBackdrop(width, height) =
-        Option.exists healthy selected && renderable width height options.Display
+        Option.exists healthy selected && renderable width height
 
     member _.RenderBackdrop
         (width, height, avatar: AvatarInteraction, dispatch: ClientAction -> unit, onPoke, palette: TerminalPalette)

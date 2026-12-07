@@ -131,8 +131,8 @@ let discoveryTests =
                         HostBuiltIns.search
                             runtime
                             f.store
-                            (ToolCatalog(f.config))
-                            (Some 0)
+                            (ToolCatalog(f.config, fun _ -> true))
+                            0
                             root.id
                             origin
                             """{"query":"issue"}"""
@@ -153,16 +153,16 @@ let discoveryTests =
                 Expect.isEmpty (f.store.Session root.id).Value.activatedTools "no stale activation"
             }
 
-        testCaseTask "disabled, below and exactly at threshold expose schemas and refuse discovery"
+        testCaseTask "below and exactly at threshold expose schemas and refuse discovery"
         <| fun () ->
             task {
-                for threshold, count in [ None, 12; Some 10, 9; Some 10, 10 ] do
+                for count in [ 9; 10 ] do
                     let tools = catalog |> List.take count
 
                     use f =
                         fixture (fun c ->
                             { c with
-                                deferredMcpThreshold = threshold
+                                deferredMcpThreshold = 10
                                 toolSnapshot = fun () -> ToolSnapshot.defaults tools
                             })
 

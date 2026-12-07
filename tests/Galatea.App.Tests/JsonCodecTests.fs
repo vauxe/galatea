@@ -7,7 +7,6 @@ open System.IO
 open System.Text
 open System.Text.Encodings.Web
 open System.Text.Json
-open System.Text.Json.Nodes
 open Expecto
 open FsCheck
 open Galatea.App.Common
@@ -20,17 +19,24 @@ type Tree =
     | Tip of string
     | Branch of Tree list
 
-let tree =
-    C.delay "Tree" (fun self ->
-        let tip, writeTip =
-            C.case "tip" Tip (C.record id |> C.req "text" (C.refine (C.stringLength 1 8)) id)
+let private tip, writeTip =
+    C.case "tip" Tip (C.record id |> C.req "text" (C.stringLength 1 8) id)
 
-        let branch, writeBranch =
-            C.case "branch" Branch (C.record id |> C.req "children" (C.list self) id)
+let private leaf =
+    C.tagged "kind" [ tip ] (function
+        | Tip text -> writeTip text
+        | Branch _ -> invalidArg "tree" "A leaf cannot branch.")
 
-        C.tagged "kind" [ tip; branch ] (function
-            | Tip text -> writeTip text
-            | Branch children -> writeBranch children))
+let private nest children =
+    let branch, writeBranch =
+        C.case "branch" Branch (C.record id |> C.req "children" (C.list children) id)
+
+    C.tagged "kind" [ tip; branch ] (function
+        | Tip text -> writeTip text
+        | Branch children -> writeBranch children)
+
+/// Nested alternatives share one discriminator. Forty levels exceed the 64-container depth limit.
+let tree = List.fold (fun children _ -> nest children) leaf [ 1..40 ]
 
 let treeCases =
     [
@@ -62,15 +68,13 @@ let private settings =
         })
     |> C.req "name" C.string _.name
     |> C.opt "override" (C.option C.string) _.overrideValue
-    |> C.optDefault "count" 1 (C.refine (C.intRange 0 8)) _.count
+    |> C.optDefault "count" 1 (C.intRange 0 8) _.count
     |> C.objectCodec
 
-let private schemaExamples () =
+let private decodeExamples () =
     let samples codec cases =
-        let schema = C.toJsonSchema codec
-
         [
-            for raw, expected in cases -> schema, raw, expected, C.decodeText codec raw |> Result.isOk
+            for raw, expected in cases -> raw, expected, C.decodeText codec raw |> Result.isOk
         ]
 
     let overflow = (2I ** 1024) - (2I ** 970)
@@ -101,12 +105,7 @@ let private schemaExamples () =
                     "79228162514264337593543950335.49", true
                     "79228162514264337593543950335.5", false
                 ]
-        yield!
-            samples (C.refine (C.arrayLength 1 2 C.bool)) [ "[true]", true; "[]", false; "[false,true,false]", false ]
-        yield!
-            samples
-                (C.refine (C.mapSize 0 1 C.int))
-                [ """{"ok":2}""", true; """{"a":1,"b":2}""", false; """{"a":null}""", false ]
+        yield! samples (C.arrayLength 1 2 C.bool) [ "[true]", true; "[]", false; "[false,true,false]", false ]
     ]
 
 let private roundtrip codec value =
@@ -122,8 +121,11 @@ let reflectionDisabledProbe () =
     Expect.isFalse JsonSerializer.IsReflectionEnabledByDefault "STJ reflection must be disabled in the probe"
 
     Fixtures.withDirectorySync "codec-readers-" (fun root ->
-        let config = ClientSettings.initial root |> Result.defaultWith failtest
-        Expect.isNone config.saved "bundled first-run configuration"
+        let defaults =
+            Galatea.App.Config.parse AgentDirectory.defaultConfig
+            |> Result.defaultWith failtest
+
+        Expect.isNone defaults.model "bundled first-run configuration"
 
         let configured =
             Galatea.App.Config.parse
@@ -137,7 +139,7 @@ let reflectionDisabledProbe () =
         ChatGptCredentials.writeText
             registered
             """{"issuer":"https://auth.openai.com","client_id":"issued-client","subject":"fixture"}"""
-        |> Result.defaultWith (fst >> _.message >> failtest)
+        |> Result.defaultWith (_.message >> failtest)
 
         let state = ChatGptCredentials.localStatus DateTimeOffset.UtcNow registered
         Expect.equal state.state ChatGptLocal.LocalState.SignedOut "registration without tokens"
@@ -230,7 +232,7 @@ let tests =
                         (Galatea.App.Config.ModelBindings().Read settings |> Result.map ignore)
                         (Error "$.max_tokens has the wrong value type")
                         token
-            testCase "recursive encoders and readers share the same container depth limit"
+            testCase "nested encoders and readers share the same container depth limit"
             <| fun () ->
                 // Each branch adds an object and a children array. The empty branch is two containers deep.
                 let nest count =
@@ -274,7 +276,7 @@ let tests =
                         "invalid UTF-16 key"
 
                 Expect.throwsT<ArgumentException>
-                    (fun () -> C.record id |> C.optDefault "count" -1 (C.refine (C.intRange 0 8)) id |> ignore)
+                    (fun () -> C.record id |> C.optDefault "count" -1 (C.intRange 0 8) id |> ignore)
                     "default outside range"
 
                 Expect.throwsT<EncoderFallbackException>
@@ -314,7 +316,7 @@ let tests =
                 C.decodeText settings "{}" |> failsAt "$.name"
             testCase "UTF-8 byte ceiling includes whitespace and string length counts Unicode scalars"
             <| fun () ->
-                let codec = C.refine (C.stringLength 1 1)
+                let codec = C.stringLength 1 1
                 let bytes = Encoding.UTF8.GetBytes "\"🌊\" "
                 Expect.equal (C.decodeBytes bytes.Length codec (ReadOnlyMemory bytes)) (Ok "🌊") "at the byte limit"
                 C.decodeBytes (bytes.Length - 1) codec (ReadOnlyMemory bytes) |> failsAt "$"
@@ -328,10 +330,7 @@ let tests =
                 C.decodeText (C.map (C.array (C.dict C.int))) raw
                 |> failsAt "$[\"a.b\"][0].nested"
 
-                C.decodeText (C.refine (C.mapSize 0 1 C.bool)) """{"a":true,"b":false}"""
-                |> failsAt "$"
-
-                C.decodeText (C.refine (C.arrayLength 1 2 C.int)) "[]" |> failsAt "$"
+                C.decodeText (C.arrayLength 1 2 C.int) "[]" |> failsAt "$"
                 let value = JsonElement.Parse """{"body":[true,2]}"""
 
                 let copy =
@@ -361,31 +360,17 @@ let tests =
 
                 C.decodeText C.float "1e400" |> failsAt "$"
 
-                C.validate (fun i -> if i % 2 = 0 then Ok i else Error "must be even") C.int (JsonElement.Parse "3")
-                |> failsAt "$"
-
                 Check.One(
                     Config.QuickThrowOnFailure.WithMaxTest(100).WithQuietOnSuccess(true),
                     fun (xs: int option list) ->
                         let codec = C.list (C.option C.int)
                         C.decodeText codec (C.encodeToString codec xs) = Ok xs
                 )
-            testCase "recursive tagged alternatives share their discriminator and closed record shape"
+            testCase "nested tagged alternatives share their discriminator and closed record shape"
             <| fun () ->
                 roundtrip tree (Branch [ Tip "t"; Branch [] ])
 
-                let expected =
-                    JsonNode.Parse
-                        """{
-                "$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/Tree",
-                "$defs":{"Tree":{"oneOf":[
-                    {"type":"object","properties":{"text":{"allOf":[{"type":"string"},{"minLength":1,"maxLength":8}]},"kind":{"const":"tip"}},"required":["text","kind"],"additionalProperties":false},
-                    {"type":"object","properties":{"children":{"type":"array","items":{"$ref":"#/$defs/Tree"}},"kind":{"const":"branch"}},"required":["children","kind"],"additionalProperties":false}
-                ]}}}"""
-
-                Expect.isTrue (JsonNode.DeepEquals(C.toJsonSchema tree, expected)) "complete Draft 2020-12 schema"
-
-                for _, raw, expected, accepted in schemaExamples () do
+                for raw, expected, accepted in decodeExamples () do
                     Expect.equal accepted expected raw
 
                 C.decodeText tree """{"kind":"branch","children":[{"kind":"bad"}]}"""

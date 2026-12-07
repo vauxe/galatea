@@ -321,10 +321,6 @@ module ClientPreferences =
                 | :? UnauthorizedAccessException as failure -> return Error failure.Message
         }
 
-    let save path preferences =
-        (write path (fun _ -> preferences)).GetAwaiter().GetResult()
-        |> Result.map ignore
-
     let internal updateAsync path edit =
         let change exists =
             let latest =
@@ -344,9 +340,6 @@ module ClientPreferences =
             with :? ArgumentException as failure ->
                 return Error failure.Message
         }
-
-    let update path edit =
-        (updateAsync path edit).GetAwaiter().GetResult()
 
     let mergeEdit (baseline: ClientPreferences) (edited: ClientPreferences) (latest: ClientPreferences) =
         let field before after current =

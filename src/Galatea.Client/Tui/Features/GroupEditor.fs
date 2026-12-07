@@ -24,7 +24,6 @@ module internal GroupEditor =
             | _ -> ()
 
         FormWidgets.fieldView
-            false
             frame
             browse
             {
@@ -32,7 +31,6 @@ module internal GroupEditor =
                 value = GroupForms.read frame.panel field.id
                 placeholder = ""
                 accept = ignore
-                choose = fun _ value -> renderChangePage frame (PanelAction.SetFieldText(key, value))
             }
             field
 
@@ -166,7 +164,7 @@ module internal GroupEditor =
 
         PanelContent.build {
             yield! GroupForms.groupFields baseline.IsSome |> List.map (fieldView frame)
-            yield renderSectionHeader frame "Members"
+            yield sectionHeader frame.palette frame.width "Members"
 
             for group in Option.toList baseline do
                 yield! liveMembers frame editor group
@@ -227,7 +225,7 @@ module internal GroupEditor =
                 for cursor in Option.toList editor.candidates.Next do
                     yield command "group-session-more" "More sessions…" (GroupAction.PickExisting(Some cursor))
 
-            yield renderSectionHeader frame "Group presets"
+            yield sectionHeader frame.palette frame.width "Group presets"
             yield fieldView frame (DetailForms.text (GroupField.Group GroupHeaderField.PresetName) "Preset name")
 
             match editor.mode with
@@ -292,7 +290,7 @@ module internal GroupEditor =
                                 command "detail:delete" "Delete group…" GroupAction.ConfirmDelete
                         ]
 
-                yield renderMenuHint frame "Tab field · Ctrl+S save"
+                yield menuHint "Tab field · Ctrl+S save"
         }
 
     let view frame =

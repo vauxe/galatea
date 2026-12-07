@@ -151,7 +151,7 @@ let lifecycleRegressions =
                 do! settle f
 
                 Expect.isTrue
-                    (f.host.State session.id
+                    (sessionState f session.id
                      |> Option.exists (function
                          | SessionState.WaitingForUser _ -> true
                          | _ -> false))
@@ -412,7 +412,7 @@ let lifecycleRegressions =
                 let finished = Event.TurnFinished(session.id, receipt)
 
                 try
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the model loop finishes while the task runs"
                     Expect.contains (List.ofSeq f.events) finished "the receipt already finished"
                     Expect.hasLength f.model.Requests 2 "no report before task completion"
@@ -471,7 +471,7 @@ let lifecycleRegressions =
                 do! settle f
 
                 Expect.isTrue
-                    (f.host.State session.id
+                    (sessionState f session.id
                      |> Option.exists (function
                          | SessionState.WaitingForUser _ -> true
                          | _ -> false))
@@ -479,7 +479,7 @@ let lifecycleRegressions =
 
                 f.host.Close session.id
                 do! settle f
-                Expect.equal (f.host.State session.id) (Some SessionState.Closed) "closed"
+                Expect.equal (sessionState f session.id) (Some SessionState.Closed) "closed"
 
                 Expect.equal
                     (sendWhenIdle f session.id "close this").message.id
@@ -663,7 +663,7 @@ let lifecycleRegressions =
 
                 // Respond publishes Done before waking the loop. This waiter already holds turn.settled.
                 let mutable waiter = None
-                onDone <- fun () -> waiter <- Some(f.host.WhenStepsIdle(TimeSpan.FromMinutes 1.))
+                onDone <- fun () -> waiter <- Some(whenStepsIdle f.host f.store (TimeSpan.FromMinutes 1.))
                 f.host.Respond(prompt.id, "yes") |> Result.defaultWith failtest
                 let! idle = (Option.get waiter).WaitAsync within
                 Expect.isTrue idle "the failed insert released the suspended turn"
@@ -725,14 +725,16 @@ let lifecycleRegressions =
                 let entered =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                let finish = signal ()
+
                 use f =
                     fixture (fun c ->
                         let adapter =
                             tool "run" ToolKind.External Timeout.InfiniteTimeSpan (fun _ cancellation ->
                                 task {
                                     entered.SetResult()
-                                    do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
-                                    return Outcome.Cancelled
+                                    do! finish.Task.WaitAsync cancellation
+                                    return Outcome.Returned [ Part.Text "finished" ]
                                 })
 
                         { c with
@@ -754,10 +756,10 @@ let lifecycleRegressions =
                 do! entered.Task.WaitAsync within
                 do! eventually (fun () -> not (f.host.IsStepping s.id)) "the loop parks behind the approved task"
 
-                let! idle = f.host.WhenStepsIdle(TimeSpan.FromMilliseconds 30.)
+                let! idle = whenStepsIdle f.host f.store (TimeSpan.FromMilliseconds 30.)
                 Expect.isFalse idle "a running approved call still counts"
-                f.host.StopTask approved.id
-                let! idle = f.host.WhenStepsIdle within
+                finish.SetResult()
+                let! idle = whenStepsIdle f.host f.store within
                 Expect.isTrue idle "the remaining user prompt is allowed to stay parked"
                 Expect.hasLength f.model.Requests 1 "the waiting prompt keeps the turn suspended"
             }
@@ -864,12 +866,14 @@ let lifecycleRegressions =
                 let entered =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                let finish = signal ()
+
                 let adapter =
                     { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ cancellation ->
                           task {
                               entered.SetResult()
-                              do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
-                              return Outcome.Cancelled
+                              do! finish.Task.WaitAsync cancellation
+                              return Outcome.Returned [ Part.Text "finished" ]
                           }) with
                         target =
                             fun _ args ->
@@ -902,7 +906,7 @@ let lifecycleRegressions =
                         ])
 
                 send f s.id "go"
-                let! idle = f.host.WhenStepsIdle(TimeSpan.FromSeconds 3.)
+                let! idle = whenStepsIdle f.host f.store (TimeSpan.FromSeconds 3.)
                 Expect.isTrue idle "the failing admission releases the sibling inline wait"
 
                 let started = f.store.Tasks s.id |> List.find (fun task -> task.callId = "started")
@@ -922,7 +926,7 @@ let lifecycleRegressions =
                 | bodies -> failtestf "Unexpected turn settlement %O" bodies
 
                 f.model.Reply(fun _ -> turn "reported" [])
-                f.host.StopTask started.id
+                finish.SetResult()
                 do! settle f
                 Expect.equal (notifications (f.Bodies s.id) |> List.map fst) [ started.id ] "the sibling reports once"
             }
@@ -1049,11 +1053,10 @@ let lifecycleRegressions =
                         f.host.Interrupt s.id
 
                     do! settle f
-                    let current, path = (f.store.Session s.id).Value, f.store.Path s.id
-                    let expected = Context.estimateInput None 0 [] path
+                    let expected = Context.estimateInput None 0 [] (f.store.Path s.id)
 
                     Expect.equal
-                        (f.host.EstimateContext(current, path))
+                        (f.host.ContextBreakdown s.id).Value.estimatedInput
                         expected
                         "the original result remains in the view"
             }
@@ -1253,7 +1256,7 @@ let yieldTests =
 
                     do! settle f
                     Expect.hasLength f.model.Requests 1 "yield does not call the model again"
-                    Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session is idle"
+                    Expect.equal (sessionState f s.id) (Some SessionState.Idle) "the Session is idle"
 
 
                     let result =
@@ -1519,7 +1522,7 @@ let yieldTests =
 
                         do! settle f
                         Expect.hasLength f.model.Requests 1 "settlement yields without a second model request"
-                        Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session becomes idle"
+                        Expect.equal (sessionState f s.id) (Some SessionState.Idle) "the Session becomes idle"
 
 
                         let bodies = f.Bodies s.id
@@ -1597,7 +1600,7 @@ let retirementTests =
                                     | _ -> false))
                             "the in-flight call moved to the background"
 
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the tool no longer has an active model step"
 
                 let drained, _ =

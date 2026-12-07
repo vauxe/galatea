@@ -25,24 +25,11 @@ module internal ClientSettings =
             connection = ProviderConnection.Resolve model.definition.toDto
             model = model.model
             context_window = Config.previewWindow lookup model
-            max_tokens = model.maxOutputTokens
             reasoning_effort = model.reasoningEffort
-            reasoning_summary = model.reasoningSummary
         }
 
     let private envPresent name =
         Environment.GetEnvironmentVariable name |> String.IsNullOrWhiteSpace |> not
-
-    let private chatGptReadiness path =
-        let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
-        let status, command, canQuery = ChatGptCredentials.describe local.state
-
-        {
-            status = status
-            next_command = command
-            can_query = canQuery
-            email = local.email
-        }
 
     let private readiness (provider: ProviderDefinition) =
         let present, status =
@@ -61,19 +48,20 @@ module internal ClientSettings =
                 | Ok() -> true, "✓ API key file readable · authentication not checked"
                 | Error reason -> false, "! " + reason
             | ProviderDefinition.ChatGpt(_, path) ->
-                let local = chatGptReadiness path
+                let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
+                let status, command, canQuery = ChatGptCredentials.describe local.state
 
-                local.can_query,
-                (match local.next_command with
-                 | Some command -> local.status + " Run " + command + "."
-                 | None -> local.status)
+                canQuery,
+                (match command with
+                 | Some command -> status + " Run " + command + "."
+                 | None -> status)
 
         {
             credential_present = present
             status = status
         }
 
-    let private snapshot lookup directory loadedMcp (saved: HostConfiguration) version project =
+    let private snapshot lookup loadedMcp (saved: HostConfiguration) version project =
         let configured =
             [
                 yield! Option.toList saved.model
@@ -88,21 +76,6 @@ module internal ClientSettings =
                 |> List.filter (fun model -> model.provider = name)
                 |> List.map _.model
                 |> List.distinct)
-
-        let defaultPath = AgentDirectory.chatGptAuthPath directory
-        let defaultChatGpt = chatGptReadiness defaultPath
-
-        let defaultChatGpt =
-            match saved.model |> Option.bind _.authFile with
-            | Some path when path <> defaultPath ->
-                let quotedPath = "'" + defaultPath.Replace("'", "'\\''") + "'"
-
-                { defaultChatGpt with
-                    next_command =
-                        defaultChatGpt.next_command
-                        |> Option.map (fun command -> command + " " + quotedPath)
-                }
-            | _ -> defaultChatGpt
 
         {
             version = version
@@ -120,7 +93,6 @@ module internal ClientSettings =
                     })
             provider_models = providerModels
             provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
-            default_chatgpt = Some defaultChatGpt
             restart_required = Set.ofList saved.mcp <> Set.ofList loadedMcp
             notices = None
         }
@@ -202,16 +174,6 @@ module internal ClientSettings =
             Error(SettingsWriteError.Refused "Another configuration writer holds config.lock. Retry the update.")
         | Error failure -> raise (Galatea.UnixFileStatus.lockException failure)
 
-    let initial directory =
-        use source = AgentDirectory.openDefaultConfig ()
-        use output = new MemoryStream()
-        source.CopyTo output
-        let bytes = output.ToArray()
-
-        Config.parse (Utf8.decode bytes)
-        // First-run setup consumes this bundled configuration locally, before there is a host connection.
-        |> Result.map (fun configuration ->
-            snapshot Config.offlineWindow directory configuration.mcp configuration (Config.version bytes) None)
 
     [<RequireQualifiedAccess>]
     type DiscoveryIdentity =
@@ -306,7 +268,7 @@ module internal ClientSettings =
                 let version = Config.version bytes
 
                 let! view =
-                    snapshot preview directory mounts next version None
+                    snapshot preview mounts next version None
                     |> checkReply
                     |> Result.mapError SettingsWriteError.Refused
 
@@ -387,9 +349,7 @@ module internal ClientSettings =
                             return model |> Option.map (fun configured -> fullPath, configured)
                         })
 
-                return!
-                    snapshot lookup directory loadedMcp saved previous (Option.flatten project)
-                    |> checkReply
+                return! snapshot lookup loadedMcp saved previous (Option.flatten project) |> checkReply
             }
 
         member _.WithReloadNotices(view, notices) =

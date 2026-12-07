@@ -130,7 +130,6 @@ let private subscriptionHandoff () =
 
                     title = group
                     archived = false
-                    created_at = 0L
                     updated_at = 0L
                     latest_seq = 0L
                     members = []
@@ -144,7 +143,6 @@ let private subscriptionHandoff () =
                         id = "post"
                         sender = GroupSender.User
                         content = "during handoff"
-                        created_at = 0L
                     }
 
                 ServerFrame.Event(HostEvent.GroupMessage message)

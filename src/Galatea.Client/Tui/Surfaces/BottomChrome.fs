@@ -8,7 +8,6 @@ open Galatea.Terminal
 
 type FooterAction =
     | Details
-    | Reconnect
     | Status
     | Question
 
@@ -396,8 +395,7 @@ module BottomChrome =
                  else
                      None),
                 false
-            | None when not shell && not state.connected ->
-                "Offline", FooterTone.Attention, Some FooterAction.Reconnect, false
+            | None when not shell && not state.connected -> "Offline", FooterTone.Attention, None, false
             | None when state.interaction.shortcutsOpen -> "shortcuts", FooterTone.Quiet, None, false
             | None ->
                 match
@@ -770,11 +768,7 @@ module BottomChrome =
                         dispatch (ClientAction.CopySelection snapshot.readerKey))
                 yield! ClientChrome.frameCopyRetry palette snapshot dispatch |> Option.toList
             ]
-            |> List.scan
-                (fun (remaining, _) control -> remaining - UiMeasure.width control, Some control)
-                (columns, None)
-            |> List.takeWhile (fun (remaining, _) -> remaining >= 0)
-            |> List.choose snd
+            |> ClientChrome.fitRow columns
 
         let supporting = supporting columns snapshot
 

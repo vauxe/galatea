@@ -56,7 +56,6 @@ module SetupWizard =
             save:
                 string -> ConfigurationSection list -> CancellationToken -> Task<Result<SettingsSnapshot, SaveFailure>>
             saveCompanion: CompanionOptions -> CompanionOptions -> Task<Result<ClientPreferences, string>>
-            sandboxHint: unit -> string option
         }
 
     [<RequireQualifiedAccess>]
@@ -245,11 +244,9 @@ module SetupWizard =
             providerHint: ProviderHint
             providerDraft: ProviderForm option
             packDiagnostics: string list
-            attached: bool
             step: Step
             copyAttempt: Guid option
             feedback: Feedback option
-            sandbox: string option
             restart: bool
             retryModel: string option
         }
@@ -299,7 +296,6 @@ module SetupWizard =
     [<NoComparison>]
     type Effect =
         | Load of Guid
-        | CheckSandbox
         | DiscoverPacks of Guid
         | CheckRegistration of Guid * path: string option
         | Login of Guid * path: string option * consent: bool * configuredPaths: string option list
@@ -335,12 +331,10 @@ module SetupWizard =
         | ScrollTiles of int
         | FocusTile of int
         | PickTile of int
-        | SelectCompanion of CompanionMode
-        | ChangeDisplay of int
+        | ChangeDisplay
         | ChangeColor
         | Download
         | SettingsLoaded of Guid * Result<SettingsSnapshot, string>
-        | SandboxChecked of string option
         | PacksDiscovered of Guid * CompanionPack list * diagnostics: string list
         | OperationNotice of string
         | PackScanFailed of Guid * string
@@ -416,7 +410,7 @@ module SetupWizard =
     let hasRelease data =
         CompanionReleaseCatalog.all |> List.exists (installed data >> Option.isSome)
 
-    let private initial mode attached (data: Data) choice =
+    let private initial mode (data: Data) choice =
         let preferences = data.preferences
         let baseline = data.settings
         let form = providerForm baseline choice
@@ -432,7 +426,6 @@ module SetupWizard =
             providerHint = ProviderHint.Keep
             providerDraft = None
             packDiagnostics = []
-            attached = attached
             step =
                 if preferences.avatar.IsSome then
                     Provider form
@@ -440,14 +433,12 @@ module SetupWizard =
                     roster (if hasRelease data then Idle else OfferDownload) preferences.companion
             copyAttempt = None
             feedback = None
-            sandbox = None
             restart = false
             retryModel = None
         }
 
-    let start attached (data: Data) =
-        let model =
-            initial Onboarding attached data (providerChoices data.settings |> List.head)
+    let start (data: Data) =
+        let model = initial Onboarding data (providerChoices data.settings |> List.head)
 
         let scan = Guid.NewGuid()
 
@@ -456,7 +447,6 @@ module SetupWizard =
             for id in Option.toList model.loading do
                 Effect.Load id
             Effect.DiscoverPacks scan
-            Effect.CheckSandbox
         ]
 
     let private compatiblePreset name (dto: ProviderDto) (release: PackReleaseSpec option) =
@@ -570,14 +560,14 @@ module SetupWizard =
         show (Credential(ChatGpt(provider, Checking id))) state, [ Effect.CheckRegistration(id, provider.path) ]
 
     let manageChatGpt (data: Data) provider =
-        initial ManageChatGpt true data (ProviderChoice.Existing provider.name)
+        initial ManageChatGpt data (ProviderChoice.Existing provider.name)
         |> checkRegistration provider
 
-    let private registrationSource attached (provider: ChatGptProvider) =
-        match attached, provider.existing, provider.path with
-        | true, false, None -> HostRegistration None
-        | true, true, _ -> HostRegistration(Some provider.name)
-        | _ -> LocalRegistration provider.path
+    let private registrationSource (provider: ChatGptProvider) =
+        match provider.existing, provider.path with
+        | false, None -> HostRegistration None
+        | true, _ -> HostRegistration(Some provider.name)
+        | false, Some _ -> LocalRegistration provider.path
 
     let private cancelModelDiscovery form =
         [
@@ -586,13 +576,12 @@ module SetupWizard =
             | _ -> ()
         ]
 
-    let discoverySource state credential =
+    let discoverySource credential =
         match credential with
-        | ChatGpt(provider, _) -> Some(registrationSource state.attached provider)
+        | ChatGpt(provider, _) -> Some(registrationSource provider)
         | ApiKey(provider, key) ->
             match key with
-            | (ExistingEnv _ | File _) when state.attached && provider.existing ->
-                Some(HostRegistration(Some provider.name))
+            | (ExistingEnv _ | File _) when provider.existing -> Some(HostRegistration(Some provider.name))
             | _ ->
                 let credential =
                     match key with
@@ -605,8 +594,8 @@ module SetupWizard =
                 ApiKeyDialect.tryOfKind provider.kind
                 |> Option.map (fun dialect -> LocalApiKey(dialect, endpoint, credential))
 
-    let private discover state form =
-        match discoverySource state form.credential with
+    let private discover (state: Model) form =
+        match discoverySource form.credential with
         | Some source ->
             let id = Guid.NewGuid().ToString("N")
 
@@ -1192,10 +1181,6 @@ module SetupWizard =
 
         let saveSelection = saveSelectionFrom state
 
-        let selectMode mode form =
-            let options = { form.options with Mode = mode }
-            saveSelection { form with options = options } ProviderHint.Keep
-
         let editOptions options form =
             keepStep (Companion { form with options = options })
 
@@ -1286,7 +1271,6 @@ module SetupWizard =
                     step = Credential(ChatGpt(provider, Registered original))
                     feedback = Some(Problem reason)
                 }
-        | Msg.SandboxChecked hint, _ -> stay { state with sandbox = hint }
         | Msg.PacksDiscovered(id, packs, diagnostics), _ when state.packScan = Some id ->
             let data = { data with packs = packs }
             setData data
@@ -1735,7 +1719,15 @@ module SetupWizard =
                     step = roster (if hasRelease data then Idle else OfferDownload) (desiredCompanion data state)
                     feedback = None
                 }
-        | Msg.SkipCharacter, Companion({ activity = Idle | OfferDownload } as form) -> selectMode CompanionMode.Off form
+        | Msg.SkipCharacter, Companion({ activity = Idle | OfferDownload } as form) ->
+            saveSelection
+                { form with
+                    options =
+                        { form.options with
+                            Mode = CompanionMode.Off
+                        }
+                }
+                ProviderHint.Keep
         | Msg.ScrollTiles delta, Companion({ activity = Idle } as form) ->
             let index = (form.focus + sign delta + tiles.Length) % tiles.Length
 
@@ -1772,11 +1764,9 @@ module SetupWizard =
                     (release
                      |> Option.map ProviderHint.Character
                      |> Option.defaultValue ProviderHint.Custom)
-        | Msg.SelectCompanion(CompanionMode.Auto | CompanionMode.Off as mode), Companion({ activity = Idle } as form) ->
-            selectMode mode form
-        | Msg.ChangeDisplay delta, Companion({ activity = Idle } as form) ->
+        | Msg.ChangeDisplay, Companion({ activity = Idle } as form) ->
             let display =
-                ChoicePicker.cycleChoice CellDisplay.Ordered form.options.Display delta
+                ChoicePicker.cycleChoice CellDisplay.Ordered form.options.Display 1
                 |> Option.defaultValue form.options.Display
 
             editOptions { form.options with Display = display } form

@@ -201,7 +201,7 @@ let tests =
                                         }
                                 }
 
-                            let palette = TerminalTheme.createForCapabilities caps
+                            let palette = TerminalTheme.resolve ClientTheme.Auto caps
                             let canvas = TerminalTheme.createForBackground background
 
                             Expect.equal
@@ -486,7 +486,8 @@ let tests =
                         let capabilities = TerminalCapabilities.Unknown
 
                         let nord16 =
-                            TerminalTheme.createForCapabilities
+                            TerminalTheme.resolve
+                                ClientTheme.Auto
                                 { capabilities with
                                     Background = Some(46uy, 52uy, 64uy)
                                     Output =
@@ -1653,7 +1654,6 @@ let tests =
                                 pulse = 0
                                 dispatch = ignore
                                 terminalLink = None
-                                nextCompanionDisplay = _.Next
                                 nextCompanionCharacter = None
                                 renderAvatar =
                                     Some(fun _ _ _ ->
@@ -1710,7 +1710,7 @@ let tests =
                                 UiLayout.arrange
                                     UiViewState.Empty
                                     ""
-                                    (TerminalClientView.render inputs state)
+                                    (ClientPresentationFixture.renderView inputs state)
                                     bounds
                                     bounds
 
@@ -1787,7 +1787,10 @@ let tests =
                                 }
 
                             let reader = TranscriptState().SetEntries [ entry ]
-                            let view = ConversationView.element "reader" palette reader ignore ignore
+
+                            let view =
+                                ConversationView.elementFromSnapshot "reader" palette reader ignore ignore
+
                             let buffer = CellBuffer(bounds.Width, bounds.Height)
 
                             match view.Node with
@@ -1916,7 +1919,9 @@ let tests =
                         let reader =
                             TranscriptState().SetEntries(entries).Layout(bounds.Width, bounds.Height)
 
-                        let view = ConversationView.element "conversation" palette reader ignore ignore
+                        let view =
+                            ConversationView.elementFromSnapshot "conversation" palette reader ignore ignore
+
                         let hit = view.HoverHit.Value bounds
 
                         let header =
@@ -1937,7 +1942,10 @@ let tests =
 
                         let draw expanded hover =
                             let reader = TranscriptState().SetEntries [ { tool with expanded = expanded } ]
-                            let view = ConversationView.element "conversation" palette reader ignore ignore
+
+                            let view =
+                                ConversationView.elementFromSnapshot "conversation" palette reader ignore ignore
+
                             let buffer = CellBuffer(bounds.Width, bounds.Height)
 
                             match view.Node with
@@ -1985,18 +1993,19 @@ let tests =
                         let choices =
                             [ choice "Model"; choice "Sessions"; choice "Rewind"; choice "Status" ]
 
-                        let ssMatches = CommandCompletion.filterChoices "ss" choices
+                        let ssMatches = CommandCompletion.ofQuery "ss" choices |> CommandCompletion.matches
                         Expect.isNonEmpty ssMatches "subsequence ss matches sessions"
                         Expect.equal ssMatches[0].name "Sessions" "ss ranks sessions first"
 
-                        let rwMatches = CommandCompletion.filterChoices "rw" choices
+                        let rwMatches = CommandCompletion.ofQuery "rw" choices |> CommandCompletion.matches
 
                         Expect.equal
                             (rwMatches |> List.tryHead |> Option.map _.name)
                             (Some "Rewind")
                             "rw matches rewind"
 
-                        let modMatches = CommandCompletion.filterChoices "mod" choices
+                        let modMatches =
+                            CommandCompletion.ofQuery "mod" choices |> CommandCompletion.matches
 
                         Expect.equal
                             (modMatches |> List.tryHead |> Option.map _.name)

@@ -154,8 +154,7 @@ module internal ImageFiles =
         | None -> Ok Map.empty
 
 /// Shares each account binding across Sessions that use the same registration file.
-type internal RegistrationSources
-    (createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>) =
+type internal RegistrationSources(createSource: string -> Result<ChatGptAuth.Source option, ProviderError>) =
     let gate = Lock()
 
     let sources =
@@ -184,7 +183,7 @@ type internal RegistrationSources
                             let value =
                                 lazy
                                     (match createSource canonical with
-                                     | Error(error, _) -> Error { error with started = false }
+                                     | Error error -> Error { error with started = false }
                                      | Ok None -> Error(Credentials.missingRegistration canonical)
                                      | Ok(Some source) -> Ok source)
 
@@ -296,14 +295,11 @@ module ProviderScope =
         | :? UnauthorizedAccessException
         | :? NotSupportedException as error -> Error("Could not load the provider scope key: " + error.Message)
 
-    let private loadKeyUsing publish sync directory =
+    let internal loadKeyUsing publish sync directory =
         HostFilePath.resolveRealPath directory
         |> Result.bind (fun path ->
             loadMaterial publish sync path
             |> Result.map (fun material -> HMACSHA256.HashData(material, Encoding.UTF8.GetBytes path)))
-
-    let internal loadKeyWith publish =
-        loadKeyUsing publish SafeFs.syncDirectory
 
     let internal loadKeyWithSync sync = loadKeyUsing link sync
 
@@ -362,7 +358,7 @@ module ProviderScope =
                                         source.clientId
                                         source.subject
                                     ])
-                            |> Result.mapError (fun (error, _) -> { error with started = false })
+                            |> Result.mapError (fun error -> { error with started = false })
                     }
             | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) ->
                 match Environment.GetEnvironmentVariable name with

@@ -3458,7 +3458,9 @@ let tests =
                                                 sample.Editor.Text
                                                 "history is empty"
 
-                                            let replaced = sample.Editor.SelectAll().Insert "replacement"
+                                            let replaced =
+                                                sample.Editor.MoveDocumentStart().MoveDocumentEnd(true).Insert
+                                                    "replacement"
 
                                             Expect.equal
                                                 (replaced.Undo().Text)
@@ -4478,11 +4480,11 @@ let tests =
                                         }))
                         }
 
-                    testCaseTask "right drag captures only its button and preserves right click fallback"
+                    testCaseTask "right drag captures only its button"
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(20, 3)
-                            let mutable starts, moves, finishes, clicks, leftStarts = 0, 0, 0, 0, 0
+                            let mutable starts, moves, finishes, leftStarts = 0, 0, 0, 0
                             let mutable enabled = true
                             let mutable movedWidth = 0
 
@@ -4495,8 +4497,6 @@ let tests =
                                     }
                                 |> Ui.key "target"
                                 |> Ui.bind (fun bindings ->
-                                    bindings.RightClick <- Some(fun _ -> clicks <- clicks + 1)
-
                                     bindings.Drag <-
                                         Some(fun _ ->
                                             leftStarts <- leftStarts + 1
@@ -4549,19 +4549,14 @@ let tests =
 
                                             Expect.equal moves 1 "other button movement is ignored"
                                             Expect.equal movedWidth 12 "captured right drag uses resized bounds"
-                                            Expect.equal clicks 0 "drag suppresses right click"
                                             device.Push "\u001b[<2;1;1M\u001b[<2;1;1m"
-                                            do! waitUntil "stationary right click" (fun () -> clicks = 1)
-                                            Expect.equal finishes 2 "stationary capture finishes once"
+                                            do! waitUntil "stationary right release" (fun () -> finishes = 2)
                                             enabled <- false
-                                            device.Push "\u001b[<2;1;1M"
-
-                                            do! waitUntil "declined right drag clicks on press" (fun () -> clicks = 2)
-
-                                            device.Push "\u001b[<2;1;1m\u001b[<0;1;1M"
+                                            device.Push "\u001b[<2;1;1M\u001b[<2;1;1m\u001b[<0;1;1M"
 
                                             do! waitUntil "left drag remains independent" (fun () -> leftStarts = 1)
 
+                                            Expect.equal finishes 2 "each capture finishes once"
                                             return Expect.equal starts 2 "left press does not start right capture"
                                         })
                                     (fun () ->

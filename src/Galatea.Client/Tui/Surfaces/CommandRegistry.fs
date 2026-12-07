@@ -402,8 +402,9 @@ module CommandRegistry =
             match action with
             | ClientAction.ForkBeforePrompt _
             | ClientAction.RewindPrompt _
-            | ClientAction.PanelMessage(_,
-                                        (PanelMsg.Close CloseMsg.Confirm | PanelMsg.Rename RenameMsg.Submit | PanelMsg.Status(StatusMsg.OpenCall _)))
+            | ClientAction.CloseSession
+            | ClientAction.RenameSession
+            | ClientAction.OpenCall _
             | ClientAction.SwitchModel _
             | ClientAction.SetBinding _
             | ClientAction.SetShellMode _
@@ -532,8 +533,7 @@ module CommandRegistry =
 
                         name, choices
 
-                let completion =
-                    CommandCompletion.empty |> CommandCompletion.updateSlashQuery query choices
+                let completion = CommandCompletion.ofSlashQuery query choices
 
                 let count = CommandCompletion.matches completion |> List.length
 

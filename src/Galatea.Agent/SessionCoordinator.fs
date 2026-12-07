@@ -165,18 +165,12 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let tasks = Dictionary<TaskId, TaskLive>()
     let mutable stopped = false
     let mutable sealedAdmission = 0
-    let mutable stepping = 0
     let mutable workerRevision = 0L
     let events = ResizeArray<Event>()
     let lifecycleEvents = ResizeArray<Event>()
 
     let newSignal () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-    let mutable stepsIdle =
-        let signal = newSignal ()
-        signal.SetResult()
-        signal
 
     let emptySession =
         {
@@ -228,20 +222,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         && state.publication.IsNone
         && state.lifecycle.IsNone
 
-    let replace id current next =
-        match current.step, next.step with
-        | None, Some _ ->
-            if stepping = 0 then
-                stepsIdle <- newSignal ()
-
-            stepping <- stepping + 1
-        | Some _, None ->
-            stepping <- stepping - 1
-
-            if stepping = 0 then
-                stepsIdle.SetResult()
-        | _ -> ()
-
+    let replace id next =
         if
             idle next
             && next.activeTurn.IsNone
@@ -262,9 +243,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         else
             sessions[id] <- next
 
-    let edit id update =
-        let current = live id
-        replace id current (update current)
+    let edit id update = replace id (update (live id))
 
     let changeStep id change =
         edit id (fun state -> { state with step = change state.step })
@@ -373,10 +352,9 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member this.ReserveCheckout(store: Store, limit) =
         this.Run(fun () ->
-            match limit with
-            | Some maximum when store.ActiveWorktreeCount() + checkoutReservations >= maximum ->
-                Error(StoreWorktrees.activeLimitError maximum)
-            | _ ->
+            if store.ActiveWorktreeCount() + checkoutReservations >= limit then
+                Error(StoreWorktrees.activeLimitError limit)
+            else
                 checkoutReservations <- checkoutReservations + 1
                 let mutable reserved = true
 
@@ -589,8 +567,6 @@ type internal SessionCoordinator(publish: Event -> unit) =
         else
             publish event
 
-    member _.StepsIdle = owner.ReadOrChange(fun () -> stepsIdle)
-
     member _.Stepping =
         owner.ReadOrChange(fun () ->
             forSessions (fun id state -> if state.step.IsSome then Some id else None)
@@ -698,9 +674,6 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member _.Publication(id) =
         owner.ReadOrChange(fun () -> (live id).publication)
-
-    member _.Publications() =
-        owner.ReadOrChange(fun () -> forSessions (fun _ state -> state.publication))
 
     member _.Suspend(id, turn) =
         owner.ReadOrChange(fun () -> edit id (fun state -> { state with suspension = Some turn }))

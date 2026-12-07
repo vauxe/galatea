@@ -399,42 +399,33 @@ module internal UiLayout =
                    |> Seq.fold (fun widest item -> max widest (TextWidth.measure item)) 0)
             | Edit(spec, _) -> TextWidth.measure spec.Prompt + 1
 
-    /// Sizes along an axis: fixed and content sizes first, then shares of the
-    /// rest for fill sizes. When space runs out, later elements shrink first.
+    /// Sizes along an axis: fixed and content sizes first, then equal shares
+    /// of the rest for fill sizes. When space runs out, later elements shrink first.
     let distribute (total: int) (sizes: (Size * (unit -> int)) list) =
         let requested =
             sizes
             |> List.map (fun (size, measure) ->
                 match size with
-                | Size.Fixed cells -> max 0 cells
-                | Size.Content -> max 0 (measure ())
-                | Size.Fill _ -> 0)
+                | Size.Fixed cells -> ValueSome(max 0 cells)
+                | Size.Content -> ValueSome(max 0 (measure ()))
+                | Size.Fill -> ValueNone)
 
-        let weights =
-            sizes
-            |> List.map (fun (size, _) ->
-                match size with
-                | Size.Fill weight -> max 1 weight
-                | _ -> 0)
-
-        let remaining = max 0 (total - List.sum requested)
-        let weightTotal = List.sum weights
+        let remaining = max 0 (total - List.sumBy (ValueOption.defaultValue 0) requested)
+        let fills = requested |> List.filter ValueOption.isNone |> List.length
         let mutable given = 0
         let mutable seen = 0
 
         let assigned =
-            List.map2
-                (fun request weight ->
-                    if weight = 0 then
-                        request
-                    else
-                        seen <- seen + weight
-                        // Cumulative rounding gives every cell to some fill element.
-                        let share = remaining * seen / weightTotal - given
-                        given <- given + share
-                        share)
-                requested
-                weights
+            requested
+            |> List.map (fun request ->
+                match request with
+                | ValueSome cells -> cells
+                | ValueNone ->
+                    seen <- seen + 1
+                    // Cumulative rounding gives every cell to some fill element.
+                    let share = remaining * seen / fills - given
+                    given <- given + share
+                    share)
 
         let mutable left = total
 
@@ -673,7 +664,7 @@ module internal UiLayout =
             let width =
                 match child.Width with
                 | Size.Fixed cells -> cells
-                | Size.Fill _ -> bounds.Width - column
+                | Size.Fill -> bounds.Width - column
                 | Size.Content -> naturalWidth child
                 |> min (bounds.Width - column)
 

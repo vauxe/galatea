@@ -48,9 +48,6 @@ module internal JsonOutput =
     let todoItem title status =
         fields [ "status", text status; "title", text title ]
 
-    let todoArguments values =
-        objectText [ "items", items (fun (title, status) -> todoItem title status) values ]
-
 type internal Json =
     static member write(value: string) =
         JsonOutput.render (JsonOutput.text value)

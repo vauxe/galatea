@@ -59,9 +59,9 @@ module internal ContextPanel =
         else
             palette.ChartColors[index]
 
-    let private bar (context: PanelRenderContext<ContextMsg>) value =
-        let cells = max 8 (min 40 (context.width - 2))
-        let palette = context.palette
+    let private bar (frame: PanelRenderFrame) value =
+        let cells = max 8 (min 40 (frame.width - 2))
+        let palette = frame.palette
 
         let spans =
             [
@@ -79,16 +79,16 @@ module internal ContextPanel =
 
         Ui.spans Wrap [ spans ]
 
-    let view (context: PanelRenderContext<ContextMsg>) (state: ClientSnapshot) loading breakdown =
+    let view (frame: PanelRenderFrame) (state: ClientSnapshot) loading breakdown =
         let actions =
             [
-                "C", "c compact now", ContextMsg.Compact, ClientAction.CompactContext None
-                "T", "t manage tools", ContextMsg.BrowseTools, ClientAction.BrowseTools
+                "C", "c compact now", ClientAction.CompactContext None
+                "T", "t manage tools", ClientAction.BrowseTools
             ]
-            |> List.filter (fun (_, _, _, action) -> (CommandRegistry.reason state action).IsNone)
+            |> List.filter (fun (_, _, action) -> (CommandRegistry.reason state action).IsNone)
 
-        let section = sectionHeader context.palette context.width
-        let grid = kvGrid context.palette context.width
+        let section = sectionHeader frame.palette frame.width
+        let grid = kvGrid frame.palette frame.width
 
         let counts rows =
             grid (List.map (fun (label, count) -> label, plain (ClientChrome.formatTokens count)) rows)
@@ -110,9 +110,9 @@ module internal ContextPanel =
                         else
                             "Context usage is unavailable."
 
-                    yield PanelWidgets.note context.palette message
+                    yield PanelWidgets.note frame.palette message
                 | Some value ->
-                    yield bar context value
+                    yield bar frame value
 
                     let breakdown =
                         [
@@ -139,19 +139,19 @@ module internal ContextPanel =
                     let legend (label: string) =
                         if "▓█▒▥".Contains label[0] then
                             [
-                                TerminalTheme.fieldLabelSpan context.palette "  "
+                                TerminalTheme.fieldLabelSpan frame.palette "  "
                                 Ui.span
                                     (string label[0])
-                                    (TerminalTheme.foreground (segmentColor context.palette label[0]))
-                                TerminalTheme.fieldLabelSpan context.palette (label.Substring 1)
+                                    (TerminalTheme.foreground (segmentColor frame.palette label[0]))
+                                TerminalTheme.fieldLabelSpan frame.palette (label.Substring 1)
                             ]
                         else
-                            [ TerminalTheme.fieldLabelSpan context.palette ("  " + label) ]
+                            [ TerminalTheme.fieldLabelSpan frame.palette ("  " + label) ]
 
                     yield
                         kvGridWithLabels
-                            context.palette
-                            context.width
+                            frame.palette
+                            frame.width
                             legend
                             (breakdown
                              @ [
@@ -165,13 +165,13 @@ module internal ContextPanel =
                     for audit in Option.toList value.cache_audit do
                         yield
                             PanelWidgets.note
-                                context.palette
+                                frame.palette
                                 ("Estimated prior-input shortfall "
                                  + ClientChrome.formatTokens audit.estimated_prior_input_shortfall
                                  + " tokens")
 
                     if value.anchored_to_reported then
-                        yield PanelWidgets.note context.palette "Provider input total · estimated breakdown"
+                        yield PanelWidgets.note frame.palette "Provider input total · estimated breakdown"
 
                     if not value.top_consumers.IsEmpty then
                         yield section "Largest consumers"
@@ -210,9 +210,9 @@ module internal ContextPanel =
                 if actions.IsEmpty then
                     "↑↓ scroll"
                 else
-                    actions |> List.map (fun (_, hint, _, _) -> hint) |> String.concat " · "
+                    actions |> List.map (fun (_, hint, _) -> hint) |> String.concat " · "
             bindShortcuts =
                 fun bindings ->
-                    for shortcut, _, message, _ in actions do
-                        bindings.Bind(shortcut, fun () -> context.dispatch message)
+                    for shortcut, _, action in actions do
+                        bindings.Bind(shortcut, fun () -> renderDispatch frame action)
         }

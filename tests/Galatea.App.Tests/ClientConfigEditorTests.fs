@@ -1204,7 +1204,7 @@ let private runtimeTest =
                     result.Task.WaitAsync cancellation
 
                 let running =
-                    TerminalClient.runWithEffects
+                    TestTerminalClient.runWithEffects
                         (Some edit)
                         None
                         terminal.Device

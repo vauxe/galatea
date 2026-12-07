@@ -8,14 +8,7 @@ type StatusList =
     | BlockedCalls
 
 [<RequireQualifiedAccess>]
-type StatusMsg =
-    | Select of StatusList * string
-    | VisitSession of string
-    | VisitTask of session: string * task: string
-    | OpenCall of CallRef
-    | Copy of string
-    | Reconnect
-    | RefreshSessionMetadata
+type StatusMsg = Select of StatusList * string
 
 type StatusPanelState =
     {
@@ -52,16 +45,7 @@ module internal StatusPanelState =
 
         { state with snapshot = Some snapshot }
 
-    let update message (state: StatusPanelState) =
-        match message with
-        | StatusMsg.Select(list, key) ->
-            { state with
-                selected = state.selected.Add(list, key)
-            },
-            PanelOutcome.Stay
-        | StatusMsg.VisitSession session -> state, PanelOutcome.Route(HostIntent.VisitStatus session)
-        | StatusMsg.VisitTask(session, call) -> state, PanelOutcome.Route(HostIntent.VisitTask(session, call))
-        | StatusMsg.OpenCall call -> state, PanelOutcome.Route(HostIntent.OpenCall call)
-        | StatusMsg.Copy text -> state, PanelOutcome.Route(HostIntent.Copy text)
-        | StatusMsg.Reconnect -> state, PanelOutcome.Route HostIntent.Reconnect
-        | StatusMsg.RefreshSessionMetadata -> state, PanelOutcome.Route HostIntent.RefreshSessionMetadata
+    let update (StatusMsg.Select(list, key)) (state: StatusPanelState) =
+        { state with
+            selected = state.selected.Add(list, key)
+        }

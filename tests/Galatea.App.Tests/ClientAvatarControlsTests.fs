@@ -157,7 +157,7 @@ let private hiddenInputTests =
 
                         if pmx then
                             let fallback =
-                                TerminalClientView.render
+                                ClientPresentationFixture.renderView
                                     {
                                         columns = 80
                                         lines = 24
@@ -167,7 +167,6 @@ let private hiddenInputTests =
 
 
                                         terminalLink = None
-                                        nextCompanionDisplay = fun display -> display.Next
                                         nextCompanionCharacter = None
                                         renderAvatar = None
                                     }
@@ -225,7 +224,7 @@ let private optionVInput =
             let mutable backdrop = true
 
             let view () =
-                TerminalClientView.render
+                ClientPresentationFixture.renderView
                     {
                         columns = 84
                         lines = 24
@@ -233,7 +232,6 @@ let private optionVInput =
                         pulse = 0
                         dispatch = fun action -> snapshot <- act action snapshot
                         terminalLink = None
-                        nextCompanionDisplay = _.Next
                         nextCompanionCharacter = None
                         renderAvatar =
                             Some(fun _ _ avatar ->
@@ -330,7 +328,7 @@ let private hintTests =
                     let actions = ResizeArray<ClientAction>()
 
                     let element =
-                        TerminalClientView.render
+                        ClientPresentationFixture.renderView
                             {
                                 columns = 84
                                 lines = 24
@@ -340,7 +338,6 @@ let private hintTests =
 
 
                                 terminalLink = None
-                                nextCompanionDisplay = fun display -> display.Next
                                 nextCompanionCharacter = Some "claude"
                                 renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
                             }
@@ -439,7 +436,7 @@ let private hintTests =
                     }
 
                 let stageBar width snapshot =
-                    TerminalClientView.render
+                    ClientPresentationFixture.renderView
                         {
                             columns = width
                             lines = 24
@@ -447,7 +444,6 @@ let private hintTests =
                             pulse = 0
                             dispatch = ignore
                             terminalLink = None
-                            nextCompanionDisplay = _.Next
                             nextCompanionCharacter = Some "claude"
                             renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
                         }
@@ -550,7 +546,7 @@ let private hintTests =
                         80, false, None, false
                     ] do
                     let element =
-                        TerminalClientView.render
+                        ClientPresentationFixture.renderView
                             {
                                 columns = width
                                 lines = 24
@@ -558,7 +554,6 @@ let private hintTests =
                                 terminalLink = None
                                 pulse = 0
                                 dispatch = actions.Add
-                                nextCompanionDisplay = _.Next
                                 nextCompanionCharacter = candidate
                                 renderAvatar =
                                     if backdrop then
@@ -621,7 +616,7 @@ let private settingsTests =
 
                         let client =
                             Task.Run(fun () ->
-                                ClientPreferences.update path (fun disk ->
+                                ClientPresentationFixture.updatePreferences path (fun disk ->
                                     locked.SetResult()
                                     release.Wait(timeout.Token)
                                     ClientPreferences.mergeEdit baseline edited disk))
@@ -634,7 +629,7 @@ let private settingsTests =
                         let setup =
                             task {
                                 started.SetResult()
-                                return! (SetupCommand.services directory false).saveCompanion baseline.companion pin
+                                return! (SetupCommand.services directory).saveCompanion baseline.companion pin
                             }
 
                         do! started.Task.WaitAsync timeout.Token
@@ -657,7 +652,10 @@ let private settingsTests =
 
                         File.Delete(path + ".lock")
                         File.CreateSymbolicLink(path + ".lock", path) |> ignore
-                        Expect.isError (ClientPreferences.update path id) "refuses a linked lock file"
+
+                        Expect.isError
+                            (ClientPresentationFixture.updatePreferences path id)
+                            "refuses a linked lock file"
                     })
             testCase "client choices cycle sorted packs display and emotes and persist atomically"
             <| fun () ->
@@ -681,7 +679,7 @@ let private settingsTests =
                             | ClientEffect.SavePreferences(id, preferences) -> Some(id, preferences)
                             | _ -> None)
 
-                    ClientPreferences.save packs.Preferences updated |> ok
+                    ClientPresentationFixture.savePreferences packs.Preferences updated |> ok
 
                     snapshot <-
                         ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok updated)) pending

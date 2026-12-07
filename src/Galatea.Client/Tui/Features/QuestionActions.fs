@@ -31,7 +31,7 @@ module internal QuestionActions =
         { next with
             interaction =
                 { next.interaction with
-                    focusIntent = FocusIntent.PanelOpened PanelKind.Question
+                    focusIntent = FocusIntent.PanelOpened
                 }
         }
 

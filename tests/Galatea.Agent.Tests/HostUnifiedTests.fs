@@ -656,7 +656,8 @@ let unifiedHostTests =
                 ToolCatalog(
                     { f.config with
                         toolSnapshot = fun () -> ToolSnapshot.defaults adapters
-                    }
+                    },
+                    fun _ -> true
                 )
 
             let root =
@@ -671,6 +672,6 @@ let unifiedHostTests =
                 (set [ "ReadWithoutWorkspace"; "Harness" ])
                 "no file or shell adapter"
 
-            Expect.equal f.config.worktrees.maxActive (Some 16) "default worktree capacity"
-            Expect.equal f.config.maxGroupAutoHops (Some 24) "default relay limit"
+            Expect.equal f.config.worktrees.maxActive 16 "default worktree capacity"
+            Expect.equal f.config.maxGroupAutoHops 24 "default relay limit"
     ]

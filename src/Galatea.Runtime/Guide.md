@@ -7,7 +7,7 @@ Galatea keeps Sessions and their work on a local background host. Closing the te
 Run `galatea` to open a new interactive chat, or use `-p` / `--print` to run one turn from a prompt argument or UTF-8 stdin. Pass `-c` to continue the most recent open root Session in the working directory, or `-r <selector>` to resume a specific Session; both flags work in interactive and print modes.
 
 - `galatea list` lists Session selectors, and `galatea attach [session]` opens the terminal client.
-- `galatea status [--watch] [--json]` inspects a running host, `galatea debug request <session> [--json]` prints a redacted next-request preview and prompt-cache audit from a running host, and `galatea host` runs it in the foreground.
+- `galatea status [--watch] [--json]` inspects a running host, and `galatea host` runs it in the foreground.
 - `galatea stop <session>` interrupts the active step, while `galatea stop` shuts down the host and its work.
 - `galatea delete <session>` removes a Session and its descendants; add `--force` to stop and close open Sessions first.
 - `galatea backup <destination>` copies the store while the host is stopped, and `galatea restore <source>` restores it into a directory with no store.

@@ -219,7 +219,7 @@ module internal UiDefaults =
                 bind (KeyPress.Of(Key.Character "G", ctrl)) ignore
 
             if spec.Multiline then
-                target.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnChange(editor.Insert "\n")), BindingRole.Newline)
+                target.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnChange(editor.Insert "\n")))
 
             let clean (text: string) =
                 let text = text.Replace("\r\n", "\n").Replace("\r", "\n")

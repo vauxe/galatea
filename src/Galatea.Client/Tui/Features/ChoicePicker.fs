@@ -40,11 +40,12 @@ module internal ChoicePickerView =
                             for value in picker.options ->
                                 value.key, value.label, fun () -> act (ChoicePickerAction.Confirm value.key)
                         ]
-                        |> PanelWidgets.listWithColumns
+                        |> PanelWidgets.list
                             (context.scope.key PanelList.Choices.terminalKey)
                             listRows
                             picker.selected
                             (ChoicePickerAction.Select >> act)
+                            Map.empty
                             columns
 
                     yield! Option.toList description

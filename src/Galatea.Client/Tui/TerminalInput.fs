@@ -14,10 +14,3 @@ module TerminalInput =
             | _ -> press
         else
             press
-
-    let mapChord chord =
-        match KeyChord.tryParse chord with
-        | Some press ->
-            let mapped = mapPress press
-            if mapped = press then chord else KeyChord.format mapped
-        | None -> chord

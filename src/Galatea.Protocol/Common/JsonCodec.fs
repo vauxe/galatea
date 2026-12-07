@@ -5,7 +5,6 @@ open System.Buffers
 open System.Collections.Generic
 open System.Collections.Frozen
 open System.Text.Json
-open System.Text.Json.Nodes
 open ResultWorkflow
 
 module JsonCodec =
@@ -20,36 +19,15 @@ module JsonCodec =
     let private error path message =
         Error { path = path; message = message }
 
-    type private Definitions = Dictionary<string, obj * JsonNode option>
-    type private Schema = Definitions -> JsonNode
-
     [<NoEquality; NoComparison>]
     type Codec<'T> =
         private
             {
                 write: Utf8JsonWriter -> 'T -> unit
                 read: string -> JsonElement -> Result<'T, DecodeError>
-                schema: Schema
             }
 
-    let private codec write read schema =
-        {
-            write = write
-            read = read
-            schema = schema
-        }
-
-    let private textNode (s: string) = JsonValue.Create s :> JsonNode
-
-    let private schemaObject (fields: (string * JsonNode) list) =
-        let schema = JsonObject()
-
-        for key, value in fields do
-            schema.Add(key, value)
-
-        schema :> JsonNode
-
-    let private kind name = schemaObject [ "type", textNode name ]
+    let private codec write read = { write = write; read = read }
 
     let private identifierChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".AsSpan())
@@ -151,114 +129,66 @@ module JsonCodec =
     let decodeBytes limit codec bytes =
         decodeBytesWith limit (decode codec) bytes
 
-    let toJsonSchema codec =
-        let defs = Definitions(StringComparer.Ordinal)
-        let schema = codec.schema defs
-        schema["$schema"] <- textNode "https://json-schema.org/draft/2020-12/schema"
-
-        if defs.Count > 0 then
-            let values = JsonObject()
-
-            for KeyValue(name, (_, body)) in defs do
-                values.Add(name, body.Value)
-
-            schema["$defs"] <- values
-
-        schema
-
-    let private scalar name write tryRead keywords =
+    let private scalar write tryRead =
         let read path e =
             match tryRead e with
             | Some x -> Ok x
             | None -> error path "has the wrong value type"
 
-        codec write read (fun _ -> schemaObject (("type", textNode name) :: keywords ()))
+        codec write read
 
     let string =
         let write (w: Utf8JsonWriter) value =
             Utf8.byteCount value |> ignore
             w.WriteStringValue value
 
-        scalar "string" write StrictJson.text (fun () -> [])
+        scalar write StrictJson.text
 
     let bool =
-        scalar
-            "boolean"
-            (fun w (v: bool) -> w.WriteBooleanValue v)
-            (fun e ->
-                match e.ValueKind with
-                | JsonValueKind.True -> Some true
-                | JsonValueKind.False -> Some false
-                | _ -> None)
-            (fun () -> [])
+        scalar (fun w (v: bool) -> w.WriteBooleanValue v) (fun e ->
+            match e.ValueKind with
+            | JsonValueKind.True -> Some true
+            | JsonValueKind.False -> Some false
+            | _ -> None)
 
     let private tryValue (ok, value) = if ok then Some value else None
 
-    let private number kind write read limits =
-        let tryNumber (e: JsonElement) =
+    let private number read write =
+        scalar write (fun (e: JsonElement) ->
             if e.ValueKind = JsonValueKind.Number then
                 read e |> tryValue
             else
-                None
+                None)
 
-        scalar kind write tryNumber limits
+    // Integer readers also require integer token syntax.
+    let int = number _.TryGetInt32() (fun w (i: int) -> w.WriteNumberValue i)
 
-    let private numericLimits lower upper (low: string) (high: string) () =
-        [
-            lower, JsonNode.Parse(low) |> nonNull
-            upper, JsonNode.Parse(high) |> nonNull
-        ]
-
-    // JSON Schema describes numerical bounds. Configuration integers also require integer token syntax.
-    let private whole low high read write =
-        number "integer" write read (numericLimits "minimum" "maximum" (Operators.string low) (Operators.string high))
-
-    let int =
-        whole Int32.MinValue Int32.MaxValue _.TryGetInt32() (fun w (i: int) -> w.WriteNumberValue i)
-
-    let int64 =
-        whole Int64.MinValue Int64.MaxValue _.TryGetInt64() (fun w (i: int64) -> w.WriteNumberValue i)
-
-    // The readers round to nearest. Overflow starts halfway beyond the largest
-    // magnitude, including the midpoint (the maximum significand is odd).
-    let private rounded edge read write =
-        number "number" write read (numericLimits "exclusiveMinimum" "exclusiveMaximum" ("-" + edge) edge)
+    let int64 = number _.TryGetInt64() (fun w (i: int64) -> w.WriteNumberValue i)
 
     let single =
-        let overflow = (2I ** 128) - (2I ** 103)
-
         let read (e: JsonElement) =
             let ok, v = e.TryGetSingle()
             ok && Single.IsFinite v, v
 
-        rounded (overflow.ToString(Globalization.CultureInfo.InvariantCulture)) read (fun w (v: float32) ->
-            w.WriteNumberValue v)
+        number read (fun w (v: float32) -> w.WriteNumberValue v)
 
     let float =
-        let overflow = (2I ** 1024) - (2I ** 970)
-
         let read (e: JsonElement) =
             let ok, v = e.TryGetDouble()
             ok && Double.IsFinite v, v
 
-        rounded (overflow.ToString(Globalization.CultureInfo.InvariantCulture)) read (fun w (v: float) ->
-            w.WriteNumberValue v)
+        number read (fun w (v: float) -> w.WriteNumberValue v)
 
-    let decimal =
-        let overflow =
-            Decimal.MaxValue.ToString(Globalization.CultureInfo.InvariantCulture) + ".5"
-
-        rounded overflow _.TryGetDecimal() (fun w (v: decimal) -> w.WriteNumberValue v)
+    let decimal = number _.TryGetDecimal() (fun w (v: decimal) -> w.WriteNumberValue v)
 
     let guid =
         let read (e: JsonElement) =
             StrictJson.text e |> Option.bind (fun _ -> e.TryGetGuid() |> tryValue)
 
-        let pattern = "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![\\s\\S])"
-        scalar "string" (fun w (v: Guid) -> w.WriteStringValue v) read (fun () -> [ "pattern", textNode pattern ])
+        scalar (fun w (v: Guid) -> w.WriteStringValue v) read
 
     let imap forward backward inner =
-        codec (fun w x -> inner.write w (backward x)) (fun p e -> inner.read p e |> Result.map forward) inner.schema
+        codec (fun w x -> inner.write w (backward x)) (fun p e -> inner.read p e |> Result.map forward)
 
     let tryMap forward backward inner =
         let read path element =
@@ -267,23 +197,9 @@ module JsonCodec =
                 forward value
                 |> Result.mapError (fun message -> { path = path; message = message }))
 
-        codec (fun writer value -> inner.write writer (backward value)) read inner.schema
+        codec (fun writer value -> inner.write writer (backward value)) read
 
-    // A refinement binds its wire keywords to the corresponding wire representation before imap.
-    [<NoEquality; NoComparison>]
-    type Constraint<'T> = private Constraint of Codec<'T> * ('T -> bool) * (unit -> (string * JsonNode) list)
-
-    let private bounds fromKey toKey count low high inner =
-        if low > high || (fromKey <> "minimum" && low < 0) then
-            invalidArg "low" "Invalid bounds."
-
-        let accepts x =
-            let n = count x in n >= low && n <= high
-
-        let keyword key (v: int) = key, JsonValue.Create v :> JsonNode
-        Constraint(inner, accepts, fun () -> [ keyword fromKey low; keyword toKey high ])
-
-    let private refineWith message (Constraint(inner, accepts, keywords)) =
+    let private refineWith message accepts inner =
         let write w x =
             if not (accepts x) then
                 invalidArg "value" message
@@ -294,66 +210,45 @@ module JsonCodec =
             inner.read p e
             |> Result.bind (fun x -> if accepts x then Ok x else error p message)
 
-        codec write read (fun defs ->
-            schemaObject [ "allOf", JsonArray(inner.schema defs, schemaObject (keywords ())) ])
+        codec write read
 
-    let refine constraintValue =
-        refineWith "is outside the allowed range" constraintValue
+    let private outOfRange = "is outside the allowed range"
 
-    let intRange low high =
-        bounds "minimum" "maximum" id low high int
+    let private counted count low high inner =
+        if low > high || low < 0 then
+            invalidArg "low" "Invalid bounds."
 
-    let int64Range (low: int64) (high: int64) =
+        refineWith outOfRange (fun x -> let n = count x in n >= low && n <= high) inner
+
+    let intRange (low: int) high =
         if low > high then
             invalidArg "low" "Invalid bounds."
 
-        Constraint(
-            int64,
-            (fun value -> value >= low && value <= high),
-            fun () ->
-                [
-                    "minimum", JsonValue.Create low :> JsonNode
-                    "maximum", JsonValue.Create high :> JsonNode
-                ]
-        )
+        refineWith outOfRange (fun value -> value >= low && value <= high) int
+
+    let int64Range (low: int64) high =
+        if low > high then
+            invalidArg "low" "Invalid bounds."
+
+        refineWith outOfRange (fun value -> value >= low && value <= high) int64
 
     let stringPattern pattern (inner: Codec<string>) =
         let regex =
             Text.RegularExpressions.Regex(pattern, Text.RegularExpressions.RegexOptions.CultureInvariant)
 
-        Constraint(inner, regex.IsMatch, fun () -> [ "pattern", textNode pattern ])
-        |> refineWith (
+        let message =
             if pattern = @"\S" then
                 "must contain a non-whitespace character."
             else
                 "does not match the required pattern."
-        )
+
+        refineWith message (fun (value: string) -> regex.IsMatch value) inner
 
     let stringLength low high =
-        bounds "minLength" "maxLength" UnicodeText.scalarCount low high string
+        counted UnicodeText.scalarCount low high string
 
-    /// JSON Schema counts characters. The extension records the tighter UTF-8 wire limit.
     let utf8String maximum =
-        let schema () =
-            [
-                "maxLength", JsonValue.Create(maximum: int) :> JsonNode
-                "x-maxUtf8Bytes", JsonValue.Create maximum :> JsonNode
-            ]
-
-        Constraint(string, (fun value -> Utf8.byteCount value <= maximum), schema)
-        |> refineWith $"must fit within {maximum} UTF-8 bytes."
-
-    let internal patternedValue pattern schemaBase parse print =
-        let value = tryMap parse print string
-
-        { value with
-            schema = (stringPattern pattern schemaBase).schema
-        }
-
-    /// Application checks run after structural decoding. Arbitrary predicates have no general JSON Schema translation.
-    let validate check codec element =
-        decode codec element
-        |> Result.bind (fun x -> check x |> Result.mapError (fun msg -> { path = "$"; message = msg }))
+        refineWith $"must fit within {maximum} UTF-8 bytes." (fun value -> Utf8.byteCount value <= maximum) string
 
     let internal enumerationWithError message entries =
         let keys = Dictionary<string, _>(StringComparer.Ordinal)
@@ -385,8 +280,7 @@ module JsonCodec =
                 | true, x -> Ok x
                 | _ -> error p message)
 
-        codec write read (fun _ ->
-            schemaObject [ "enum", JsonArray(entries |> List.map (snd >> textNode) |> List.toArray) ])
+        codec write read
 
     let enumeration entries =
         enumerationWithError "is not a known value" entries
@@ -403,7 +297,7 @@ module JsonCodec =
             else
                 inner.read p e |> Result.map Some
 
-        codec write read (fun defs -> schemaObject [ "anyOf", JsonArray(inner.schema defs, kind "null") ])
+        codec write read
 
     let private readObject p (e: JsonElement) read =
         result {
@@ -457,7 +351,7 @@ module JsonCodec =
             | Error reason -> invalidArg "value" (reason.ToString())
             | Ok() -> value.WriteTo w
 
-        codec write (fun p e -> check 0 p e |> Result.map (fun () -> e.Clone())) (fun _ -> schemaObject [])
+        codec write (fun p e -> check 0 p e |> Result.map (fun () -> e.Clone()))
 
     let private writeObject emit (w: Utf8JsonWriter) x =
         w.WriteStartObject()
@@ -473,8 +367,7 @@ module JsonCodec =
 
             w.WriteEndArray()
 
-        codec write (fun p e -> readArray p e inner.read) (fun defs ->
-            schemaObject [ "type", textNode "array"; "items", inner.schema defs ])
+        codec write (fun p e -> readArray p e inner.read)
 
     let list inner =
         let items = array inner
@@ -487,7 +380,7 @@ module JsonCodec =
 
             w.WriteEndArray()
 
-        codec write (fun p e -> items.read p e |> Result.map Array.toList) items.schema
+        codec write (fun p e -> items.read p e |> Result.map Array.toList)
 
     let dict inner : Codec<IDictionary<string, 'T>> =
         let emit (w: Utf8JsonWriter) (xs: IDictionary<_, _>) =
@@ -499,38 +392,20 @@ module JsonCodec =
         let read p e =
             readObject p e inner.read |> Result.map (fun xs -> xs :> IDictionary<_, _>)
 
-        codec (writeObject emit) read (fun defs ->
-            schemaObject [ "type", textNode "object"; "additionalProperties", inner.schema defs ])
+        codec (writeObject emit) read
 
     let map inner =
         dict inner
         |> imap (Seq.map (fun (KeyValue(k, x)) -> k, x) >> Map.ofSeq) (fun m -> m :> IDictionary<_, _>)
 
     let arrayLength low high item =
-        bounds "minItems" "maxItems" Array.length low high (array item)
+        counted Array.length low high (array item)
 
     let nonemptyList inner =
-        Constraint(
-            list inner,
-            (List.isEmpty >> not),
-            fun () ->
-                [
-                    "minItems", JsonValue.Create 1 :> JsonNode
-                    "maxItems", JsonValue.Create Int32.MaxValue :> JsonNode
-                ]
-        )
-        |> refine
+        refineWith outOfRange (List.isEmpty >> not) (list inner)
 
     let uniqueList inner =
-        Constraint(
-            inner,
-            (fun values -> Set.count (Set.ofList values) = List.length values),
-            fun () -> [ "uniqueItems", JsonValue.Create true :> JsonNode ]
-        )
-        |> refineWith "has duplicate entries."
-
-    let mapSize low high item =
-        bounds "minProperties" "maxProperties" Map.count low high (map item)
+        refineWith "has duplicate entries." (fun values -> Set.count (Set.ofList values) = List.length values) inner
 
     type private Members = Dictionary<string, JsonElement>
 
@@ -538,20 +413,20 @@ module JsonCodec =
     type Fields<'R, 'C> =
         private
             {
-                properties: (string * bool * Schema) list
+                names: string list
                 emit: Utf8JsonWriter -> 'R -> unit
                 build: string -> Members -> Result<'C, DecodeError>
             }
 
     let record construct =
         {
-            properties = []
+            names = []
             emit = (fun _ _ -> ())
             build = fun _ _ -> Ok construct
         }
 
-    let private field name required inner present absent get prev =
-        if prev.properties |> List.exists (fun (k, _, _) -> k = name) then
+    let private field name inner present absent get prev =
+        if prev.names |> List.contains name then
             invalidArg "name" "Duplicate codec field."
 
         let encoded = JsonEncodedText.Encode(name: string)
@@ -582,16 +457,16 @@ module JsonCodec =
             }
 
         {
-            properties = (name, required, inner.schema) :: prev.properties
+            names = name :: prev.names
             emit = emit
             build = build
         }
 
     let req name inner get =
-        field name true inner id (fun () -> error "" "is required") (get >> Some)
+        field name inner id (fun () -> error "" "is required") (get >> Some)
 
     let opt name inner get =
-        field name false inner Some (fun _ -> Ok None) get
+        field name inner Some (fun _ -> Ok None) get
 
     let optDefault name fallback inner get =
         let encoded = writeElement (fun w -> inner.write w fallback)
@@ -600,29 +475,10 @@ module JsonCodec =
         | Error reason -> invalidArg "fallback" (reason.ToString())
         | Ok _ -> ()
 
-        field name false inner id (fun _ -> Ok fallback) (fun r ->
-            let x = get r in if x = fallback then None else Some x)
-
-    let private objectSchema properties defs =
-        let props, required = JsonObject(), JsonArray()
-
-        for (name: string), req, shape in List.rev properties do
-            props.Add(name, (shape defs: JsonNode))
-
-            if req then
-                required.Add(textNode name)
-
-        schemaObject
-            [
-                "type", textNode "object"
-                "properties", props
-                "required", required
-                "additionalProperties", JsonValue.Create false
-            ]
+        field name inner id (fun _ -> Ok fallback) (fun r -> let x = get r in if x = fallback then None else Some x)
 
     let private build fields =
-        let known =
-            (fields.properties |> Seq.map (fun (k, _, _) -> k)).ToFrozenSet(StringComparer.Ordinal)
+        let known = fields.names.ToFrozenSet(StringComparer.Ordinal)
 
         fun path (xs: Members) ->
             let mutable unknown = None
@@ -639,86 +495,22 @@ module JsonCodec =
         readObject path e (fun _ -> Ok) |> Result.bind (build path)
 
     let objectCodec fields =
-        codec (writeObject fields.emit) (objectRead (build fields)) (objectSchema fields.properties)
+        codec (writeObject fields.emit) (objectRead (build fields))
 
     let internal inputReq name inner =
-        field name true inner id (fun () -> error "" "is required") (fun () -> None)
+        field name inner id (fun () -> error "" "is required") (fun () -> None)
 
     let internal inputOpt name inner =
-        field name false inner Some (fun _ -> Ok None) (fun () -> None)
+        field name inner Some (fun _ -> Ok None) (fun () -> None)
 
     let internal decodeObjectBytes limit (fields: Fields<unit, 'T>) bytes =
         decodeBytesWith limit (objectRead (build fields) "$") bytes
 
-    let private objectRule accepts message keywords inner =
-        let checkedCodec = Constraint(inner, accepts, keywords) |> refineWith message
-
-        { checkedCodec with
-            schema =
-                fun defs ->
-                    let shape = inner.schema defs
-
-                    for key, rule in keywords () do
-                        shape.AsObject().Add(key, rule)
-
-                    shape
-        }
-
     let exclusiveFields first second bothPresent =
-        objectRule (bothPresent >> not) ($"cannot contain both {first} and {second}.") (fun () ->
-            [
-                "not", schemaObject [ "required", JsonArray(textNode first, textNode second) ]
-            ])
-
-    let internal objectVariants cases inner =
-        { inner with
-            schema =
-                fun defs ->
-                    let shape = inner.schema defs
-
-                    let strings keys =
-                        JsonArray(keys |> List.map textNode |> List.toArray)
-
-                    let variant (tags, required, absent) =
-                        schemaObject
-                            [
-                                if not (List.isEmpty required) then
-                                    "required", strings required
-                                if not (List.isEmpty absent) then
-                                    "not",
-                                    schemaObject
-                                        [
-                                            "anyOf",
-                                            JsonArray(
-                                                absent
-                                                |> List.map (fun key -> schemaObject [ "required", strings [ key ] ])
-                                                |> List.toArray
-                                            )
-                                        ]
-                                if not (List.isEmpty tags) then
-                                    "properties",
-                                    schemaObject (
-                                        tags
-                                        |> List.map (fun (key, allowed) ->
-                                            key, schemaObject [ "enum", strings allowed ])
-                                    )
-                            ]
-
-                    shape.AsObject().Add("oneOf", JsonArray(cases |> List.map variant |> List.toArray))
-                    shape
-        }
+        refineWith $"cannot contain both {first} and {second}." (bothPresent >> not)
 
     let requiresTrue field flag valid =
-        objectRule valid ($"{field} requires {flag} to be true.") (fun () ->
-            [
-                "if", schemaObject [ "required", JsonArray(textNode field) ]
-                "then",
-                schemaObject
-                    [
-                        "required", JsonArray(textNode flag)
-                        "properties", schemaObject [ flag, schemaObject [ "const", JsonValue.Create true ] ]
-                    ]
-            ])
+        refineWith $"{field} requires {flag} to be true." valid
 
     [<NoEquality; NoComparison>]
     type Case<'T> =
@@ -726,7 +518,7 @@ module JsonCodec =
             {
                 tag: string
                 encodedTag: JsonEncodedText
-                properties: (string * bool * Schema) list
+                names: string list
                 parse: string -> Members -> Result<'T, DecodeError>
             }
 
@@ -740,7 +532,7 @@ module JsonCodec =
             {
                 tag = name
                 encodedTag = JsonEncodedText.Encode(name: string)
-                properties = fields.properties
+                names = fields.names
                 parse = fun p xs -> build p xs |> Result.map inject
             }
 
@@ -751,7 +543,7 @@ module JsonCodec =
         let names = Dictionary<string, _>(StringComparer.Ordinal)
 
         for c in cases do
-            if c.properties |> List.exists (fun (k, _, _) -> k = tag) then
+            if c.names |> List.contains tag then
                 invalidArg "tag" "Tag collides with a field."
 
             names.Add(c.tag, c)
@@ -788,33 +580,22 @@ module JsonCodec =
                         return! c.parse p xs
             }
 
-        let schema defs =
-            let variant c =
-                objectSchema ((tag, true, fun _ -> schemaObject [ "const", textNode c.tag ]) :: c.properties) defs
-
-            schemaObject [ "oneOf", JsonArray(cases |> List.map variant |> List.toArray) ]
-
-        codec (writeObject emit) (objectRead parse) schema
+        codec (writeObject emit) (objectRead parse)
 
     /// A literal member belongs to the object shape and carries no application state.
     let literalField name value inner (prev: Fields<'R, 'C>) =
-        let encoded = writeElement (fun w -> inner.write w value)
-
         let literal =
-            codec
-                inner.write
-                (fun p e ->
-                    inner.read p e
-                    |> Result.bind (fun actual ->
-                        if actual = value then
-                            Ok value
-                        else
-                            error p "has the wrong value"))
-                (fun _ -> schemaObject [ "const", JsonNode.Parse(encoded.GetRawText()) |> nonNull ])
+            codec inner.write (fun p e ->
+                inner.read p e
+                |> Result.bind (fun actual ->
+                    if actual = value then
+                        Ok value
+                    else
+                        error p "has the wrong value"))
 
         let add =
             {
-                properties = prev.properties
+                names = prev.names
                 emit = prev.emit
                 build = fun p xs -> prev.build p xs |> Result.map (fun x _ -> x)
             }
@@ -827,7 +608,6 @@ module JsonCodec =
             {
                 name: string
                 readVariant: string -> JsonElement -> Result<'T, DecodeError>
-                shape: Schema
             }
 
     [<NoEquality; NoComparison>]
@@ -838,7 +618,6 @@ module JsonCodec =
             {
                 name = name
                 readVariant = fun p e -> inner.read p e |> Result.map inject
-                shape = inner.schema
             }
 
         v, fun payload -> VariantWriter(v, fun w -> inner.write w payload)
@@ -867,32 +646,4 @@ module JsonCodec =
                 | _ -> error (List.fold propertyPath p discriminatorPath) "is not a known case"
             | None -> error (List.fold propertyPath p discriminatorPath) "is required and must be a unique string"
 
-        codec write read (fun defs ->
-            schemaObject
-                [
-                    "oneOf", JsonArray(cases |> List.map (fun c -> c.shape defs) |> List.toArray)
-                ])
-
-    type private Delayed<'T>(name: string, make: Codec<'T> -> Codec<'T>) as this =
-        let body = lazy (make this.Codec)
-
-        let schema (defs: Definitions) =
-            match defs.TryGetValue name with
-            | true, (owner, _) when not (Object.ReferenceEquals(owner, this)) ->
-                invalidOp ("Duplicate schema name: " + name)
-            | true, _ -> ()
-            | false, _ ->
-                defs.Add(name, (this, None))
-                defs[name] <- this, Some(body.Value.schema defs)
-
-            schemaObject
-                [
-                    "$ref", textNode ("#/$defs/" + Uri.EscapeDataString(name.Replace("~", "~0").Replace("/", "~1")))
-                ]
-
-        member _.Codec =
-            codec (fun w x -> body.Value.write w x) (fun p e -> body.Value.read p e) schema
-
-    let delay name make = Delayed(name, make).Codec
-
-    let named name inner = delay name (fun _ -> inner)
+        codec write read

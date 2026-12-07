@@ -683,7 +683,12 @@ let tests =
                         let bytes = Array.zeroCreate<byte>(WorkerProtocol.dimensions 2 1)
                         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x1d11eu)
                         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), 0x28ffu)
-                        use valid = WorkerProtocol.decodeFrame 2 1 bytes
+
+                        let decode () =
+                            WorkerProtocol.decodeFrameWithKind WorkerProtocol.frame 2 1 (ReadOnlyMemory bytes)
+                            |> AvatarTests.frameCells
+
+                        use valid = decode ()
                         Expect.equal valid.Words[0] 0x1d11eu "supplementary scalar preserved"
                         Expect.equal valid.Words[5] 0x28ffu "Braille scalar preserved"
 
@@ -691,7 +696,7 @@ let tests =
                             BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), scalar)
 
                             Expect.throwsT<InvalidDataException>
-                                (fun () -> use _frame = WorkerProtocol.decodeFrame 2 1 bytes in ())
+                                (fun () -> use _frame = decode () in ())
                                 "invalid glyph in the second cell is rejected"
                     testCase "graphics frames reject invalid PNG signatures and unsafe terminal framing"
                     <| fun () ->
@@ -1126,7 +1131,7 @@ let tests =
                                             new AvatarView(config, renderer, invalidate)
 
                                         let running =
-                                            TerminalClient.runWithAvatar
+                                            TestTerminalClient.runWithAvatar
                                                 factory
                                                 device
                                                 (ignore, ignore)

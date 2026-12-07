@@ -263,7 +263,7 @@ let tests =
                     |> ClientConfigTestFixture.set FormField.BackdropDim "75"
 
                 let pending, effects =
-                    act (panelMessage (PanelMsg.BackdropDim BackdropDimMsg.Save) editing) editing
+                    act (panelGesture [ ClientAction.SubmitBackdropDim ] editing) editing
 
                 Expect.isNonEmpty effects "the preference save is in flight"
                 Expect.equal pending.panel.Value.name PanelKind.BackdropDim "the editor stays open"
@@ -763,8 +763,7 @@ let tests =
                 let config = config |> withScroll configScroll 3
                 let model = config |> apply ClientAction.OpenModelSettings
 
-                let setup =
-                    model |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.Setup) model)
+                let setup = model |> apply (panelGesture [ ClientAction.OpenSetup ] model)
 
                 Expect.isSome setup.setup "Setup opens"
                 Expect.equal setup.panel.Value.name PanelKind.Setup "Setup replaces the picker"
@@ -803,8 +802,7 @@ let tests =
                     |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) "second"
 
                 let pending, effects =
-                    editor
-                    |> act (panelMessage (PanelMsg.Profiles(ListInput.Invoke DetailAction.Save)) editor)
+                    editor |> act (panelGesture [ ClientAction.Detail DetailAction.Save ] editor)
 
                 let id, profile =
                     effects
@@ -885,8 +883,8 @@ let tests =
                 Expect.notEqual childKey parentKey "same local key in distinct instances"
                 Expect.isFalse (second.interaction.terminal.View.Scrolls.ContainsKey childKey) "new panel has no offset"
 
-                let parentReader = ReaderKey.Panel(parent.scope, parent.owner, parent.name, None)
-                let childReader = ReaderKey.Panel(child.scope, child.owner, child.name, None)
+                let parentReader = ReaderKey.Panel(parent.scope, parent.owner, ReaderSlot.Body)
+                let childReader = ReaderKey.Panel(child.scope, child.owner, ReaderSlot.Body)
 
                 let orphanScope: PanelKeyScope = { id = PanelId 999L }
                 let orphan = orphanScope.key "scroll"
@@ -1318,10 +1316,7 @@ let tests =
 
                 let buttonActions = clickActions 110 (scope.key "rename") typed
 
-                Expect.equal
-                    buttonActions
-                    [ ClientAction.PanelMessage(scope.id, PanelMsg.Rename RenameMsg.Submit) ]
-                    "the button emits the same local submit"
+                Expect.equal buttonActions [ ClientAction.RenameSession ] "the button emits the same submit"
 
                 let closed, _ = routeFocused "Esc" typed
                 let reopened = closed |> openPanel PanelKind.Rename
@@ -1333,7 +1328,7 @@ let tests =
                     "unsubmitted draft was local"
 
                 let stale, effects =
-                    act (ClientAction.PanelMessage(scope.id, PanelMsg.Rename RenameMsg.Submit)) reopened
+                    act (ClientAction.PanelGesture(scope.id, [ ClientAction.RenameSession ])) reopened
 
                 Expect.equal stale reopened "a queued gesture cannot reach the successor"
                 Expect.isEmpty effects "a stale submission cannot reach the host"
@@ -1394,8 +1389,7 @@ let tests =
                     targets |> List.filter (fun target -> target.Key <> panelKey "reader-call" call)
 
                 Expect.equal
-                    (FocusResolver.resolve (PanelRouter.focusCandidates call.panel.Value) fallback
-                     |> Option.map _.Key)
+                    (PanelFocus.resolve call call.panel.Value fallback |> Option.map _.Key)
                     (Some(panelKey "scroll" call))
                     "Call falls back to its own scroll area"
 
@@ -1439,8 +1433,7 @@ let tests =
 
                 let panel = alerts.panel.Value
 
-                let key =
-                    ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some ReaderSlot.Summary)
+                let key = ReaderKey.Panel(panel.scope, panel.owner, ReaderSlot.Summary)
 
                 let palette = TerminalTheme.createForBackground None
                 let prepared = PanelView.prepare ignore palette None alerts panel 80 24
@@ -1582,7 +1575,7 @@ let tests =
                     opened.panel.Value.scope
                     "Search retains its instance"
 
-                let returning = (FocusReturns.search revealed.interaction.focusReturns).Value
+                let returning = (revealed.interaction.focusReturns.search).Value
                 Expect.equal returning.bookmark bookmark "the original conversation bookmark is retained"
 
                 Expect.equal
@@ -1785,12 +1778,11 @@ let tests =
                         terminalLink = None
                         pulse = 0
                         dispatch = ignore
-                        nextCompanionDisplay = _.Next
                         nextCompanionCharacter = None
                         renderAvatar = None
                     }
 
-                let element = TerminalClientView.render inputs blocked
+                let element = ClientPresentationFixture.renderView inputs blocked
 
                 let bounds =
                     { Rect.Empty with

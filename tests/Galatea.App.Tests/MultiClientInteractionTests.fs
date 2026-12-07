@@ -136,7 +136,7 @@ let tests =
                                     let second = TestPresentation()
 
                                     let firstRunning =
-                                        TerminalClient.runWith
+                                        TestTerminalClient.runWith
                                             first.Device
                                             first.Attachments
                                             (fun _ -> Ok())
@@ -146,7 +146,7 @@ let tests =
                                             cancellation.Token
 
                                     let secondRunning =
-                                        TerminalClient.runWith
+                                        TestTerminalClient.runWith
                                             second.Device
                                             second.Attachments
                                             (fun _ -> Ok())
@@ -357,7 +357,7 @@ let tests =
                                     let presentation = TestPresentation()
 
                                     let running =
-                                        TerminalClient.runWith
+                                        TestTerminalClient.runWith
                                             presentation.Device
                                             presentation.Attachments
                                             (fun _ -> Ok())

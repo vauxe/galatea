@@ -112,7 +112,7 @@ let private readChunks eventChars totalBytes (chunks: byte array seq) onData =
             chunkStream (fun _ -> Task.FromResult(if chunks.MoveNext() then chunks.Current else [||]))
 
         use content = new StreamContent(stream)
-        do! HttpBody.readSseEvents eventChars totalBytes content onData CancellationToken.None
+        do! HttpBody.readSseEventsWith None eventChars totalBytes content onData CancellationToken.None
     }
 
 let private timeout = TimeSpan.FromSeconds 10.
@@ -196,7 +196,7 @@ let tests =
                         Expect.equal data "first" "only the first payload is delivered"
                         false
 
-                    do! HttpBody.readSseEvents 32 128 content onData CancellationToken.None
+                    do! HttpBody.readSseEventsWith None 32 128 content onData CancellationToken.None
 
                     Expect.isFalse stream.CanRead "reader disposes the stream"
                 }

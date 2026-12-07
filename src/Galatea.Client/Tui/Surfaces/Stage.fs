@@ -52,7 +52,7 @@ module internal Stage =
 
             let intent =
                 if hidden <> (state.interaction.avatar |> Option.exists _.uiHidden) then
-                    FocusIntent.StageVisibility hidden
+                    FocusIntent.Unchanged
                 else
                     state.interaction.focusIntent
 
@@ -74,8 +74,7 @@ module internal Stage =
 
     let reconcileFocus (before: ClientSnapshot) (next: ClientSnapshot) (result: ClientSnapshot) =
         let effectiveOrigin =
-            FocusReturns.omni before.interaction.focusReturns
-            |> Option.defaultValue before.focusOrigin
+            before.interaction.focusReturns.omni |> Option.defaultValue before.focusOrigin
 
         let wasHidden = hidden before
         let isHidden = hidden next
@@ -84,7 +83,10 @@ module internal Stage =
             { snapshot with
                 interaction =
                     { snapshot.interaction with
-                        focusReturns = FocusReturns.setAvatarOverlay focus snapshot.interaction.focusReturns
+                        focusReturns =
+                            { snapshot.interaction.focusReturns with
+                                avatarOverlay = focus
+                            }
                     }
             }
 
@@ -119,7 +121,7 @@ module internal Stage =
                 if before.interaction.omniPalette.IsSome = next.interaction.omniPalette.IsSome then
                     result,
                     Some(
-                        FocusReturns.avatarOverlay before.interaction.focusReturns
+                        before.interaction.focusReturns.avatarOverlay
                         |> Option.defaultValue
                             {
                                 key = None
@@ -164,16 +166,15 @@ module internal Stage =
             | _ -> Some(safe activity.description, false)
         | None -> latestAssistantLine () |> Option.map (fun line -> safe line, true)
 
-    let private stageDisplayAction nextDisplay stage =
+    let private stageDisplayAction stage =
         match stage with
         | StageDisplay.Pmx _ -> StagePreferenceEdit.CyclePmxDisplay
-        | StageDisplay.Companion mode -> StagePreferenceEdit.SetCompanionDisplay(nextDisplay mode)
+        | StageDisplay.Companion mode -> StagePreferenceEdit.SetCompanionDisplay mode.Next
         |> ClientAction.EditStagePreferences
 
     let private avatarHint
         (palette: TerminalPalette)
         dispatch
-        nextDisplay
         columns
         backdropAvailable
         stage
@@ -243,7 +244,7 @@ module internal Stage =
 
         let controls =
             [
-                control "display" ClientKeys.avatarDisplayHint (stageDisplayAction nextDisplay stage)
+                control "display" ClientKeys.avatarDisplayHint (stageDisplayAction stage)
                 control
                     "color"
                     ClientKeys.stageColorHint
@@ -302,7 +303,7 @@ module internal Stage =
                 Ui.backdrop character, diagnostics |> Option.map (frost >> Ui.placed 2 1))
         | _ -> None
 
-    let render palette dispatch nextDisplay nextCompanionCharacter columns lines backdrop frost stage snapshot =
+    let render palette dispatch nextCompanionCharacter columns lines backdrop frost stage snapshot =
         let nextCharacter =
             match stage with
             | StageDisplay.Companion _ ->
@@ -323,7 +324,7 @@ module internal Stage =
                         |> Ui.fill
                         |> Ui.backdrop
                 yield
-                    avatarHint palette dispatch nextDisplay columns backdrop.IsSome stage nextCharacter snapshot
+                    avatarHint palette dispatch columns backdrop.IsSome stage nextCharacter snapshot
                     |> Ui.fixedWidth columns
                     |> frost
                     |> Ui.placed 0 (lines - 1)
@@ -352,6 +353,6 @@ module internal Stage =
 
                 TerminalKeys.configureStage
                     bindings
-                    (fun () -> dispatch (stageDisplayAction nextDisplay stage))
+                    (fun () -> dispatch (stageDisplayAction stage))
                     (fun () -> dispatch (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
                     reset)

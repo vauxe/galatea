@@ -63,7 +63,6 @@ let private previewWizard (stagePack: CompanionPack) theme =
 
     let wizard, _ =
         SetupWizard.start
-            false
             { state.setupData with
                 preferences =
                     { preferences with
@@ -220,7 +219,7 @@ let tests =
 
                     for theme in ClientTheme.ordered @ [ ClientTheme.Custom "tokyo-night" ] do
                         let edited = { baseline with theme = theme }
-                        Expect.equal (ClientPreferences.save path edited) (Ok()) "save"
+                        Expect.equal (ClientPresentationFixture.savePreferences path edited) (Ok()) "save"
                         Expect.equal (ClientPreferences.load path) (Ok edited) "reload"
                         use json = JsonDocument.Parse(File.ReadAllText path)
 
@@ -556,7 +555,7 @@ let tests =
 
                         let frame state =
                             stage.BeforeFrame(state, DirectorInput.project state) |> ignore
-                            let palette, _, _, _, _ = stage.PrepareFrame state
+                            let palette, _, _, _ = stage.PrepareFrame state
                             palette
 
                         let config, configEffects = act (ClientAction.OpenPanel PanelKind.Settings) state
@@ -623,7 +622,8 @@ let tests =
                         let cleared = discover repeated
                         Expect.isEmpty cleared.themeDiagnostics "repaired catalog clears warnings"
                         let _, reload = act ClientAction.ReloadSettings cleared
-                        Expect.contains reload ClientEffect.ReloadThemes "/reload refreshes local catalog"))
+                        Expect.contains reload ClientEffect.ReloadThemes "/reload refreshes local catalog"
+                        Expect.contains reload ClientEffect.ReloadCompanionPacks "/reload refreshes companion packs"))
 
             testCase "built-in palettes control OSC cursor set and reset at both rich color depths"
             <| fun () ->
@@ -777,7 +777,6 @@ let tests =
                         title = "Group"
                         members = []
                         archived = false
-                        created_at = 0L
                         updated_at = 0L
                         latest_seq = 0L
                     }
@@ -816,7 +815,7 @@ let tests =
                             Expect.isNone item.disabledReason "available locally"
 
                         for alias in [ "palette"; "colors" ] do
-                            let matches = CommandCompletion.filterChoices alias commands
+                            let matches = CommandCompletion.ofQuery alias commands |> CommandCompletion.matches
                             Expect.equal matches.Head.action (ClientAction.OpenThemePicker None) alias
 
             testCase "theme slash arguments resolve, reject inline, and execute through the composer"
@@ -988,7 +987,7 @@ let tests =
                     stage.ConfigureTerminal(caps TrueColor None)
 
                     let frame state =
-                        let palette, _, _, _, _ = stage.PrepareFrame state
+                        let palette, _, _, _ = stage.PrepareFrame state
 
                         Expect.isFalse
                             (stage.BeforeFrame(state, DirectorInput.project state))
@@ -1073,7 +1072,7 @@ let tests =
                         (stage.BeforeFrame(state, DirectorInput.project state))
                         "a changed palette invalidates a frame without prior layout preparation"
 
-                    Expect.equal (frame state) (TerminalTheme.createForCapabilities reported) "OSC 11 palette")
+                    Expect.equal (frame state) (TerminalTheme.resolve ClientTheme.Auto reported) "OSC 11 palette")
 
             testCase "presets own rich-color canvases independently of OSC reports and preserve ANSI fallback"
             <| fun () ->
@@ -1123,7 +1122,7 @@ let tests =
                                 p, p.Background
                             for gray in [ 0uy; 100uy; 116uy; 117uy; 118uy; 119uy; 128uy; 150uy; 255uy ] do
                                 let native = (gray, gray, gray)
-                                TerminalTheme.createForCapabilities (caps depth (Some native)), Rgb(gray, gray, gray)
+                                TerminalTheme.resolve ClientTheme.Auto (caps depth (Some native)), Rgb(gray, gray, gray)
                         ]
 
                     for p, canvas in palettes do
@@ -1300,7 +1299,7 @@ let tests =
                                     stage.PrepareSetup(ignore, setupState.panel.Value.keyScope, setupState, wizard)
 
                                 stage.BeforeFrame(workspace, DirectorInput.project workspace) |> ignore
-                                let frame, _, _, _, _ = stage.PrepareFrame workspace
+                                let frame, _, _, _ = stage.PrepareFrame workspace
 
                                 Expect.equal
                                     (TerminalTheme.stageColors setup)
@@ -1325,7 +1324,7 @@ let tests =
                                     }
 
                                 stage.BeforeFrame(inactive, DirectorInput.project inactive) |> ignore
-                                let inactivePalette, _, _, _, _ = stage.PrepareFrame inactive
+                                let inactivePalette, _, _, _ = stage.PrepareFrame inactive
                                 Expect.equal inactivePalette original "no backdrop leaves palette unchanged")
 
             testCase "colored OSC canvases remain readable when xterm rounding crosses the luminance boundary"
@@ -1337,7 +1336,7 @@ let tests =
                         (192uy, 64uy, 160uy)
                         (192uy, 64uy, 128uy)
                     ] do
-                    let p = TerminalTheme.createForCapabilities (caps Palette256 (Some(r, g, b)))
+                    let p = TerminalTheme.resolve ClientTheme.Auto (caps Palette256 (Some(r, g, b)))
 
                     for convert in [ id; quantized ] do
                         Expect.isGreaterThanOrEqual
@@ -1673,7 +1672,7 @@ let tests =
                     let state = ClientState.create "" "main"
 
                     let render width height snapshot =
-                        TerminalClientView.render
+                        ClientPresentationFixture.renderView
                             {
                                 columns = width
                                 lines = height
@@ -1681,7 +1680,6 @@ let tests =
                                 terminalLink = None
                                 pulse = 0
                                 dispatch = ignore
-                                nextCompanionDisplay = id
                                 nextCompanionCharacter = None
                                 renderAvatar = None
                             }
@@ -1712,7 +1710,7 @@ let tests =
                             (TerminalTheme.canvas
                                 false
                                 p
-                                (ConversationView.element "empty" p (TranscriptState()) ignore ignore))
+                                (ConversationView.elementFromSnapshot "empty" p (TranscriptState()) ignore ignore))
                     )
 
                     check (
@@ -1733,7 +1731,6 @@ let tests =
 
                         let wizard, _ =
                             SetupWizard.start
-                                false
                                 { state.setupData with
                                     preferences = { state.preferences with theme = theme }
                                 }
@@ -1761,7 +1758,10 @@ let tests =
                     }
 
                 let reader = TranscriptState().SetEntries([ entry text; compacted ]).Layout(60, 32)
-                let buffer = ConversationView.element "body" p reader ignore ignore |> draw 60 32 p
+
+                let buffer =
+                    ConversationView.elementFromSnapshot "body" p reader ignore ignore
+                    |> draw 60 32 p
 
                 let observations =
                     [
@@ -1811,7 +1811,9 @@ let tests =
             <| fun () ->
                 let p = palette ClientTheme.Dark
                 let reader = TranscriptState().SetEntries([ entry "> > > 界" ]).Layout(9, 8)
-                let buffer = ConversationView.element "body" p reader ignore ignore |> draw 9 8 p
+
+                let buffer =
+                    ConversationView.elementFromSnapshot "body" p reader ignore ignore |> draw 9 8 p
 
                 Expect.isTrue
                     ([ 0 .. buffer.Height - 1 ]
@@ -1836,8 +1838,7 @@ let tests =
                         action = ClientAction.OpenThemePicker None
                     }
 
-                let completion =
-                    CommandCompletion.updateQuery "tm" [ choice ] CommandCompletion.empty
+                let completion = CommandCompletion.ofQuery "tm" [ choice ]
 
                 for palette in [ p; TerminalTheme.overBackdrop p ] do
                     let buf =
@@ -1860,8 +1861,7 @@ let tests =
                             palette.SlashCommandBackground
                             "active slash background"
 
-                    let descriptionQuery =
-                        CommandCompletion.updateQuery "lect" [ choice ] CommandCompletion.empty
+                    let descriptionQuery = CommandCompletion.ofQuery "lect" [ choice ]
 
                     let omni =
                         CommandResults.canvas palette false 50 1 descriptionQuery ignore ignore
@@ -1869,15 +1869,6 @@ let tests =
 
                     let dx, dy = locate omni "select"
                     Expect.equal omni[dx + 2, dy].Style.Foreground palette.MatchHighlight "description-only Omni match"
-
-                    let ctx =
-                        {
-                            scope = { id = PanelId 1L }
-                            palette = palette
-                            dispatch = ignore
-                            width = 80
-                            height = 12
-                        }
 
                     let entries =
                         [
@@ -1904,7 +1895,19 @@ let tests =
                             selected = Some "b"
                         }
 
-                    let view = Search.view ctx false ignore ignore local
+                    let frame: PanelRenderFrame =
+                        {
+                            state = ClientState.create "" "main"
+                            panel = ClientPanel.create (PanelId 1L) "main" (PanelPage.Search local)
+                            request = None
+                            terminalLink = None
+                            palette = palette
+                            dispatch = ignore
+                            width = 80
+                            height = 12
+                        }
+
+                    let view = Search.view frame false local
                     let buffer = Ui.vertical view.body |> draw 80 12 palette
 
                     for id, bg in [ "a", palette.FindHighlightBackground; "b", palette.FindMatchBackground ] do
@@ -2020,9 +2023,14 @@ let tests =
             <| fun () ->
                 let palette = palette ClientTheme.Dark
 
-                let ctx =
+                let state = ClientState.create "" "main"
+
+                let frame: PanelRenderFrame =
                     {
-                        scope = { id = PanelId 1L }
+                        state = state
+                        panel = ClientPanel.create (PanelId 1L) "main" (PanelPage.Context None)
+                        request = None
+                        terminalLink = None
                         palette = palette
                         dispatch = ignore
                         width = 90
@@ -2043,7 +2051,7 @@ let tests =
                         tool_results_tokens = 20L
                     }
 
-                let view = ContextPanel.view ctx (ClientState.create "" "main") false (Some value)
+                let view = ContextPanel.view frame state false (Some value)
                 let buffer = Ui.vertical view.body |> draw 90 28 palette
 
                 for i, glyph in Seq.indexed "▓█▒▥" do
@@ -2096,7 +2104,7 @@ let tests =
                         Height = 10
                     }
 
-                let canvas = ConversationView.element "diff" p reader ignore ignore
+                let canvas = ConversationView.elementFromSnapshot "diff" p reader ignore ignore
 
                 for mode in [ 0; 1; 2 ] do
                     let buffer = CellBuffer(40, 10)
@@ -2107,7 +2115,7 @@ let tests =
                         buffer.CaptureBackdrop()
 
                     if mode = 2 then
-                        buffer.Graphics <-
+                        buffer.Raster <-
                             ValueSome
                                 {
                                     Id = 1
@@ -2116,7 +2124,7 @@ let tests =
                                     Row = 0
                                     Columns = 40
                                     Rows = 10
-                                    Payload = ""
+                                    Payload = Ascii [||]
                                 }
 
                     match canvas.Node with

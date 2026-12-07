@@ -1141,8 +1141,8 @@ let private companionTests =
                                 ]
                             |> draw 80 24
 
-                        Expect.isTrue (ValueOption.isNone cells.Graphics) "cell output"
-                        Expect.isTrue (ValueOption.isNone shaded.Graphics) "frosted cell output"
+                        Expect.isFalse cells.HasGraphics "cell output"
+                        Expect.isFalse shaded.HasGraphics "frosted cell output"
 
                         Expect.notEqual
                             shaded[40, 12].Style.Foreground
@@ -1158,58 +1158,6 @@ let private companionTests =
                         view.PublishScenario(80, 24, interaction, snapshot)
                         let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
                         Expect.isGreaterThan view.CacheHits 0L "same frame cached"
-                    }
-            for corrupt in [ false; true ] do
-                testCaseTask $"glyph packaging failure is isolated to Chars (corrupt = %b{corrupt})"
-                <| fun () ->
-                    task {
-                        use packs = new Packs()
-                        let path = Path.Combine(packs.Root, "glyphs.bin")
-                        Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
-
-                        if corrupt then
-                            File.WriteAllBytes(path, [| 0uy |])
-
-                        let atlas = CompanionEncoder.atlas (fun () -> GlyphCatalog.read path)
-                        use view = new CompanionScenario(Some packs.Directory, ignore, glyphAtlas = atlas)
-                        let snapshot = state false
-                        let! chars = renderAsync view interaction snapshot 80 24
-                        Expect.isNone chars "Chars yields native backdrop"
-                        let notice = view.BeforeFrame() |> Option.get
-                        Expect.stringContains notice "Companion chars unavailable (glyphs.bin)" "packaging notice"
-
-                        match view.TakeDiscoveryWarningChange() with
-                        | Some(CompanionDiscoveryWarning.Show warning) ->
-                            Expect.stringContains warning "broken: " "the discovery warning stays separate"
-                        | other -> failtestf "Expected a discovery warning, got %O" other
-
-                        Expect.isFalse (view.Poke(40, 12)) "no stale hit frame"
-                        Expect.isFalse view.WakeupScheduled "unavailable Chars stops animation"
-                        let! chars = renderAsync view interaction snapshot 80 24
-                        Expect.isNone chars "Chars remains unavailable"
-                        Expect.isNone (view.BeforeFrame()) "only one notice"
-
-                        for mode in [ CellDisplay.Pixel; CellDisplay.Braille ] do
-                            let appearance =
-                                { CompanionOptions.defaults with
-                                    Display = mode
-                                }
-
-                            let! stage =
-                                renderAsync
-                                    view
-                                    interaction
-                                    (snapshot |> QueryResponseFixtures.withCompanion appearance)
-                                    80
-                                    24
-
-                            Expect.isSome stage "same pack still renders"
-                            Expect.isTrue (view.Poke(40, 12)) "same pack still responds to pokes"
-                            Expect.isNone (view.BeforeFrame()) "other modes never consult the atlas"
-
-                        let! chars = renderAsync view interaction snapshot 80 24
-                        Expect.isNone chars "cycling back yields the native backdrop"
-                        Expect.isFalse (view.Poke(40, 12)) "last successful frame is cleared"
                     }
             testCaseTask "Mono uses the palette foreground, falls back by backdrop polarity and invalidates the cache"
             <| fun () ->
@@ -1520,7 +1468,7 @@ let private cadenceTests =
                                         if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                             failtest "render was not released"
 
-                                        raise (CompanionAtlasUnavailable "obsolete viewport")
+                                        raise (InvalidDataException "obsolete viewport")
 
                                     latestStarted.SetResult()
 
@@ -1680,7 +1628,7 @@ let private cadenceTests =
                                 )
 
                             let cells =
-                                TerminalClientView.render
+                                ClientPresentationFixture.renderView
                                     {
                                         columns = 84
                                         lines = 24
@@ -1688,7 +1636,6 @@ let private cadenceTests =
                                         pulse = 0
                                         dispatch = ignore
                                         terminalLink = None
-                                        nextCompanionDisplay = fun display -> display.Next
                                         nextCompanionCharacter = None
                                         renderAvatar =
                                             Some(fun _ _ _ -> backdrop |> Option.map (fun stage -> stage, None))

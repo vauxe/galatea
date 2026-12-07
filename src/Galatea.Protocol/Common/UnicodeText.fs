@@ -36,14 +36,3 @@ module UnicodeText =
             count <- count + 1
 
         count
-
-    let prefixScalars count (text: string) =
-        let mutable offset = 0
-        let mutable seen = 0
-        let mutable runes = text.EnumerateRunes()
-
-        while seen < count && runes.MoveNext() do
-            offset <- offset + runes.Current.Utf16SequenceLength
-            seen <- seen + 1
-
-        text.Substring(0, offset)

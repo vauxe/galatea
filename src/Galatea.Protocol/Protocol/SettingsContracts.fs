@@ -187,8 +187,7 @@ module internal ProtocolFields =
 
     let profileName = JsonCodec.string |> JsonCodec.stringPattern ProfileName.pattern
 
-    let sizedPage maximum =
-        JsonCodec.intRange 1 maximum |> JsonCodec.refine
+    let sizedPage maximum = JsonCodec.intRange 1 maximum
 
 type CapabilityQueryFields =
     {
@@ -222,7 +221,7 @@ module CapabilityQuery =
             })
         |> JsonCodec.opt "session_id" ProtocolFields.identity (fun (x: CapabilityQueryFields) -> x.session_id)
         |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
-        |> JsonCodec.req "query" (JsonCodec.stringLength 0 256 |> JsonCodec.refine) _.query
+        |> JsonCodec.req "query" (JsonCodec.stringLength 0 256) _.query
         |> JsonCodec.opt "cursor" JsonCodec.string _.cursor
         |> JsonCodec.req "page_size" (ProtocolFields.sizedPage 100) _.page_size
         |> JsonCodec.objectCodec
@@ -232,9 +231,7 @@ module CapabilityQuery =
     let create input =
         JsonCodec.checkValue fields input |> Result.map CapabilityQuery
 
-    let internal codec =
-        JsonCodec.imap CapabilityQuery _.fields fields
-        |> JsonCodec.named "CapabilityQuery"
+    let internal codec = JsonCodec.imap CapabilityQuery _.fields fields
 
 [<RequireQualifiedAccess>]
 type SettingsRequest =
@@ -270,9 +267,7 @@ type ProviderSettings =
         connection: ProviderConnection
         model: string
         context_window: int64
-        max_tokens: int64
         reasoning_effort: string option
-        reasoning_summary: ReasoningSummary option
     }
 
     member this.kind =
@@ -315,14 +310,6 @@ type ProviderReadiness =
         status: string
     }
 
-type ChatGptReadiness =
-    {
-        status: string
-        next_command: string option
-        can_query: bool
-        email: string option
-    }
-
 type AvailableModel = Galatea.App.Common.AvailableModel
 
 type AvailableModelsReply =
@@ -338,7 +325,6 @@ type SettingsSnapshot =
         config: ConfigDto
         provider_models: Map<string, string list>
         provider_readiness: Map<string, ProviderReadiness>
-        default_chatgpt: ChatGptReadiness option
         project: ProjectSettings option
         restart_required: bool
         notices: string list option

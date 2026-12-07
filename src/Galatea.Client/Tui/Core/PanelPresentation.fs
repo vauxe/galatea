@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open Galatea.Protocol
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
@@ -33,49 +32,8 @@ type internal PanelRenderContext<'msg> =
 
 [<RequireQualifiedAccess>]
 [<NoComparison>]
-type HostIntent =
-    | RenameSession of string
-    | CloseSession
-    | Leave of stopTasks: bool
-    | VisitStatus of session: string
-    | VisitTask of session: string * task: string
-    | OpenCall of CallRef
-    | Copy of string
-    | Reconnect
-    | ReadPanel of ReaderSlot * ReaderAction
-    | RefreshSessionMetadata
-    | Dismiss
-    | CompactContext
-    | BrowseTools
-    | LoadRecordText of string * RecordField
-    | CopyRecord of string * CopyContent
-    | OpenLink of string
-    | OpenDiagnostics
-    | ToggleDetails of string
-    | AddExcerpt of string
-    | Notice of string
-    | DismissNotice
-    | RestoreRecovered of string
-    | CopyRecovered of string
-    | RetryPending of string
-    | Rewind of string
-    | ForkBefore of string * closePanel: bool
-    | SearchHistory of string option
-    | RevealSearchHit of RecordId * entry: string
-    | CopyAndDismiss of string
-    | CopyRecordAndDismiss of string * CopyContent
-
-[<RequireQualifiedAccess>]
-[<NoComparison>]
 type PanelOutcome =
     | Stay
-    | Route of HostIntent
     | Focus of PanelFocusRequest
     | PathPicker of PathPickerCommand
     | ChoicePicker of ChoiceOutcome
-    | Config of SettingsMsg
-    | ConfigDetail of DetailAction
-    | BackdropDim of BackdropDimMsg
-    | ModelPicker of ModelPickerMsg
-    | Profiles of DetailAction
-    | Tools of ToolsMsg

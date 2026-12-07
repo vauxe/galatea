@@ -22,14 +22,7 @@ module internal TranscriptLayout =
         | _ -> 0
 
     let private decoration text =
-        clusters text 0
-        |> Array.map (fun cell ->
-            { cell with
-                role = CellRole.Decoration
-                copyText = ""
-                sourceStart = -1
-                sourceEnd = -1
-            })
+        clusters text 0 |> Array.map TranscriptCell.decoration
 
     let private headerRows width (entry: TranscriptEntry) showDisclosure =
         let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
@@ -59,18 +52,12 @@ module internal TranscriptLayout =
                     ""
 
             let markerCells =
-                clusters marker 0
+                decoration marker
                 |> Array.map (fun cell ->
-                    { cell with
-                        role =
-                            if showDisclosure then
-                                CellRole.Disclosure
-                            else
-                                CellRole.Decoration
-                        copyText = ""
-                        sourceStart = -1
-                        sourceEnd = -1
-                    })
+                    if showDisclosure then
+                        { cell with role = CellRole.Disclosure }
+                    else
+                        cell)
 
             let minimum = TextWidth.measure marker + max 1 badgeWidth
 
@@ -316,9 +303,12 @@ module internal TranscriptLayout =
                 (chunks.tail :: chunks.finalized) |> List.rev |> List.collect render
 
         let header =
-            if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
-                []
-            else
+            match entry.kind with
+            | Tool
+            | Reasoning
+            | Compacted
+            | UserMessage -> []
+            | _ ->
                 headerRows width entry (entry.kind = Shell)
                 |> List.map (fun row -> row.WithPrefix indent)
 
@@ -367,16 +357,14 @@ module internal TranscriptLayout =
             Array.append
                 (clusters (emblem + marker) 0
                  |> Array.mapi (fun index cell ->
-                     { cell with
-                         role =
-                             if index = 0 then
-                                 CellRole.CompactionEmblem
-                             else
-                                 CellRole.Decoration
-                         copyText = ""
-                         sourceStart = -1
-                         sourceEnd = -1
-                     }))
+                     let cell = TranscriptCell.decoration cell
+
+                     if index = 0 then
+                         { cell with
+                             role = CellRole.CompactionEmblem
+                         }
+                     else
+                         cell))
                 labelCells
 
         let centerWidth = centerCells |> Array.sumBy _.width
@@ -389,13 +377,7 @@ module internal TranscriptLayout =
                 let rightLen = max 2 (rem - leftLen)
 
                 let makeRule text =
-                    clusters text 0
-                    |> Array.map (fun cell ->
-                        { cell with
-                            copyText = ""
-                            sourceStart = -1
-                            sourceEnd = -1
-                        })
+                    clusters text 0 |> Array.map TranscriptCell.decoration
 
                 Array.concat
                     [
@@ -456,7 +438,7 @@ module internal TranscriptLayout =
             else
                 [ seam ]
         elif entry.kind = UserMessage then
-            let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
+            let headers = headerRows (max 1 (width - indent)) entry false
 
             let divider =
                 row entry (decoration (String('─', width))) true false UserDivider -1 -1
@@ -468,6 +450,6 @@ module internal TranscriptLayout =
                     decoration "▐ "
                     |> Array.map (fun cell -> { cell with role = CellRole.UserBeam })
 
-            divider :: (headers @ withIndent beam beam content @ retry @ [ divider ])
+            divider :: (headers @ withIndent beam beam body @ retry @ [ divider ])
         else
             body @ retry

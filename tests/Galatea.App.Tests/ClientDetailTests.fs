@@ -23,7 +23,7 @@ let private openDetail target =
 let private collectionList = PanelList.ConfigCollection
 
 let private selectRow row (state: ClientSnapshot) =
-    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.ConfigDetail(ListInput.Select row))) state
+    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.SelectRow row)) state
 
 let private field key value =
     apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail key, value)))
@@ -2161,15 +2161,19 @@ module private PanelInteraction =
 
                         Expect.isFalse (tryPressFocused (string<int> number) input tree) "digit remains editor text"
                         Expect.isEmpty actions "no accidental approval"
-                for key, expected in [ "Enter", RewindMsg.Confirm "prompt"; "f", RewindMsg.Fork "prompt" ] do
+                for key, expected in
+                    [
+                        "Enter", [ ClientAction.RewindPrompt "prompt" ]
+                        "f", [ ClientAction.ForkBeforePrompt "prompt"; ClientAction.ClosePanel ]
+                    ] do
                     testCase ("Rewind " + key + " uses the scoped prompt picker")
                     <| fun () ->
                         let state = rewind ()
                         let sent = ResizeArray<ClientAction>()
                         let _, tree = frame 110 40 sent.Add state
                         Expect.isTrue (tryPressFocused key (panelKey "prompts" state) tree) "the shortcut is bound"
-                        let action = panelMessage (PanelMsg.Rewind expected) state
-                        Expect.sequenceEqual sent [ action ] "the prompt picker emits a scoped message"
+                        let action = panelGesture expected state
+                        Expect.sequenceEqual sent [ action ] "the prompt picker emits a scoped gesture"
 
                         if key = "f" then
                             let forked, effects = act action state
@@ -2188,8 +2192,7 @@ module private PanelInteraction =
                     let state = initial () |> openPanel PanelKind.Rename
                     let input = state.panel.Value.ControlKey "title"
 
-                    let submit =
-                        ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rename RenameMsg.Submit)
+                    let submit = ClientAction.RenameSession
 
                     let _, tree = frame 80 24 ignore state
                     Expect.equal (find input tree).Bounds.Height 1 "one row"

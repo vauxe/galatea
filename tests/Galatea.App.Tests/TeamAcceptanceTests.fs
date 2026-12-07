@@ -112,7 +112,7 @@ let private withTeamAsync respond body =
                     mode = PermissionMode.Bypass
                 }
 
-            let root = service.Host.CreateSession(settings) |> ok
+            let root = service.Host.CreateSession(service.Store, settings) |> ok
 
             let send (id: SessionId) text =
                 task {
@@ -376,7 +376,7 @@ let private writers =
                     let row = reviews |> List.find (fun row -> row.call_id = id)
                     Expect.equal row.facts (Some(TaskFactsSnapshot.Shell(code, timeout))) id
 
-                let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
+                let! listed = request (Request.Worktree("list", WorktreeRequest.List None))
 
                 match listed with
                 | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(trees, None))) ->
@@ -432,7 +432,7 @@ let private writers =
 
                 Expect.isError protectedApply "open reviewer prevents apply with reclaim"
                 Expect.isFalse (File.Exists(Path.Combine(repo, "alpha"))) "reclaim refusal precedes apply"
-                service.CloseSession child
+                service.Host.Close child
                 let history = store.Path alpha
 
                 let! reclaimed =
@@ -1172,10 +1172,12 @@ let private peerFiles =
         withTeam respond (fun data repo root store service _ _ ->
             task {
                 let host = service.Host
-                let! first = service.AcquireWorktree (SessionId "writer") repo CancellationToken.None
+
+                let! first =
+                    service.Host.AcquireWorktree (SessionId "writer") repo CancellationToken.None
 
                 let! second =
-                    service.AcquireWorktree (SessionId "review-source") repo CancellationToken.None
+                    service.Host.AcquireWorktree (SessionId "review-source") repo CancellationToken.None
 
                 let writerTree, reviewTree = ok first, ok second
                 file <- Path.Combine(writerTree.path, "candidate")
@@ -1185,6 +1187,7 @@ let private peerFiles =
 
                 let create workspace mode =
                     host.CreateSession(
+                        store,
                         { root.settings with
                             workspace = workspace
                             mode = mode
@@ -1268,7 +1271,6 @@ let private peerFiles =
                     (GroupPresets.request
                         (Config.ModelBindings().Read)
                         data
-                        host
                         store
                         (GroupPresetRequest.SaveGroup(ProfileName.create "borrowed", "files")))
                     (Error "Borrowed read-only worktree members cannot be saved in a Group preset.")
@@ -1467,14 +1469,15 @@ let private damagedPeer =
         withTeam respond (fun _ repo root store service send _ ->
             task {
                 let token = CancellationToken.None
-                let! first = service.AcquireWorktree root.id repo token
-                let! second = service.AcquireWorktree root.id repo token
+                let! first = service.Host.AcquireWorktree root.id repo token
+                let! second = service.Host.AcquireWorktree root.id repo token
                 let healthy, damaged = ok first, ok second
                 healthyFile <- Path.Combine(healthy.path, "baseline")
                 borrowedFile <- Path.Combine(damaged.path, "baseline")
 
                 let create workspace =
                     service.Host.CreateSession(
+                        service.Store,
                         { root.settings with
                             workspace = workspace
                         }
@@ -1635,13 +1638,14 @@ let private pruneMatrix =
 
                 let writer =
                     service.Host.CreateSession(
+                        service.Store,
                         { root.settings with
                             workspace = Workspace.Worktree(ignored, WorkspaceAccess.ReadWrite)
                         }
                     )
                     |> ok
 
-                service.CloseSession writer.id
+                service.Host.Close writer.id
                 let! idle = service.Host.WhenIdle(TimeSpan.FromSeconds 10.)
                 Expect.isTrue idle "close settled"
                 let preserved = (store.GetWorktree ignored.id).Value
@@ -1685,7 +1689,7 @@ let private pruneMatrix =
 
                 store.RegisterWorktree(foreign, None, now ()) |> ok
                 store.SealWorktree(foreign.id, None, now ()) |> ok
-                let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
+                let! listed = request (Request.Worktree("list", WorktreeRequest.List None))
 
                 match listed with
                 | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, None))) ->
@@ -1733,9 +1737,9 @@ let private pruneMatrix =
                     Expect.isFalse (Directory.Exists wt.path) "checkout removed"
 
                 Expect.isTrue (Directory.Exists borrowed.path) "borrowed checkout retained"
-                service.CloseSession borrower.id
+                service.Host.Close borrower.id
                 do! prune false [ borrowed.id ] [ foreign.id ]
-                service.CloseSession root.id
+                service.Host.Close root.id
 
                 let! _ =
                     request (Request.Worktree("explicit", WorktreeRequest.Reclaim(WorktreeId.create foreign.id)))
@@ -1873,7 +1877,7 @@ let private unchangedChild =
                     (saved |> List.map _.body)
                     "fork preserves history"
 
-                let! reply = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
+                let! reply = request (Request.Worktree("list", WorktreeRequest.List None))
 
                 match reply with
                 | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed([ row ], None))) ->
@@ -1893,7 +1897,7 @@ let private reclaimBoundaries =
 
                 let acquire () =
                     task {
-                        let! acquired = service.AcquireWorktree root.id repo ct
+                        let! acquired = service.Host.AcquireWorktree root.id repo ct
                         return ok acquired
                     }
 
@@ -1926,7 +1930,7 @@ let private reclaimBoundaries =
                             }
 
                         Expect.isError
-                            (service.Host.CreateSession borrower)
+                            (service.Host.CreateSession(service.Store, borrower))
                             "directory borrower refused after reservation"
 
                         return! WorktreeHost.verifyPrunable data row token
@@ -1992,12 +1996,13 @@ let private startupAndMissing =
 
                 let acquire () =
                     task {
-                        let! result = service.AcquireWorktree root.id repo ct
+                        let! result = service.Host.AcquireWorktree root.id repo ct
                         return ok result
                     }
 
                 let owner (wt: WorktreeRef) =
                     service.Host.CreateSession(
+                        service.Store,
                         { root.settings with
                             workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                         }
@@ -2091,7 +2096,7 @@ let private worktreePages =
                 let mutable cursor = None
 
                 for size in [ 50; 50; 1 ] do
-                    let! page = request (Request.Worktree("page", WorktreeRequest.List(cursor, None)))
+                    let! page = request (Request.Worktree("page", WorktreeRequest.List cursor))
 
                     match page with
                     | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(items, next))) ->
@@ -2117,7 +2122,7 @@ let private controlledApply =
 
                 let acquire () =
                     task {
-                        match service.Host.Runtime.ReserveCheckout(store, Some 1) with
+                        match service.Host.Runtime.ReserveCheckout(store, 1) with
                         | Error reason -> return Error reason
                         | Ok lease ->
                             use lease = lease
@@ -2517,7 +2522,7 @@ let private concurrentApply =
 
                 let candidate name =
                     task {
-                        let! acquired = service.AcquireWorktree root.id repo ct
+                        let! acquired = service.Host.AcquireWorktree root.id repo ct
                         let wt = ok acquired
                         File.WriteAllText(Path.Combine(wt.path, name), name)
                         store.SealWorktree(wt.id, Some name, DateTimeOffset.UtcNow) |> ok

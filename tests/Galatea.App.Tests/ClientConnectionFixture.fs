@@ -98,3 +98,75 @@ type ClientConnectionFixture
 
     interface IDisposable with
         member _.Dispose() = disconnect ()
+
+/// Runs the production client loop against an injected terminal device and synchronous clipboard.
+module internal TestTerminalClient =
+    open Galatea.Terminal
+    open Galatea.Tui
+
+    let private run
+        createAvatar
+        runExternalEditor
+        readClipboardImage
+        (device: ITerminalDevice)
+        (attach, frameCommitted)
+        copyText
+        preferencesPath
+        workdir
+        selector
+        connection
+        cancellation
+        =
+        let copy _ text _ =
+            Task.FromResult(copyText text |> Result.map (fun () -> ClipboardDelivery.Native))
+
+        ClientRuntime
+            .ClientRun(
+                device,
+                copy,
+                preferencesPath,
+                workdir,
+                selector,
+                connection,
+                cancellation,
+                createAvatar,
+                ?runExternalEditor = runExternalEditor,
+                ?readClipboardImage = readClipboardImage,
+                setupLaunch = SetupLaunch.Manual,
+                loadInitialSession = false,
+                frameCommitted = frameCommitted
+            )
+            .Run(attach, Seq.empty)
+
+    let runWithAvatar createAvatar device attach copyText preferencesPath workdir selector connection cancellation =
+        run createAvatar None None device attach copyText preferencesPath workdir selector connection cancellation
+
+    let runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
+        runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation
+
+    let runWith device attach copyText workdir selector connection cancellation =
+        runWithPreferences device attach copyText None workdir selector connection cancellation
+
+    let runWithEffects
+        runExternalEditor
+        readClipboardImage
+        device
+        attach
+        copyText
+        workdir
+        selector
+        connection
+        cancellation
+        =
+        run
+            AvatarView.create
+            runExternalEditor
+            readClipboardImage
+            device
+            attach
+            copyText
+            None
+            workdir
+            selector
+            connection
+            cancellation

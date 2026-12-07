@@ -261,30 +261,3 @@ type DetailAction =
     | ConfirmWorktreeReclaim of session: string
     | AcceptHubConfirmation
     | CancelHubConfirmation
-
-[<RequireQualifiedAccess>]
-type SettingsMsg =
-    | Step of FormField * int
-    | Choose of FormField
-    | BrowsePath of FormField
-    | OpenDetail of SettingsDetail
-    | OpenModelPicker
-    | OpenTools
-    | OpenSetup
-
-[<RequireQualifiedAccess>]
-type BackdropDimMsg = | Save
-
-[<RequireQualifiedAccess>]
-type ModelPickerMsg =
-    | Edit of ModelPickerAction
-    | Setup
-    | Advanced
-    | Refresh
-
-[<RequireQualifiedAccess>]
-type ToolsMsg =
-    | Search
-    | More of query: string * cursor: string
-    | Toggle of string
-    | StartEmpty

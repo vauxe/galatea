@@ -77,7 +77,7 @@ let tests =
                                     Ok()
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     terminal.Device
                                     terminal.Attachments
                                     copyText
@@ -201,7 +201,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     terminal.Device
                                     terminal.Attachments
                                     (fun _ -> Ok())
@@ -259,7 +259,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     terminal.Device
                                     terminal.Attachments
                                     (fun _ -> Ok())
@@ -362,7 +362,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     terminal.Device
                                     terminal.Attachments
                                     (fun _ -> Ok())

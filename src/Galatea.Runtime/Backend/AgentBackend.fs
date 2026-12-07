@@ -111,7 +111,7 @@ module internal AgentRequests =
             match spec with
             | GroupMemberSpec.ExistingSession(id, requested, memberRole) ->
                 let! session =
-                    service.FindSession(SessionId id) |> ofOption "The Session is unavailable."
+                    service.Store.Session(SessionId id) |> ofOption "The Session is unavailable."
 
                 do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a group."
 
@@ -337,11 +337,6 @@ module internal AgentRequests =
         result {
             do!
                 check
-                    (Encoding.UTF8.GetByteCount request.text <= int ClientLimits.maxMessageUtf8Bytes)
-                    "Message text exceeds the message limit."
-
-            do!
-                check
                     (not (String.IsNullOrEmpty request.text) || not request.attachments.IsEmpty)
                     "A message needs text or an attachment."
 
@@ -356,7 +351,7 @@ module internal AgentRequests =
 
                     do!
                         check
-                            (service.Host.GroupOf session.id).IsNone
+                            (service.Store.GroupOf session.id).IsNone
                             "This Session belongs to a Group. Post in the Group instead."
 
                     let! binding =
@@ -372,7 +367,7 @@ module internal AgentRequests =
             let! workdir, binding, newRoot =
                 match request.target with
                 | MessageTarget.Session id ->
-                    service.FindSession(SessionId id)
+                    service.Store.Session(SessionId id)
                     |> ofOption "Session ID is unavailable."
                     |> Result.bind existing
                 | MessageTarget.Selector(selector, setup) ->
@@ -407,42 +402,40 @@ module internal AgentRequests =
                     | Some(settings, selector, title, budget) ->
                         use stage = service.Store.StageSession()
                         let files = BackendFiles.save stage.Path (ResizeArray()) plans
+                        let parts = BackendContent.messageParts request.text files
+                        let length = service.RootInstructionLength(settings, Set.empty)
 
-                        BackendContent.messageParts request.text files
-                        |> Result.bind (fun parts ->
-                            let length = service.RootInstructionLength(settings, Set.empty)
-
-                            service.Host.CreateRootInput(
-                                settings,
-                                id,
-                                selector,
-                                title,
-                                budget,
-                                stage,
-                                source,
-                                parts,
-                                client,
-                                requireIdle,
-                                length
-                            ))
+                        service.Host.CreateRootInput(
+                            settings,
+                            id,
+                            selector,
+                            title,
+                            budget,
+                            stage,
+                            source,
+                            parts,
+                            client,
+                            requireIdle,
+                            length
+                        )
                     | None ->
                         let owned = ResizeArray<string>()
                         let mutable committed = false
 
                         try
                             let files = BackendFiles.save (service.Store.SessionDirectory id) owned plans
+                            let parts = BackendContent.messageParts request.text files
 
-                            BackendContent.messageParts request.text files
-                            |> Result.bind (fun parts ->
-                                service.SendInput(
-                                    id,
-                                    parts,
-                                    client,
-                                    request.context_only,
-                                    requireIdle,
-                                    binding,
-                                    overrides |> Option.bind _.max_budget
-                                ))
+                            let sent =
+                                if requireIdle then
+                                    let budget = overrides |> Option.bind _.max_budget
+                                    service.Host.SendWhenIdle(id, source, parts, client, binding, budget)
+                                elif request.context_only then
+                                    service.Host.SendContext(id, source, parts, client)
+                                else
+                                    service.Host.Send(id, parts, client)
+
+                            sent
                             |> Result.map (fun stored ->
                                 committed <- true
                                 stored)
@@ -579,9 +572,10 @@ module internal AgentRequests =
                 Task.FromResult(Ok session))
         | ControlRequest.Close source ->
             update source (fun session ->
-                service.CloseSession session.id
+                service.Host.Close session.id
                 Ok())
-        | ControlRequest.Compact(source, focus) -> update source (fun session -> service.Compact(session.id, focus))
+        | ControlRequest.Compact(source, focus) ->
+            update source (fun session -> service.Host.Compact(session.id, ?focus = focus))
         | ControlRequest.Rewind(source, before) ->
             change source [] false (fun session ->
                 task {
@@ -604,7 +598,6 @@ module internal AgentRequests =
                     return! fork service view.session selector kept
                 }
                 |> Task.FromResult)
-        | ControlRequest.Budget(_, tokens) when tokens < 0L -> Task.FromResult(Error "The budget must not be negative.")
         | ControlRequest.Budget(source, tokens) ->
             update source (fun session ->
                 service.Host.SetBudget(session.id, if tokens = 0L then None else Some tokens)
@@ -612,17 +605,12 @@ module internal AgentRequests =
         | ControlRequest.Bind(_, binding) when binding = BindingRequest.empty ->
             Task.FromResult(Error "bind requires an execution setting to change.")
         | ControlRequest.Bind(source, binding) ->
-            match
-                RequestChecks.modelOptions binding.provider binding.model (Change.apply None binding.reasoning_effort)
-            with
-            | Error reason -> Task.FromResult(Error reason)
-            | Ok() ->
-                update source (fun session ->
-                    result {
-                        do! usable session
-                        let! _, apply = prepareBinding service session binding
-                        return! service.Host.Bind(session.id, apply)
-                    })
+            update source (fun session ->
+                result {
+                    do! usable session
+                    let! _, apply = prepareBinding service session binding
+                    return! service.Host.Bind(session.id, apply)
+                })
 
     let private answer (service: AgentService) id selected question reply =
         result {
@@ -672,10 +660,6 @@ module internal AgentRequests =
                 ServerFrame.Reply(id, HostReply.History(text session.id, value))
 
             match request.view with
-            | HistoryReadView.RequestPreview offset ->
-                return!
-                    service.RequestPreview(session.id, offset)
-                    |> Result.map (HistoryReply.RequestPreview >> reply)
             | HistoryReadView.Context ->
                 return!
                     service.Host.ContextBreakdown session.id

@@ -258,14 +258,14 @@ type WorktreeHooks =
         acquire: SessionId -> string -> WorktreeCheckout -> CancellationToken -> Task<Result<WorktreeRef, string>>
         /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
         apply: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
-        readableWakeTrees: (Session -> WorktreeRecord list -> CancellationToken -> Task<Set<string>>) option
-        canRead: Session -> WorktreeRecord -> CancellationToken -> Task<bool>
+        /// Returns one reader's check, so per-reader probes such as its repository run at most once.
+        canRead: Session -> CancellationToken -> (WorktreeRecord -> Task<bool>)
         discard: WorktreeRef -> Task<Result<unit, string>>
         /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
         seal: WorktreeRef -> CancellationToken -> Task<Result<WorktreeSeal, string>>
         /// Remove the physical worktree. A retry can follow an interrupted removal. The host owns the audit row.
         reclaim: WorktreeRef -> CancellationToken -> Task<Result<unit, string>>
-        maxActive: int option
+        maxActive: int
     }
 
 [<NoEquality; NoComparison>]
@@ -289,8 +289,8 @@ type HostConfig =
         reservedOutput: Settings -> int64
         /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
-        deferredMcpThreshold: int option
-        maxGroupAutoHops: int option
+        deferredMcpThreshold: int
+        maxGroupAutoHops: int
         /// Inline result size; larger text is saved with a preview.
         inlineChars: int
         retryDelays: TimeSpan list
@@ -303,25 +303,23 @@ type HostConfig =
 
 module HostConfig =
     let internal probeWake config reader trees (ct: CancellationToken) =
-        match config.worktrees.readableWakeTrees with
-        | Some probe -> probe reader trees ct
-        | None ->
-            task {
-                let allowed = config.worktrees.canRead reader
-                let mutable readable = Set.empty
+        task {
+            let allowed = config.worktrees.canRead reader ct
+            let mutable readable = Set.empty
 
-                for tree in trees do
-                    ct.ThrowIfCancellationRequested()
-                    let! granted = allowed tree ct
+            for (tree: WorktreeRecord) in trees do
+                ct.ThrowIfCancellationRequested()
+                let! granted = allowed tree
 
-                    if granted then
-                        readable <- Set.add tree.id readable
+                if granted then
+                    readable <- Set.add tree.id readable
 
-                return readable
-            }
+            return readable
+        }
 
-    let worktreeReader (store: Store) sameRepository (reader: Session) =
-        let descendants = lazy (store.Descendants reader.id |> List.map _.id |> Set.ofList)
+    /// Applies the worktree visibility rule; only Group peer worktrees must also share the reader's repository.
+    let worktreeReader (store: Store) (sameRepository: WorktreeRecord -> Task<bool>) (reader: Session) =
+        let children = lazy (store.DirectChildren reader.id |> List.map _.id |> Set.ofList)
 
         let peers =
             lazy
@@ -330,18 +328,17 @@ module HostConfig =
                  |> Option.map (fun group -> group.members |> List.map _.sessionId |> Set.ofList)
                  |> Option.defaultValue Set.empty)
 
-        fun (tree: WorktreeRecord) ct ->
-            match tree.ownerSession with
+        fun (tree: WorktreeRecord) ->
+            match
+                WorktreeRelation.visible
+                    reader
+                    tree.ownerSession
+                    (fun owner -> children.Value.Contains owner)
+                    (fun owner -> peers.Value.Contains owner)
+            with
+            | Some WorktreeRelation.GroupPeer -> sameRepository tree
+            | Some _ -> Task.FromResult true
             | None -> Task.FromResult false
-            | Some owner when owner = reader.id -> Task.FromResult true
-            | Some _ when
-                reader.settings.workspace = Workspace.None
-                || Workspace.isBlindReview reader.settings.workspace
-                ->
-                Task.FromResult false
-            | Some owner when descendants.Value.Contains owner -> Task.FromResult true
-            | Some owner when peers.Value.Contains owner -> sameRepository tree ct
-            | Some _ -> Task.FromResult false
 
     let defaults (store: Store) model tools =
         let snapshot = ToolSnapshot.defaults tools
@@ -366,12 +363,11 @@ module HostConfig =
                 {
                     acquire = fun _ _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
                     apply = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
-                    readableWakeTrees = None
-                    canRead = worktreeReader store (fun _ _ -> Task.FromResult true)
+                    canRead = fun reader _ -> worktreeReader store (fun _ -> Task.FromResult true) reader
                     discard = fun _ -> Task.FromResult(Ok())
                     seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
                     reclaim = fun _ _ -> Task.FromResult(Ok())
-                    maxActive = Some 16
+                    maxActive = 16
                 }
             instructions = fun _ -> ""
             stop = fun _ _ _ -> Task.FromResult(Ok())
@@ -390,8 +386,8 @@ module HostConfig =
             contextWindow = fun _ -> 200_000L
             reservedOutput = fun _ -> 32_000L
             maxTasks = 16
-            deferredMcpThreshold = Some 10
-            maxGroupAutoHops = Some 24
+            deferredMcpThreshold = 10
+            maxGroupAutoHops = 24
             inlineChars = Galatea.ContentLimits.inlineChars
             retryDelays = [ 1.; 2.; 4.; 8.; 16. ] |> List.map TimeSpan.FromSeconds
             classifierTimeout = TimeSpan.FromSeconds 30.

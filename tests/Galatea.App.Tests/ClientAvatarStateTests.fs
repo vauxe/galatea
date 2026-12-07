@@ -36,7 +36,7 @@ let private preferencesTests =
                     File.WriteAllText(packs.Preferences, sprintf """{"companion":{"display":"%s"}}""" legacy)
                     let loaded = ClientPreferences.load packs.Preferences |> ok
                     Expect.equal loaded.companion.Display CellDisplay.Chars "legacy cell display"
-                    ClientPreferences.save packs.Preferences loaded |> ok
+                    ClientPresentationFixture.savePreferences packs.Preferences loaded |> ok
 
                     Expect.isFalse
                         ((File.ReadAllText packs.Preferences).Contains "companion")
@@ -75,7 +75,7 @@ let private preferencesTests =
                                         }
                                 }
 
-                            ClientPreferences.save packs.Preferences preferences |> ok
+                            ClientPresentationFixture.savePreferences packs.Preferences preferences |> ok
                             use json = System.Text.Json.JsonDocument.Parse(File.ReadAllText packs.Preferences)
                             let companion = json.RootElement.GetProperty("companion")
 
@@ -92,7 +92,9 @@ let private preferencesTests =
 
                             Expect.equal (ClientPreferences.load packs.Preferences |> ok) preferences "round trip"
 
-                ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+                ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                |> ok
+
                 Expect.isFalse ((File.ReadAllText packs.Preferences).Contains "companion") "default omitted"
             testCase "malformed companion options are rejected on load and save"
             <| fun () ->
@@ -124,7 +126,7 @@ let private preferencesTests =
                             }
                     }
 
-                Expect.isError (ClientPreferences.save packs.Preferences bad) "invalid save refused"
+                Expect.isError (ClientPresentationFixture.savePreferences packs.Preferences bad) "invalid save refused"
         ]
 
 let private bridgeTests =
@@ -412,7 +414,6 @@ let private bridgeTests =
 
                         title = "Team"
                         archived = false
-                        created_at = 0L
                         updated_at = 0L
                         latest_seq = 0L
                         members = [ member_ ]
@@ -685,7 +686,6 @@ let private outcomeTests =
 
                                 title = "Team"
                                 archived = false
-                                created_at = 0L
                                 updated_at = 0L
                                 latest_seq = 0L
                                 members = [ member_ ]
@@ -752,7 +752,6 @@ let private outcomeTests =
                                         id = "post"
                                         sender = GroupSender.User
                                         content = "hello"
-                                        created_at = 0L
                                     }
                             )
                         )

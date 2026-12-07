@@ -76,7 +76,7 @@ let private integration =
                                 notifications = mode
                             }
 
-                        ClientPreferences.save path expected |> ok
+                        ClientPresentationFixture.savePreferences path expected |> ok
                         Expect.equal (ClientPreferences.load path |> ok) expected mode.key
 
                     File.WriteAllText(path, """{"notifications":"invalid"}""")
@@ -95,7 +95,7 @@ let private integration =
                                 backdropDim = value
                             }
 
-                        ClientPreferences.save path preferences |> ok
+                        ClientPresentationFixture.savePreferences path preferences |> ok
                         Expect.equal (ClientPreferences.load path |> ok) preferences "round trip"
                         use json = JsonDocument.Parse(File.ReadAllText path)
 
@@ -110,7 +110,7 @@ let private integration =
 
                     for invalid in [ -1; 101 ] do
                         Expect.isError
-                            (ClientPreferences.save
+                            (ClientPresentationFixture.savePreferences
                                 path
                                 { ClientPreferences.defaults with
                                     backdropDim = invalid
@@ -233,7 +233,7 @@ let private integration =
                             avatar = Some configured
                         }
 
-                    ClientPreferences.save nested prefs |> ok
+                    ClientPresentationFixture.savePreferences nested prefs |> ok
                     Expect.equal (ClientPreferences.load nested |> ok) prefs "saved avatar options round-trip"
 
                     let fields () =
@@ -250,7 +250,7 @@ let private integration =
                             Display = AvatarDisplay.Auto
                         }
 
-                    ClientPreferences.save
+                    ClientPresentationFixture.savePreferences
                         nested
                         { ClientPreferences.defaults with
                             avatar = Some defaults
@@ -264,7 +264,7 @@ let private integration =
                         (Some defaults)
                         "omitted values load defaults"
 
-                    ClientPreferences.save nested prefs |> ok
+                    ClientPresentationFixture.savePreferences nested prefs |> ok
 
                     let leftovers = Directory.GetFiles(nestedDir, "*.tmp")
 
@@ -276,7 +276,7 @@ let private integration =
                         }
 
                     Expect.isError
-                        (ClientPreferences.save
+                        (ClientPresentationFixture.savePreferences
                             nested
                             { ClientPreferences.defaults with
                                 avatar = Some invalid
@@ -288,20 +288,23 @@ let private integration =
                         prefs
                         "rejected save preserves previous valid file"
 
-                    ClientPreferences.save nested ClientPreferences.defaults |> ok
+                    ClientPresentationFixture.savePreferences nested ClientPreferences.defaults
+                    |> ok
 
                     Expect.equal
                         (ClientPreferences.load nested |> ok)
                         ClientPreferences.defaults
                         "saving defaults disables avatar cleanly"
 
-                    Expect.isError (ClientPreferences.save "relative/tui.json" prefs) "relative target path refused"
+                    Expect.isError
+                        (ClientPresentationFixture.savePreferences "relative/tui.json" prefs)
+                        "relative target path refused"
 
                     let dirPath = Path.Combine(root, "as-dir")
                     Directory.CreateDirectory dirPath |> ignore
 
                     Expect.equal
-                        (ClientPreferences.save dirPath prefs)
+                        (ClientPresentationFixture.savePreferences dirPath prefs)
                         (Error "Preferences path is a directory.")
                         "directory target refused"
 
@@ -311,7 +314,7 @@ let private integration =
                         }
 
                     Expect.equal
-                        (ClientPreferences.save
+                        (ClientPresentationFixture.savePreferences
                             nested
                             { ClientPreferences.defaults with
                                 avatar = Some oversized
@@ -329,7 +332,7 @@ let private integration =
                             File.Delete target
 
                         Expect.equal
-                            (ClientPreferences.save link prefs)
+                            (ClientPresentationFixture.savePreferences link prefs)
                             (Error "Preferences file cannot be a link.")
                             "saving never follows symbolic links")
             testCase "unknown terminal background uses ANSI 16 semantic colors on the default canvas"
@@ -384,16 +387,8 @@ let private integration =
                     "selection uses cyan reverse video"
 
                 Expect.isTrue
-                    ((theme.FocusedBorder.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
-                    "focus remains visible"
-
-                Expect.isTrue
                     ((theme.Attention.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
                     "attention retains a non-color cue"
-
-                Expect.isTrue
-                    ((theme.Error.Attributes &&& TextAttributes.Bold = TextAttributes.Bold))
-                    "error retains a non-color cue"
             testCase "reported terminal backgrounds keep native canvas and choose vivid dark or light foregrounds"
             <| fun () ->
                 for label, bg in
@@ -659,7 +654,12 @@ let private updateCorruptPreferences =
                 ] do
                 File.WriteAllBytes(path, bytes)
                 Expect.isError (ClientPreferences.load path) "startup reports the corrupt file"
-                Expect.equal (ClientPreferences.update path edit) (Ok expected) "edit starts from defaults"
+
+                Expect.equal
+                    (ClientPresentationFixture.updatePreferences path edit)
+                    (Ok expected)
+                    "edit starts from defaults"
+
                 Expect.equal (ClientPreferences.load path) (Ok expected) "saved edit loads cleanly"
 
             let target = Path.Combine(root, "target.json")
@@ -667,7 +667,7 @@ let private updateCorruptPreferences =
             File.CreateSymbolicLink(path, target) |> ignore
 
             Expect.equal
-                (ClientPreferences.update path (fun _ -> failtest "edit received a link"))
+                (ClientPresentationFixture.updatePreferences path (fun _ -> failtest "edit received a link"))
                 (Error "Preferences file cannot be a link.")
                 "refuse the link before applying the edit"
 

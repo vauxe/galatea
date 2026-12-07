@@ -975,7 +975,7 @@ module internal ClientNotifications =
                         | Some row, PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } when
                             panel.owner = pending.target
                             ->
-                            PanelRouter.selectRow PanelMsg.ConfigDetail row panel
+                            PanelRouter.selectRow row panel
                         | _ -> panel
 
                     if state.panel |> Option.exists matches then
@@ -1132,7 +1132,6 @@ module internal ClientNotifications =
                 }
 
             match reply with
-            | HistoryReply.RequestPreview _ -> next, []
             | HistoryReply.Context breakdown ->
                 PanelRouter.reply
                     pending

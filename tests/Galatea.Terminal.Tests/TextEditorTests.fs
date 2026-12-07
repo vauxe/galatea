@@ -87,7 +87,11 @@ let tests =
                         Expect.equal (vertical.MoveLeft()).PreferredColumn None "horizontal movement resets the column"
                         Expect.equal (vertical.SetCursor 1).PreferredColumn None "explicit placement resets the column"
                         Expect.equal (vertical.Insert "z").PreferredColumn None "editing resets the column"
-                        Expect.equal (vertical.SelectAll()).PreferredColumn None "selection commands reset the column"
+
+                        Expect.equal
+                            (vertical.MoveDocumentEnd(true)).PreferredColumn
+                            None
+                            "selection commands reset the column"
 
                     testCase "selection is replaced by typing and removed by deletion"
                     <| fun () ->
@@ -97,7 +101,7 @@ let tests =
                         Expect.equal editor.SelectedText "hello" "word selection"
                         editor <- editor.Insert "bye"
                         Expect.equal editor.Text "bye world" "typing replaces the selection"
-                        editor <- editor.SelectAll()
+                        editor <- editor.MoveDocumentStart().MoveDocumentEnd(true)
                         editor <- editor.DeleteForward()
                         Expect.equal editor.Text "" "deleting a selection"
 
@@ -333,7 +337,7 @@ let tests =
                         Expect.isTrue (obj.ReferenceEquals(undone, undone.Undo())) "there is no empty undo step"
                     testCase "replacing a selection with identical text only collapses the selection"
                     <| fun () ->
-                        let selected = (TextEditor "a👍").SelectAll()
+                        let selected = (TextEditor "a👍").MoveDocumentStart().MoveDocumentEnd(true)
                         let collapsed = selected.Insert selected.SelectedText
                         Expect.equal collapsed.Text selected.Text "text is unchanged"
                         Expect.equal collapsed.Version selected.Version "the revision is unchanged"
@@ -351,7 +355,7 @@ let tests =
                         let original = editor
                         let before = editor.Version
                         editor <- editor.MoveLeft()
-                        editor <- editor.SelectAll()
+                        editor <- editor.MoveDocumentStart().MoveDocumentEnd(true)
                         Expect.equal editor.Version original.Version "movement is not a text change"
                         editor <- editor.Insert "new"
                         let inserted = editor.Version

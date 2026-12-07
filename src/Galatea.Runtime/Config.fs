@@ -672,10 +672,6 @@ module Config =
             |> Ok
         | Some name -> providerDefaults lookup config fallback name model effort |> Result.map Some
 
-    let selectProvider lookup config fallback name model effort =
-        providerDefaults lookup config fallback name model effort
-        |> Result.bind (validateLimits "$.model")
-
     let selectModel lookup config fallback selection model effort =
         modelDefaults lookup config fallback selection model effort
         |> Result.bind (traverseOption (validateLimits "$.model"))

@@ -294,7 +294,7 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            worktrees.maxActive = Some 2
+                            worktrees.maxActive = 2
                             worktrees.acquire =
                                 fun (SessionId id) dir lease ct ->
                                     task {
@@ -343,7 +343,7 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            worktrees.maxActive = Some 1
+                            worktrees.maxActive = 1
                             model = fun _ -> commandModel ignore
                             worktrees.acquire =
                                 fun (SessionId id) repo lease ct ->
@@ -404,7 +404,7 @@ let worktreeReclamationTests =
                 use f =
                     fixtureWithStore (fun store c ->
                         { c with
-                            worktrees.maxActive = Some 1
+                            worktrees.maxActive = 1
                             model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
                             worktrees.acquire =
                                 fun id dir lease ct ->
@@ -504,7 +504,7 @@ let worktreeReclamationTests =
                 |> Result.defaultWith failtest
                 |> ignore
 
-                Expect.equal (f.host.OpenWorktreeBorrowerCount wt.id) 1 "overlapping directory borrower"
+                Expect.equal (f.store.OpenWorktreeBorrowerCount wt.id) 1 "overlapping directory borrower"
                 f.host.Close owner.id
                 do! settle f
                 Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Sealed "auto reclaim blocked"
@@ -597,7 +597,7 @@ let worktreeReclamationTests =
                     let wt, owner = owned f
 
                     let row () =
-                        f.host.ListWorktrees() |> List.exactlyOne
+                        f.store.ListWorktrees() |> List.exactlyOne
 
                     let reclaim () =
                         f.host.ReclaimWorktree(wt.id, CancellationToken.None)
@@ -622,7 +622,7 @@ let worktreeReclamationTests =
                             None
 
                     Expect.equal
-                        (f.host.OpenWorktreeBorrowerCount wt.id)
+                        (f.store.OpenWorktreeBorrowerCount wt.id)
                         (if borrowed then 1 else 0)
                         "counts open blind reviewers"
 

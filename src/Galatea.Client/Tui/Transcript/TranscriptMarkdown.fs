@@ -710,51 +710,15 @@ module internal TranscriptMarkdown =
 
         let display = "─ " + (if label = "" then "code" else label)
 
-        clusters display 0
-        |> Array.map (fun cell ->
-            { cell with
-                copyText = ""
-                sourceStart = -1
-                sourceEnd = -1
-            })
+        clusters display 0 |> Array.map TranscriptCell.decoration
 
     let private tableDividerCells (widths: int array) =
-        let rule = "─"
-        let junction = "─┼─"
+        let divider =
+            widths
+            |> Array.map (fun width -> String.replicate (max 1 width) "─")
+            |> String.concat "─┼─"
 
-        [|
-            for column = 0 to widths.Length - 1 do
-                let w = max 1 widths[column]
-
-                for _ = 1 to w do
-                    yield
-                        {
-                            text = rule
-                            copyText = ""
-                            width = 1
-                            sourceStart = -1
-                            sourceEnd = -1
-                            emphasis = InlineStyle.None
-                            token = Plain
-                            role = CellRole.Source
-                            link = ""
-                        }
-
-                if column + 1 < widths.Length then
-                    for ch in junction do
-                        yield
-                            {
-                                text = string<char> ch
-                                copyText = ""
-                                width = 1
-                                sourceStart = -1
-                                sourceEnd = -1
-                                emphasis = InlineStyle.None
-                                token = Plain
-                                role = CellRole.Source
-                                link = ""
-                            }
-        |]
+        clusters divider 0 |> Array.map TranscriptCell.decoration
 
     type private TablePart =
         {
@@ -811,18 +775,7 @@ module internal TranscriptMarkdown =
         parts.ToArray()
 
     let private tableCells (row: PhysicalTableRow) (widths: int array) subRow =
-        let space =
-            {
-                text = " "
-                copyText = ""
-                width = 1
-                sourceStart = -1
-                sourceEnd = -1
-                emphasis = InlineStyle.None
-                token = Plain
-                role = CellRole.Source
-                link = ""
-            }
+        let space = clusters " " 0 |> Array.exactlyOne |> TranscriptCell.decoration
 
         [|
             for column = 0 to row.columns.Length - 1 do

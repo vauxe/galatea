@@ -798,5 +798,3 @@ module ConversationView =
 
     let elementFromSnapshot key palette snapshot dispatch configureKeys =
         readingElement key palette snapshot dispatch configureKeys None "⠋" None false
-
-    let element = elementFromSnapshot

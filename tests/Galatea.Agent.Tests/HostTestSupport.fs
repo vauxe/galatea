@@ -258,7 +258,7 @@ let acquireWorktree (store: Store) (SessionId child) repo (checkout: WorktreeChe
     |> Task.FromResult
 
 let createdIn (f: Fixture) settings =
-    match f.host.CreateSession settings with
+    match f.host.CreateSession(f.store, settings) with
     | Ok session -> session
     | Error message -> failtest message
 
@@ -278,11 +278,49 @@ let childOf (f: Fixture) (parent: Session) =
     )
     |> Result.defaultWith failtest
 
+/// Polls until accepted steps, their publications, and approved calls drain, leaving only background work or
+/// user prompts.
+let whenStepsIdle (host: Host) (store: Store) (timeout: TimeSpan) =
+    let runtime = host.Runtime
+
+    let parked (id, turn: SuspendedTurn) =
+        let unfinished = store.UnfinishedTasks id
+
+        let running task =
+            (runtime.PromptNotification task).IsSome
+            || unfinished
+               |> List.exists (fun active -> active.id = task && not (ActiveTaskState.isWaiting active.state))
+
+        let pending =
+            turn.replies
+            |> List.exists (function
+                | _, CallReply.Waiting(task, _, _) -> running task
+                | _ -> false)
+
+        not pending
+        && (turn.settled.Task.IsCompleted
+            || unfinished |> List.exists (_.state >> ActiveTaskState.isWaiting))
+
+    let idle () =
+        runtime.Run(fun () ->
+            runtime.Stepping.IsEmpty
+            && store.Sessions()
+               |> List.forall (fun session -> (runtime.Publication session.id).IsNone)
+            && runtime.Suspensions() |> Array.forall parked)
+
+    TestWait.Until(idle, timeout)
+
 let settle (f: Fixture) =
     task {
         let! idle = f.host.WhenIdle within
         Expect.isTrue idle "host became idle"
     }
+
+/// The derived display state from one committed observation, or None when the Session does not exist.
+let sessionState (f: Fixture) id =
+    f.host.ObserveSession id
+    |> Option.map (fun observed ->
+        SessionState.derive observed.summary.session observed.summary.unfinishedTasks observed.stepping)
 
 let isAttached (store: Store) session message =
     store.Log session
@@ -290,15 +328,21 @@ let isAttached (store: Store) session message =
 
 let expectObservation (f: Fixture) id stage =
     let summary = listedSession f.store id
-    let _, queued = f.store.PreviewInputs(id).Value
-    let path = f.store.Path id @ queued
     let cached = f.host.ObserveSession(id).Value
     let live = f.host.ObserveSession(id, liveInstructions = true).Value
 
+    // A rebuild from SQLite is the oracle for the incrementally cached token costs.
+    let rebuild liveInstructions =
+        f.host.Runtime.InvalidateObservation id
+        f.host.ObserveSession(id, liveInstructions = liveInstructions).Value
+
+    let rebuiltLive = rebuild true
+    let rebuilt = rebuild false
+
     Expect.equal cached.summary summary stage
     Expect.equal cached.stepping (f.host.IsStepping id) stage
-    Expect.equal cached.estimatedTokens (f.host.EstimateCachedContext(summary.session, path)) stage
-    Expect.equal live.estimatedTokens (f.host.EstimateContext(summary.session, path)) stage
+    Expect.equal cached.estimatedTokens rebuilt.estimatedTokens stage
+    Expect.equal live.estimatedTokens rebuiltLive.estimatedTokens stage
     cached.estimatedTokens
 
 let eventually (check: unit -> bool) message =
@@ -422,6 +466,10 @@ let sendWhenIdle (f: Fixture) id text =
     )
     |> Result.defaultWith failtest
 
+/// Encodes scripted calls as user text for `commandModel` through the stored assistant body codec.
+let encodeCalls calls =
+    StoreJson.encodeBody (MessageBody.Assistant(turn "" calls))
+
 let commandModel onRequest =
     {
         stream =
@@ -430,14 +478,16 @@ let commandModel onRequest =
 
                 let calls =
                     match (List.last request.messages).body with
-                    | MessageBody.Input(Source.User, [ Part.Text command ]) -> StoreJson.decodeCalls command
+                    | MessageBody.Input(Source.User, [ Part.Text command ]) ->
+                        match StoreJson.decodeBody command with
+                        | MessageBody.Assistant scripted -> scripted.calls
+                        | _ -> []
                     | _ -> []
 
                 Task.FromResult(Ok(turn "handled" calls))
     }
 
-let invoke (f: Fixture) (parent: Session) calls =
-    send f parent.id (StoreJson.encodeCalls calls)
+let invoke (f: Fixture) (parent: Session) calls = send f parent.id (encodeCalls calls)
 
 let outcomeOf (f: Fixture) (parent: Session) id =
     f.Bodies parent.id

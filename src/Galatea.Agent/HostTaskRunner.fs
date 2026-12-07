@@ -76,7 +76,6 @@ type internal TaskOutput(path: string) =
 type private ToolWork =
     {
         id: TaskId
-        completion: TaskCompletionSource<unit>
         worker: TaskCompletionSource
         execute: CancellationToken option -> Task<unit>
     }
@@ -89,7 +88,7 @@ type private ToolExecution =
 
 type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, owner: ScheduleOwner) =
     let pending = LinkedList<ToolWork>()
-    let tasks = Dictionary<TaskId, ToolExecution * Task>()
+    let tasks = Dictionary<TaskId, ToolExecution>()
     let maxTasks = max 1 config.maxTasks
     let mutable leafRunning = 0
 
@@ -121,11 +120,11 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         if leaf then
             leafRunning <- leafRunning + 1
 
-        tasks[work.id] <- Running operation, work.completion.Task
+        tasks[work.id] <- Running operation
         dispatch work (Some operation)
 
     let settleCancelled work =
-        tasks[work.id] <- Settling, work.completion.Task
+        tasks[work.id] <- Settling
         dispatch work None
 
     let cancelQueued (node: LinkedListNode<ToolWork>) =
@@ -161,22 +160,16 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
 
     member _.Counts = owner.ReadOrChange(fun () -> leafRunning, pending.Count)
 
-    member _.Completion(id) =
-        owner.ReadOrChange(fun () ->
-            match tasks.TryGetValue id with
-            | true, (_, completion) -> Some completion
-            | _ -> None)
-
     member _.IsActive(id) =
         owner.ReadOrChange(fun () -> tasks.ContainsKey id)
 
     member _.Cancel(id) =
         owner.Settle(fun () ->
             match tasks.TryGetValue id with
-            | true, (Queued node, _) ->
+            | true, Queued node ->
                 cancelQueued node
                 None
-            | true, (Running operation, _) -> Some operation
+            | true, Running operation -> Some operation
             | _ -> None)
         |> Option.map _.Cancel()
         |> Option.defaultValue Task.CompletedTask
@@ -296,7 +289,6 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         let work =
             {
                 id = record.id
-                completion = completion
                 worker = worker
                 execute = execute
             }
@@ -305,7 +297,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
             if shutdown.IsCancellationRequested then
                 settleCancelled work
             elif leaf && leafRunning >= maxTasks then
-                tasks.Add(record.id, (Queued(pending.AddLast work), completion.Task))
+                tasks.Add(record.id, Queued(pending.AddLast work))
             else
                 start work leaf turnCancellation)
 

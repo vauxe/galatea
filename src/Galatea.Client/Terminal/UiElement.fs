@@ -38,8 +38,8 @@ type Rect =
 type Size =
     /// Exactly this many cells.
     | Fixed of int
-    /// A share of the space left after fixed and content sizes, by weight.
-    | Fill of int
+    /// An equal share of the space left after fixed and content sizes.
+    | Fill
     /// What the element needs for its content.
     | Content
 
@@ -54,12 +54,10 @@ type Theme =
         Accent: Style
         SecondaryAccent: Style
         Attention: Style
-        Error: Style
         Selected: Style
         ListSelected: Style
         Hover: Style
         Border: Style
-        FocusedBorder: Style
         Surface: Color
         Scrim: Color
         Placeholder: Style
@@ -77,14 +75,12 @@ type Theme =
             Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
             SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
             Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
-            Error = Style.Default |> Style.withAttributes TextAttributes.Bold
             Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
             ListSelected =
                 Style.Default
                 |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Reverse)
             Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
             Border = Style.Default |> Style.withAttributes TextAttributes.Dim
-            FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
             Surface = Default
             Scrim = Default
             Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim
@@ -126,7 +122,6 @@ type IFocusControl =
 type BindingRole =
     | None
     | Activate
-    | Newline
     | StandaloneText
 
 [<RequireQualifiedAccess>]
@@ -209,7 +204,6 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member val Click: (MouseArgs -> unit) option = None with get, set
     member val HoverEnter: (unit -> unit) option = None with get, set
     member val DoubleClick: (MouseArgs -> unit) option = None with get, set
-    member val RightClick: (MouseArgs -> unit) option = None with get, set
 
     /// Wheel movement: negative up, positive down, in rows.
     member val Wheel: (int -> MouseArgs -> unit) option = None with get, set
@@ -217,7 +211,7 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     /// Start a left-button drag; None declines it.
     member val Drag: (MouseArgs -> DragSession option) option = None with get, set
 
-    /// Opt into right-button capture. None preserves immediate RightClick behavior.
+    /// Opt into right-button capture; None ignores the right button.
     member val RightDrag: (MouseArgs -> DragSession option) option = None with get, set
 
 /// A run of text in one style.
@@ -311,14 +305,6 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
     member this.FillAll(style: Style) =
         this.Fill(0, 0, bounds.Width, bounds.Height, style)
 
-    /// Put one prepared cell at a relative position, if visible.
-    member _.Set(column: int, row: int, cell: Cell) =
-        let x, y = bounds.X + column, bounds.Y + row
-
-        if visible.Contains(x, y) && (cell.Width < 2 || x + 1 < visible.Right) then
-            buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X, noSelect = cell.NoSelect)
-            |> ignore
-
     member internal _.PlaceCell(column, row, cell: Cell) =
         let x, y = bounds.X + column, bounds.Y + row
 
@@ -373,25 +359,6 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
                         Rows = rows
                         Payload = payload
                     }
-
-    member this.PlaceGraphics
-        (id: int, column: int, row: int, columns: int, rows: int, payload: string, ?format: GraphicsFormat)
-        =
-        if not (String.IsNullOrEmpty payload) then
-            this.PlaceGraphics(id, column, row, columns, rows, GraphicsPayload.FromText payload, ?format = format)
-
-    /// A painter for a region inside this one, in this painter's coordinates.
-    member _.Region(column: int, row: int, columns: int, rows: int) =
-        Painter(
-            buffer,
-            {
-                X = bounds.X + column
-                Y = bounds.Y + row
-                Width = max 0 columns
-                Height = max 0 rows
-            },
-            visible
-        )
 
 [<NoEquality; NoComparison>]
 type ButtonSpec =
@@ -575,7 +542,7 @@ module Ui =
             PointerHit = None
             HoverHit = None
             SkipVerticalNavigation = false
-            Width = Size.Fill 1
+            Width = Size.Fill
             Height = Size.Content
             Configure = []
         }
@@ -634,7 +601,7 @@ module Ui =
 
     let layers (children: Layer list) =
         { element (Layers children) with
-            Height = Size.Fill 1
+            Height = Size.Fill
         }
 
     let layer content =
@@ -729,12 +696,12 @@ module Ui =
 
     let scroll child =
         { element (Scroll child) with
-            Height = Size.Fill 1
+            Height = Size.Fill
         }
 
     let placed column row child =
         { element (Placed(column, row, child)) with
-            Height = Size.Fill 1
+            Height = Size.Fill
         }
 
     let key value (element: Element) = { element with Key = value }
@@ -761,13 +728,13 @@ module Ui =
             Height = Size.Fixed cells
         }
 
-    let fillWidth (element: Element) = { element with Width = Size.Fill 1 }
-    let fillHeight (element: Element) = { element with Height = Size.Fill 1 }
+    let fillWidth (element: Element) = { element with Width = Size.Fill }
+    let fillHeight (element: Element) = { element with Height = Size.Fill }
 
     let fill (element: Element) =
         { element with
-            Width = Size.Fill 1
-            Height = Size.Fill 1
+            Width = Size.Fill
+            Height = Size.Fill
         }
 
     /// Add input handling, applied after the control's own defaults.

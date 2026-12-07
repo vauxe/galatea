@@ -10,12 +10,11 @@ let private displayText = J.utf8String SessionSummary.maxDisplayBytes
 
 let handleName = J.string |> J.stringPattern Galatea.GroupHandle.pattern
 
-let nonnegative = J.int64Range 0L System.Int64.MaxValue |> J.refine
-let positive = J.int64Range 1L System.Int64.MaxValue |> J.refine
+let nonnegative = J.int64Range 0L System.Int64.MaxValue
+let positive = J.int64Range 1L System.Int64.MaxValue
 
 let toolNames =
     J.arrayLength 0 ClientLimits.maxToolNames identity
-    |> J.refine
     |> J.imap Array.toList List.toArray
     |> J.uniqueList
 
@@ -35,12 +34,7 @@ let recordField =
 
     let part, writePart =
         J.record id
-        |> J.req
-            "index"
-            (J.intRange 0 System.Int32.MaxValue
-             |> J.refine
-             |> J.tryMap PartIndex.tryCreate _.value)
-            id
+        |> J.req "index" (J.intRange 0 System.Int32.MaxValue |> J.tryMap PartIndex.tryCreate _.value) id
         |> J.case "part" RecordField.Part
 
     J.tagged "kind" [ text; reasoning; arguments; diff; part ] (function
@@ -49,7 +43,6 @@ let recordField =
         | RecordField.Arguments -> writeArguments ()
         | RecordField.Diff -> writeDiff ()
         | RecordField.Part index -> writePart index)
-    |> J.named "RecordField"
 
 let providerKind =
     ProviderKind.values
@@ -115,7 +108,6 @@ let hostTaskStatus: J.Codec<HostTaskStatus> =
     |> J.req "state" hostTaskState _.state
     |> J.opt "elapsed_ms" J.int64 _.elapsed_ms
     |> J.objectCodec
-    |> J.named "HostTaskStatus"
 
 let hostSessionStatus: J.Codec<HostSessionStatus> =
     J.record
@@ -165,7 +157,6 @@ let hostSessionStatus: J.Codec<HostSessionStatus> =
     |> J.req "last_activity" J.int64 _.last_activity
     |> J.req "tasks" (J.list hostTaskStatus) _.tasks
     |> J.objectCodec
-    |> J.named "HostSessionStatus"
 
 let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
     J.record
@@ -209,31 +200,21 @@ let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
     |> J.opt "cursor" statusCursor _.cursor
     |> J.req "sessions" (J.list hostSessionStatus) _.sessions
     |> J.objectCodec
-    |> J.named "HostStatusSnapshot"
 
 let sessionsQuery: J.Codec<SessionsQuery> =
-    J.record (fun session_id query directory state include_ended attention_only cursor page_size ->
+    J.record (fun query include_ended attention_only cursor ->
         {
-            session_id = session_id
             query = query
-            directory = directory
-            state = state
             include_ended = include_ended
             attention_only = attention_only
             cursor = cursor
-            page_size = page_size
         })
-    |> J.opt "session_id" identity (fun (x: SessionsQuery) -> x.session_id)
-    |> J.opt "query" J.string _.query
-    |> J.opt "directory" J.string _.directory
-    |> J.opt "state" sessionRunState _.state
+    |> J.opt "query" J.string (fun (x: SessionsQuery) -> x.query)
     |> J.req "include_ended" J.bool _.include_ended
     |> J.req "attention_only" J.bool _.attention_only
     |> J.opt "cursor" J.string _.cursor
-    |> J.opt "page_size" (sizedPage 100) _.page_size
     |> J.objectCodec
     |> J.imap SessionsQuery.normalize id
-    |> J.named "SessionsQuery"
 
 let toolSummary: J.Codec<ToolSummary> =
     J.record (fun action subject outcome ->
@@ -246,7 +227,6 @@ let toolSummary: J.Codec<ToolSummary> =
     |> J.opt "subject" J.string _.subject
     |> J.opt "outcome" J.string _.outcome
     |> J.objectCodec
-    |> J.named "ToolSummary"
 
 let historyRange: J.Codec<HistoryRange> =
     J.record (fun offset maximumBytes ->
@@ -255,9 +235,8 @@ let historyRange: J.Codec<HistoryRange> =
             maximumBytes = maximumBytes
         })
     |> J.req "offset" nonnegative (fun (x: HistoryRange) -> x.offset)
-    |> J.req "maximum_bytes" (J.intRange HistoryRange.minBytes HistoryRange.maxBytes |> J.refine) _.maximumBytes
+    |> J.req "maximum_bytes" (J.intRange HistoryRange.minBytes HistoryRange.maxBytes) _.maximumBytes
     |> J.objectCodec
-    |> J.named "HistoryRange"
 
 let conversationQuery: J.Codec<ConversationQuery> =
     J.record (fun query around cursor after pageSize ->
@@ -274,7 +253,6 @@ let conversationQuery: J.Codec<ConversationQuery> =
     |> J.opt "after" nonnegative _.after
     |> J.req "page_size" (sizedPage 32) _.pageSize
     |> J.objectCodec
-    |> J.named "ConversationQuery"
 
 let historyReadView: J.Codec<HistoryReadView> =
     let inputDraftCase, writeInputDraft =
@@ -284,11 +262,6 @@ let historyReadView: J.Codec<HistoryReadView> =
 
     let contextCase, writeContext =
         J.record () |> J.case "context" (fun () -> HistoryReadView.Context)
-
-    let requestPreviewCase, writeRequestPreview =
-        J.record (fun offset -> offset)
-        |> J.req "offset" (J.intRange 0 System.Int32.MaxValue |> J.refine) id
-        |> J.case "request_preview" HistoryReadView.RequestPreview
 
     let recordTextCase, writeRecordText =
         J.record (fun record field range -> (record, field, range))
@@ -302,29 +275,17 @@ let historyReadView: J.Codec<HistoryReadView> =
         |> J.req "conversation_query" conversationQuery id
         |> J.case "conversation" HistoryReadView.Conversation
 
-    J.tagged
-        "kind"
-        [
-            inputDraftCase
-            contextCase
-            requestPreviewCase
-            recordTextCase
-            conversationCase
-        ]
-        (function
-         | HistoryReadView.InputDraft record -> writeInputDraft record
-         | HistoryReadView.Context -> writeContext ()
-         | HistoryReadView.RequestPreview offset -> writeRequestPreview offset
-         | HistoryReadView.RecordText(record, field, range) -> writeRecordText (record, field, range)
-         | HistoryReadView.Conversation conversationQuery -> writeConversation conversationQuery)
-    |> J.named "HistoryReadView"
+    J.tagged "kind" [ inputDraftCase; contextCase; recordTextCase; conversationCase ] (function
+        | HistoryReadView.InputDraft record -> writeInputDraft record
+        | HistoryReadView.Context -> writeContext ()
+        | HistoryReadView.RecordText(record, field, range) -> writeRecordText (record, field, range)
+        | HistoryReadView.Conversation conversationQuery -> writeConversation conversationQuery)
 
 let historyRead: J.Codec<HistoryRead> =
     J.record (fun session view -> { session = session; view = view })
     |> J.req "session" (J.string |> J.stringPattern @"\S") (fun (x: HistoryRead) -> x.session)
     |> J.req "view" historyReadView _.view
     |> J.objectCodec
-    |> J.named "HistoryRead"
 
 let bindingRequest: J.Codec<BindingRequest> =
     J.record (fun provider model reasoning_effort workdir tools permission_mode ->
@@ -343,7 +304,6 @@ let bindingRequest: J.Codec<BindingRequest> =
     |> J.opt "tools" toolNames _.tools
     |> J.opt "permission_mode" sessionPermissionMode _.permission_mode
     |> J.objectCodec
-    |> J.named "BindingRequest"
 
 let idleOverrides: J.Codec<IdleOverrides> =
     J.record (fun binding max_budget ->
@@ -354,7 +314,6 @@ let idleOverrides: J.Codec<IdleOverrides> =
     |> J.opt "binding" bindingRequest (fun (x: IdleOverrides) -> x.binding)
     |> J.opt "max_budget" positive _.max_budget
     |> J.objectCodec
-    |> J.named "IdleOverrides"
 
 let controlRequest: J.Codec<ControlRequest> =
     let cancelCase, writeCancel =
@@ -418,7 +377,6 @@ let controlRequest: J.Codec<ControlRequest> =
          | ControlRequest.Fork(session, selector, beforeInput) -> writeFork (session, selector, beforeInput)
          | ControlRequest.Budget(session, tokens) -> writeBudget (session, tokens)
          | ControlRequest.Bind(session, change) -> writeBind (session, change))
-    |> J.named "ControlRequest"
 
 let originKind =
     [ OriginKind.Session; OriginKind.Group ]
@@ -449,7 +407,6 @@ let inputSource: J.Codec<InputSource> =
         | InputSource.Peer(origin_kind, id) -> writePeer (origin_kind, id)
         | InputSource.Task task -> writeTask task
         | InputSource.System name -> writeSystem name)
-    |> J.named "InputSource"
 
 let historyPart: J.Codec<HistoryPart> =
     let textCase, writeText =
@@ -475,7 +432,6 @@ let historyPart: J.Codec<HistoryPart> =
         | HistoryPart.Text text -> writeText text
         | HistoryPart.Image(reference, media_type, byte_length) -> writeImage (reference, media_type, byte_length)
         | HistoryPart.Saved(reference, preview, byte_length) -> writeSaved (reference, preview, byte_length))
-    |> J.named "HistoryPart"
 
 let outcomeKind =
     [
@@ -503,14 +459,12 @@ let callRecord: J.Codec<CallRecord> =
     |> J.req "arguments_complete" J.bool _.arguments_complete
     |> J.opt "subject" J.string _.subject
     |> J.objectCodec
-    |> J.named "CallRecord"
 
 let textPreview: J.Codec<TextPreview> =
     J.record (fun text complete -> { text = text; complete = complete })
     |> J.req "text" J.string (fun (x: TextPreview) -> x.text)
     |> J.req "complete" J.bool _.complete
     |> J.objectCodec
-    |> J.named "TextPreview"
 
 let outcomeRecord: J.Codec<OutcomeRecord> =
     J.record (fun kind text complete diff summary ->
@@ -527,7 +481,6 @@ let outcomeRecord: J.Codec<OutcomeRecord> =
     |> J.opt "diff" textPreview _.diff
     |> J.opt "summary" J.string _.summary
     |> J.objectCodec
-    |> J.named "OutcomeRecord"
 
 let toolReply: J.Codec<ToolReply> =
     let finishedCase, writeFinished =
@@ -543,7 +496,6 @@ let toolReply: J.Codec<ToolReply> =
     J.tagged "kind" [ finishedCase; startedCase ] (function
         | ToolReply.Finished outcome -> writeFinished outcome
         | ToolReply.Started task -> writeStarted task)
-    |> J.named "ToolReply"
 
 let partsPreview: J.Codec<PartsPreview> =
     J.record (fun parts part_count complete ->
@@ -556,7 +508,6 @@ let partsPreview: J.Codec<PartsPreview> =
     |> J.req "part_count" J.int _.part_count
     |> J.req "complete" J.bool _.complete
     |> J.objectCodec
-    |> J.named "PartsPreview"
 
 let messageContent: J.Codec<MessageContent> =
     let inputCase, writeInput =
@@ -595,7 +546,6 @@ let messageContent: J.Codec<MessageContent> =
         | MessageContent.Result(call_id, reply) -> writeResult (call_id, reply)
         | MessageContent.Summary content -> writeSummary content
         | MessageContent.Notice content -> writeNotice content)
-    |> J.named "MessageContent"
 
 let messageSnapshot: J.Codec<MessageSnapshot> =
     J.record (fun session id parent sequence body ->
@@ -612,7 +562,6 @@ let messageSnapshot: J.Codec<MessageSnapshot> =
     |> J.req "sequence" J.int64 _.sequence
     |> J.req "body" messageContent _.body
     |> J.objectCodec
-    |> J.named "MessageSnapshot"
 
 let taskRunState: J.Codec<TaskRunState> =
     let pendingCase, writePending =
@@ -634,7 +583,6 @@ let taskRunState: J.Codec<TaskRunState> =
         | TaskRunState.Waiting -> writeWaiting ()
         | TaskRunState.Running -> writeRunning ()
         | TaskRunState.Done outcome -> writeDone outcome)
-    |> J.named "TaskRunState"
 
 let taskFactsSnapshot: J.Codec<TaskFactsSnapshot> =
     let shellCase, writeShell =
@@ -645,7 +593,6 @@ let taskFactsSnapshot: J.Codec<TaskFactsSnapshot> =
 
     J.tagged "kind" [ shellCase ] (function
         | TaskFactsSnapshot.Shell(exit_code, timed_out) -> writeShell (exit_code, timed_out))
-    |> J.named "TaskFactsSnapshot"
 
 let taskSnapshot: J.Codec<TaskSnapshot> =
     J.record (fun session id call_id name arguments state facts started_at_ms summary ->
@@ -670,24 +617,6 @@ let taskSnapshot: J.Codec<TaskSnapshot> =
     |> J.opt "started_at_ms" J.int64 _.started_at_ms
     |> J.req "summary" toolSummary _.summary
     |> J.objectCodec
-    |> J.named "TaskSnapshot"
-
-let private providerVariants =
-    let api =
-        [
-            "kind",
-            [
-                ProviderKind.Anthropic.key
-                ProviderKind.OpenAi.key
-                ProviderKind.OpenAiCompat.key
-            ]
-        ]
-
-    [
-        api, [ "key_env" ], [ "key_file"; "auth_file" ]
-        api, [ "key_file" ], [ "key_env"; "auth_file" ]
-        [ "kind", [ ProviderKind.ChatGpt.key ] ], [], [ "key_env"; "key_file" ]
-    ]
 
 let providerDto: J.Codec<ProviderDto> =
     J.record (fun kind endpoint env file auth -> kind, endpoint, env, file, auth)
@@ -697,11 +626,9 @@ let providerDto: J.Codec<ProviderDto> =
     |> J.opt "key_file" J.string (fun (_, _, _, file, _) -> file)
     |> J.opt "auth_file" J.string (fun (_, _, _, _, auth) -> auth)
     |> J.objectCodec
-    |> J.objectVariants providerVariants
     |> J.tryMap
         (fun (kind, endpoint, env, file, auth) -> ProviderDto.ofFields kind endpoint env file auth)
         (fun value -> value.kind, value.base_url, value.key_env, value.key_file, value.auth_file)
-    |> J.named "ProviderDto"
 
 let reasoningSummary =
     ReasoningSummary.values
@@ -725,17 +652,14 @@ let modelDto: J.Codec<ModelDto> =
     |> J.opt "reasoning_effort" J.string _.reasoning_effort
     |> J.opt "reasoning_summary" reasoningSummary _.reasoning_summary
     |> J.objectCodec
-    |> J.named "ModelDto"
 
 let mcpAuthDto: J.Codec<CredentialSource> =
     J.record (fun env file -> env, file)
     |> J.opt "env" J.string fst
     |> J.opt "file" J.string snd
     |> J.objectCodec
-    |> J.objectVariants [ [], [ "env" ], [ "file" ]; [], [ "file" ], [ "env" ] ]
     |> J.tryMap (fun (env, file) -> CredentialSource.tryOfFields env file) (fun source ->
         CredentialSource.environment source, CredentialSource.file source)
-    |> J.named "McpAuthDto"
 
 let mcpMountDto: J.Codec<McpMountDto> =
     J.record (fun prefix required auth command args env url -> prefix, required, auth, command, args, env, url)
@@ -747,11 +671,6 @@ let mcpMountDto: J.Codec<McpMountDto> =
     |> J.opt "env" (J.list J.string) (fun (_, _, _, _, _, env, _) -> env)
     |> J.opt "url" J.string (fun (_, _, _, _, _, _, url) -> url)
     |> J.objectCodec
-    |> J.objectVariants
-        [
-            [], [ "command" ], [ "url"; "auth" ]
-            [], [ "url" ], [ "command"; "args"; "env" ]
-        ]
     |> J.tryMap
         (function
         | prefix, required, None, Some command, args, env, None ->
@@ -762,7 +681,6 @@ let mcpMountDto: J.Codec<McpMountDto> =
         | _, _, _, None, _, Some _, Some _ -> Error "env is not accepted by HTTP MCP."
         | _ -> Error "needs exactly one of command or url.")
         (fun value -> value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url)
-    |> J.named "McpMountDto"
 
 let permissionsDto: J.Codec<PermissionsDto> =
     J.record (fun mode allow_unsandboxed allow ask deny ->
@@ -779,7 +697,6 @@ let permissionsDto: J.Codec<PermissionsDto> =
     |> J.opt "ask" (J.list J.string) _.ask
     |> J.opt "deny" (J.list J.string) _.deny
     |> J.objectCodec
-    |> J.named "PermissionsDto"
 
 let hookCommandDto: J.Codec<HookCommandDto> =
     J.record (fun matcher command timeout_ms ->
@@ -792,7 +709,6 @@ let hookCommandDto: J.Codec<HookCommandDto> =
     |> J.req "command" J.string _.command
     |> J.opt "timeout_ms" J.int64 _.timeout_ms
     |> J.objectCodec
-    |> J.named "HookCommandDto"
 
 let hooksDto: J.Codec<HooksDto> =
     J.record (fun pre_tool_use post_tool_use stop ->
@@ -805,13 +721,11 @@ let hooksDto: J.Codec<HooksDto> =
     |> J.opt "post_tool_use" (J.list hookCommandDto) _.post_tool_use
     |> J.opt "stop" (J.list hookCommandDto) _.stop
     |> J.objectCodec
-    |> J.named "HooksDto"
 
 let shellDto: J.Codec<ShellDto> =
     J.record (fun pass_env -> { pass_env = pass_env })
     |> J.opt "pass_env" (J.list J.string) (fun (x: ShellDto) -> x.pass_env)
     |> J.objectCodec
-    |> J.named "ShellDto"
 
 let configDto: J.Codec<ConfigDto> =
     J.record (fun providers model classifier_model shell mcp permissions hooks ->
@@ -832,7 +746,6 @@ let configDto: J.Codec<ConfigDto> =
     |> J.opt "permissions" permissionsDto _.permissions
     |> J.opt "hooks" hooksDto _.hooks
     |> J.objectCodec
-    |> J.named "ConfigDto"
 
 let configurationSection: J.Codec<ConfigurationSection> =
     let providersCase, writeProviders =
@@ -889,7 +802,6 @@ let configurationSection: J.Codec<ConfigurationSection> =
          | ConfigurationSection.Shell shellDto -> writeShell shellDto
          | ConfigurationSection.Mcp mcpMountDto -> writeMcp mcpMountDto
          | ConfigurationSection.Hooks hooksDto -> writeHooks hooksDto)
-    |> J.named "ConfigurationSection"
 
 let capabilityQuery = CapabilityQuery.codec
 
@@ -924,26 +836,22 @@ let settingsRequest: J.Codec<SettingsRequest> =
         | SettingsRequest.Reload -> writeReload ()
         | SettingsRequest.Capabilities capabilityQuery -> writeCapabilities capabilityQuery
         | SettingsRequest.AvailableModels provider -> writeAvailableModels provider)
-    |> J.named "SettingsRequest"
 
 let providerSettings: J.Codec<ProviderSettings> =
-    J.record (fun provider kind model url env file auth context maximum effort summary ->
-        (provider, kind, model, url, env, file, auth, context, maximum, effort, summary))
-    |> J.req "provider" J.string (fun (provider, _, _, _, _, _, _, _, _, _, _) -> provider)
-    |> J.req "kind" providerKind (fun (_, kind, _, _, _, _, _, _, _, _, _) -> kind)
-    |> J.req "model" J.string (fun (_, _, model, _, _, _, _, _, _, _, _) -> model)
-    |> J.req "base_url" J.string (fun (_, _, _, url, _, _, _, _, _, _, _) -> url)
-    |> J.opt "key_env" J.string (fun (_, _, _, _, env, _, _, _, _, _, _) -> env)
-    |> J.opt "key_file" J.string (fun (_, _, _, _, _, file, _, _, _, _, _) -> file)
-    |> J.opt "auth_file" J.string (fun (_, _, _, _, _, _, auth, _, _, _, _) -> auth)
-    |> J.req "context_window" J.int64 (fun (_, _, _, _, _, _, _, context, _, _, _) -> context)
-    |> J.req "max_tokens" J.int64 (fun (_, _, _, _, _, _, _, _, maximum, _, _) -> maximum)
-    |> J.opt "reasoning_effort" J.string (fun (_, _, _, _, _, _, _, _, _, effort, _) -> effort)
-    |> J.opt "reasoning_summary" reasoningSummary (fun (_, _, _, _, _, _, _, _, _, _, summary) -> summary)
+    J.record (fun provider kind model url env file auth context effort ->
+        (provider, kind, model, url, env, file, auth, context, effort))
+    |> J.req "provider" J.string (fun (provider, _, _, _, _, _, _, _, _) -> provider)
+    |> J.req "kind" providerKind (fun (_, kind, _, _, _, _, _, _, _) -> kind)
+    |> J.req "model" J.string (fun (_, _, model, _, _, _, _, _, _) -> model)
+    |> J.req "base_url" J.string (fun (_, _, _, url, _, _, _, _, _) -> url)
+    |> J.opt "key_env" J.string (fun (_, _, _, _, env, _, _, _, _) -> env)
+    |> J.opt "key_file" J.string (fun (_, _, _, _, _, file, _, _, _) -> file)
+    |> J.opt "auth_file" J.string (fun (_, _, _, _, _, _, auth, _, _) -> auth)
+    |> J.req "context_window" J.int64 (fun (_, _, _, _, _, _, _, context, _) -> context)
+    |> J.opt "reasoning_effort" J.string (fun (_, _, _, _, _, _, _, _, effort) -> effort)
     |> J.objectCodec
-    |> J.objectVariants providerVariants
     |> J.tryMap
-        (fun (provider, kind, model, url, env, file, auth, context, maximum, effort, summary) ->
+        (fun (provider, kind, model, url, env, file, auth, context, effort) ->
             ProviderDto.ofFields kind (Some url) env file auth
             |> Result.map (fun connection ->
                 {
@@ -951,9 +859,7 @@ let providerSettings: J.Codec<ProviderSettings> =
                     connection = ProviderConnection.Resolve connection
                     model = model
                     context_window = context
-                    max_tokens = maximum
                     reasoning_effort = effort
-                    reasoning_summary = summary
                 }))
         (fun value ->
             value.provider,
@@ -964,10 +870,7 @@ let providerSettings: J.Codec<ProviderSettings> =
             value.key_file,
             value.auth_file,
             value.context_window,
-            value.max_tokens,
-            value.reasoning_effort,
-            value.reasoning_summary)
-    |> J.named "ProviderSettings"
+            value.reasoning_effort)
 
 let projectSettings: J.Codec<ProjectSettings> =
     J.record (fun workdir context_window provider model reasoning_effort ->
@@ -984,7 +887,6 @@ let projectSettings: J.Codec<ProjectSettings> =
     |> J.req "model" J.string _.model
     |> J.opt "reasoning_effort" J.string _.reasoning_effort
     |> J.objectCodec
-    |> J.named "ProjectSettings"
 
 let providerReadiness: J.Codec<ProviderReadiness> =
     J.record (fun credential_present status ->
@@ -995,55 +897,34 @@ let providerReadiness: J.Codec<ProviderReadiness> =
     |> J.req "credential_present" J.bool (fun (x: ProviderReadiness) -> x.credential_present)
     |> J.req "status" J.string _.status
     |> J.objectCodec
-    |> J.named "ProviderReadiness"
-
-let chatGptReadiness: J.Codec<ChatGptReadiness> =
-    J.record (fun status next_command can_query email ->
-        {
-            status = status
-            next_command = next_command
-            can_query = can_query
-            email = email
-        })
-    |> J.req "status" J.string (fun (x: ChatGptReadiness) -> x.status)
-    |> J.opt "next_command" J.string _.next_command
-    |> J.req "can_query" J.bool _.can_query
-    |> J.opt "email" J.string _.email
-    |> J.objectCodec
-    |> J.named "ChatGptReadiness"
 
 let availableModelsReply: J.Codec<AvailableModelsReply> =
     J.record (fun provider models -> { provider = provider; models = models })
     |> J.opt "provider" J.string (fun (x: AvailableModelsReply) -> x.provider)
     |> J.req "models" (J.list availableModel) _.models
     |> J.objectCodec
-    |> J.named "AvailableModelsReply"
 
 let settingsSnapshot: J.Codec<SettingsSnapshot> =
-    J.record
-        (fun version saved config provider_models provider_readiness default_chatgpt project restart_required notices ->
-            {
-                version = version
-                saved = saved
-                config = config
-                provider_models = provider_models
-                provider_readiness = provider_readiness
-                default_chatgpt = default_chatgpt
-                project = project
-                restart_required = restart_required
-                notices = notices
-            })
+    J.record (fun version saved config provider_models provider_readiness project restart_required notices ->
+        {
+            version = version
+            saved = saved
+            config = config
+            provider_models = provider_models
+            provider_readiness = provider_readiness
+            project = project
+            restart_required = restart_required
+            notices = notices
+        })
     |> J.req "version" J.string (fun (x: SettingsSnapshot) -> x.version)
     |> J.opt "saved" providerSettings _.saved
     |> J.req "config" configDto _.config
     |> J.req "provider_models" (J.map (J.list J.string)) _.provider_models
     |> J.req "provider_readiness" (J.map providerReadiness) _.provider_readiness
-    |> J.opt "default_chatgpt" chatGptReadiness _.default_chatgpt
     |> J.opt "project" projectSettings _.project
     |> J.req "restart_required" J.bool _.restart_required
     |> J.opt "notices" (J.list J.string) _.notices
     |> J.objectCodec
-    |> J.named "SettingsSnapshot"
 
 let recordTextSlice: J.Codec<RecordTextSlice> =
     J.record (fun record field range_start range_end total_bytes complete text ->
@@ -1064,7 +945,6 @@ let recordTextSlice: J.Codec<RecordTextSlice> =
     |> J.req "complete" J.bool _.complete
     |> J.req "text" J.string _.text
     |> J.objectCodec
-    |> J.named "RecordTextSlice"
 
 let conversationPage: J.Codec<ConversationPage> =
     J.record (fun snapshot messages tasks cursor ->
@@ -1079,27 +959,22 @@ let conversationPage: J.Codec<ConversationPage> =
     |> J.req "tasks" (J.list taskSnapshot) _.tasks
     |> J.opt "cursor" J.string _.cursor
     |> J.objectCodec
-    |> J.named "ConversationPage"
 
 let inputDraft: J.Codec<InputDraft> =
     J.record (fun input text -> { input = input; text = text })
     |> J.req "input" J.string (fun (x: InputDraft) -> x.input)
     |> J.req "text" J.string _.text
     |> J.objectCodec
-    |> J.named "InputDraft"
 
 let contextConsumerSnapshot: J.Codec<ContextConsumerSnapshot> =
-    J.record (fun kind label estimated_tokens ->
+    J.record (fun label estimated_tokens ->
         {
-            kind = kind
             label = label
             estimated_tokens = estimated_tokens
         })
-    |> J.req "kind" J.string (fun (x: ContextConsumerSnapshot) -> x.kind)
-    |> J.req "label" J.string _.label
+    |> J.req "label" J.string (fun (x: ContextConsumerSnapshot) -> x.label)
     |> J.req "estimated_tokens" J.int64 _.estimated_tokens
     |> J.objectCodec
-    |> J.named "ContextConsumerSnapshot"
 
 let contextSpendSnapshot: J.Codec<ContextSpendSnapshot> =
     J.record (fun input output cache_read cache_write ->
@@ -1114,7 +989,6 @@ let contextSpendSnapshot: J.Codec<ContextSpendSnapshot> =
     |> J.req "cache_read" J.int64 _.cache_read
     |> J.req "cache_write" J.int64 _.cache_write
     |> J.objectCodec
-    |> J.named "ContextSpendSnapshot"
 
 let cacheAuditSnapshot: J.Codec<CacheAuditSnapshot> =
     J.record
@@ -1143,180 +1017,6 @@ let cacheAuditSnapshot: J.Codec<CacheAuditSnapshot> =
     |> J.req "estimated_prior_input_shortfall" J.int64 _.estimated_prior_input_shortfall
     |> J.req "notable_shortfalls" J.int _.notable_shortfalls
     |> J.objectCodec
-    |> J.named "CacheAuditSnapshot"
-
-let redactedContent: J.Codec<RedactedContent> =
-    J.record (fun redaction bytes sha256 ->
-        {
-            redaction = redaction
-            bytes = bytes
-            sha256 = sha256
-        })
-    |> J.req "redaction" J.string (fun (x: RedactedContent) -> x.redaction)
-    |> J.req "bytes" J.int64 _.bytes
-    |> J.req "sha256" J.string _.sha256
-    |> J.objectCodec
-    |> J.named "RedactedContent"
-
-let requestToolSnapshot: J.Codec<RequestToolSnapshot> =
-    J.record (fun label name_bytes name_sha256 description schema ->
-        {
-            label = label
-            name_bytes = name_bytes
-            name_sha256 = name_sha256
-            description = description
-            schema = schema
-        })
-    |> J.req "label" J.string (fun (x: RequestToolSnapshot) -> x.label)
-    |> J.req "name_bytes" J.int64 _.name_bytes
-    |> J.req "name_sha256" J.string _.name_sha256
-    |> J.req "description" redactedContent _.description
-    |> J.req "schema" redactedContent _.schema
-    |> J.objectCodec
-    |> J.named "RequestToolSnapshot"
-
-let requestMessageSnapshot: J.Codec<RequestMessageSnapshot> =
-    J.record (fun message role cleared text_bytes image_parts media_bytes payload ->
-        {
-            message = message
-            role = role
-            cleared = cleared
-            text_bytes = text_bytes
-            image_parts = image_parts
-            media_bytes = media_bytes
-            payload = payload
-        })
-    |> J.req "message" J.string (fun (x: RequestMessageSnapshot) -> x.message)
-    |> J.req "role" J.string _.role
-    |> J.req "cleared" J.bool _.cleared
-    |> J.req "text_bytes" J.int64 _.text_bytes
-    |> J.req "image_parts" J.int _.image_parts
-    |> J.opt "media_bytes" J.int64 _.media_bytes
-    |> J.req "payload" redactedContent _.payload
-    |> J.objectCodec
-    |> J.named "RequestMessageSnapshot"
-
-let cacheComparisonSnapshot: J.Codec<CacheComparisonSnapshot> =
-    let resetCase, writeReset =
-        J.record (fun reason -> reason)
-        |> J.req "reason" J.string id
-        |> J.case "reset" CacheComparisonSnapshot.Reset
-
-    let comparableCase, writeComparable =
-        J.record (fun estimated_prior_input_shortfall -> estimated_prior_input_shortfall)
-        |> J.req "estimated_prior_input_shortfall" J.int64 id
-        |> J.case "comparable" CacheComparisonSnapshot.Comparable
-
-    J.tagged "kind" [ resetCase; comparableCase ] (function
-        | CacheComparisonSnapshot.Reset reason -> writeReset reason
-        | CacheComparisonSnapshot.Comparable estimated_prior_input_shortfall ->
-            writeComparable estimated_prior_input_shortfall)
-    |> J.named "CacheComparisonSnapshot"
-
-let cacheTurnSnapshot: J.Codec<CacheTurnSnapshot> =
-    J.record (fun message model_sha256 usage hit_rate comparison ->
-        {
-            message = message
-            model_sha256 = model_sha256
-            usage = usage
-            hit_rate = hit_rate
-            comparison = comparison
-        })
-    |> J.req "message" J.string (fun (x: CacheTurnSnapshot) -> x.message)
-    |> J.req "model_sha256" J.string _.model_sha256
-    |> J.req "usage" contextSpendSnapshot _.usage
-    |> J.opt "hit_rate" J.float _.hit_rate
-    |> J.req "comparison" cacheComparisonSnapshot _.comparison
-    |> J.objectCodec
-    |> J.named "CacheTurnSnapshot"
-
-let requestPreviewHead: J.Codec<RequestPreviewHead> =
-    J.record
-        (fun
-            session
-            head
-            model
-            provider
-            permission_mode
-            summary_boundary
-            prefix_frozen
-            instructions
-            catalog_sha256
-            queued_ids_sha256
-            queued_count
-            suspended_tool_turn
-            prospective_compaction
-            estimated_input
-            anchored_to_reported
-            cutoff
-            reserved_output
-            context_window
-            cache_audit ->
-            {
-                session = session
-                head = head
-                model = model
-                provider = provider
-                permission_mode = permission_mode
-                summary_boundary = summary_boundary
-                prefix_frozen = prefix_frozen
-                instructions = instructions
-                catalog_sha256 = catalog_sha256
-                queued_ids_sha256 = queued_ids_sha256
-                queued_count = queued_count
-                suspended_tool_turn = suspended_tool_turn
-                prospective_compaction = prospective_compaction
-                estimated_input = estimated_input
-                anchored_to_reported = anchored_to_reported
-                cutoff = cutoff
-                reserved_output = reserved_output
-                context_window = context_window
-                cache_audit = cache_audit
-            })
-    |> J.req "session" J.string (fun (x: RequestPreviewHead) -> x.session)
-    |> J.opt "head" J.string _.head
-    |> J.req "model" J.string _.model
-    |> J.opt "provider" J.string _.provider
-    |> J.req "permission_mode" sessionPermissionMode _.permission_mode
-    |> J.opt "summary_boundary" J.string _.summary_boundary
-    |> J.req "prefix_frozen" J.bool _.prefix_frozen
-    |> J.req "instructions" redactedContent _.instructions
-    |> J.req "catalog_sha256" J.string _.catalog_sha256
-    |> J.req "queued_ids_sha256" J.string _.queued_ids_sha256
-    |> J.req "queued_count" J.int _.queued_count
-    |> J.req "suspended_tool_turn" J.bool _.suspended_tool_turn
-    |> J.req "prospective_compaction" J.bool _.prospective_compaction
-    |> J.req "estimated_input" J.int64 _.estimated_input
-    |> J.req "anchored_to_reported" J.bool _.anchored_to_reported
-    |> J.opt "cutoff" J.string _.cutoff
-    |> J.req "reserved_output" J.int64 _.reserved_output
-    |> J.req "context_window" J.int64 _.context_window
-    |> J.req "cache_audit" cacheAuditSnapshot _.cache_audit
-    |> J.objectCodec
-    |> J.named "RequestPreviewHead"
-
-let requestPreviewSnapshot: J.Codec<RequestPreviewSnapshot> =
-    J.record (fun preview_at_current_head offset next_offset tools messages queued cache_turns notes ->
-        {
-            preview_at_current_head = preview_at_current_head
-            offset = offset
-            next_offset = next_offset
-            tools = tools
-            messages = messages
-            queued = queued
-            cache_turns = cache_turns
-            notes = notes
-        })
-    |> J.req "preview_at_current_head" requestPreviewHead (fun (x: RequestPreviewSnapshot) -> x.preview_at_current_head)
-    |> J.req "offset" J.int _.offset
-    |> J.opt "next_offset" J.int _.next_offset
-    |> J.req "tools" (J.list requestToolSnapshot) _.tools
-    |> J.req "messages" (J.list requestMessageSnapshot) _.messages
-    |> J.req "queued" (J.list requestMessageSnapshot) _.queued
-    |> J.req "cache_turns" (J.list cacheTurnSnapshot) _.cache_turns
-    |> J.req "notes" (J.list J.string) _.notes
-    |> J.objectCodec
-    |> J.named "RequestPreviewSnapshot"
 
 let contextBreakdownSnapshot: J.Codec<ContextBreakdownSnapshot> =
     J.record
@@ -1375,18 +1075,12 @@ let contextBreakdownSnapshot: J.Codec<ContextBreakdownSnapshot> =
     |> J.req "spent" contextSpendSnapshot _.spent
     |> J.req "top_consumers" (J.list contextConsumerSnapshot) _.top_consumers
     |> J.objectCodec
-    |> J.named "ContextBreakdownSnapshot"
 
 let historyReply: J.Codec<HistoryReply> =
     let inputDraftCase, writeInputDraft =
         J.record (fun draft -> draft)
         |> J.req "draft" inputDraft id
         |> J.case "input_draft" HistoryReply.InputDraft
-
-    let requestPreviewCase, writeRequestPreview =
-        J.record (fun preview -> preview)
-        |> J.req "preview" requestPreviewSnapshot id
-        |> J.case "request_preview" HistoryReply.RequestPreview
 
     let contextCase, writeContext =
         J.record (fun breakdown -> breakdown)
@@ -1403,28 +1097,16 @@ let historyReply: J.Codec<HistoryReply> =
         |> J.req "slice" recordTextSlice id
         |> J.case "record_text" HistoryReply.RecordText
 
-    J.tagged
-        "kind"
-        [
-            inputDraftCase
-            requestPreviewCase
-            contextCase
-            conversationCase
-            recordTextCase
-        ]
-        (function
-         | HistoryReply.InputDraft draft -> writeInputDraft draft
-         | HistoryReply.RequestPreview preview -> writeRequestPreview preview
-         | HistoryReply.Context breakdown -> writeContext breakdown
-         | HistoryReply.Conversation page -> writeConversation page
-         | HistoryReply.RecordText slice -> writeRecordText slice)
-    |> J.named "HistoryReply"
+    J.tagged "kind" [ inputDraftCase; contextCase; conversationCase; recordTextCase ] (function
+        | HistoryReply.InputDraft draft -> writeInputDraft draft
+        | HistoryReply.Context breakdown -> writeContext breakdown
+        | HistoryReply.Conversation page -> writeConversation page
+        | HistoryReply.RecordText slice -> writeRecordText slice)
 
 let hostSnapshot: J.Codec<HostSnapshot> =
     J.record (fun instance -> { instance = instance })
     |> J.req "instance" J.string (fun (x: HostSnapshot) -> x.instance)
     |> J.objectCodec
-    |> J.named "HostSnapshot"
 
 let bindingSnapshot: J.Codec<BindingSnapshot> =
     J.record (fun provider model reasoning_effort tools permission_mode ->
@@ -1441,7 +1123,6 @@ let bindingSnapshot: J.Codec<BindingSnapshot> =
     |> J.req "tools" (J.list J.string) _.tools
     |> J.req "permission_mode" sessionPermissionMode _.permission_mode
     |> J.objectCodec
-    |> J.named "BindingSnapshot"
 
 let contextSnapshot: J.Codec<ContextSnapshot> =
     J.record (fun estimated_tokens window_tokens ->
@@ -1452,7 +1133,6 @@ let contextSnapshot: J.Codec<ContextSnapshot> =
     |> J.opt "estimated_tokens" J.int64 (fun (x: ContextSnapshot) -> x.estimated_tokens)
     |> J.req "window_tokens" J.int64 _.window_tokens
     |> J.objectCodec
-    |> J.named "ContextSnapshot"
 
 let questionKind =
     [ QuestionKind.Prompt; QuestionKind.Approval ]
@@ -1472,7 +1152,6 @@ let questionSnapshot: J.Codec<QuestionSnapshot> =
     |> J.req "text" J.string _.text
     |> J.req "options" (J.list J.string) _.options
     |> J.objectCodec
-    |> J.named "QuestionSnapshot"
 
 let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
     J.record (fun title status -> { title = title; status = status })
@@ -1484,7 +1163,6 @@ let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
          |> J.enumeration)
         _.status
     |> J.objectCodec
-    |> J.named "TodoItemSnapshot"
 
 let snapshotAccess =
     [ SnapshotAccess.ReadOnly; SnapshotAccess.ReadWrite ]
@@ -1529,7 +1207,6 @@ let workspaceSnapshot: J.Codec<WorkspaceSnapshot> =
         | WorkspaceSnapshot.Dir(path, access) -> writeDir (path, access)
         | WorkspaceSnapshot.Worktree(path, worktree_id, repo_root, base_commit, state, diff_summary, access) ->
             writeWorktree (path, worktree_id, repo_root, base_commit, state, diff_summary, access))
-    |> J.named "WorkspaceSnapshot"
 
 let sessionDetail: J.Codec<SessionDetail> =
     J.record
@@ -1597,7 +1274,6 @@ let sessionDetail: J.Codec<SessionDetail> =
     |> J.req "tokens_charged" J.int64 _.tokens_charged
     |> J.req "context" contextSnapshot _.context
     |> J.objectCodec
-    |> J.named "SessionDetail"
 
 
 let sessionSummary: J.Codec<SessionSummary> =
@@ -1621,7 +1297,6 @@ let sessionSummary: J.Codec<SessionSummary> =
     |> J.req "state" sessionRunState _.state
     |> J.req "workspace" workspaceSnapshot _.workspace
     |> J.objectCodec
-    |> J.named "SessionSummary"
 
 let sessionListEntry: J.Codec<SessionListEntry> =
     J.record (fun snapshot activity priority last_activity ->
@@ -1636,7 +1311,6 @@ let sessionListEntry: J.Codec<SessionListEntry> =
     |> J.req "priority" J.int64 _.priority
     |> J.req "last_activity" J.int64 _.last_activity
     |> J.objectCodec
-    |> J.named "SessionListEntry"
 
 let sessionPage: J.Codec<SessionPage> =
     let entries =
@@ -1648,7 +1322,6 @@ let sessionPage: J.Codec<SessionPage> =
     |> J.req "entries" entries (fun (x: SessionPage) -> x.entries, x.EncodedEntries)
     |> J.opt "cursor" J.string _.cursor
     |> J.objectCodec
-    |> J.named "SessionPage"
 
 let capabilityEntry: J.Codec<CapabilityEntry> =
     J.record (fun name description description_truncated source selected ->
@@ -1665,7 +1338,6 @@ let capabilityEntry: J.Codec<CapabilityEntry> =
     |> J.req "source" J.string _.source
     |> J.req "selected" J.bool _.selected
     |> J.objectCodec
-    |> J.named "CapabilityEntry"
 
 let capabilityPage: J.Codec<CapabilityPage> =
     J.record (fun session entries cursor tools -> session, entries, cursor, tools)
@@ -1680,7 +1352,6 @@ let capabilityPage: J.Codec<CapabilityPage> =
         | Some session, entries, cursor, _ -> CapabilityPage.Session(session, entries, cursor)
         | None, entries, cursor, tools -> CapabilityPage.Draft(entries, cursor, tools))
         (fun page -> page.session_id, page.entries, page.cursor, page.inherited_tools)
-    |> J.named "CapabilityPage"
 
 let profile: J.Codec<Profile> =
     J.record (fun name display_name provider model reasoning_effort permission_mode tools raw_prompt system_prompt ->
@@ -1705,7 +1376,6 @@ let profile: J.Codec<Profile> =
     |> J.opt "raw_prompt" J.bool _.raw_prompt
     |> J.req "system_prompt" (J.utf8String ClientLimits.maxInstructionsUtf8Bytes) _.system_prompt
     |> J.objectCodec
-    |> J.named "Profile"
 
 let profileRequest: J.Codec<ProfileRequest> =
     let listCase, writeList =
@@ -1731,7 +1401,6 @@ let profileRequest: J.Codec<ProfileRequest> =
         | ProfileRequest.Get name -> writeGet name
         | ProfileRequest.Save profile -> writeSave profile
         | ProfileRequest.Delete name -> writeDelete name)
-    |> J.named "ProfileRequest"
 
 let profileReply: J.Codec<ProfileReply> =
     let listedCase, writeListed =
@@ -1759,7 +1428,6 @@ let profileReply: J.Codec<ProfileReply> =
         | ProfileReply.Found profile -> writeFound profile
         | ProfileReply.Saved profile -> writeSaved profile
         | ProfileReply.Deleted name -> writeDeleted name)
-    |> J.named "ProfileReply"
 
 let groupWorkspace =
     [
@@ -1794,7 +1462,6 @@ let groupPresetMember: J.Codec<GroupPresetMember> =
     |> J.opt "model" identity _.model
     |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort
     |> J.objectCodec
-    |> J.named "GroupPresetMember"
 
 let groupPreset: J.Codec<GroupPreset> =
     J.record (fun name title members ->
@@ -1807,7 +1474,6 @@ let groupPreset: J.Codec<GroupPreset> =
     |> J.req "title" identity _.title
     |> J.req "members" (J.list groupPresetMember) _.members
     |> J.objectCodec
-    |> J.named "GroupPreset"
 
 let groupPresetRequest: J.Codec<GroupPresetRequest> =
     let listCase, writeList =
@@ -1841,7 +1507,6 @@ let groupPresetRequest: J.Codec<GroupPresetRequest> =
         | GroupPresetRequest.SaveGroup(name, group_id) -> writeSaveGroup (name, group_id)
         | GroupPresetRequest.Delete name -> writeDelete name)
     |> J.tryMap GroupPresetRequest.validate id
-    |> J.named "GroupPresetRequest"
 
 let groupPresetReply: J.Codec<GroupPresetReply> =
     let listedCase, writeListed =
@@ -1869,7 +1534,6 @@ let groupPresetReply: J.Codec<GroupPresetReply> =
         | GroupPresetReply.Found preset -> writeFound preset
         | GroupPresetReply.Saved preset -> writeSaved preset
         | GroupPresetReply.Deleted name -> writeDeleted name)
-    |> J.named "GroupPresetReply"
 
 let inlineAgentSpec: J.Codec<InlineAgentSpec> =
     J.record (fun handle prompt profile coordinator workspace workdir provider model effort ->
@@ -1887,20 +1551,6 @@ let inlineAgentSpec: J.Codec<InlineAgentSpec> =
     |> J.opt "model" identity (fun (_, _, _, _, _, _, _, model, _) -> model)
     |> J.optDefault "reasoning_effort" Change.Keep effortChange (fun (_, _, _, _, _, _, _, _, effort) -> effort)
     |> J.objectCodec
-    |> J.objectVariants
-        [
-            [ "workspace", [ GroupWorkspace.None.key ] ], [], [ "workdir" ]
-            [
-                "workspace",
-                [
-                    GroupWorkspace.DirRo.key
-                    GroupWorkspace.DirRw.key
-                    GroupWorkspace.Worktree.key
-                ]
-            ],
-            [ "workdir" ],
-            []
-        ]
     |> J.tryMap
         (fun (handle, prompt, profile, coordinator, workspace, workdir, provider, model, effort) ->
             InlineWorkspace.create workspace workdir
@@ -1925,7 +1575,6 @@ let inlineAgentSpec: J.Codec<InlineAgentSpec> =
             spec.provider,
             spec.model,
             spec.reasoning_effort)
-    |> J.named "InlineAgentSpec"
 
 let groupMemberSpec: J.Codec<GroupMemberSpec> =
     let existingSessionCase, writeExistingSession =
@@ -1944,7 +1593,6 @@ let groupMemberSpec: J.Codec<GroupMemberSpec> =
         | GroupMemberSpec.ExistingSession(session_id, handle, is_coordinator) ->
             writeExistingSession (session_id, handle, is_coordinator)
         | GroupMemberSpec.InlineAgent spec -> writeInlineAgent spec)
-    |> J.named "GroupMemberSpec"
 
 let groupMember: J.Codec<GroupMember> =
     J.record
@@ -1972,15 +1620,13 @@ let groupMember: J.Codec<GroupMember> =
     |> J.opt "turn_active" J.bool _.turn_active
     |> J.opt "question" questionSnapshot _.question
     |> J.objectCodec
-    |> J.named "GroupMember"
 
 let groupSnapshot: J.Codec<GroupSnapshot> =
-    J.record (fun group_id title archived created_at updated_at latest_seq members ->
+    J.record (fun group_id title archived updated_at latest_seq members ->
         {
             group_id = group_id
             title = title
             archived = archived
-            created_at = created_at
             updated_at = updated_at
             latest_seq = latest_seq
             members = members
@@ -1988,12 +1634,10 @@ let groupSnapshot: J.Codec<GroupSnapshot> =
     |> J.req "group_id" J.string (fun (x: GroupSnapshot) -> x.group_id)
     |> J.req "title" J.string _.title
     |> J.req "archived" J.bool _.archived
-    |> J.req "created_at" J.int64 _.created_at
     |> J.req "updated_at" J.int64 _.updated_at
     |> J.req "latest_seq" J.int64 _.latest_seq
     |> J.req "members" (J.list groupMember) _.members
     |> J.objectCodec
-    |> J.named "GroupSnapshot"
 
 let groupSummary: J.Codec<GroupSummary> =
     J.record (fun group_id title archived member_count updated_at ->
@@ -2010,7 +1654,6 @@ let groupSummary: J.Codec<GroupSummary> =
     |> J.req "member_count" nonnegative _.member_count
     |> J.req "updated_at" J.int64 _.updated_at
     |> J.objectCodec
-    |> J.named "GroupSummary"
 
 let groupDispatch: J.Codec<GroupDispatch> =
     let noteOnlyCase, writeNoteOnly =
@@ -2026,7 +1669,6 @@ let groupDispatch: J.Codec<GroupDispatch> =
         |> J.req
             "handles"
             (J.arrayLength 1 System.Int32.MaxValue handleName
-             |> J.refine
              |> J.imap Array.toList List.toArray)
             id
         |> J.case "handles" GroupDispatch.Handles
@@ -2036,28 +1678,19 @@ let groupDispatch: J.Codec<GroupDispatch> =
         | GroupDispatch.Coordinator -> writeCoordinator ()
         | GroupDispatch.All -> writeAll ()
         | GroupDispatch.Handles handles -> writeHandles handles)
-    |> J.named "GroupDispatch"
 
 let groupMessage: J.Codec<GroupMessage> =
-    J.record (fun group seq id kind session handle content created ->
-        group, seq, id, kind, session, handle, content, created)
-    |> J.req "group_id" J.string (fun (group, _, _, _, _, _, _, _) -> group)
-    |> J.req "seq" J.int64 (fun (_, seq, _, _, _, _, _, _) -> seq)
-    |> J.req "id" J.string (fun (_, _, id, _, _, _, _, _) -> id)
-    |> J.req "sender_kind" J.string (fun (_, _, _, kind, _, _, _, _) -> kind)
-    |> J.opt "session_id" identity (fun (_, _, _, _, session, _, _, _) -> session)
-    |> J.req "handle" J.string (fun (_, _, _, _, _, handle, _, _) -> handle)
-    |> J.req "content" J.string (fun (_, _, _, _, _, _, content, _) -> content)
-    |> J.req "created_at" J.int64 (fun (_, _, _, _, _, _, _, created) -> created)
+    J.record (fun group seq id kind session handle content -> group, seq, id, kind, session, handle, content)
+    |> J.req "group_id" J.string (fun (group, _, _, _, _, _, _) -> group)
+    |> J.req "seq" J.int64 (fun (_, seq, _, _, _, _, _) -> seq)
+    |> J.req "id" J.string (fun (_, _, id, _, _, _, _) -> id)
+    |> J.req "sender_kind" J.string (fun (_, _, _, kind, _, _, _) -> kind)
+    |> J.opt "session_id" identity (fun (_, _, _, _, session, _, _) -> session)
+    |> J.req "handle" J.string (fun (_, _, _, _, _, handle, _) -> handle)
+    |> J.req "content" J.string (fun (_, _, _, _, _, _, content) -> content)
     |> J.objectCodec
-    |> J.objectVariants
-        [
-            [ "sender_kind", [ "user" ]; "handle", [ GroupSender.User.handle ] ], [], [ "session_id" ]
-            [ "sender_kind", [ "system" ]; "handle", [ GroupSender.System.handle ] ], [], [ "session_id" ]
-            [ "sender_kind", [ "agent" ] ], [ "session_id" ], []
-        ]
     |> J.tryMap
-        (fun (group, seq, id, kind, session, handle, content, created) ->
+        (fun (group, seq, id, kind, session, handle, content) ->
             let sender =
                 match kind, session with
                 | "user", None when handle = GroupSender.User.handle -> Ok GroupSender.User
@@ -2075,7 +1708,6 @@ let groupMessage: J.Codec<GroupMessage> =
                     id = id
                     sender = sender
                     content = content
-                    created_at = created
                 }))
         (fun row ->
             let kind =
@@ -2084,8 +1716,7 @@ let groupMessage: J.Codec<GroupMessage> =
                 | GroupSender.System -> "system"
                 | GroupSender.Agent _ -> "agent"
 
-            row.group_id, row.seq, row.id, kind, row.sender.sessionId, row.sender.handle, row.content, row.created_at)
-    |> J.named "GroupMessage"
+            row.group_id, row.seq, row.id, kind, row.sender.sessionId, row.sender.handle, row.content)
 
 let groupHistory: J.Codec<GroupHistory> =
     J.record (fun group_id messages next_after ->
@@ -2098,7 +1729,6 @@ let groupHistory: J.Codec<GroupHistory> =
     |> J.req "messages" (J.list groupMessage) _.messages
     |> J.opt "next_after" J.int64 _.next_after
     |> J.objectCodec
-    |> J.named "GroupHistory"
 
 let groupMemberEdit: J.Codec<GroupMemberEdit> =
     let removeCase, writeRemove =
@@ -2115,7 +1745,6 @@ let groupMemberEdit: J.Codec<GroupMemberEdit> =
     J.tagged "kind" [ removeCase; setMutedCase ] (function
         | GroupMemberEdit.Remove session_id -> writeRemove session_id
         | GroupMemberEdit.SetMuted(session_id, muted) -> writeSetMuted (session_id, muted))
-    |> J.named "GroupMemberEdit"
 
 let groupCoordinatorChange =
     let keep, writeKeep =
@@ -2149,7 +1778,6 @@ let groupEdit: J.Codec<GroupEdit> =
     |> J.req "additions" (J.list groupMemberSpec) _.additions
     |> J.req "members" (J.list groupMemberEdit) _.members
     |> J.objectCodec
-    |> J.named "GroupEdit"
 
 let groupRequest: J.Codec<GroupRequest> =
     let listCase, writeList =
@@ -2228,7 +1856,6 @@ let groupRequest: J.Codec<GroupRequest> =
          | GroupRequest.History(group_id, after) -> writeHistory (group_id, after)
          | GroupRequest.Subscribe group_id -> writeSubscribe group_id)
     |> J.tryMap GroupRequest.validate id
-    |> J.named "GroupRequest"
 
 let groupReply: J.Codec<GroupReply> =
     let listedCase, writeListed =
@@ -2284,7 +1911,6 @@ let groupReply: J.Codec<GroupReply> =
          | GroupReply.Continued group_id -> writeContinued group_id
          | GroupReply.History page -> writeHistory page
          | GroupReply.Subscribed snapshot -> writeSubscribed snapshot)
-    |> J.named "GroupReply"
 
 let worktreeStatus =
     [
@@ -2346,14 +1972,10 @@ let worktreeSnapshot: J.Codec<WorktreeSnapshot> =
     |> J.req "created_at" J.int64 _.created_at
     |> J.req "updated_at" J.int64 _.updated_at
     |> J.objectCodec
-    |> J.named "WorktreeSnapshot"
 
 let worktreeRequest: J.Codec<WorktreeRequest> =
     let listCase, writeList =
-        J.record (fun cursor page_size -> (cursor, page_size))
-        |> J.opt "cursor" identity (fun (cursor, _) -> cursor)
-        |> J.opt "page_size" (sizedPage 100) (fun (_, page_size) -> page_size)
-        |> J.case "list" WorktreeRequest.List
+        J.record id |> J.opt "cursor" identity id |> J.case "list" WorktreeRequest.List
 
     let applyCase, writeApply =
         J.record (fun worktree_id target_dir reclaim -> (worktree_id, target_dir, reclaim))
@@ -2373,11 +1995,10 @@ let worktreeRequest: J.Codec<WorktreeRequest> =
         |> J.case "prune" WorktreeRequest.Prune
 
     J.tagged "kind" [ listCase; applyCase; reclaimCase; pruneCase ] (function
-        | WorktreeRequest.List(cursor, page_size) -> writeList (cursor, page_size)
+        | WorktreeRequest.List cursor -> writeList cursor
         | WorktreeRequest.Apply(worktree_id, target_dir, reclaim) -> writeApply (worktree_id, target_dir, reclaim)
         | WorktreeRequest.Reclaim worktree_id -> writeReclaim worktree_id
         | WorktreeRequest.Prune all_sealed -> writePrune all_sealed)
-    |> J.named "WorktreeRequest"
 
 let worktreePruneFailure: J.Codec<WorktreePruneFailure> =
     J.record (fun worktree_id reason ->
@@ -2388,7 +2009,6 @@ let worktreePruneFailure: J.Codec<WorktreePruneFailure> =
     |> J.req "worktree_id" J.string (fun (x: WorktreePruneFailure) -> x.worktree_id)
     |> J.req "reason" J.string _.reason
     |> J.objectCodec
-    |> J.named "WorktreePruneFailure"
 
 let worktreeReply: J.Codec<WorktreeReply> =
     let listedCase, writeListed =
@@ -2421,7 +2041,6 @@ let worktreeReply: J.Codec<WorktreeReply> =
         | WorktreeReply.Applied(worktree, target_dir, stat) -> writeApplied (worktree, target_dir, stat)
         | WorktreeReply.Reclaimed worktree -> writeReclaimed worktree
         | WorktreeReply.Pruned(reclaimed_ids, skipped_ids, failed) -> writePruned (reclaimed_ids, skipped_ids, failed))
-    |> J.named "WorktreeReply"
 
 let sessionSetup: J.Codec<SessionSetup> =
     J.record
@@ -2449,7 +2068,6 @@ let sessionSetup: J.Codec<SessionSetup> =
     |> J.opt "permission_mode" sessionPermissionMode _.permission_mode
     |> J.opt "max_budget" positive _.max_budget
     |> J.objectCodec
-    |> J.named "SessionSetup"
 
 let messageTarget: J.Codec<MessageTarget> =
     let selectorCase, writeSelector =
@@ -2466,7 +2084,6 @@ let messageTarget: J.Codec<MessageTarget> =
     J.tagged "kind" [ selectorCase; sessionCase ] (function
         | MessageTarget.Selector(selector, setup) -> writeSelector (selector, setup)
         | MessageTarget.Session id -> writeSession id)
-    |> J.named "MessageTarget"
 
 let renameRequest: J.Codec<RenameRequest> =
     J.record (fun session_id title ->
@@ -2477,7 +2094,6 @@ let renameRequest: J.Codec<RenameRequest> =
     |> J.req "session_id" identity (fun (x: RenameRequest) -> x.session_id)
     |> J.req "title" J.string _.title
     |> J.objectCodec
-    |> J.named "RenameRequest"
 
 let problemCode =
     [

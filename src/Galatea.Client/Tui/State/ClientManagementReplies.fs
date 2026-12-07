@@ -170,7 +170,7 @@ module internal ClientManagementReplies =
                     { loaded with
                         interaction =
                             { loaded.interaction with
-                                focusIntent = FocusIntent.PanelOpened PanelKind.ProfileDetail
+                                focusIntent = FocusIntent.PanelOpened
                             }
                     },
                     []
@@ -371,7 +371,7 @@ module internal ClientManagementReplies =
                                 match key with
                                 | ReaderKey.Group _ -> true
                                 | ReaderKey.Conversation target
-                                | ReaderKey.Panel(_, target, _, _) -> keep target)
+                                | ReaderKey.Panel(_, target, _) -> keep target)
                         historyPositions = Map.filter keepEditor interaction.historyPositions
                     }
                 feedback =

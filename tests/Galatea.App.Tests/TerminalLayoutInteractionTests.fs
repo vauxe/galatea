@@ -172,7 +172,7 @@ let tests =
                             let mutable redraw = ignore
 
                             let view () =
-                                TerminalClientView.render
+                                ClientPresentationFixture.renderView
                                     {
                                         columns = 80
                                         lines = 24
@@ -183,7 +183,6 @@ let tests =
                                             fun action ->
                                                 state <- update (ClientEvent.Act action) state
                                                 redraw ()
-                                        nextCompanionDisplay = id
                                         nextCompanionCharacter = None
                                         renderAvatar = None
                                     }
@@ -324,7 +323,7 @@ let tests =
                                 |> fst
 
                             let view () =
-                                TerminalClientView.render
+                                ClientPresentationFixture.renderView
                                     {
                                         columns = 100
                                         lines = 24
@@ -332,7 +331,6 @@ let tests =
                                         terminalLink = None
                                         pulse = 0
                                         dispatch = actions.Enqueue
-                                        nextCompanionDisplay = id
                                         nextCompanionCharacter = None
                                         renderAvatar = None
                                     }
@@ -439,7 +437,7 @@ let tests =
                             let presentation = TestPresentation(width = 40, height = 12)
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     presentation.Device
                                     presentation.Attachments
                                     (fun _ -> Ok())
@@ -504,7 +502,7 @@ let tests =
                             let presentation = TestPresentation(width = 40, height = 12)
 
                             let running =
-                                TerminalClient.runWith
+                                TestTerminalClient.runWith
                                     presentation.Device
                                     presentation.Attachments
                                     (fun _ -> Ok())

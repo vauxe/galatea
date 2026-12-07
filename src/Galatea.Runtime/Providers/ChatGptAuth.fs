@@ -16,7 +16,7 @@ module internal ChatGptAuth =
         {
             clientId: string
             subject: string
-            authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>>
+            authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError>>
         }
 
     let private refresh (registration: Registration) (current: Tokens) cancellation =
@@ -35,7 +35,7 @@ module internal ChatGptAuth =
             | Error failure -> return Error failure
             | Ok root ->
                 match tokens DateTimeOffset.UtcNow (Some current) root with
-                | Error reason -> return Error(GrantFailure.Uncertain(localError reason))
+                | Error reason -> return Error(GrantFailure.Uncertain(ProviderErrors.localError reason))
                 | Ok next when next.idToken = current.idToken -> return Ok next
                 | Ok next ->
                     let! keys = signingKeys cancellation
@@ -52,36 +52,39 @@ module internal ChatGptAuth =
                             | Ok _ ->
                                 Error(
                                     GrantFailure.Uncertain(
-                                        localError "ChatGPT refresh changed identity. Sign in again."
+                                        ProviderErrors.localError "ChatGPT refresh changed identity. Sign in again."
                                     )
                                 )
-                            | Error reason -> Error(GrantFailure.Uncertain(localError reason))
+                            | Error reason -> Error(GrantFailure.Uncertain(ProviderErrors.localError reason))
         }
 
     let private currentRegistration path marker (pinned: Registration) =
         result {
             let! registration =
                 ChatGptCredentials.tryRead path
-                |> Result.bind (ofOption (localError "ChatGPT credentials are missing. Run galatea auth login."))
+                |> Result.bind (
+                    ofOption (ProviderErrors.localError "ChatGPT credentials are missing. Run galatea auth login.")
+                )
 
             do!
                 check
                     ((registration.clientId, registration.subject) = (pinned.clientId, pinned.subject))
-                    (localError "The selected ChatGPT account changed. Run /stop-host and reconnect.")
+                    (ProviderErrors.localError "The selected ChatGPT account changed. Run /stop-host and reconnect.")
 
             do!
                 check
                     (not (File.Exists marker))
-                    (localError "A ChatGPT refresh did not finish saving. Run galatea auth login to recover.")
+                    (ProviderErrors.localError
+                        "A ChatGPT refresh did not finish saving. Run galatea auth login to recover.")
 
             let! current =
                 registration.tokens
-                |> ofOption (localError "ChatGPT is signed out. Run galatea auth login.")
+                |> ofOption (ProviderErrors.localError "ChatGPT is signed out. Run galatea auth login.")
 
             do!
                 check
                     (List.contains permission current.scopes)
-                    (localError
+                    (ProviderErrors.localError
                         "ChatGPT plan usage is disabled. Run galatea auth consent or configure an API-key provider.")
 
             return registration, current
@@ -90,7 +93,7 @@ module internal ChatGptAuth =
     let private renew refreshFn path marker registration current (cancellation: CancellationToken) =
         task {
             if current.refreshToken.IsNone then
-                return Error(localError "ChatGPT sign-in expired. Run galatea auth login.")
+                return Error(ProviderErrors.localError "ChatGPT sign-in expired. Run galatea auth login.")
             else
                 cancellation.ThrowIfCancellationRequested()
                 // A rotating grant and its save finish under the lock, even after the caller stops waiting.
@@ -115,12 +118,12 @@ module internal ChatGptAuth =
                                 do!
                                     check
                                         (List.contains permission next.scopes)
-                                        (localError
+                                        (ProviderErrors.localError
                                             "ChatGPT plan permission is no longer granted. Run galatea auth consent.")
 
                                 return next
                             | Error(GrantFailure.Rejected(error, code)) ->
-                                let revoked = Option.exists ProviderErrors.isInvalidGrant code
+                                let revoked = ProviderErrors.isInvalidGrant code
 
                                 if revoked then
                                     do! ChatGptCredentials.write path { registration with tokens = None }
@@ -134,17 +137,15 @@ module internal ChatGptAuth =
                                         "ChatGPT token refresh was rejected."
 
                                 return!
-                                    Error(
+                                    Error
                                         { error with
                                             started = false
                                             message = detail + " " + error.message
-                                        },
-                                        code
-                                    )
-                            | Error(GrantFailure.Uncertain(error, code)) -> return! Error(error, code)
+                                        }
+                            | Error(GrantFailure.Uncertain error) -> return! Error error
                             | Error(GrantFailure.NotSent error) ->
                                 SafeFs.delete marker
-                                return! Error(error, None)
+                                return! Error error
                         }
         }
 
@@ -174,7 +175,7 @@ module internal ChatGptAuth =
             with
             | :? IOException
             | :? UnauthorizedAccessException ->
-                return Error(localError "ChatGPT credentials could not be read or saved.")
+                return Error(ProviderErrors.localError "ChatGPT credentials could not be read or saved.")
         }
 
     type AuthorizationLifetime() =
@@ -214,10 +215,5 @@ module internal ChatGptAuth =
                 })
         )
 
-    let createSourceWith refreshFn path =
-        createTrackedSourceWith (AuthorizationLifetime()) refreshFn path
-
     let createTrackedSource lifetime path =
         createTrackedSourceWith lifetime refresh path
-
-    let createSource path = createSourceWith refresh path

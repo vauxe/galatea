@@ -291,9 +291,11 @@ let tests =
                                             return
                                                 Expect.isFalse
                                                     (seen.ToArray()
-                                                     |> Array.exists (function
-                                                         | ClientAction.PanelMessage(_, PanelMsg.Item ItemMsg.Details) ->
-                                                             true
+                                                     |> Seq.collect (function
+                                                         | ClientAction.PanelGesture(_, actions) -> actions
+                                                         | action -> [ action ])
+                                                     |> Seq.exists (function
+                                                         | ClientAction.OpenPanel PanelKind.Diagnostics -> true
                                                          | _ -> false))
                                                     "copy does not open diagnostics"
                                         })
@@ -473,10 +475,12 @@ let tests =
                                             return
                                                 Expect.isFalse
                                                     (seen.ToArray()
-                                                     |> Array.exists (function
+                                                     |> Seq.collect (function
+                                                         | ClientAction.PanelGesture(_, actions) -> actions
+                                                         | action -> [ action ])
+                                                     |> Seq.exists (function
                                                          | ClientAction.ToggleDetails _
-                                                         | ClientAction.PanelMessage(_, PanelMsg.Item ItemMsg.Details) ->
-                                                             true
+                                                         | ClientAction.OpenPanel PanelKind.Diagnostics -> true
                                                          | _ -> false))
                                                     "copy does not disclose or inspect the tool"
                                         })

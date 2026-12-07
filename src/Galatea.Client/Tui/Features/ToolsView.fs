@@ -78,7 +78,7 @@ module internal ToolsView =
     let presentation (frame: PanelRenderFrame) width (local: ToolsModel) =
         let state = frame.state
         let panel = frame.panel
-        let dispatch = send frame << PanelMsg.Tools << ListInput.Invoke
+        let dispatch = renderDispatch frame
         let conversation = ClientState.conversation state
         let session = conversation.session |> Option.bind state.sessions.detail
         let capabilities = conversation.capabilities
@@ -154,9 +154,11 @@ module internal ToolsView =
             |> Option.filter (fun view -> state.connected && view.query = query && view.status = CapabilityStatus.Ready)
             |> Option.bind _.cursor
 
-        let refresh () = dispatch ToolsMsg.Search
+        let refresh () =
+            dispatch ClientAction.SearchCapabilities
 
-        let loadMore cursor () = dispatch (ToolsMsg.More(query, cursor))
+        let loadMore cursor () =
+            dispatch (ClientAction.RefreshCapabilities(query, Some cursor))
 
         let bindShortcuts (bindings: Bindings) =
             bindings.Bind("/", fun () -> renderDispatch frame (ClientAction.FocusPanelFilter FormField.CapabilityQuery))
@@ -188,7 +190,7 @@ module internal ToolsView =
                 if startEmpty then
                     yield
                         renderButton frame "start-empty-draft-tools" "Start with no tools" (fun () ->
-                            dispatch ToolsMsg.StartEmpty)
+                            dispatch ClientAction.StartEmptyDraftTools)
 
                 for cursor in Option.toList more do
                     yield renderButton frame "more-results" "More tools" (loadMore cursor)
@@ -213,12 +215,7 @@ module internal ToolsView =
                 FormField.CapabilityQuery
                 "/ filter"
                 (fun () ->
-                    renderDispatchMany
-                        frame
-                        [
-                            ClientAction.PanelMessage(panel.scope, PanelMsg.Tools(ListInput.Invoke ToolsMsg.Search))
-                            ClientAction.FocusPanelList key
-                        ])
+                    renderDispatchMany frame [ ClientAction.SearchCapabilities; ClientAction.FocusPanelList key ])
                 key
 
         let hint =
@@ -270,12 +267,12 @@ module internal ToolsView =
                         rowLabel frame.width checkedTool item,
                         fun () ->
                             if readOnly.IsNone then
-                                dispatch (ToolsMsg.Toggle item.name))
+                                dispatch (ClientAction.ToggleTool item.name))
                     |> renderList
                         frame
                         key
                         local.selected
-                        (ListInput.Select >> PanelMsg.Tools >> send frame)
+                        (PanelMsg.SelectRow >> send frame)
                         (frame.height - detailHeight - reserved)
                         None
                     |> Ui.bind (fun bindings ->

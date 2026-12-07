@@ -1244,42 +1244,44 @@ let tests =
                                                                 ))
                                                                 "session.control"
 
-                                                        let lookup id sessionId includeEnded =
+                                                        let lookup id includeEnded =
                                                             task {
                                                                 let! reply =
                                                                     sendAndReceive
                                                                         (Request.Sessions(
                                                                             id,
                                                                             { SessionsQuery.empty with
-                                                                                session_id = Some sessionId
                                                                                 include_ended = includeEnded
                                                                             }
                                                                         ))
                                                                         "session.list"
 
-                                                                return (TestJson.payload reply).GetProperty("items")
+                                                                return
+                                                                    (TestJson.payload reply)
+                                                                        .GetProperty("items")
+                                                                        .GetProperty("entries")
+                                                                        .EnumerateArray()
+                                                                    |> Seq.map _.GetProperty("summary")
+                                                                    |> Seq.filter (fun summary ->
+                                                                        summary.GetProperty("session").GetString() =
+                                                                            session)
+                                                                    |> Seq.toList
                                                             }
 
-                                                        let! awaited33 = lookup "without-ended" session false
+                                                        let! awaited33 = lookup "without-ended" false
 
-                                                        Expect.equal
-                                                            (awaited33.GetProperty("entries").GetArrayLength())
-                                                            0
+                                                        Expect.isEmpty
+                                                            awaited33
                                                             "default list visibility still excludes ended Sessions"
 
-                                                        let! result = lookup "archived-metadata" session true
-                                                        let entries = result.GetProperty("entries")
+                                                        let! result = lookup "archived-metadata" true
 
-                                                        Expect.equal
-                                                            (entries.GetArrayLength())
+                                                        Expect.hasLength
+                                                            result
                                                             1
-                                                            "exact lookup returns one archived snapshot"
+                                                            "the listing returns one archived snapshot"
 
-                                                        Expect.isFalse
-                                                            (fst (result.TryGetProperty "cursor"))
-                                                            "no extra page"
-
-                                                        let snapshot = (entries[0]).GetProperty "summary"
+                                                        let snapshot = result.Head
 
                                                         let! detailReply =
                                                             sendAndReceive
@@ -1319,15 +1321,6 @@ let tests =
                                                                 .ValueKind)
                                                             JsonValueKind.Array
                                                             "retained tool binding is available"
-
-                                                        // Session IDs are plain names; an unknown one is an empty, correlated result.
-                                                        let! missing = lookup "missing-id" "missing" true
-
-                                                        return
-                                                            Expect.equal
-                                                                (missing.GetProperty("entries").GetArrayLength())
-                                                                0
-                                                                "an unknown Session ID matches nothing"
                                                     })
                                                 (fun () ->
                                                     task {

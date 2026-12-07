@@ -200,7 +200,6 @@ module TerminalCapabilities =
         let program = value "TERM_PROGRAM"
         let term = value "TERM"
         let colorTerm = value "COLORTERM"
-        let multiplexed = isMultiplexed value term
 
         let modern =
             [ "ghostty"; "kitty"; "WezTerm"; "iTerm.app"; "vscode" ]
@@ -222,7 +221,6 @@ module TerminalCapabilities =
             ColorDepth = depth
             SynchronizedOutput = synchronized
             Hyperlinks = term <> "linux" && term <> "dumb" && program <> "Apple_Terminal"
-            StyledUnderlines = modern && not multiplexed
         }
 
     let withGraphics (environment: string -> string option) (capabilities: TerminalCapabilities) =

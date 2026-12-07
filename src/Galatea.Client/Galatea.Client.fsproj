@@ -127,7 +127,6 @@
     <Compile Include="Tui/Features/SetupWizard.fs" />
     <Compile Include="Tui/State/ClientModel.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
-    <Compile Include="Tui/App/PanelCommands.fs" />
     <Compile Include="Tui/App/PanelRouter.fs" />
     <Compile Include="Tui/Chrome/FocusResolver.fs" />
     <Compile Include="Tui/State/ClientConversations.fs" />

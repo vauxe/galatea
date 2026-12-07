@@ -136,8 +136,6 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
                     settled.SetResult())
         }
 
-    member _.BusyIds = owner.ReadOrChange(fun () -> active.Keys |> Set.ofSeq)
-
     member _.HasPending() =
         owner.ReadOrChange(fun () -> active.Count > 0 || acquiring.Count > 0)
 

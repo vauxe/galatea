@@ -203,7 +203,7 @@ module internal ClientActions =
 
         next
         |> ClientPanelUpdate.update (PanelAction.SetFieldText(FormField.SettingsFilter, ""))
-        |> PanelRouter.update (PanelRouter.selectRow PanelMsg.Config (FormField.Avatar field).key),
+        |> PanelRouter.update (PanelRouter.selectRow (FormField.Avatar field).key),
         effects
 
     let actBrowseTools (state: ClientSnapshot) =
@@ -249,7 +249,9 @@ module internal ClientActions =
                     { selected.interaction with
                         focusReturns =
                             if selected.active <> covered.active then
-                                FocusReturns.setSurface None covered.interaction.focusReturns
+                                { covered.interaction.focusReturns with
+                                    surface = None
+                                }
                             else
                                 covered.interaction.focusReturns
                     }
@@ -332,12 +334,15 @@ module internal ClientActions =
             { next with
                 interaction =
                     { next.interaction with
-                        focusReturns = FocusReturns.setSearch (Some returning) next.interaction.focusReturns
+                        focusReturns =
+                            { next.interaction.focusReturns with
+                                search = Some returning
+                            }
                     }
             }
 
     let actReturnToSearch (state: ClientSnapshot) =
-        match FocusReturns.search state.interaction.focusReturns with
+        match state.interaction.focusReturns.search with
         | Some returning when returning.target = state.selected ->
             let next =
                 state
@@ -359,7 +364,10 @@ module internal ClientActions =
                                 ReaderKey.Conversation returning.target,
                                 reader.RestoreBookmark returning.bookmark
                             )
-                        focusReturns = FocusReturns.setSearch None next.interaction.focusReturns
+                        focusReturns =
+                            { next.interaction.focusReturns with
+                                search = None
+                            }
                     }
             },
             []
@@ -885,17 +893,8 @@ module internal ClientActions =
             actStopAgent state
 
     let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
-        let filter =
-            match panel.name with
-            | PanelKind.ModelPicker -> Some(FormField.ModelFilter, PanelList.Models)
-            | PanelKind.Settings -> Some(FormField.SettingsFilter, PanelList.SettingsFields)
-            | PanelKind.Tools -> Some(FormField.CapabilityQuery, PanelList.Capabilities)
-            | PanelKind.Hub -> Some(FormField.HubQuery, PanelList.Hub)
-            | PanelKind.PathPicker -> Some(FormField.PathFilter, PanelList.Paths)
-            | PanelKind.Profiles -> Some(FormField.ProfileFilter, PanelList.Profiles)
-            | _ -> None
-
-        filter
+        panel.state.filter
+        |> Option.map (fun (field, list, _) -> field, list)
         |> Option.filter (fun (field, _) ->
             ClientEditors.pageText panel field "" <> ""
             || state.focusOrigin.key = Some(panel.ControlKey(PanelKeys.entry panel.name field)))
@@ -1075,7 +1074,7 @@ module internal ClientActions =
             | Some result -> result
             | None ->
                 if
-                    FocusReturns.search unprimed.interaction.focusReturns
+                    unprimed.interaction.focusReturns.search
                     |> Option.exists (fun returning -> returning.target = unprimed.selected)
                 then
                     actReturnToSearch unprimed
@@ -1203,63 +1202,17 @@ module internal ClientActions =
             },
             [ ClientEffect.Reconnect ]
 
-    let actPanelMessage route scope message state =
+    let actRenameSession (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelPage.Rename local } when local.edited -> rename local.title.Text state
+        | Some { state = PanelPage.Rename _ } -> actEscape state
+        | _ -> state, []
+
+    let actPanelMessage scope message state =
         let next, outcome = PanelRouter.updateMessage scope message state
 
         match outcome with
         | PanelOutcome.Stay -> next, []
         | PanelOutcome.Focus _ -> PanelRouter.applyFocus outcome next, []
-        | PanelOutcome.Config message -> route [ PanelCommands.config message ] next
-        | PanelOutcome.ConfigDetail message
-        | PanelOutcome.Profiles message -> route [ ClientAction.Detail message ] next
-        | PanelOutcome.BackdropDim message -> route [ PanelCommands.backdropDim message ] next
-        | PanelOutcome.ModelPicker message -> route [ PanelCommands.modelPicker message ] next
-        | PanelOutcome.Tools message -> route [ PanelCommands.tools message ] next
         | PanelOutcome.PathPicker command -> PanelPickers.execute command next
         | PanelOutcome.ChoicePicker outcome -> SettingsActions.completeChoice outcome next
-        | PanelOutcome.Route intent ->
-            match intent with
-            | HostIntent.RenameSession title -> rename title next
-            | HostIntent.CloseSession -> actSessionControl ControlRequest.Close next
-            | HostIntent.Leave stop -> actLeave stop next
-            | HostIntent.VisitStatus id -> actVisitSession id (SessionDestination.Panel PanelKind.Status) next
-            | HostIntent.VisitTask(id, task) -> actVisitSession id (SessionDestination.Call(CallRef.Task task)) next
-            | HostIntent.OpenCall call -> actOpenCall call next
-            | HostIntent.Copy text -> actCopy text next
-            | HostIntent.Reconnect -> actReconnect next
-            | HostIntent.ReadPanel(slot, action) ->
-                match next.panel with
-                | Some panel ->
-                    let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)
-                    route [ ClientAction.Reader(key, action) ] next
-                | None -> next, []
-            | HostIntent.Dismiss -> actEscape next
-            | HostIntent.RefreshSessionMetadata -> refreshSelectedSessionMetadata true next
-            | HostIntent.CompactContext -> route [ ClientAction.CompactContext None ] next
-            | HostIntent.BrowseTools -> route [ ClientAction.BrowseTools ] next
-            | HostIntent.LoadRecordText(id, field) -> route [ ClientAction.LoadRecordText(id, field) ] next
-            | HostIntent.CopyRecord(id, field) -> route [ ClientAction.CopyItem(id, field) ] next
-            | HostIntent.OpenLink url -> route [ ClientAction.OpenLink url ] next
-            | HostIntent.OpenDiagnostics -> route [ ClientAction.OpenPanel PanelKind.Diagnostics ] next
-            | HostIntent.ToggleDetails id -> route [ ClientAction.ClosePanel; ClientAction.ToggleDetails id ] next
-            | HostIntent.AddExcerpt text -> route [ ClientAction.ClosePanel; ClientAction.InsertComposerText text ] next
-            | HostIntent.Notice text -> route [ ClientAction.Notice text ] next
-            | HostIntent.DismissNotice -> route [ ClientAction.DismissNotice ] next
-            | HostIntent.RestoreRecovered id -> route [ ClientAction.RestoreRecovered id ] next
-            | HostIntent.CopyRecovered id -> route [ ClientAction.CopyRecovered id ] next
-            | HostIntent.RetryPending id -> route [ ClientAction.RetryPending id ] next
-            | HostIntent.Rewind input -> route [ ClientAction.RewindPrompt input ] next
-            | HostIntent.ForkBefore(input, close) ->
-                route
-                    [
-                        yield ClientAction.ForkBeforePrompt input
-                        if close then
-                            yield ClientAction.ClosePanel
-                    ]
-                    next
-            | HostIntent.SearchHistory cursor -> route [ ClientAction.SearchHistory cursor ] next
-            | HostIntent.RevealSearchHit(record, entry) ->
-                route [ ClientAction.RevealSearchResult(HistoryTarget.displayed record entry) ] next
-            | HostIntent.CopyAndDismiss text -> route [ ClientAction.ClosePanel; ClientAction.Copy text ] next
-            | HostIntent.CopyRecordAndDismiss(id, field) ->
-                route [ ClientAction.ClosePanel; ClientAction.CopyItem(id, field) ] next

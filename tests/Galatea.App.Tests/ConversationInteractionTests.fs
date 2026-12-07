@@ -133,7 +133,7 @@ let private withConversationActionsWithPalette palette width height entries visi
 
         let root () =
             let conversation =
-                ConversationView.element "conversation" palette (current ()) read ignore
+                ConversationView.elementFromSnapshot "conversation" palette (current ()) read ignore
                 |> Ui.region "conversation"
                 |> Ui.fill
 
@@ -1437,7 +1437,7 @@ let tests =
                         let transcript = TranscriptState().SetEntries(entries)
 
                         let view =
-                            ConversationView.element
+                            ConversationView.elementFromSnapshot
                                 "conversation"
                                 (TerminalTheme.createForBackground None)
                                 transcript

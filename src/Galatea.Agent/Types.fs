@@ -564,6 +564,30 @@ type Session =
         | SessionLineage.Root selector -> selector
         | SessionLineage.Child _ -> None
 
+/// How a visible worktree's owner relates to the reading Session.
+[<RequireQualifiedAccess>]
+type internal WorktreeRelation =
+    | Owner
+    | Child
+    | GroupPeer
+
+module internal WorktreeRelation =
+    /// The single worktree visibility rule. A reader sees its own worktree. It sees a child's or Group peer's only
+    /// with a workspace and outside a blind review. Ownerless and unrelated worktrees stay hidden. The predicates
+    /// run only when needed and in this order.
+    let visible (reader: Session) (owner: SessionId option) isChild isGroupPeer =
+        match owner with
+        | None -> None
+        | Some owner when owner = reader.id -> Some WorktreeRelation.Owner
+        | Some _ when
+            reader.settings.workspace = Workspace.None
+            || Workspace.isBlindReview reader.settings.workspace
+            ->
+            None
+        | Some owner when isChild owner -> Some WorktreeRelation.Child
+        | Some owner when isGroupPeer owner -> Some WorktreeRelation.GroupPeer
+        | Some _ -> None
+
 module internal BuiltInTool =
     [<Literal>]
     let AgentSpawn = "agent_spawn"

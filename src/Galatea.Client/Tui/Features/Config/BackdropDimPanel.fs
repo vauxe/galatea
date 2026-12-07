@@ -12,7 +12,7 @@ module internal BackdropDimPanel =
         let editor = ClientEditors.pageEditor frame.panel field ""
 
         let save () =
-            send frame (PanelMsg.BackdropDim BackdropDimMsg.Save)
+            renderDispatch frame ClientAction.SubmitBackdropDim
 
         let change next =
             renderChangePage frame (PanelAction.SetField(field, next))

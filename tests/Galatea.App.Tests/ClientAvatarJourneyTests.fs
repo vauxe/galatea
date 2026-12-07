@@ -222,7 +222,10 @@ let private journeys =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
+
                     let broken = Path.Combine(packs.Directory, "broken")
                     Directory.CreateDirectory broken |> ignore
                     let terminal = TestPresentation(width = 84, height = 24)
@@ -322,23 +325,25 @@ let private journeys =
                 task {
                     use packs = new Packs()
                     packs.Add("claude", Colors.mediumSeaGreen)
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
+
                     let terminal = TestPresentation(width = 84, height = 24)
                     use peer = new ClientConnectionFixture()
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
                     use release = new ManualResetEventSlim(false)
+                    use renderer = new CompanionRenderer()
 
                     let started =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let atlas =
-                        lazy
-                            (started.SetResult()
+                    // Stage renders run on one worker; hold the first one so the stage stays cold.
+                    let renderCompanion request =
+                        if started.TrySetResult() && not (release.Wait(TimeSpan.FromSeconds 10.)) then
+                            failtest "render was not released"
 
-                             if not (release.Wait(TimeSpan.FromSeconds 10.)) then
-                                 failtest "atlas was not released"
-
-                             CompanionEncoder.packagedAtlas.Value)
+                        renderer.Render request
 
                     let owner =
                         ClientRuntime.ClientRun(
@@ -350,7 +355,7 @@ let private journeys =
                             peer.Connection,
                             lifetime.Token,
                             (fun _ _ -> failtest "PMX is disabled"),
-                            companionGlyphAtlas = atlas,
+                            renderCompanion = renderCompanion,
                             frameCommitted = terminal.CommitFrame
                         )
 
@@ -410,11 +415,14 @@ let private journeys =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
+
                     let terminal = TestPresentation(width = 84, height = 24)
                     use peer = new ClientConnectionFixture()
                     use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    let failure = InvalidOperationException "unexpected companion atlas failure"
+                    let failure = InvalidOperationException "unexpected companion render failure"
 
                     let joined =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -451,7 +459,7 @@ let private journeys =
                             connection,
                             lifetime.Token,
                             (fun _ _ -> failtest "PMX is disabled"),
-                            companionGlyphAtlas = lazy (raise failure)
+                            renderCompanion = (fun _ -> raise failure)
                         )
 
                     try
@@ -464,127 +472,14 @@ let private journeys =
                     Expect.isTrue joined.Task.IsCompleted "the receive loop is joined"
                     Expect.isTrue closed.Task.IsCompleted "the initial connection is closed"
                 }
-            testCaseTask "hidden Braille survives a failed Chars atlas and cycles to Pixel"
-            <| fun () ->
-                task {
-                    use packs = new Packs()
-                    let defaults = ClientPreferences.defaults
-
-                    let preferences =
-                        { defaults with
-                            companion =
-                                { defaults.companion with
-                                    Display = CellDisplay.Braille
-                                }
-                        }
-
-                    ClientPreferences.save packs.Preferences preferences |> ok
-                    let terminal = TestPresentation(width = 84, height = 24)
-                    use peer = new ClientConnectionFixture()
-                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-
-                    let brokenAtlas =
-                        CompanionEncoder.atlas (fun () -> GlyphCatalog.read (Path.Combine(packs.Root, "missing.bin")))
-
-                    let firstNativePalette =
-                        TaskCompletionSource<TerminalPalette>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let avatarIs display hidden (snapshot: ClientSnapshot) =
-                        snapshot.interaction.avatar
-                        |> Option.exists (fun interaction ->
-                            snapshot.stageDisplay = StageDisplay.Companion display
-                            && interaction.uiHidden = hidden)
-
-                    let render (inputs: TerminalClientView.FrameInputs) snapshot =
-                        if inputs.renderAvatar.IsNone && avatarIs CellDisplay.Chars true snapshot then
-                            firstNativePalette.TrySetResult inputs.palette |> ignore
-
-                        TerminalClientView.prepare inputs snapshot
-
-                    let owner =
-                        ClientRuntime.ClientRun(
-                            terminal.Device,
-                            (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
-                            Some packs.Preferences,
-                            packs.Root,
-                            "main",
-                            peer.Connection,
-                            lifetime.Token,
-                            (fun _ _ -> failtest "PMX is disabled"),
-                            companionGlyphAtlas = brokenAtlas,
-                            render = render,
-                            frameCommitted = terminal.CommitFrame
-                        )
-
-                    let running = owner.Run(terminal.Attach, Seq.empty)
-
-                    let exercise () =
-                        task {
-                            let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
-                            terminal.Push "\u001bv"
-                            do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
-                            terminal.Push "m"
-                            do! terminal.WaitFor("Companion chars unavailable", lifetime.Token)
-                            do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
-
-                            Expect.isTrue
-                                (avatarIs CellDisplay.Chars true owner.State)
-                                "atlas failure preserves the hidden stage"
-
-                            Expect.isTrue (terminal.ScreenContains "[Esc show UI]") "restore remains visible"
-
-                            Expect.equal
-                                (ClientPreferences.load packs.Preferences |> ok).companion.Display
-                                CellDisplay.Chars
-                                "failed atlas leaves the saved Chars choice"
-
-                            let! actual = firstNativePalette.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-
-                            Expect.equal
-                                actual
-                                (TerminalTheme.createForBackground None)
-                                "the first fallback uses the native palette"
-
-                            terminal.Push "m"
-
-                            do!
-                                waitFor "Pixel selected with UI hidden" (fun () ->
-                                    avatarIs CellDisplay.Pixel true owner.State)
-
-                            do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
-
-                            Expect.equal
-                                (ClientPreferences.load packs.Preferences |> ok).companion.Display
-                                CellDisplay.Pixel
-                                "working fallback persisted"
-
-                            terminal.Push "m"
-
-                            do!
-                                waitFor "Braille remains available" (fun () ->
-                                    avatarIs CellDisplay.Braille true owner.State)
-
-                            Expect.equal
-                                (ClientPreferences.load packs.Preferences |> ok).companion.Display
-                                CellDisplay.Braille
-                                "display cycles between working modes"
-                        }
-
-                    let cleanup () =
-                        task {
-                            lifetime.Cancel()
-                            do! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                        }
-
-                    do! Galatea.TestSupport.withAsyncCleanup exercise cleanup
-                }
             testCaseTask "uncached image failure reaches the runtime notice and native canvas"
             <| fun () ->
                 task {
                     use packs = new Packs()
                     Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
 
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
 
                     let terminal = TestPresentation(width = 84, height = 24)
                     use peer = new ClientConnectionFixture()
@@ -675,7 +570,10 @@ let private journeys =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
+
                     let model = Path.Combine(packs.Root, "fixture.pmx")
                     File.WriteAllText(model, "synthetic injected renderer")
                     let terminal = TestPresentation(width = 84, height = 24)
@@ -826,7 +724,8 @@ let private journeys =
                 task {
                     use packs = new Packs()
 
-                    ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    |> ok
 
                     let background = 245uy, 241uy, 233uy
 
@@ -837,7 +736,7 @@ let private journeys =
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
                     let running =
-                        TerminalClient.runWithPreferences
+                        TestTerminalClient.runWithPreferences
                             presentation.Device
                             presentation.Attachments
                             (fun _ -> Ok())
@@ -1128,7 +1027,7 @@ let private journeys =
                     use restartedLifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                     let restartedRun =
-                        TerminalClient.runWithPreferences
+                        TestTerminalClient.runWithPreferences
                             restarted.Device
                             restarted.Attachments
                             (fun _ -> Ok())
@@ -1273,7 +1172,7 @@ let tests =
                                             ()
                                     })
                         }
-                    testCaseTask "companion disposal drains an in-flight cold render before releasing bitmaps"
+                    testCaseTask "companion disposal drains an in-flight cold render"
                     <| fun () ->
                         task {
                             use packs = new Packs()
@@ -1282,16 +1181,21 @@ let tests =
                             let started =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let atlas =
-                                lazy
-                                    (started.SetResult()
+                            use renderer = new CompanionRenderer()
 
-                                     if not (release.Wait(TimeSpan.FromSeconds 5.)) then
-                                         failtest "cold atlas was not released"
+                            use view =
+                                new CompanionScenario(
+                                    Some packs.Directory,
+                                    ignore,
+                                    renderFrame =
+                                        (fun request ->
+                                            started.TrySetResult() |> ignore
 
-                                     CompanionEncoder.packagedAtlas.Value)
+                                            if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                                failtest "cold render was not released"
 
-                            use view = new CompanionScenario(Some packs.Directory, ignore, glyphAtlas = atlas)
+                                            renderer.Render request)
+                                )
 
                             try
                                 view.PublishScenario(80, 24, interaction, state false)

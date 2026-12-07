@@ -6,25 +6,14 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ChatGptLocal
-open Galatea.App.Common.ResultWorkflow
 open Galatea.App.Providers
-open Galatea.App.Tools
 open Galatea.App.Transport
 open Galatea.Avatar
 open Galatea.Protocol
-open Galatea.Terminal
 open Galatea.Tui
 open Galatea.Tui.SetupWizard
 
 module internal SetupCommand =
-    let private io refuse action =
-        try
-            action ()
-        with
-        | :? InvalidDataException
-        | :? IOException
-        | :? UnauthorizedAccessException as failure -> Error(refuse failure.Message)
-
     let private querySettings (connection: IClientConnection) request cancellation =
         CliRequest.send connection cancellation (Request.Settings(CliRequest.id (), request))
 
@@ -39,20 +28,12 @@ module internal SetupCommand =
             return settingsReply reply
         }
 
-    let private offlineSettings directory =
-        io id (fun () ->
-            if
-                Galatea.HostPaths.hasDatabase (Config.storeDirectory directory)
-                || File.Exists(Config.configurationPath directory)
-            then
-                Config.load directory
-                |> Result.bind (fun config -> ClientSettings.State(directory, config).Get(None, []))
-            else
-                ClientSettings.initial directory)
-
-    let withRunning directory cancellation refuse work =
+    let private withSetupHost directory (cancellation: CancellationToken) refuse work =
         task {
-            match! SocketClientConnection.AttachRunning(directory, cancellation) with
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter(TimeSpan.FromSeconds 20.)
+
+            match! SocketClientConnection.AttachRunning(directory, deadline.Token) with
             | Error reason -> return Error(refuse reason)
             | Ok connection ->
                 use _owned =
@@ -60,57 +41,16 @@ module internal SetupCommand =
                         member _.DisposeAsync() = ValueTask(connection.Close())
                     }
 
-                return! work connection cancellation
+                return! work connection deadline.Token
         }
-
-    let private withSetupHost directory (cancellation: CancellationToken) refuse work =
-        task {
-            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            deadline.CancelAfter(TimeSpan.FromSeconds 20.)
-            return! withRunning directory deadline.Token refuse work
-        }
-
-    let updateOnHost connection cancellation version sections =
-        CliRequest.exchangeTracked
-            connection
-            cancellation
-            cancellation
-            ignore
-            (Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections)))
-
-    let updateOffline directory prepare =
-        AgentDirectory.initialize directory
-
-        result {
-            let! config, version =
-                Config.read directory |> Result.mapError SettingsWriteError.Refused
-
-            let! expected, sections =
-                prepare config version |> Result.mapError SettingsWriteError.Refused
-
-            return! ClientSettings.State(directory, config).Update(expected, sections, [])
-        }
-
-    let withSettingsWriter directory refuse offline online =
-        task {
-            match BackendDiscovery.claimSupervisor directory with
-            | Error reason when reason = BackendDiscovery.supervisorBusy -> return! online ()
-            | Error reason -> return Error(refuse reason)
-            | Ok claim ->
-                use _claim = claim
-                return offline ()
-        }
-
-    let private classifySave refresh =
-        function
-        | Error SettingsWriteError.Conflict -> Error(SaveFailure.Conflict(refresh ()))
-        | Error(SettingsWriteError.Refused reason) -> Error(SaveFailure.Refused reason)
-        | Ok settings -> Ok settings
 
     let private saveOnHost directory version sections cancellation =
         withSetupHost directory cancellation SaveFailure.Refused (fun connection cancellation ->
             task {
-                match! updateOnHost connection cancellation version sections with
+                let update =
+                    Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections))
+
+                match! CliRequest.exchangeTracked connection cancellation cancellation ignore update with
                 | Ok(ServerFrame.Reply(_, HostReply.Settings(settings))) -> return Ok settings
                 | Ok _ -> return Error(SaveFailure.Uncertain "Expected a settings reply.")
                 | Error(CliRequest.ExchangeError.HostProblem problem) ->
@@ -125,27 +65,6 @@ module internal SetupCommand =
                 | Error(CliRequest.ExchangeError.NotSent reason) -> return Error(SaveFailure.Refused reason)
                 | Error failure -> return Error(SaveFailure.Uncertain failure.text)
             })
-
-    let saveOfflineOrHost directory version sections (cancellation: CancellationToken) =
-        task {
-            cancellation.ThrowIfCancellationRequested()
-
-            return!
-                withSettingsWriter
-                    directory
-                    SaveFailure.Refused
-                    (fun () ->
-                        io SettingsWriteError.Refused (fun () ->
-                            updateOffline directory (fun _ _ -> Ok(version, sections)))
-                        |> classifySave (fun () -> offlineSettings directory))
-                    (fun () -> saveOnHost directory version sections cancellation)
-        }
-
-    let private read directory attached cancellation =
-        if attached then
-            withSetupHost directory cancellation id getSettings
-        else
-            Task.FromResult(offlineSettings directory)
 
     let private registrationPath directory custom =
         defaultArg custom (AgentDirectory.chatGptAuthPath directory)
@@ -172,7 +91,7 @@ module internal SetupCommand =
                 let previous = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
 
                 match! signIn onPrompt path consent cancellation with
-                | Error((error: Galatea.Agent.ProviderError), _) -> return LoginOutcome.Failed error.message
+                | Error(error: Galatea.Agent.ProviderError) -> return LoginOutcome.Failed error.message
                 | Ok registration ->
                     let changed = accountChanged directory path configuredPaths previous registration
 
@@ -224,7 +143,7 @@ module internal SetupCommand =
                                 })
                 | LocalRegistration custom ->
                     let! models = ChatGptLogin.models (path custom) deadline.Token
-                    return models |> Result.mapError (fun (error, _) -> error.message)
+                    return models |> Result.mapError _.message
                 | LocalApiKey(dialect, endpoint, credential) ->
                     let key =
                         match credential with
@@ -241,14 +160,14 @@ module internal SetupCommand =
             | :? UnauthorizedAccessException as error -> return Error error.Message
         }
 
-    let services directory attached : SetupWizard.Services =
+    let services directory : SetupWizard.Services =
         let prefs = Path.Combine(directory, "tui.json")
         let companions = Path.Combine(directory, "companions")
 
         let registration = registrationPath directory
 
         {
-            settings = read directory attached
+            settings = fun cancellation -> withSetupHost directory cancellation id getSettings
             writeKey = ApiKeyStore.write directory
             discardKey = ApiKeyStore.discard
             chatGptStatus = fun path -> ChatGptCredentials.localStatus DateTimeOffset.UtcNow (registration path)
@@ -257,11 +176,7 @@ module internal SetupCommand =
             models = discoverModels directory registration
             companionPacks = fun () -> CompanionCatalog.discover CancellationToken.None companions
             install = CompanionPackInstaller.installFromReleaseWithProgress companions
-            save =
-                if attached then
-                    saveOnHost directory
-                else
-                    saveOfflineOrHost directory
+            save = saveOnHost directory
             saveCompanion =
                 fun baseline edited ->
                     ClientPreferences.updateAsync prefs (fun disk ->
@@ -269,53 +184,4 @@ module internal SetupCommand =
                             { disk with companion = baseline }
                             { disk with companion = edited }
                             disk)
-            sandboxHint =
-                fun () ->
-                    if attached then
-                        None
-                    else
-                        Sandbox.require directory
-                        |> Result.toOption
-                        |> Option.isNone
-                        |> function
-                            | true when OperatingSystem.IsLinux() ->
-                                Some "Install bubblewrap (bwrap) before opening the workspace."
-                            | true when OperatingSystem.IsMacOS() -> Some "The workspace needs /usr/bin/sandbox-exec."
-                            | _ -> None
         }
-
-    let standaloneServices directory =
-        BackendDiscovery.running directory
-        |> Result.map (fun running ->
-            { services directory running.IsSome with
-                save = saveOfflineOrHost directory
-            })
-
-    let run cancellation =
-        if Console.IsInputRedirected || Console.IsOutputRedirected then
-            Task.FromResult(Error "galatea setup requires interactive stdin and stdout.")
-        else
-            match TerminalDevice.console () with
-            | Error reason -> Task.FromResult(Error reason)
-            | Ok device ->
-                task {
-                    use _device = device :?> IDisposable
-                    let directory = AgentDirectory.defaultPath ()
-                    let preferences = ClientPreferences.load (Path.Combine(directory, "tui.json"))
-
-                    match standaloneServices directory with
-                    | Error reason -> return Error reason
-                    | Ok setup ->
-                        let! result =
-                            SetupWizardRunner.run
-                                device
-                                setup
-                                (Some(Path.Combine(directory, "tui.json")))
-                                (Result.defaultValue ClientPreferences.defaults preferences)
-                                cancellation
-
-                        return
-                            result
-                            |> Result.map (Option.iter Console.WriteLine)
-                            |> Result.mapError _.Message
-                }

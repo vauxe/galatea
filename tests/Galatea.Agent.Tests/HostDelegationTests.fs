@@ -159,16 +159,19 @@ let todoTests =
     let item title status : TodoItem = { title = title; status = status }
 
     let arguments (items: TodoItem list) =
-        items
-        |> List.map (fun item -> item.title, TodoStatus.key item.status)
-        |> JsonOutput.todoArguments
+        JsonOutput.objectText
+            [
+                "items",
+                items
+                |> JsonOutput.items (fun item -> JsonOutput.todoItem item.title (TodoStatus.key item.status))
+            ]
 
     let active (f: Fixture) session =
         f.host.ObserveSession(session).Value.summary.todos
 
     let waitSteps (f: Fixture) =
         task {
-            let! idle = f.host.WhenStepsIdle within
+            let! idle = whenStepsIdle f.host f.store within
             Expect.isTrue idle "all current inline steps settled"
         }
 
@@ -325,7 +328,7 @@ let todoTests =
                     Expect.isTrue (hasResult callId ((=) reply) (f.Bodies s.id)) "the failed result is attached"
                 | state -> failtestf "Expected a failed todo task, got %O" state
 
-                Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the turn is no longer suspended"
+                Expect.equal (sessionState f s.id) (Some SessionState.Idle) "the turn is no longer suspended"
                 Expect.isNone (active f s.id) "the checklist was not changed"
             }
 

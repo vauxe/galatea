@@ -20,7 +20,7 @@ module internal SetupWizardRunner =
             let layout = SetupWizardView.layout columns rows true
 
             match SetupWizardView.viewport columns rows layout, SetupWizard.preview data wizard with
-            | Some(width, height), Some(options, pack) when companion.CanPreview(width, height, options, pack) ->
+            | Some(width, height), Some(options, pack) when companion.CanPreview(width, height, pack) ->
                 Some(width, height, options, pack)
             | _ -> None
 
@@ -37,7 +37,7 @@ module internal SetupWizardRunner =
             with
             | (Provider _ | Model _), None, (CompanionMode.Auto | CompanionMode.Character _), Some(width, height) ->
                 data.packs
-                |> List.exists (fun pack -> companion.CanPreview(width, height, data.preferences.companion, pack))
+                |> List.exists (fun pack -> companion.CanPreview(width, height, pack))
             | _ -> preview.IsSome
 
         let layout =
@@ -55,7 +55,7 @@ module internal SetupWizardRunner =
 
         let tileFrame width height pack silhouette =
             match wizard.step with
-            | Companion form when companion.CanRenderTile(width, height, form.options, pack) ->
+            | Companion form when companion.CanRenderTile(width, height, pack) ->
                 let frame silhouette =
                     companion.GalleryFrame(
                         companion.GalleryRequest(width, height, form.options, pack, silhouette, palette)
@@ -79,8 +79,7 @@ module internal SetupWizardRunner =
             | Companion form when SetupWizardView.layout columns rows false <> SetupWizardView.Tiny ->
                 let slots =
                     SetupRosterView.gallerySlots data palette wizard form columns rows
-                    |> List.filter (fun (width, height, pack, _) ->
-                        companion.CanRenderTile(width, height, form.options, pack))
+                    |> List.filter (fun (width, height, pack, _) -> companion.CanRenderTile(width, height, pack))
 
                 [
                     for invert in [ false; true ] do
@@ -95,22 +94,20 @@ module internal SetupWizardRunner =
                                     palette
                                 )
                 ]
-            | _ when wizard.attached ->
+            | _ ->
                 SetupWizard.preview data wizard
-                |> Option.filter (fun (options, pack) -> companion.CanPreview(columns, rows, options, pack))
+                |> Option.filter (fun (_, pack) -> companion.CanPreview(columns, rows, pack))
                 |> Option.map (fun (options, pack) ->
                     { companion.GalleryRequest(columns, rows, options, pack, false, palette) with
                         FitCanvas = false
                     })
                 |> Option.toList
-            | _ -> []
 
         companion.RequestGallery requests
 
     let failure effect reason =
         match effect with
         | Effect.Load id -> Msg.SettingsLoaded(id, Error reason)
-        | Effect.CheckSandbox -> Msg.OperationNotice reason
         | Effect.DiscoverPacks id -> Msg.PackScanFailed(id, reason)
         | Effect.CheckRegistration(id, _)
         | Effect.Login(id, _, _, _)
@@ -204,7 +201,6 @@ module internal SetupWizardRunner =
             match effect with
             | Effect.Load id ->
                 work (fun () -> reply (fun result -> Msg.SettingsLoaded(id, result)) (services.settings lifetime))
-            | Effect.CheckSandbox -> work (fun () -> Task.FromResult(Msg.SandboxChecked(services.sandboxHint ())))
             | Effect.DiscoverPacks id ->
                 work (fun () ->
                     let packs, diagnostics = services.companionPacks ()
@@ -284,198 +280,3 @@ module internal SetupWizardRunner =
 
                 preferenceWriter.Enqueue((fun () -> services.saveCompanion baseline options), deliver)
                 |> track
-
-    let runWith attach (device: ITerminalDevice) services preferencesPath preferences cancellation =
-        task {
-            use lifetime =
-                CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
-
-            let themes =
-                VsCodeTheme.directory preferencesPath
-                |> VsCodeTheme.discover
-                |> fst
-                |> VsCodeTheme.catalog
-
-            let mutable data =
-                {
-                    settings = None
-                    preferences = preferences
-                    packs = []
-                }
-
-            let initial, effects = SetupWizard.start false data
-            let mutable wizard = initial
-            let mutable finished = false
-            let mutable palette = TerminalTheme.createForBackground None
-
-            let ready =
-                TaskCompletionSource<UiApp>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-            let mutable report: string option = None
-            let workers = ConcurrentDictionary<Task, byte>()
-
-            let track (work: Task) =
-                if workers.TryAdd(work, 0uy) then
-                    work.ContinueWith(
-                        Action<Task>(fun finished -> workers.TryRemove finished |> ignore),
-                        CancellationToken.None,
-                        TaskContinuationOptions.ExecuteSynchronously
-                        ||| TaskContinuationOptions.NotOnFaulted,
-                        TaskScheduler.Default
-                    )
-                    |> ignore
-
-            let invalidate () =
-                if ready.Task.IsCompletedSuccessfully then
-                    ready.Task.Result.Invalidate()
-
-            let companion = new CompanionView(invalidate)
-            let director = AvatarDirectorRunner(AvatarDirector.defaultSleepSeconds)
-            let preferenceWriter = new ClientPreferences.Writer()
-            let environment = TerminalCapabilities.environment device None
-
-            let clipboardWriter =
-                new ClientClipboard.ClipboardWriter(
-                    (fun text token ->
-                        ClientClipboard.copyText environment ready.Task.Result.ClipboardWriter text token),
-                    lifetime.Token
-                )
-
-            let worker =
-                Worker(
-                    services,
-                    (fun action token ->
-                        task {
-                            let! ui = ready.Task.WaitAsync token
-                            let! _ = ui.PostAsync(action, token)
-                            return ()
-                        }),
-                    (fun action -> ready.Task.IsCompletedSuccessfully && ready.Task.Result.TryPost action),
-                    (fun text token -> clipboardWriter.Write(text, token)),
-                    track,
-                    lifetime.Token,
-                    preferenceWriter
-                )
-
-            let dispatch =
-                let rec dispatch message =
-                    if not finished then
-                        let old = wizard
-                        let next, updated, work, outcome = SetupWizard.update data message wizard
-                        wizard <- next
-                        data <- updated
-
-                        match outcome with
-                        | Continue -> ()
-                        | ModelSaved(settings, provider, model, _, restart) ->
-                            report <-
-                                Some(
-                                    $"Model saved · %s{provider}/%s{model}."
-                                    + (settings.provider_readiness.TryFind provider
-                                       |> Option.map (fun ready -> " " + ready.status + ".")
-                                       |> Option.defaultValue "")
-                                    + (if restart then
-                                           " If the host used the previous ChatGPT account, restart it to use the new account."
-                                       else
-                                           "")
-                                )
-
-                            finished <- true
-                        | PreferencesSaved _ -> ()
-                        | CredentialClosed _
-                        | Cancel -> finished <- true
-
-                        let ui = ready.Task.Result
-
-                        if finished then
-                            ui.Stop()
-                        else
-                            SetupWizard.focusAfter data (Some message) (Some old) next
-                            |> Option.iter ui.Focus
-
-                            for effect in work do
-                                worker.Run(effect, dispatch)
-
-                            ui.Invalidate()
-
-                dispatch
-
-            let ui =
-                UiApp(
-                    device,
-                    (fun () ->
-                        let struct (columns, rows) = device.Size
-
-                        {
-                            Element = view id columns rows palette companion dispatch data wizard
-                            Theme = TerminalTheme.theme palette
-                            SelectionStyle = TerminalTheme.selectionStyle palette
-                            LayoutPrepared = ignore
-                        }),
-                    onCopyFrameText = (Msg.CopyFrameText >> dispatch),
-                    pointerScope = (fun () -> SetupWizard.pointerScope wizard),
-                    capabilitiesChanged =
-                        (fun capabilities ->
-                            palette <- TerminalTheme.resolveWith themes data.preferences.theme capabilities
-                            companion.ConfigureTerminal capabilities),
-                    userActivity = director.NotifyUserActivity,
-                    beforeFrame =
-                        (fun () ->
-                            companion.BeforeFrame() |> Option.iter (Msg.OperationNotice >> dispatch)
-                            let struct (columns, rows) = device.Size
-
-                            let performance = director.Publish(DirectorInput.setup wizard)
-
-                            prepare columns rows palette companion performance data wizard
-                            true),
-                    frameCommitted = snd attach
-                )
-
-            ready.SetResult ui
-
-            let! result =
-                task {
-                    try
-                        fst attach ui
-                        let running = ui.RunAsync lifetime.Token
-
-                        for effect in effects do
-                            worker.Run(effect, dispatch)
-
-                        do! running
-                        return Ok report
-                    with
-                    | :? OperationCanceledException when lifetime.IsCancellationRequested -> return Ok report
-                    // boundary: Release setup workers and the renderer before returning a terminal failure.
-                    | failure -> return Error failure
-                }
-
-            finished <- true
-            let mutable outcome = result
-
-            let join (work: unit -> Task) =
-                task {
-                    try
-                        do! work ()
-                    with
-                    | :? OperationCanceledException -> ()
-                    // boundary: Drain all setup resources while preserving the terminal failure.
-                    | failure when Result.isOk outcome -> outcome <- Error failure
-                    | _ -> ()
-                }
-
-            do! join lifetime.CancelAsync
-            do! join clipboardWriter.Close
-            do! join preferenceWriter.Close
-
-            while not workers.IsEmpty do
-                for work in workers.Keys do
-                    do! join (fun () -> work)
-                    workers.TryRemove work |> ignore
-
-            do! join (fun () -> (companion :> IAsyncDisposable).DisposeAsync().AsTask())
-            return outcome
-        }
-
-    let run device services preferencesPath preferences cancellation =
-        runWith (ignore, ignore) device services preferencesPath preferences cancellation

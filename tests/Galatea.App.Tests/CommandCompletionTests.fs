@@ -13,8 +13,7 @@ let private choice name =
 
 let private choices = [ choice "copy"; choice "compact"; choice "continue" ]
 
-let private update query =
-    CommandCompletion.updateQuery query choices
+let private update query = CommandCompletion.ofQuery query choices
 
 let private existingTests =
     [
@@ -51,52 +50,31 @@ let private existingTests =
 
                 testCase "querying matches choices by prefix, description, and subsequence"
                 <| fun _ ->
-                    let initial = CommandCompletion.empty |> update "co"
+                    let initial = update "co"
 
                     Expect.equal
                         (CommandCompletion.matches initial |> List.map _.name)
                         [ "compact"; "continue"; "copy" ]
                         "prefix matches rank in order"
 
-                    let narrowed = initial |> update "cm"
+                    let narrowed = update "cm"
 
                     Expect.equal
                         (CommandCompletion.selected narrowed |> Option.map _.name)
                         (Some "compact")
                         "subsequence matches choice characters"
 
-                    let exact = initial |> update "copy"
+                    let exact = update "copy"
 
                     Expect.equal
                         (CommandCompletion.selected exact |> Option.map _.name)
                         (Some "copy")
                         "exact match selects case-insensitively"
 
-                    let slashQuery = initial |> update "/copy"
+                    let slashQuery = update "/copy"
 
                     Expect.isEmpty (CommandCompletion.matches slashQuery) "leading slash is not stripped in omni search"
 
-                testCase "updating query preserves selected choice when choices reorder"
-                <| fun _ ->
-                    let reordered =
-                        CommandCompletion.empty
-                        |> update ""
-                        |> CommandCompletion.select 1
-                        |> CommandCompletion.updateQuery "" [ choice "continue"; choice "copy"; choice "compact" ]
-
-                    Expect.equal
-                        (CommandCompletion.selected reordered |> Option.map _.name)
-                        (Some "continue")
-                        "empty re-query retains selected identity across reorder"
-
-                    let removed =
-                        reordered
-                        |> CommandCompletion.updateQuery "" [ choice "copy"; choice "compact" ]
-
-                    Expect.equal
-                        (CommandCompletion.selected removed |> Option.map _.name)
-                        (Some "compact")
-                        "removing selected choice resets selection to top"
             ]
     ]
 
@@ -147,7 +125,9 @@ module private Presentation =
 
                     for query in [ ""; "shared" ] do
                         Expect.equal
-                            (CommandCompletion.filterChoices query choices |> List.map _.name)
+                            (CommandCompletion.ofQuery query choices
+                             |> CommandCompletion.matches
+                             |> List.map _.name)
                             [ "Alpha"; "beta"; "Zulu" ]
                             "equal scores use A-Z"
                 testCase "slash hides unavailable commands but explicit names retain their refusal"

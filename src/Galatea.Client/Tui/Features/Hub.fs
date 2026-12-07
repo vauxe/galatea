@@ -620,14 +620,14 @@ module internal Hub =
                 yield actionBar
 
             yield
-                renderMenuHint
-                    frame
-                    (if browser.confirmation.IsSome && frame.request.IsSome then
-                         ""
-                     elif browser.confirmation.IsSome then
-                         "Tab switch · Enter confirm focused"
-                     else
-                         "↑↓ select · Enter open · ←→ children · n new · d delete · / search")
+                menuHint (
+                    if browser.confirmation.IsSome && frame.request.IsSome then
+                        ""
+                    elif browser.confirmation.IsSome then
+                        "Tab switch · Enter confirm focused"
+                    else
+                        "↑↓ select · Enter open · ←→ children · n new · d delete · / search"
+                )
         }
 
     let presentation frame width browser =

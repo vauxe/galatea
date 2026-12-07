@@ -274,8 +274,7 @@ module internal Raster =
                 over target ix iy (color * (float32 count / 16.f)))
 
 /// A single render owner holds decoded bitmaps and immutable encoded frames.
-type CompanionRenderer
-    internal (capacity: int, templates: Lazy<GlyphFitter.Template array>, ?maxCachedFrameBytes: int64) =
+type CompanionRenderer internal (capacity: int, ?maxCachedFrameBytes: int64) =
 
     do
         if capacity < 1 then
@@ -510,7 +509,7 @@ type CompanionRenderer
                 | ValueNone -> RectI(0, 0, req.Columns, req.Rows)
 
             CompanionEncoder.encodeRegion
-                templates
+                CompanionEncoder.packagedAtlas
                 working
                 placement
                 req.CellPixelWidth
@@ -528,7 +527,7 @@ type CompanionRenderer
 
             TerminalFrame.Image cells, size
 
-    new(?maxCachedFrames: int) = new CompanionRenderer(defaultArg maxCachedFrames 64, CompanionEncoder.packagedAtlas)
+    new(?maxCachedFrames: int) = new CompanionRenderer(capacity = defaultArg maxCachedFrames 64)
 
     member _.CacheHits = hits
     member _.CacheMisses = misses

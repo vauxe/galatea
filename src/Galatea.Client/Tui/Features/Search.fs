@@ -8,27 +8,24 @@ module internal Search =
     let private whitespace =
         Regex(@"\s+", RegexOptions.CultureInvariant ||| RegexOptions.NonBacktracking)
 
-    let view (context: PanelRenderContext<SearchMsg>) loading dismiss copy (local: SearchState) =
-        let dispatch = context.dispatch
-        let submit () = dispatch (SearchMsg.Submit None)
-        let edit = SearchMsg.Edit >> dispatch
+    let view (frame: PanelRenderFrame) loading (local: SearchState) =
+        let dispatch = PanelWidgets.renderDispatch frame
+        let send = PanelMsg.Search >> PanelWidgets.send frame
+        let dismiss () = dispatch ClientAction.Escape
+        let copy = ClientAction.Copy >> dispatch
+
+        let submit () =
+            dispatch (ClientAction.SearchHistory None)
+
+        let edit = SearchMsg.Edit >> send
         let editor = local.query
 
         let entry =
             Ui.editor
-                {
-                    Editor = editor
-                    OnChange = edit
-                    Prompt = " ⌕ "
-                    PromptStyle = TerminalTheme.foreground context.palette.Accent
-                    ShowPlaceholderWhenFocused = false
+                { Ui.lineInput frame.palette " ⌕ " editor edit with
                     Placeholder = "Type to filter…"
-                    Wrap = false
-                    Multiline = false
-                    MinimumRows = 1
-                    MaximumRows = 1
                 }
-            |> Ui.key (context.scope.key "query")
+            |> Ui.key (frame.panel.ControlKey "query")
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureEditing
                     editor
@@ -76,7 +73,7 @@ module internal Search =
                             if found < 0 then
                                 start <- label.Length
                             else
-                                let palette = context.palette
+                                let palette = frame.palette
 
                                 let background =
                                     if local.selected = Some result.id || (local.selected.IsNone && row = 0) then
@@ -102,8 +99,9 @@ module internal Search =
 
                 let activate () =
                     match result.record with
-                    | Some record -> dispatch (SearchMsg.Reveal(record, result.id))
-                    | None -> dispatch SearchMsg.Unavailable
+                    | Some record ->
+                        dispatch (ClientAction.RevealSearchResult(HistoryTarget.displayed record result.id))
+                    | None -> dispatch (ClientAction.Notice "The full message for this result is unavailable.")
 
                 result.id, label, activate)
 
@@ -115,34 +113,33 @@ module internal Search =
                     yield
                         Ui.horizontal
                             [
-                                Ui.styled (TerminalTheme.fieldLabel context.palette) "Query" |> Ui.fixedWidth 6
-                                entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
-                                ClientChrome.hintControl context.palette (context.scope.key "submit") "Search" submit
+                                Ui.styled (TerminalTheme.fieldLabel frame.palette) "Query" |> Ui.fixedWidth 6
+                                entry |> TerminalTheme.inputWell frame.palette |> Ui.fillWidth
+                                ClientChrome.hintControl frame.palette (frame.panel.ControlKey "submit") "Search" submit
                             ]
                         |> Ui.fixedHeight 1
                     if not loading && entries.IsEmpty then
                         if cursor.IsSome then
-                            yield
-                                PanelWidgets.note context.palette "Search incomplete. Continue to search older history."
+                            yield PanelWidgets.note frame.palette "Search incomplete. Continue to search older history."
                         elif local.page.IsSome then
-                            yield PanelWidgets.note context.palette "No matching messages."
+                            yield PanelWidgets.note frame.palette "No matching messages."
                         else
-                            yield PanelWidgets.note context.palette "Type a keyword and press Enter to search."
+                            yield PanelWidgets.note frame.palette "Type a keyword and press Enter to search."
 
                     if not entries.IsEmpty then
                         yield
-                            PanelWidgets.listWithStyles
-                                (context.scope.key "results")
-                                (max 1 (context.height - (if cursor.IsSome then 2 else 1)))
+                            PanelWidgets.list
+                                (frame.panel.ControlKey "results")
+                                (max 1 (frame.height - (if cursor.IsSome then 2 else 1)))
                                 local.selected
-                                (SearchMsg.Select >> dispatch)
+                                (SearchMsg.Select >> send)
                                 (Map.ofSeq ranges)
                                 []
                                 results
                     for value in Option.toList cursor do
                         yield
-                            PanelWidgets.button context.scope "more-results" "More results" (fun () ->
-                                dispatch (SearchMsg.Submit(Some value)))
+                            PanelWidgets.button frame.panel.keyScope "more-results" "More results" (fun () ->
+                                dispatch (ClientAction.SearchHistory(Some value)))
                 ]
             pinnedActions = []
             readers = Map.empty

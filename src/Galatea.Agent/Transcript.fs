@@ -37,27 +37,3 @@ module Transcript =
         | MessageBody.Notice text -> [ "[notice]"; text ]
 
     let formatBody body = lines body |> String.concat "\n"
-
-    let private role =
-        function
-        | MessageBody.Input(Source.User, _) -> "user"
-        | MessageBody.Input(Source.Peer(PeerOrigin.Session(SessionId id)), _) -> "session:" + id
-        | MessageBody.Input(Source.Peer(PeerOrigin.Group(GroupId id)), _) -> "group:" + id
-        | MessageBody.Input(Source.Task(TaskId id), _) -> "task:" + id
-        | MessageBody.Input(Source.System name, _) -> "system:" + name
-        | MessageBody.Assistant _ -> "assistant"
-        | MessageBody.Result _ -> "tool"
-        | MessageBody.Summary _ -> "summary"
-        | MessageBody.Notice _ -> "notice"
-
-    let formatMessages (messages: Message list) =
-        messages
-        |> List.mapi (fun index message ->
-            let (MessageId messageId) = message.id
-            let timestamp = message.at.ToString("O")
-
-            let header =
-                $"### [%d{index + 1}] %s{role message.body} (%s{messageId}, %s{timestamp})"
-
-            String.concat "\n" (header :: lines message.body))
-        |> String.concat "\n\n"

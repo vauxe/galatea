@@ -43,14 +43,13 @@ let private settings =
     }
 
 let private instructionsFor data work tools raw instructions =
-    AgentInstructions.build
-        data
-        { settings with
-            workspace = Workspace.Dir(work, WorkspaceAccess.ReadWrite)
-            rawPrompt = raw
-            instructions = instructions
-        }
-        tools
+    { settings with
+        workspace = Workspace.Dir(work, WorkspaceAccess.ReadWrite)
+        rawPrompt = raw
+        instructions = instructions
+    }
+    |> fun settings -> InstructionKey.create settings tools
+    |> AgentInstructions.buildKey data
 
 let private session =
     {
@@ -123,7 +122,16 @@ let private activePath (view: SessionView) =
         |> List.map (fun stored -> stored.message.id, stored.message)
         |> Map.ofList
 
-    Context.path messages view.session.head
+    // From the head back to the latest Summary, oldest first.
+    let rec walk current acc =
+        match current |> Option.bind (fun id -> Map.tryFind id messages) with
+        | None -> acc
+        | Some message ->
+            match message.body with
+            | MessageBody.Summary _ -> message :: acc
+            | _ -> walk message.parent (message :: acc)
+
+    walk view.session.head []
     @ (view.chain |> List.filter _.queued |> List.map _.message)
 
 let private observe stepping (view: SessionView) =
@@ -967,13 +975,27 @@ let private projectionTests =
                     }
                     |> Arb.fromGen
 
+                let slice (text: string) offset window =
+                    let bytes = Text.Encoding.UTF8.GetBytes text
+                    let start = int offset
+
+                    BackendProjection.validTextRange offset window
+                    |> Result.bind (fun () ->
+                        BackendProjection.sliceWindow
+                            (RecordId.create "e")
+                            RecordField.Text
+                            offset
+                            window
+                            (int64 bytes.Length)
+                            bytes
+                            start
+                            (bytes.Length - start))
+
                 Check.One(
                     properties,
                     Prop.forAll arbitrary (fun (text, window) ->
                         let rec collect offset acc =
-                            match
-                                BackendProjection.slice (RecordId.create "e") RecordField.Text text offset window
-                            with
+                            match slice text offset window with
                             | Error reason -> failtest reason
                             | Ok slice ->
                                 Expect.isTrue
@@ -1076,7 +1098,7 @@ let private projectionTests =
 
                 Expect.equal
                     planning.options
-                    [ BackendProjection.denyAnswer; BackendProjection.approveAnswer ]
+                    [ QuestionSnapshot.denyAnswer; QuestionSnapshot.approveAnswer ]
                     "Plan allows this prompt once"
 
                 Expect.isFalse (planning.text.Contains "Always allow") "Plan omits the rule suggestion"
@@ -1100,7 +1122,7 @@ let private projectionTests =
 
                 Expect.contains
                     (question PermissionMode.Ask).options
-                    BackendProjection.alwaysAnswer
+                    QuestionSnapshot.alwaysAnswer
                     "Ask still offers a persistent rule"
 
             testCase "host shell warnings survive long arguments, live delivery and reattachment"
@@ -1578,7 +1600,13 @@ let private projectionTests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        store.PostGroupMessage(gid, None, "wake", Galatea.Agent.GroupDispatch.All, at)
+                        store.PostGroupMessage(
+                            gid,
+                            Galatea.Agent.GroupStore.GroupPoster.User,
+                            "wake",
+                            Galatea.Agent.GroupDispatch.All,
+                            at
+                        )
                         |> Result.defaultWith failtest
                         |> ignore
 
@@ -2251,9 +2279,13 @@ let private todoJourney =
                                 id = id
                                 name = "todo"
                                 arguments =
-                                    items
-                                    |> List.map (fun item -> item.title, item.status.key)
-                                    |> JsonOutput.todoArguments
+                                    JsonOutput.objectText
+                                        [
+                                            "items",
+                                            items
+                                            |> JsonOutput.items (fun item ->
+                                                JsonOutput.todoItem item.title item.status.key)
+                                        ]
                             }
                         ]
                     )
@@ -3616,7 +3648,9 @@ let private e2eTests =
                                         "Session instructions follow the user file and precede project guidance"
 
                                     Expect.isFalse
-                                        ((Transcript.formatMessages request.messages).Contains supplemental)
+                                        (request.messages
+                                         |> List.exists (fun message ->
+                                             (Transcript.formatBody message.body).Contains supplemental))
                                         "the prefix is separate from message history"
 
                                     model.Reply("continuation summary", [])
@@ -5534,24 +5568,26 @@ let private summaryTests =
                             runtime.TryStart(running.id, false) |> ignore
 
                     try
-                        let query =
-                            { SessionsQuery.empty with
-                                session_id = Some(BackendProjection.sessionText running.id)
-                                state = Some SessionRunState.Running
-                            }
+                        let runningState (page: SessionPage) =
+                            page.entries
+                            |> List.find (fun entry ->
+                                entry.snapshot.session = BackendProjection.sessionText running.id)
+                            |> _.snapshot.state
 
                         let page, _ =
                             traceStoreQueries changeDuringIndex store (fun () ->
-                                service.SessionPage query |> Result.defaultWith failtest)
+                                service.SessionPage SessionsQuery.empty |> Result.defaultWith failtest)
 
                         Expect.isTrue invalidated "a committed write invalidated the captured index"
-                        Expect.isEmpty page.entries "the page uses its captured stepping snapshot"
-                        let next = service.SessionPage query |> Result.defaultWith failtest
 
                         Expect.equal
-                            (List.exactlyOne next.entries).snapshot.state
-                            SessionRunState.Running
-                            "the next page observes the new state"
+                            (runningState page)
+                            SessionRunState.Idle
+                            "the page uses its captured stepping snapshot"
+
+                        let next = service.SessionPage SessionsQuery.empty |> Result.defaultWith failtest
+
+                        Expect.equal (runningState next) SessionRunState.Running "the next page observes the new state"
                     finally
                         runtime.EndStep(running.id, true, false) |> ignore
 
@@ -5626,19 +5662,12 @@ let private summaryTests =
                             ((TaskState.Active(ActiveTaskState.WaitingForPermission(Some tree.path))))
 
                         let list query =
-                            match
-                                (AgentRequests.handle service (Request.Sessions("batch", query)) CancellationToken.None)
-                                    .GetAwaiter()
-                                    .GetResult()
-                            with
-                            | Ok(ServerFrame.Reply("batch", HostReply.Sessions(page))) -> page
-                            | other -> failtestf "Expected Session page, got %O" other
+                            service.SessionPage(query, 7) |> Result.defaultWith failtest
 
                         try
                             let query =
                                 { SessionsQuery.empty with
                                     query = Some "batch-"
-                                    page_size = Some 7
                                 }
 
                             let page, queries = countStoreQueries store (fun () -> list query)
@@ -5671,17 +5700,12 @@ let private summaryTests =
 
                             let next = list { query with cursor = page.cursor }
 
-                            let filtered =
-                                list
-                                    { query with
-                                        directory = Some tree.path
-                                        attention_only = true
-                                    }
+                            let filtered = list { query with attention_only = true }
 
                             Expect.equal
                                 (filtered.entries |> List.map _.snapshot)
                                 [ first ]
-                                "workspace and waiting filters agree with the page"
+                                "the waiting filter agrees with the page"
 
                             Expect.equal
                                 (next.entries |> List.map _.snapshot.session)
@@ -5733,13 +5757,13 @@ let private summaryTests =
                         try
                             let page, _ =
                                 traceStoreQueries trace store (fun () ->
-                                    service.SessionPage
+                                    service.SessionPage(
                                         { SessionsQuery.empty with
-                                            state = None
                                             include_ended = true
-                                            page_size = Some 3
                                             cursor = Some cursor
-                                        }
+                                        },
+                                        3
+                                    )
                                     |> Result.defaultWith failtest)
 
                             page, steps, statement
@@ -5794,12 +5818,13 @@ let private summaryTests =
 
                     let rec unicodePages cursor =
                         let page =
-                            service.SessionPage
+                            service.SessionPage(
                                 { SessionsQuery.empty with
                                     query = Some "tie-"
-                                    page_size = Some 1
                                     cursor = cursor
-                                }
+                                },
+                                1
+                            )
                             |> Result.defaultWith failtest
 
                         page.entries.Head.snapshot.session
@@ -5914,7 +5939,7 @@ let private summaryTests =
 
                     append probe 1. (user (String('x', 600) + "buried preview")) |> ignore
 
-                    let capture q =
+                    let capture size q =
                         let mutable indexSql = ""
 
                         let page, _ =
@@ -5928,13 +5953,14 @@ let private summaryTests =
                                     then
                                         indexSql <- sql)
                                 store
-                                (fun () -> list q)
+                                (fun () -> service.SessionPage(q, size) |> Result.defaultWith failtest)
 
                         Expect.isNonEmpty indexSql "observed the index query"
                         page, indexSql
 
                     let _, sql =
                         capture
+                            30
                             { SessionsQuery.empty with
                                 query = Some ""
                             }
@@ -5946,9 +5972,9 @@ let private summaryTests =
                     for needle in [ "wanted"; "needle"; "buried preview" ] do
                         let page, sql =
                             capture
+                                1
                                 { SessionsQuery.empty with
                                     query = Some needle
-                                    page_size = Some 1
                                 }
 
                         Expect.stringContains sql "listing_search" "text search loads search facts"
@@ -5994,8 +6020,18 @@ let private summaryTests =
                         let session, log, tasks = store.Observe id |> Option.get
                         let view = BackendProjection.ofLog session log tasks
                         let opened = service.ReadDetail id |> Option.get
-                        let estimate = Some(service.Host.EstimateContext(session, activePath view))
-                        Expect.equal opened.context.estimated_tokens estimate "opening loads the active path"
+                        // The live request prefix and an estimate over the projected active path are the oracle.
+                        let context = service.Host.Runtime.ContextView id
+                        let request = (service.Host.PreviewRequest id).Value.request
+
+                        let estimate =
+                            Context.estimateInput
+                                context.ReportedInputAnchor
+                                request.instructions.Length
+                                request.tools
+                                (Context.applyMicrocompact context.Compaction (activePath view))
+
+                        Expect.equal opened.context.estimated_tokens (Some estimate) "opening loads the active path"
                         Expect.equal row.snapshot (SessionSummary.ofDetail opened) "list and detail agree"
 
                     let row (session: Session) =
@@ -6111,7 +6147,10 @@ let private configTests =
                                 CancellationToken.None
                             )
 
-                        let current = service.Host.CreateSession settings |> Result.defaultWith failtest
+                        let current =
+                            service.Host.CreateSession(service.Store, settings)
+                            |> Result.defaultWith failtest
+
                         let (SessionId id) = current.id
 
                         let call =
@@ -7102,7 +7141,8 @@ let private asyncDeletionTests =
                                 )
 
                             let create () =
-                                service.Host.CreateSession
+                                service.Host.CreateSession(
+                                    service.Store,
                                     { settings with
                                         workspace =
                                             Galatea.Agent.Workspace.Dir(
@@ -7113,6 +7153,7 @@ let private asyncDeletionTests =
                                         rawPrompt = false
                                         tools = set [ "probe" ]
                                     }
+                                )
                                 |> Result.defaultWith failtest
 
                             let root = create ()
@@ -8095,7 +8136,7 @@ let private shellHostTests =
                             let session, _, position = acceptedOf first
                             let! _ = client.Idle(session, position + 1L)
 
-                            let preview () =
+                            let context () =
                                 task {
                                     match!
                                         client.Ask(
@@ -8103,24 +8144,54 @@ let private shellHostTests =
                                                 Guid.NewGuid().ToString("N"),
                                                 {
                                                     session = session
-                                                    view = HistoryReadView.RequestPreview 0
+                                                    view = HistoryReadView.Context
                                                 }
                                             )
                                         )
                                     with
-                                    | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RequestPreview page)) ->
-                                        return page
-                                    | other -> return failtestf "expected preview, got %O" other
+                                    | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.Context breakdown)) ->
+                                        return breakdown
+                                    | other -> return failtestf "expected context, got %O" other
                                 }
 
-                            let shell (request: ModelRequest) =
-                                request.tools |> List.find (fun spec -> spec.name = "shell")
+                            let shellCatalog () =
+                                task {
+                                    match!
+                                        client.Ask(
+                                            Request.Settings(
+                                                Guid.NewGuid().ToString("N"),
+                                                SettingsRequest.Capabilities(
+                                                    CapabilityQuery.create
+                                                        {
+                                                            session_id = Some session
+                                                            profile = None
+                                                            query = "shell"
+                                                            page_size = 20
+                                                            cursor = None
+                                                        }
+                                                    |> Result.defaultWith (invalidArg "query")
+                                                )
+                                            )
+                                        )
+                                    with
+                                    | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
+                                        let tool = page.entries |> List.find (fun entry -> entry.name = "shell")
+                                        Expect.isTrue tool.selected "shell stays selected"
+                                        return tool.description
+                                    | other -> return failtestf "expected capabilities, got %O" other
+                                }
+
+                            let tool name (request: ModelRequest) =
+                                request.tools |> List.find (fun spec -> spec.name = name)
 
                             let offered spec =
                                 use schema = JsonDocument.Parse (spec: ToolSpec).schema
                                 schema.RootElement.GetProperty("properties").TryGetProperty "unsandboxed" |> fst
 
-                            Expect.equal (offered (shell model.Requests.Head)) initiallyEnabled "initial shell schema"
+                            Expect.equal
+                                (offered (tool "shell" model.Requests.Head))
+                                initiallyEnabled
+                                "initial shell schema"
 
                             if operation = "update" then
                                 File.WriteAllText(
@@ -8139,19 +8210,25 @@ let private shellHostTests =
                                 ()
 
                             for enabled in [ not initiallyEnabled; initiallyEnabled ] do
-                                let! frozen = preview ()
+                                let! frozen = context ()
 
-                                Expect.isTrue
-                                    frozen.preview_at_current_head.prefix_frozen
-                                    "previous request froze instructions"
-
-                                Expect.isTrue
-                                    frozen.preview_at_current_head.anchored_to_reported
-                                    "previous turn reported usage"
+                                Expect.isTrue frozen.anchored_to_reported "previous turn reported usage"
 
                                 let beforeChange = client.Received.Length
-                                let marker = sprintf "new fixture instructions %b" enabled
+                                // Distinct lengths make a rendered guide change visible in the instruction estimate.
+                                let marker =
+                                    sprintf
+                                        "new fixture instructions %b %s"
+                                        enabled
+                                        (String('x', (if enabled then 256 else 512)))
+
                                 File.WriteAllText(guide, marker)
+                                let! unchanged = context ()
+
+                                Expect.equal
+                                    unchanged.system_instructions_tokens
+                                    frozen.system_instructions_tokens
+                                    "previous request froze instructions"
 
                                 if operation = "update" then
                                     let! _ = updateShellPolicy client enabled []
@@ -8199,53 +8276,16 @@ let private shellHostTests =
                                         after = beforeChange
                                     )
 
-                                let! refreshed = preview ()
-
-                                if operation = "update" then
-                                    let skill (page: RequestPreviewSnapshot) =
-                                        page.tools |> List.find (fun spec -> spec.label = "skill")
-
-                                    Expect.equal (skill refreshed) (skill frozen) "shell refresh did not rescan skills"
-
-                                let head = refreshed.preview_at_current_head
-                                Expect.isFalse head.prefix_frozen "previous instructions discarded"
-                                Expect.isFalse head.anchored_to_reported "previous usage anchor invalidated"
+                                let! refreshed = context ()
+                                Expect.isFalse refreshed.anchored_to_reported "previous usage anchor invalidated"
 
                                 Expect.notEqual
-                                    head.instructions.sha256
-                                    frozen.preview_at_current_head.instructions.sha256
-                                    "preview rendered the new instructions"
+                                    refreshed.system_instructions_tokens
+                                    frozen.system_instructions_tokens
+                                    "previous instructions discarded"
 
-                                let previewShell = refreshed.tools |> List.find (fun tool -> tool.label = "shell")
-
-                                match!
-                                    client.Ask(
-                                        Request.Settings(
-                                            "catalog-" + string enabled,
-                                            SettingsRequest.Capabilities(
-                                                CapabilityQuery.create
-                                                    {
-                                                        session_id = Some session
-                                                        profile = None
-                                                        query = "shell"
-                                                        page_size = 20
-                                                        cursor = None
-                                                    }
-                                                |> Result.defaultWith (invalidArg "query")
-                                            )
-                                        )
-                                    )
-                                with
-                                | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
-                                    let tool = page.entries |> List.find (fun entry -> entry.name = "shell")
-
-                                    Expect.equal
-                                        (tool.description.Contains "unsandboxed")
-                                        enabled
-                                        "catalog description"
-
-                                    Expect.isTrue tool.selected "shell stays selected"
-                                | other -> failtestf "expected capabilities, got %O" other
+                                let! description = shellCatalog ()
+                                Expect.equal (description.Contains "unsandboxed") enabled "catalog description"
 
                                 if operation = "read" then
                                     let! reloaded = shellHostSettings client SettingsRequest.Reload
@@ -8256,11 +8296,11 @@ let private shellHostTests =
                                         reloaded.config.permissions
                                         "reload and update agree with the first read"
 
-                                    let! resulting = preview ()
+                                    let! resulting = shellCatalog ()
 
                                     Expect.equal
-                                        (resulting.tools |> List.find (fun tool -> tool.label = "shell")).schema.sha256
-                                        previewShell.schema.sha256
+                                        resulting
+                                        description
                                         "reload and update keep the shell schema in sync"
 
                                 model.Reply("done", [])
@@ -8268,27 +8308,19 @@ let private shellHostTests =
                                 let _, _, sequence = acceptedOf receipt
                                 let! _ = client.Idle(session, sequence + 1L)
                                 let request = List.last model.Requests
-                                let spec = shell request
-                                Expect.equal (offered spec) enabled "next turn uses the updated schema"
-
-                                let digest =
-                                    Galatea.App.Common.Utf8.encode
-                                    >> Galatea.App.Common.ContentDigest.compute
-                                    >> Galatea.App.Common.ContentDigest.toText
 
                                 Expect.equal
-                                    previewShell.schema.sha256
-                                    (digest spec.schema)
-                                    "preview matches model schema"
+                                    (offered (tool "shell" request))
+                                    enabled
+                                    "next turn uses the updated schema"
 
-                                Expect.equal
-                                    head.instructions.sha256
-                                    (digest request.instructions)
-                                    "preview matches model instructions"
+                                if operation = "update" then
+                                    Expect.equal
+                                        (tool "skill" request)
+                                        (tool "skill" model.Requests.Head)
+                                        "shell refresh did not rescan skills"
 
                                 Expect.stringContains request.instructions marker "new guide is frozen"
-
-
                         })
 
             testCaseTask "failed required MCP updates and reloads still refresh the root shell and frozen instructions"
@@ -8870,7 +8902,7 @@ let private batchStorageTests =
                         create other "unrelated" 3. |> ignore
                         let grouped = create work "grouped" 4.
                         let closed = create work "closed" 5.
-                        service.CloseSession closed.id |> ignore
+                        service.Host.Close closed.id |> ignore
 
                         service.Host.CreateGroup(
                             GroupId "g",
@@ -8897,6 +8929,7 @@ let private batchStorageTests =
                     task {
                         let root =
                             service.Host.CreateSession(
+                                service.Store,
                                 { settings with
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
@@ -8926,19 +8959,11 @@ let private batchStorageTests =
                                 }
                             | _ -> failtest "expected message"
 
-                        let! initial =
-                            send (
-                                Request.Sessions(
-                                    "before",
-                                    { SessionsQuery.empty with
-                                        session_id = Some id
-                                    }
-                                )
-                            )
+                        let! initial = send (Request.Sessions("before", SessionsQuery.empty))
 
                         match initial with
                         | ServerFrame.Reply(_, HostReply.Sessions(page)) ->
-                            let entry = List.exactlyOne page.entries
+                            let entry = page.entries |> List.find (fun entry -> entry.snapshot.session = id)
 
                             Expect.equal
                                 entry.snapshot.state
@@ -9039,6 +9064,7 @@ let private batchStorageTests =
                     task {
                         let root =
                             service.Host.CreateSession(
+                                service.Store,
                                 { settings with
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
@@ -9109,14 +9135,13 @@ let private batchStorageTests =
                         let! first = send (Request.Message original)
                         first |> acceptedOf |> ignore
 
-                        let! replay =
-                            send (
-                                Request.Message
-                                    { original with
-                                        admission = MessageAdmission.Queue
-                                    }
-                            )
+                        let explicitFalse =
+                            (ClientProtocol.encode (Request.Message original))
+                                .Replace("\"context_only\":true", "\"context_only\":true,\"require_idle\":false")
+                            |> Protocol.decode ClientLimits.maxObjectUtf8Bytes
+                            |> Result.defaultWith (failtestf "explicit false decodes: %O")
 
+                        let! replay = send explicitFalse
                         Expect.equal replay first "an explicit false preserves receipt identity"
 
                         let! conflict =
@@ -9136,6 +9161,7 @@ let private batchStorageTests =
                     task {
                         let source =
                             service.Host.CreateSession(
+                                service.Store,
                                 { settings with
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)

@@ -293,8 +293,7 @@ module ComposerTray =
             state, []
         else
             let origin =
-                FocusReturns.omni state.interaction.focusReturns
-                |> Option.defaultValue state.focusOrigin
+                state.interaction.focusReturns.omni |> Option.defaultValue state.focusOrigin
 
             let next = setTray ComposerTray.Shortcuts state
             let terminal = next.interaction.terminal
@@ -669,61 +668,47 @@ module ComposerTray =
         let first = max 0 (selected - rows + 1)
         let width = max 1 columns
 
-        Ui.canvas
-            {
-                Measure = fun _ -> rows
-                Focusable = false
-                Draw =
-                    fun painter ->
-                        painter.FillAll(TerminalTheme.canvasStyle palette painter)
+        let draw (painter: Painter) =
+            if prompts.Length = 0 then
+                painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
+                |> ignore
+            else
+                for y = 0 to rows - 1 do
+                    let index = first + y
 
-                        if prompts.Length = 0 then
-                            painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
-                            |> ignore
-                        else
-                            for y = 0 to rows - 1 do
-                                let index = first + y
+                    if index < prompts.Length then
+                        painter.Write(
+                            0,
+                            y,
+                            (if index = selected then "❯ " else "  "),
+                            TerminalTheme.foreground palette.Accent
+                        )
+                        |> ignore
 
-                                if index < prompts.Length then
-                                    painter.Write(
-                                        0,
-                                        y,
-                                        (if index = selected then "❯ " else "  "),
-                                        TerminalTheme.foreground palette.Accent
-                                    )
-                                    |> ignore
+                        painter.Write(
+                            2,
+                            y,
+                            ClientChrome.singleLine prompts[index] |> ClientChrome.abbreviate (width - 2),
+                            TerminalTheme.foreground palette.Foreground
+                            |> Style.withAttributes (
+                                if index = selected then
+                                    TextAttributes.Bold
+                                else
+                                    TextAttributes.None
+                            )
+                        )
+                        |> ignore
 
-                                    painter.Write(
-                                        2,
-                                        y,
-                                        ClientChrome.singleLine prompts[index] |> ClientChrome.abbreviate (width - 2),
-                                        TerminalTheme.foreground palette.Foreground
-                                        |> Style.withAttributes (
-                                            if index = selected then
-                                                TextAttributes.Bold
-                                            else
-                                                TextAttributes.None
-                                        )
-                                    )
-                                    |> ignore
-            }
-        |> Ui.fixedHeight rows
-        |> Ui.key "history.tray"
-        |> Ui.pointerRows
-            [
-                for index = first to min (prompts.Length - 1) (first + rows - 1) do
-                    Some prompts[index]
-            ]
-        |> Ui.bind (fun bindings ->
-            bindings.Click <-
-                Some(fun args ->
-                    let index = first + args.LocalRow
-
-                    if args.LocalRow >= 0 && args.LocalRow < rows && index < prompts.Length then
-                        dispatch (ClientAction.UsePromptHistory(Some prompts[index])))
-
-            bindings.Wheel <-
-                Some(fun delta _ -> dispatch (ClientAction.MovePromptSearch(if delta < 0 then -1 else 1))))
+        CommandResults.rowCanvas
+            palette
+            "history.tray"
+            rows
+            first
+            prompts.Length
+            (fun index -> prompts[index])
+            draw
+            (fun index -> dispatch (ClientAction.UsePromptHistory(Some prompts[index])))
+            (ClientAction.MovePromptSearch >> dispatch)
         |> Ui.fixedWidth width
         |> defaultArg surface id
         |> Ui.placed 0 (max 0 (available - rows))

@@ -22,9 +22,6 @@ module internal ChatGptOAuth =
     let usageUrl = "https://chatgpt.com/settings/usage"
     let limit = 1024 * 1024
 
-    let localError message =
-        ProviderErrors.localError message, (None: string option)
-
     let objectOf (raw: string) =
         StrictJson.parseObject "ChatGPT authentication" raw
 
@@ -355,10 +352,11 @@ module internal ChatGptOAuth =
                 }
         }
 
+    /// GETs one JSON object. A refusal is described by `failure`; its body may echo credentials and is not read.
     let internal getJsonUsing
         (client: HttpClient)
         (headers: (string * string) list)
-        defaultFailure
+        (failure: string)
         (url: string)
         cancellation
         =
@@ -373,15 +371,10 @@ module internal ChatGptOAuth =
                     client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
                 if not response.IsSuccessStatusCode then
-                    let! body =
-                        match defaultFailure with
-                        | Some text -> System.Threading.Tasks.Task.FromResult text
-                        | None -> HttpBody.readUtf8 limit response.Content cancellation
-
-                    return Error(ProviderErrors.credentialFailure response body)
+                    return Error(ProviderErrors.credentialFailure response failure)
                 else
                     let! body = HttpBody.readUtf8 limit response.Content cancellation
-                    return objectOf body |> Result.mapError localError
+                    return objectOf body |> Result.mapError ProviderErrors.localError
             with
             | :? HttpRequestException
             | :? System.Net.Sockets.SocketException
@@ -389,27 +382,25 @@ module internal ChatGptOAuth =
             | :? System.IO.InvalidDataException
             | :? OperationCanceledException ->
                 return
-                    Error(
-                        ProviderErrors.notSentError (HttpRequestException "ChatGPT authentication transport failed."),
-                        None
-                    )
+                    Error(ProviderErrors.notSentError (HttpRequestException "ChatGPT authentication transport failed."))
         }
 
-    let getJsonWith headers defaultFailure url cancellation =
-        getJsonUsing ProviderClient.http headers defaultFailure url cancellation
+    let getJsonWith headers failure url cancellation =
+        getJsonUsing ProviderClient.http headers failure url cancellation
 
     let getJson url cancellation =
-        getJsonWith [] (Some "ChatGPT authentication discovery failed.") url cancellation
+        getJsonWith [] "ChatGPT authentication discovery failed." url cancellation
 
     let signingKeys cancellation =
         getJson (issuer + "/.well-known/jwks.json") cancellation
 
     [<RequireQualifiedAccess; NoComparison>]
     type GrantFailure =
-        | Rejected of error: Galatea.Agent.ProviderError * code: string option
+        /// The server refused the grant with this safe OAuth error code.
+        | Rejected of error: Galatea.Agent.ProviderError * code: string
         /// The request failed before its form body was sent, so the server cannot have consumed the grant.
         | NotSent of Galatea.Agent.ProviderError
-        | Uncertain of error: Galatea.Agent.ProviderError * code: string option
+        | Uncertain of Galatea.Agent.ProviderError
 
     /// Records whether serialization of the request body began. Until then, no credential in the body was sent.
     type private SendTrackingContent(pairs: (string * string) list) =
@@ -458,7 +449,9 @@ module internal ChatGptOAuth =
                     let! body = HttpBody.readUtf8 limit response.Content cancellation
 
                     if response.IsSuccessStatusCode then
-                        return objectOf body |> Result.mapError (localError >> GrantFailure.Uncertain)
+                        return
+                            objectOf body
+                            |> Result.mapError (ProviderErrors.localError >> GrantFailure.Uncertain)
                     else
                         // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
                         let code =
@@ -478,9 +471,9 @@ module internal ChatGptOAuth =
                                 || response.StatusCode = System.Net.HttpStatusCode.TooManyRequests
                                 || int response.StatusCode >= 500
                             then
-                                Error(GrantFailure.Uncertain(fst error, None))
+                                Error(GrantFailure.Uncertain error)
                             else
-                                Error(GrantFailure.Rejected error)
+                                Error(GrantFailure.Rejected(error, code))
             with
             | :? HttpRequestException
             | :? System.Net.Sockets.SocketException
@@ -490,8 +483,7 @@ module internal ChatGptOAuth =
                 return
                     Error(
                         GrantFailure.Uncertain(
-                            ProviderErrors.notSentError (HttpRequestException "ChatGPT token exchange did not finish."),
-                            None
+                            ProviderErrors.notSentError (HttpRequestException "ChatGPT token exchange did not finish.")
                         )
                     )
         }

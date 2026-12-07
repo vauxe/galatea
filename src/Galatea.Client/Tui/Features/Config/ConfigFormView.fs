@@ -16,7 +16,6 @@ module internal ConfigFormView =
         let key = FormField.Detail field.id
 
         fieldView
-            false
             frame
             browse
             {
@@ -28,7 +27,6 @@ module internal ConfigFormView =
                         Galatea.App.Common.AgentDirectory.defaultChatGptAuthPath ()
                     | _ -> ""
                 accept = accept
-                choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next))
             }
             field
 
@@ -81,12 +79,12 @@ module internal ConfigFormView =
                     }
 
             yield
-                renderMenuHint
-                    frame
-                    (if multiline.IsEmpty then
-                         "↑↓ field · Enter/Ctrl+S save"
-                     else
-                         "Enter newline · Ctrl+S save · Ctrl+G $EDITOR")
+                menuHint (
+                    if multiline.IsEmpty then
+                        "↑↓ field · Enter/Ctrl+S save"
+                    else
+                        "Enter newline · Ctrl+S save · Ctrl+G $EDITOR"
+                )
         }
 
     let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
@@ -94,6 +92,6 @@ module internal ConfigFormView =
         | Some request ->
             PanelContent.build {
                 yield mutedNote frame (PanelWidgets.requestActivity request)
-                yield renderMenuHint frame ""
+                yield menuHint ""
             }
         | None -> renderForm frame visible fields actions

@@ -20,19 +20,7 @@ module internal Question =
         let dispatch = renderDispatch frame
         let button = renderButton frame
 
-        let display source slot title content =
-            PanelWidgets.reader
-                state
-                frame.panel
-                frame.palette
-                frame.width
-                frame.height
-                (fun () -> dispatch ClientAction.Escape)
-                (fun slot action -> send frame (PanelMsg.Read(slot, action)))
-                source
-                slot
-                title
-                content
+        let display = PanelWidgets.reader frame
 
         let group = state.activeGroup.IsSome
 
@@ -165,11 +153,13 @@ module internal Question =
                                 selectedOption, (PanelMsg.SelectQuestionOption >> send frame)
 
                         let listElement =
-                            PanelWidgets.listWithKey
+                            PanelWidgets.list
                                 (frame.panel.listViewKey slot)
                                 (max 1 (frame.height - 6))
                                 selected
                                 select
+                                Map.empty
+                                []
                                 rows
                             |> Ui.bind (fun bindings ->
                                 let down = bindings.TryFind(KeyPress.Of Key.Down)
@@ -249,7 +239,7 @@ module internal Question =
                         else
                             "↑↓ select · Enter submit"
 
-                    yield renderMenuHint frame (if switchMembers then "←→ member · " + hint else hint)
+                    yield menuHint (if switchMembers then "←→ member · " + hint else hint)
             | None when pendingDisplay.IsEmpty ->
                 yield
                     mutedNote

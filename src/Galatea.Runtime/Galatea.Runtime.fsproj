@@ -19,8 +19,7 @@
     <Compile Include="Providers/ProviderWire.fs" />
     <Compile Include="Providers/ResponsesDialect.fs" />
     <Compile Include="Providers/MessagesDialect.fs" />
-    <Compile Include="Providers/AnthropicModels.fs" />
-    <Compile Include="Providers/OpenAiModels.fs" />
+    <Compile Include="Providers/ModelDiscovery.fs" />
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
     <Compile Include="Providers/ProviderScope.fs" />
@@ -50,7 +49,6 @@
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
     <Compile Include="Backend/GroupPresets.fs" />
-    <Compile Include="Backend/RequestInspection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/GroupProjection.fs" />
     <Compile Include="Backend/Composition.fs" />

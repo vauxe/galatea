@@ -60,20 +60,18 @@ module internal ClientState =
         | ClientAction.PostGroupNote -> Some ClientOperation.GroupPost
         | ClientAction.AnswerQuestion _
         | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
-        | ClientAction.PanelMessage(_, PanelMsg.Rename RenameMsg.Submit) -> Some ClientOperation.Rename
+        | ClientAction.RenameSession -> Some ClientOperation.Rename
         | ClientAction.CopyLatest
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
-        | ClientAction.Copy _
-        | ClientAction.PanelMessage(_, (PanelMsg.Rename(RenameMsg.Copy _) | PanelMsg.Status(StatusMsg.Copy _))) ->
-            Some ClientOperation.Copy
+        | ClientAction.Copy _ -> Some ClientOperation.Copy
         | ClientAction.CyclePermissionMode
         | ClientAction.TogglePlanMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
         | ClientAction.CompactContext _
         | ClientAction.ForkConversation
         | ClientAction.ForkBeforePrompt _
-        | ClientAction.PanelMessage(_, PanelMsg.Close CloseMsg.Confirm)
+        | ClientAction.CloseSession
         | ClientAction.RewindPrompt _ -> Some ClientOperation.Control
         | ClientAction.RetryPending _ -> Some ClientOperation.Retry
         | ClientAction.RestoreRecovered _
@@ -140,7 +138,7 @@ module internal ClientState =
             terminalGraphics = None
             preferences = ClientPreferences.defaults
             preferencesPending = None
-            setupAutoOpen = false
+            setupLaunch = SetupLaunch.Manual
             starterDismissed = false
             panelStack = PanelStack.empty
             interaction = TerminalInteractionState.empty
@@ -2006,14 +2004,18 @@ module internal ClientState =
 
             let parent = state.coveredPanels |> List.tryHead |> Option.map (fst >> _.scope)
 
-            applySettings settings { state with setupAutoOpen = false }
+            applySettings
+                settings
+                { state with
+                    setupLaunch = SetupLaunch.Manual
+                }
             |> PanelRouter.replaceTop (PanelPage.Setup wizard)
             |> PanelRouter.mapConfiguration (fun panel ->
                 match panel.state with
                 | PanelPage.SettingsDetail {
                                                detail = SettingsDetail.Collection SettingsCollection.Providers
                                            } when Some panel.scope = parent ->
-                    PanelRouter.selectRow PanelMsg.ConfigDetail ("provider:" + name) panel
+                    PanelRouter.selectRow ("provider:" + name) panel
                 | _ -> panel),
             List.map ClientEffect.Setup work
         | _ -> PanelRouter.notify (PanelNotice.Attention "The saved ChatGPT provider is unavailable.") state

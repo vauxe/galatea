@@ -18,7 +18,7 @@ module internal ItemPanel =
             TimeSpan.FromMilliseconds 50.
         )
 
-    type private Button = string -> string -> ItemMsg -> Element
+    type private Button = string -> string -> ClientAction -> Element
     type private Reader = ReaderSlot -> string -> string -> PanelContent
 
     let metadataText (startsTurn: bool option) (awaitingApproval: bool) (shell: ShellMetadata option) =
@@ -104,7 +104,11 @@ module internal ItemPanel =
                         |> Option.exists (fun preview ->
                             not preview.complete && not (item.fullText.ContainsKey RecordField.Diff))
                     then
-                        yield (button "load-diff" "View full diff" (ItemMsg.LoadText(item.id, RecordField.Diff)))
+                        yield
+                            (button
+                                "load-diff"
+                                "View full diff"
+                                (ClientAction.LoadRecordText(item.id, RecordField.Diff)))
 
         }
 
@@ -144,6 +148,8 @@ module internal ItemPanel =
                     yield (display ReaderSlot.Diagnostics "" diagnostic)
         }
 
+    let private select frame = PanelMsg.Item >> send frame
+
     let private partKey action id index =
         action + "-part-text:" + id + ":" + string<int> index
 
@@ -172,17 +178,17 @@ module internal ItemPanel =
                                 button
                                     "copy-output"
                                     "Copy output"
-                                    (ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput))
+                                    (ClientAction.CopyItem(item.id, CopyContent.ShellOutput))
                             | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
                                 button
                                     "copy-markdown"
                                     "Copy Markdown"
-                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
+                                    (ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item)))
                             | Some item ->
                                 button
                                     "copy-source"
                                     "Copy source"
-                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
+                                    (ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item)))
                             | None -> ()
                         ])
 
@@ -203,13 +209,13 @@ module internal ItemPanel =
                                 (button
                                     (partKey "view" item.id index)
                                     "View full text attachment"
-                                    (ItemMsg.LoadText(item.id, RecordField.part index)))
+                                    (ClientAction.LoadRecordText(item.id, RecordField.part index)))
                         | _ -> ()
         }
 
     let private renderItemActions
         state
-        (context: PanelRenderContext<ItemMsg>)
+        (frame: PanelRenderFrame)
         (local: ItemPanelState)
         (retained: ClientItem option)
         selectedText
@@ -217,7 +223,11 @@ module internal ItemPanel =
         wholeItem
         toolItem
         =
-        let dispatch = context.dispatch
+        let dispatch = renderDispatch frame
+
+        let dismissThen action =
+            renderDispatchMany frame [ ClientAction.ClosePanel; action ]
+
         let inspection = local.inspection
         let contextText = inspection.text
         let contextId = inspection.itemId
@@ -228,13 +238,14 @@ module internal ItemPanel =
             if local.mode = ItemMode.Actions then
                 let copyAction =
                     if contextSelected then
-                        ItemMsg.Copy contextText
+                        ClientAction.Copy contextText
                     else
                         match retained with
-                        | Some item when ClientItem.isShell item -> ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput)
+                        | Some item when ClientItem.isShell item ->
+                            ClientAction.CopyItem(item.id, CopyContent.ShellOutput)
                         | Some item when not toolItem ->
-                            ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item))
-                        | _ -> ItemMsg.Copy contextText
+                            ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item))
+                        | _ -> ClientAction.Copy contextText
 
                 let actionsList =
                     [
@@ -242,7 +253,7 @@ module internal ItemPanel =
                         (if contextSelected then "Copy selection"
                          elif toolItem then "Copy displayed output"
                          else "Copy message"),
-                        (fun () -> dispatch copyAction)
+                        (fun () -> dismissThen copyAction)
                         match retained with
                         | Some({
                                    body = ClientItemBody.User _
@@ -251,13 +262,17 @@ module internal ItemPanel =
                             ClientState.rewindCandidates state
                             |> List.exists (fun candidate -> candidate.id = item.id)
                             ->
-                            "rewind", "Rewind before this turn", (fun () -> dispatch (ItemMsg.Rewind identity.value))
+                            "rewind",
+                            "Rewind before this turn",
+                            (fun () -> dispatch (ClientAction.RewindPrompt identity.value))
 
-                            "fork", "Fork before this turn", (fun () -> dispatch (ItemMsg.Fork identity.value))
+                            "fork",
+                            "Fork before this turn",
+                            (fun () -> dispatch (ClientAction.ForkBeforePrompt identity.value))
                         | _ -> ()
                         if not contextSelected then
                             match contextCode with
-                            | Some code -> "copy-code", "Copy code", (fun () -> dispatch (ItemMsg.Copy code))
+                            | Some code -> "copy-code", "Copy code", (fun () -> dismissThen (ClientAction.Copy code))
                             | None -> ()
                         if selectedText <> "" && not (chunked && wholeItem) then
                             "add-selection",
@@ -268,7 +283,7 @@ module internal ItemPanel =
                                     |> Array.map (fun line -> "> " + line)
                                     |> String.concat "\n"
 
-                                dispatch (ItemMsg.AddExcerpt(quoted + "\n")))
+                                dismissThen (ClientAction.InsertComposerText(quoted + "\n")))
                         if not contextSelected then
                             if
                                 retained
@@ -277,30 +292,31 @@ module internal ItemPanel =
                             then
                                 "toggle-details",
                                 "Expand or collapse",
-                                (fun () -> dispatch (ItemMsg.ToggleDetails contextId))
+                                (fun () -> dismissThen (ClientAction.ToggleDetails contextId))
 
-                            "details", "Details", fun () -> dispatch ItemMsg.Details
+                            "details", "Details", fun () -> dispatch (ClientAction.OpenPanel PanelKind.Diagnostics)
                     ]
 
                 yield
                     PanelWidgets.list
-                        context.scope
-                        "actions"
+                        (frame.panel.ControlKey "actions")
                         actionsList.Length
                         local.selected
-                        (ItemMsg.Select >> dispatch)
+                        (ItemMsg.Select >> select frame)
+                        Map.empty
+                        []
                         actionsList
         ]
 
     let private renderItemParts
-        (context: PanelRenderContext<ItemMsg>)
+        (frame: PanelRenderFrame)
         (local: ItemPanelState)
         (button: Button)
         (display: Reader)
         (retained: ClientItem option)
         toolItem
         =
-        let dispatch = context.dispatch
+        let selectPart = ItemMsg.SelectPart >> select frame
         let inspection = local.inspection
         let selectedPartIndex = inspection.selectedPartIndex
 
@@ -320,11 +336,11 @@ module internal ItemPanel =
                                     button
                                         "load-arguments"
                                         "Load exact arguments"
-                                        (ItemMsg.LoadText(item.id, RecordField.Arguments))
+                                        (ClientAction.LoadRecordText(item.id, RecordField.Arguments))
                                 button
                                     "copy-arguments"
                                     "Copy exact arguments"
-                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record RecordField.Arguments))
+                                    (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Arguments))
                             ]
 
                 if not item.parts.IsEmpty then
@@ -344,15 +360,16 @@ module internal ItemPanel =
                                 | HistoryPart.Saved(_, _, size) ->
                                     $"{(index + 1)} · saved text · {(defaultArg size 0L)} bytes"
 
-                            string<int> index, label, fun () -> dispatch (ItemMsg.SelectPart index))
+                            string<int> index, label, fun () -> selectPart index)
 
                     yield
                         PanelWidgets.list
-                            context.scope
-                            "parts"
+                            (frame.panel.ControlKey "parts")
                             6
                             (Option.map string<int> selectedPartIndex)
-                            (int >> ItemMsg.SelectPart >> dispatch)
+                            (int >> selectPart)
+                            Map.empty
+                            []
                             rows
 
                 match selectedPartIndex with
@@ -369,11 +386,11 @@ module internal ItemPanel =
                                         button
                                             (partKey "load" item.id index)
                                             "Load exact part text"
-                                            (ItemMsg.LoadText(item.id, field))
+                                            (ClientAction.LoadRecordText(item.id, field))
                                     button
                                         (partKey "copy" item.id index)
                                         "Copy exact part text"
-                                        (ItemMsg.CopyRecord(item.id, CopyContent.Record field))
+                                        (ClientAction.CopyItem(item.id, CopyContent.Record field))
                                 ])
 
                         let content = item.fullText.TryFind field |> Option.defaultValue preview
@@ -384,10 +401,10 @@ module internal ItemPanel =
                                 Clip
                                 [
                                     [
-                                        TerminalTheme.fieldLabelSpan context.palette "Saved file · "
+                                        TerminalTheme.fieldLabelSpan frame.palette "Saved file · "
                                         Ui.span
                                             (safeDisplay reference)
-                                            (TerminalTheme.foreground context.palette.Foreground)
+                                            (TerminalTheme.foreground frame.palette.Foreground)
                                     ]
                                 ]
                 | _ -> ()
@@ -408,29 +425,24 @@ module internal ItemPanel =
         |> Seq.truncate 16
         |> Seq.toList
 
-    let private renderItemLinks (context: PanelRenderContext<ItemMsg>) (local: ItemPanelState) (links: string list) =
+    let private renderItemLinks (frame: PanelRenderFrame) (local: ItemPanelState) (links: string list) =
         [
             if not links.IsEmpty then
                 yield
                     PanelWidgets.list
-                        context.scope
-                        "links"
+                        (frame.panel.ControlKey "links")
                         3
                         local.selected
-                        (ItemMsg.Select >> context.dispatch)
+                        (ItemMsg.Select >> select frame)
+                        Map.empty
+                        []
                         (links
-                         |> List.map (fun url -> url, "Open " + url, fun () -> context.dispatch (ItemMsg.OpenLink url)))
+                         |> List.map (fun url ->
+                             url, "Open " + url, (fun () -> renderDispatch frame (ClientAction.OpenLink url))))
         ]
 
-    let view
-        (context: PanelRenderContext<ItemMsg>)
-        (state: ClientSnapshot)
-        panel
-        dismiss
-        dispatchReader
-        (local: ItemPanelState)
-        =
-        let dispatch = context.dispatch
+    let view (frame: PanelRenderFrame) (local: ItemPanelState) =
+        let state = frame.state
         let view = ClientState.conversation state
         let inspection = local.inspection
 
@@ -441,25 +453,17 @@ module internal ItemPanel =
         let button key label message =
             let loading =
                 match message with
-                | ItemMsg.LoadText(entry, field) -> ClientReads.loadingOffset state.selected entry field state
+                | ClientAction.LoadRecordText(entry, field) ->
+                    ClientReads.loadingOffset state.selected entry field state
                 | _ -> None
 
             match loading with
             | Some bytes -> text (if bytes > 0L then $"Loading… {bytes} bytes" else "Loading…")
-            | None -> PanelWidgets.button context.scope key label (fun () -> dispatch message)
+            | None -> PanelWidgets.button frame.panel.keyScope key label (fun () -> renderDispatch frame message)
 
         let diagnostics = local.mode = ItemMode.Diagnostics
 
-        let display =
-            PanelWidgets.reader
-                state
-                panel
-                context.palette
-                context.width
-                context.height
-                dismiss
-                dispatchReader
-                contextId
+        let display = PanelWidgets.reader frame contextId
 
         PanelContent.build {
             let retained = ClientConversations.tryItem contextId view
@@ -471,7 +475,7 @@ module internal ItemPanel =
                 |> Option.filter (fun _ -> diagnostics)
                 |> Option.bind _.call
                 |> Option.toList do
-                yield (button "inspect-call" "Inspect Call" (ItemMsg.InspectCall callId))
+                yield (button "inspect-call" "Inspect Call" (ClientAction.OpenCall(CallRef.Call callId)))
 
             let sourceText =
                 retained
@@ -501,18 +505,21 @@ module internal ItemPanel =
 
                 for item in retained |> Option.toList do
                     yield
-                        (button "load-text" "View full content" (ItemMsg.LoadText(item.id, ClientItem.textField item)))
+                        (button
+                            "load-text"
+                            "View full content"
+                            (ClientAction.LoadRecordText(item.id, ClientItem.textField item)))
 
             yield! renderRetainedSource diagnostics button display retained sourceText toolDetails
 
-            yield! renderItemActions state context local retained selectedText chunked wholeItem toolItem
+            yield! renderItemActions state frame local retained selectedText chunked wholeItem toolItem
 
             if diagnostics then
-                yield! renderItemParts context local button display retained toolItem
-                yield! renderItemLinks context local (itemLinks selectedText)
+                yield! renderItemParts frame local button display retained toolItem
+                yield! renderItemLinks frame local (itemLinks selectedText)
         }
         |> PanelWidgets.present
-            panel.state.surface
+            frame.panel.state.surface
             (PanelHeader.Title((if diagnostics then "Diagnostics" else "Message actions"), ""))
             (if diagnostics then
                  "↑↓ scroll · Tab actions"

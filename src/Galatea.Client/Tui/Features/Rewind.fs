@@ -3,8 +3,13 @@ namespace Galatea.Tui
 open Galatea.Terminal
 
 module internal Rewind =
-    let view (context: PanelRenderContext<RewindMsg>) (state: ClientSnapshot) (local: RewindState) =
-        let dispatch = context.dispatch
+    let view (frame: PanelRenderFrame) (local: RewindState) =
+        let state = frame.state
+        let dispatch = PanelWidgets.renderDispatch frame
+
+        let fork input =
+            PanelWidgets.renderDispatchMany frame [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ]
+
         let pending = ClientState.pendingRewind state
         let busy = ClientState.rewindBusy state
 
@@ -14,7 +19,7 @@ module internal Rewind =
             | None -> ClientState.rewindPrompts state |> List.map (fun (id, item) -> id, item.text)
 
         let selected = RewindState.resolve candidates local |> Option.map fst
-        let compact = context.width < 64
+        let compact = frame.width < 64
 
         let summary =
             if pending.IsSome then
@@ -33,9 +38,9 @@ module internal Rewind =
 
         let prompts =
             if candidates.IsEmpty then
-                PanelWidgets.note context.palette "No prompts to rewind."
+                PanelWidgets.note frame.palette "No prompts to rewind."
                 |> Ui.focusable
-                |> Ui.key (context.scope.key "prompts")
+                |> Ui.key (frame.panel.ControlKey "prompts")
                 |> Ui.bind TerminalKeys.configureControl
             else
                 let rows =
@@ -43,14 +48,15 @@ module internal Rewind =
                     |> List.mapi (fun index (input, text) ->
                         input,
                         $"{index + 1}. {ClientChrome.singleLine text}",
-                        fun () -> dispatch (RewindMsg.Confirm input))
+                        fun () -> dispatch (ClientAction.RewindPrompt input))
 
                 PanelWidgets.list
-                    context.scope
-                    "prompts"
-                    (max 1 context.height)
+                    (frame.panel.ControlKey "prompts")
+                    (max 1 frame.height)
                     selected
-                    (RewindMsg.Select >> dispatch)
+                    (RewindMsg.Select >> PanelMsg.Rewind >> PanelWidgets.send frame)
+                    Map.empty
+                    []
                     rows
                 |> Ui.bind (fun bindings ->
                     for alias, original in [ Key.Left, Key.Up; Key.Right, Key.Down ] do
@@ -63,7 +69,7 @@ module internal Rewind =
                             fun () ->
                                 bindings.SelectedListIndex()
                                 |> Option.bind (fun index -> List.tryItem index candidates)
-                                |> Option.iter (fst >> RewindMsg.Fork >> dispatch)
+                                |> Option.iter (fst >> fork)
                         ))
 
         {
@@ -81,5 +87,5 @@ module internal Rewind =
                 fun bindings ->
                     if not busy then
                         for input in Option.toList selected do
-                            bindings.Bind("F", fun () -> dispatch (RewindMsg.Fork input))
+                            bindings.Bind("F", fun () -> fork input)
         }

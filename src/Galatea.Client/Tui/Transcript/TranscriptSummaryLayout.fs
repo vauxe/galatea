@@ -29,26 +29,21 @@ module internal TranscriptSummaryLayout =
 
         let mutable offset = 0
 
-        let parts =
-            described
-            |> List.filter (fun (_, text) -> text <> "")
-            |> List.map (fun (role, text) ->
-                let part =
-                    {
-                        role = role
-                        text = text
-                        start = offset
-                    }
+        described
+        |> List.filter (fun (_, text) -> text <> "")
+        |> List.map (fun (role, text) ->
+            let part =
+                {
+                    role = role
+                    text = text
+                    start = offset
+                }
 
-                offset <- offset + text.Length + summarySeparator.Length
-                part)
-
-        parts, (parts |> List.map _.text |> String.concat summarySeparator)
-
-    let summarySource (entry: TranscriptEntry) = model entry |> snd
+            offset <- offset + text.Length + summarySeparator.Length
+            part)
 
     let summaryStatus (entry: TranscriptEntry) =
-        let parts, _ = model entry
+        let parts = model entry
 
         parts
         |> List.tryFind (fun part -> part.role = StatusPart)
@@ -236,7 +231,7 @@ module internal TranscriptSummaryLayout =
         joinParts rendered |> clipSpecs (width - TextWidth.measure marker) false
 
     let summaryGlyphs width marker (entry: TranscriptEntry) =
-        let parts, _ = model entry
+        let parts = model entry
         let width = max 0 width
 
         let specs =

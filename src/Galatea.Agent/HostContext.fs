@@ -110,24 +110,9 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
 
                 Some(preview, adapters))
 
-    let instructionLength current =
-        let frozen = runtime.Run(fun () -> frozenInstructions current)
-
-        frozen
-        |> Option.map String.length
-        |> Option.defaultWith (fun () ->
-            (renderPrefix current (offeredTools (catalog.Adapters current) current) None).Length)
-
     let captureEstimate (current: Session) =
         let tools = offeredTools (catalog.Adapters current) current
         runtime.ContextView current.id, tools, cachedInstructions current (instructionKey current tools)
-
-    let estimateContext chooseLength (current: Session) path =
-        let view, tools, instructions = runtime.Run(fun () -> captureEstimate current)
-
-        let length = chooseLength current tools instructions
-
-        Context.estimateInput view.ReportedInputAnchor length tools (Context.applyMicrocompact view.Compaction path)
 
     let liveLength current tools instructions =
         (renderPrefix current tools (renderedInstructions instructions)).Length
@@ -363,17 +348,5 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
     member _.RenderPrefix = renderPrefix
     member _.CaptureRequest = captureRequest
     member _.InspectHead = inspectHead
-    member _.InstructionLength = instructionLength
-
-    member _.EstimateContext prepared current path =
-        estimateContext
-            (fun current tools instructions ->
-                prepared |> Option.defaultWith (fun () -> liveLength current tools instructions))
-            current
-            path
-
-    member _.EstimateCachedContext current path =
-        estimateContext (fun current _ -> cachedLength current) current path
 
     member _.ObserveSession = observeSession
-    member _.CachedObservationCount = runtime.CachedObservationCount

@@ -57,7 +57,10 @@ module ClientNavigation =
         { state with
             interaction =
                 { state.interaction with
-                    focusReturns = FocusReturns.setSurface None state.interaction.focusReturns
+                    focusReturns =
+                        { state.interaction.focusReturns with
+                            surface = None
+                        }
                 }
         }
 
@@ -90,7 +93,7 @@ module ClientNavigation =
 
         let result =
             match next.interaction.focusIntent with
-            | FocusIntent.PanelOpened _ -> focusOpenedPanel next
+            | FocusIntent.PanelOpened -> focusOpenedPanel next
             | FocusIntent.Return(focus, preserve) -> setFocus preserve focus next
             | FocusIntent.Composer -> next |> clearOrigin |> region FocusRegion.Composer
             | FocusIntent.ComposerMode ->
@@ -110,7 +113,7 @@ module ClientNavigation =
                     next
             | FocusIntent.OmniClosed ->
                 let focus =
-                    FocusReturns.omni before.interaction.focusReturns
+                    before.interaction.focusReturns.omni
                     |> Option.defaultValue
                         {
                             key = None
@@ -122,11 +125,13 @@ module ClientNavigation =
                     { next with
                         interaction =
                             { next.interaction with
-                                focusReturns = FocusReturns.setOmni None next.interaction.focusReturns
+                                focusReturns =
+                                    { next.interaction.focusReturns with
+                                        omni = None
+                                    }
                             }
                     }
-            | FocusIntent.Unchanged
-            | FocusIntent.StageVisibility _ -> next
+            | FocusIntent.Unchanged -> next
 
         let result =
             match event with

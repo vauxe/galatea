@@ -89,7 +89,7 @@ let drawArranged theme view focused hover width height tree =
     buffer
 
 let renderClient palette width height dispatch avatar state =
-    TerminalClientView.render
+    ClientPresentationFixture.renderView
         {
             columns = width
             lines = height
@@ -99,7 +99,6 @@ let renderClient palette width height dispatch avatar state =
 
 
             terminalLink = None
-            nextCompanionDisplay = fun display -> display.Next
             nextCompanionCharacter = None
             renderAvatar =
                 if avatar then

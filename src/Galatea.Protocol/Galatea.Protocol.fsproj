@@ -16,7 +16,6 @@
     <Compile Include="Common/ProviderPresets.fs" />
     <Compile Include="Common/ReasoningEffort.fs" />
     <Compile Include="Common/ModelRegistry.fs" />
-    <Compile Include="Common/ModelWindows.fs" />
     <Compile Include="Common/Text.fs" />
     <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/JsonCodec.fs" />
@@ -46,10 +45,6 @@
     <Compile Include="Protocol/FrameCodec.fs" />
     <Compile Include="Protocol/ProtocolIO.fs" />
     <Compile Include="Protocol/ClientProtocol.fs" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
   </ItemGroup>
 
   <ItemGroup>

@@ -8,6 +8,8 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
+let private recordOnly record : HistoryTarget = { record = record; entry = None }
+
 let private apply action state =
     (ClientTransition.update 0L) (ClientEvent.Act action) state
 
@@ -1030,9 +1032,7 @@ let private existingTests =
 
                     Expect.equal accepted.focusOrigin.region FocusRegion.Composer "composer receives focus"
 
-                    Expect.isNone
-                        (FocusReturns.surface accepted.interaction.focusReturns)
-                        "rewind consumes the transcript return"
+                    Expect.isNone (accepted.interaction.focusReturns.surface) "rewind consumes the transcript return"
 
                     let reopenedPanel, _ = apply (ClientAction.OpenPanel PanelKind.Settings) accepted
                     let returned, _ = apply ClientAction.ClosePanel reopenedPanel
@@ -1526,16 +1526,12 @@ let private existingTests =
                     Expect.isFalse (List.contains ClientEffect.Quit effects) "the prompt does not quit yet"
 
                     let _, kept =
-                        apply
-                            (ClientAction.PanelMessage(asked.panel.Value.scope, PanelMsg.Leave(LeaveMsg.Leave false)))
-                            asked
+                        apply (ClientAction.PanelGesture(asked.panel.Value.scope, [ ClientAction.Leave false ])) asked
 
                     Expect.equal kept [ ClientEffect.Quit ] "keeping the work only leaves"
 
                     let _, stopped =
-                        apply
-                            (ClientAction.PanelMessage(asked.panel.Value.scope, PanelMsg.Leave(LeaveMsg.Leave true)))
-                            asked
+                        apply (ClientAction.PanelGesture(asked.panel.Value.scope, [ ClientAction.Leave true ])) asked
 
                     Expect.equal
                         stopped
@@ -1811,13 +1807,11 @@ let private existingTests =
 
                     let revealed =
                         opened
-                        |> step (ClientAction.RevealSearchResult(HistoryTarget.recordOnly (RecordId.create "record")))
+                        |> step (ClientAction.RevealSearchResult(recordOnly (RecordId.create "record")))
 
                     Expect.isNone revealed.panel "revealing closes the panel"
 
-                    Expect.isSome
-                        (FocusReturns.search revealed.interaction.focusReturns)
-                        "return state is captured atomically"
+                    Expect.isSome (revealed.interaction.focusReturns.search) "return state is captured atomically"
 
                     let returned = revealed |> step ClientAction.ReturnToSearch
 
@@ -1826,7 +1820,7 @@ let private existingTests =
                         (Some PanelKind.Hub)
                         "return restores the source panel"
 
-                    Expect.isNone (FocusReturns.search returned.interaction.focusReturns) "return state is consumed"
+                    Expect.isNone (returned.interaction.focusReturns.search) "return state is consumed"
 
                     Expect.equal
                         returned.interaction.editors[(EditorKey.Message "main")].Text
@@ -2028,7 +2022,7 @@ let private existingTests =
 
                     let closed, effects =
                         apply
-                            (ClientAction.PanelMessage(opened.panel.Value.scope, PanelMsg.Rename RenameMsg.Submit))
+                            (ClientAction.PanelGesture(opened.panel.Value.scope, [ ClientAction.RenameSession ]))
                             opened
 
                     Expect.isNone closed.panel "Enter closes the unchanged editor"
@@ -2150,7 +2144,7 @@ let private existingTests =
                         SessionsQuery.empty
                         "omitted filters use documented defaults"
 
-                    for name in [ "query"; "directory"; "state"; "session_id"; "cursor" ] do
+                    for name in [ "query"; "cursor" ] do
                         Expect.equal
                             (Protocol.decode
                                 4096
@@ -2168,14 +2162,10 @@ let private existingTests =
 
                     let filters =
                         {
-                            session_id = Some "session"
                             query = Some "hello"
-                            directory = Some(absolutePath "/project")
-                            state = Some SessionRunState.Idle
                             include_ended = true
                             attention_only = true
                             cursor = Some "next-page"
-                            page_size = Some 17
                         }
 
                     let encoded = ClientProtocol.encode (Request.Sessions("filters", filters))
@@ -2192,16 +2182,9 @@ let private existingTests =
                     for fields in
                         [
                             "\"query\":7"
-                            "\"directory\":true"
-                            "\"state\":[]"
-                            "\"session_id\":{}"
                             "\"cursor\":false"
                             "\"include_ended\":null"
                             "\"attention_only\":\"true\""
-                            "\"page_size\":null"
-                            "\"page_size\":0"
-                            "\"page_size\":101"
-                            "\"page_size\":1.5"
                             "\"unknown\":true"
                         ] do
                         Expect.isError
@@ -3088,7 +3071,7 @@ let private existingTests =
                                 status
 
                         Expect.isNone
-                            (FocusReturns.surface visited.interaction.focusReturns)
+                            (visited.interaction.focusReturns.surface)
                             "a new Session consumes the old surface"
 
                         let restored, _ = apply close visited
@@ -3099,9 +3082,7 @@ let private existingTests =
                         Expect.isNone closed.panel "the restored Status closes"
                         Expect.isTrue (ClientState.composerFocused closed) "the new surface returns to composer"
 
-                        Expect.isNone
-                            (FocusReturns.surface closed.interaction.focusReturns)
-                            "the surface return is consumed"
+                        Expect.isNone (closed.interaction.focusReturns.surface) "the surface return is consumed"
 
                 testCase "deleting the active Session from transcript-opened Sessions focuses the fresh composer"
                 <| fun () ->
@@ -3178,9 +3159,7 @@ let private existingTests =
                         Expect.isEmpty deleted.coveredPanels "deletion consumes the panel stack"
                         Expect.isTrue (ClientState.composerFocused deleted) "the fresh composer receives focus"
 
-                        Expect.isNone
-                            (FocusReturns.surface deleted.interaction.focusReturns)
-                            "no transcript return leaks"
+                        Expect.isNone (deleted.interaction.focusReturns.surface) "no transcript return leaks"
 
                         let typed, _ = apply (ClientAction.TypeComposerText "fresh draft") deleted
 
@@ -3217,10 +3196,7 @@ let private existingTests =
 
                     let opened, _ = apply (ClientAction.OpenPanel PanelKind.Search) initial
 
-                    Expect.equal
-                        (FocusReturns.surface opened.interaction.focusReturns)
-                        (Some initial.focusOrigin)
-                        "origin saved"
+                    Expect.equal (opened.interaction.focusReturns.surface) (Some initial.focusOrigin) "origin saved"
 
                     Expect.equal opened.interaction.terminal.FocusedRegion "panel" "panel receives focus intent"
 
@@ -3233,7 +3209,7 @@ let private existingTests =
 
                     Expect.equal closed.interaction.terminal.FocusedKey "conversation-item" "origin key restored"
                     Expect.equal closed.interaction.terminal.FocusedRegion "conversation" "origin region restored"
-                    Expect.isNone (FocusReturns.surface closed.interaction.focusReturns) "saved origin consumed"
+                    Expect.isNone (closed.interaction.focusReturns.surface) "saved origin consumed"
 
                 testCase "switching or creating a session from Sessions focuses the composer"
                 <| fun () ->
@@ -3262,7 +3238,7 @@ let private existingTests =
                         Expect.equal selected.selected target "the destination is selected"
                         Expect.isNone selected.panel "Sessions closes"
                         Expect.isTrue (ClientState.composerFocused selected) "typing reaches the destination composer"
-                        Expect.isNone (FocusReturns.surface selected.interaction.focusReturns) "old focus is consumed"
+                        Expect.isNone (selected.interaction.focusReturns.surface) "old focus is consumed"
 
                         let typed, _ = apply (ClientAction.TypeComposerText "draft") selected
                         Expect.equal (ClientState.composerEditor typed).Text "draft" "the destination accepts typing"

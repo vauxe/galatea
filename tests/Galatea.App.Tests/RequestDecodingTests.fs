@@ -72,11 +72,6 @@ let private requests: (string * Request) list =
         "continue in directory", Request.ContinueSession("continue", AbsolutePath.create directory)
         "sessions", Request.Sessions("s", SessionsQuery.empty)
         "host status continuation", Request.HostStatus("s", Some "opaque", Some 2)
-        "explicit message queue",
-        message (MessageTarget.Session "s") (fun m ->
-            { m with
-                admission = MessageAdmission.Queue
-            })
         "require idle without overrides",
         message (MessageTarget.Session "s") (fun m ->
             { m with
@@ -86,14 +81,10 @@ let private requests: (string * Request) list =
         Request.Sessions(
             "s",
             {
-                session_id = Some "x"
                 query = Some "q"
-                directory = Some directory
-                state = Some SessionRunState.Waiting
                 include_ended = true
                 attention_only = true
                 cursor = Some "c"
-                page_size = Some 5
             }
         )
         "message selector",
@@ -405,9 +396,9 @@ let tests =
 
                 refuses
                     (Some "s")
-                    "$.args.page_size has the wrong value type"
+                    "$.args.query has the wrong value type"
                     (TestJson.currentFrame
-                        """{"type":"request","id":"s","op":"session.list","args":{"page_size":null,"include_ended":false,"attention_only":false}}""")
+                        """{"type":"request","id":"s","op":"session.list","args":{"query":null,"include_ended":false,"attention_only":false}}""")
 
                 refuses
                     (Some "m")
@@ -818,8 +809,6 @@ let tests =
                     (UnicodeText.prefixUtf8Bytes 3L malformed)
                     (malformed.Substring(0, 1))
                     "replacement costs three UTF-8 bytes"
-
-                Expect.equal (UnicodeText.prefixScalars 2 malformed) (malformed.Substring(0, 2)) "scalar prefix is safe"
 
             testCase "line limits and invalid text refuse before decoding"
             <| fun () ->

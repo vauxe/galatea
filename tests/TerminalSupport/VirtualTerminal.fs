@@ -217,16 +217,7 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                 match parts[0] with
                 | "4" ->
                     let kind = if parts.Length > 1 then parseInt parts[1] 1 else 1
-
-                    if kind = 0 then
-                        set TextAttributes.Underline false
-                    else
-                        set TextAttributes.Underline true
-
-                        style <-
-                            { style with
-                                Underline = enum<UnderlineStyle>(min 5 kind)
-                            }
+                    set TextAttributes.Underline (kind <> 0)
                 | "38" ->
                     style <-
                         { style with
@@ -237,11 +228,6 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                         { style with
                             Background = colorAt parts &inner
                         }
-                | "58" ->
-                    style <-
-                        { style with
-                            UnderlineColor = colorAt parts &inner
-                        }
                 | _ -> ()
             else
                 match parseInt group -1 with
@@ -249,22 +235,10 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                 | 1 -> set TextAttributes.Bold true
                 | 2 -> set TextAttributes.Dim true
                 | 3 -> set TextAttributes.Italic true
-                | 4 ->
-                    set TextAttributes.Underline true
-
-                    style <-
-                        { style with
-                            Underline = UnderlineStyle.Single
-                        }
+                | 4
+                | 21 -> set TextAttributes.Underline true
                 | 7 -> set TextAttributes.Reverse true
                 | 9 -> set TextAttributes.Strikethrough true
-                | 21 ->
-                    set TextAttributes.Underline true
-
-                    style <-
-                        { style with
-                            Underline = UnderlineStyle.Double
-                        }
                 | 22 ->
                     set TextAttributes.Bold false
                     set TextAttributes.Dim false
@@ -294,12 +268,8 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                             Background = colorAt groups &position
                         }
                 | 49 -> style <- { style with Background = Default }
-                | 58 ->
-                    style <-
-                        { style with
-                            UnderlineColor = colorAt groups &position
-                        }
-                | 59 -> style <- { style with UnderlineColor = Default }
+                // Underline colors are not modeled; consume their parameters.
+                | 58 -> colorAt groups &position |> ignore
                 | code when code >= 90 && code <= 97 ->
                     style <-
                         { style with

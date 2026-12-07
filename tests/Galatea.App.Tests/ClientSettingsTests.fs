@@ -595,20 +595,7 @@ let private integrationTests =
                          |> Option.bind _.allow
                          |> Option.exists (List.contains "read"))
                         (Result.isOk results[1])
-                        "acknowledged rule persists"
-
-                    let stale =
-                        SetupCommand.saveOfflineOrHost
-                            directory
-                            version
-                            [ ConfigurationSection.Model None ]
-                            CancellationToken.None
-                        |> fun t -> t.GetAwaiter().GetResult()
-
-                    match stale with
-                    | Error(SetupWizard.SaveFailure.Conflict(Ok refreshed)) ->
-                        Expect.equal refreshed.config disk.document "offline setup refreshes after typed conflict"
-                    | other -> failtestf "Expected offline conflict with fresh snapshot, got %O" other)
+                        "acknowledged rule persists")
 
             testCase "update refuses a malformed file and preserves its bytes"
             <| fun () ->
@@ -682,7 +669,14 @@ let private settingsLayout terminalLink (state: ClientSnapshot) dispatch =
     let panel = state.panel.Value
 
     let content =
-        PanelView.render dispatch (TerminalTheme.createForBackground None) terminalLink state panel 100 35
+        ClientPresentationFixture.renderPanel
+            dispatch
+            (TerminalTheme.createForBackground None)
+            terminalLink
+            state
+            panel
+            100
+            35
 
     let bounds =
         {
@@ -1335,7 +1329,8 @@ let private unitTests =
                     let path = Path.Combine(root, "tui.json")
 
                     let result =
-                        ClientPreferences.save path requested |> Result.map (fun () -> requested)
+                        ClientPresentationFixture.savePreferences path requested
+                        |> Result.map (fun () -> requested)
 
                     result |> ok |> ignore
                     Expect.equal (ClientPreferences.load path |> ok) requested "new selection round trips"
@@ -1585,9 +1580,7 @@ let private unitTests =
                     state
                     |> act (ClientAction.UpdatePanel(PanelAction.SetFieldText(dim, value)))
                     |> fst
-                    |> act (
-                        ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.BackdropDim BackdropDimMsg.Save)
-                    )
+                    |> act (ClientAction.PanelGesture(state.panel.Value.scope, [ ClientAction.SubmitBackdropDim ]))
 
                 let queued, effects = submit "42" editing
                 Expect.isEmpty effects "exact value waits behind the first write"
@@ -2131,7 +2124,7 @@ let private unitTests =
                         ((TestJson.decode ProtocolCodecs.settingsSnapshot) (remove "" name))
                         (name + " is required")
 
-                for name in [ "provider"; "kind"; "model"; "base_url"; "context_window"; "max_tokens" ] do
+                for name in [ "provider"; "kind"; "model"; "base_url"; "context_window" ] do
                     Expect.isError
                         ((TestJson.decode ProtocolCodecs.settingsSnapshot) (remove "saved" name))
                         (name + " cannot silently default")
@@ -2777,7 +2770,7 @@ module private PanelInteraction =
                             }
 
                     let select field =
-                        ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Config(ListInput.Select field))
+                        ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.SelectRow field)
 
                     let state = apply (select field.key) state
 
@@ -2905,8 +2898,6 @@ let private reasoningSummaryConfig =
                 Expect.isNone ((Config.ModelBindings().Read settings |> ok).Value.reasoningSummary) "no synthetic value"
                 let raw = TestJson.text SettingsFixtures.defaults
                 Expect.isFalse (raw.Contains "reasoning_summary") "omitted over wire"
-                let decoded = (TestJson.decode ProtocolCodecs.settingsSnapshot) (request raw) |> ok
-                Expect.isNone decoded.saved.Value.reasoning_summary "legacy read"
 
             testCase "reasoning summary round-trips and is validated on both bindings and the snapshot"
             <| fun () ->
@@ -2939,8 +2930,9 @@ let private reasoningSummaryConfig =
                 Expect.equal (Config.ModelBindings().Read settings |> ok) config.model "snapshot round trip"
 
                 let switched =
-                    Config.selectProvider Config.offlineWindow config config.model "a" (Some "other") None
+                    Config.selectModel Config.offlineWindow config config.model (Some "a") (Some "other") None
                     |> ok
+                    |> Option.get
 
                 Expect.isNone switched.reasoningSummary "cross-dialect switch"
 
@@ -2960,12 +2952,6 @@ let private reasoningSummaryConfig =
                 let changed =
                     { SettingsFixtures.defaults with
                         config = config.document
-                        saved =
-                            SettingsFixtures.defaults.saved
-                            |> Option.map (fun saved ->
-                                { saved with
-                                    reasoning_summary = Some ReasoningSummary.Detailed
-                                })
                     }
 
                 Expect.equal

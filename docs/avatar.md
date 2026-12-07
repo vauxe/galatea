@@ -40,7 +40,7 @@ Choices save atomically to `tui.json` and apply live. Existing preferences witho
 
 At 20 columns by 8 rows or larger, the companion scales to fill the backdrop while keeping the head and face in view. Framing can crop the lower torso or art to the sides of the face. In very narrow viewports where the head limits the scale, the torso aligns to the bottom as far as the protected head allows. Poses, blinks, and emotes keep the same scale and position. Smaller viewports use the native canvas.
 
-A configured PMX model takes precedence over 2D packs. In Config, **Companion** shows `inactive (3D set)` and the display, color, and emote choices are hidden. Clear **Avatar model** to restore the saved companion settings. Setting **Companion** to `off` also hides its display, color, and emote choices. If a discovered PNG becomes unreadable, the client disables that pack revision, shows a notice, and falls back to the native canvas. A hidden stage stays hidden. A failed revision stays disabled while reloads continue to find it. Both stages use the reported terminal palette when available and a dark stage palette otherwise. A missing or invalid bundled glyph atlas disables `chars` and shows a separate notice. The other companion modes remain available.
+A configured PMX model takes precedence over 2D packs. In Config, **Companion** shows `inactive (3D set)` and the display, color, and emote choices are hidden. Clear **Avatar model** to restore the saved companion settings. Setting **Companion** to `off` also hides its display, color, and emote choices. If a discovered PNG becomes unreadable, the client disables that pack revision, shows a notice, and falls back to the native canvas. A hidden stage stays hidden. A failed revision stays disabled while reloads continue to find it. Both stages use the reported terminal palette when available and a dark stage palette otherwise.
 
 ### Pack format
 
@@ -148,7 +148,7 @@ Both stages support diagnostics. Click a rendered 2D character cell to trigger a
 | `Tab` or **Tab view** (UI hidden, PMX) | Cycle camera framing |
 | `Tab` or **Tab next** (UI hidden, 2D) | Save the next healthy installed companion pack in sorted order, skipping `auto` and `off`. Shown when another healthy pack is available. |
 | `r` / `R` or **r reset** (UI hidden) | Restore the default camera |
-| `m` / `M` or **m display** (UI hidden) | Save the next companion display in the `chars`, `pixel`, `braille` cycle. The cycle skips `chars` after an atlas failure. PMX cycles through the same cell modes and then its preferred image protocol, when available or explicitly selected. Auto image selection is disabled over SSH/Mosh and in tmux/screen. |
+| `m` / `M` or **m display** (UI hidden) | Save the next companion display in the `chars`, `pixel`, `braille` cycle. PMX cycles through the same cell modes and then its preferred image protocol, when available or explicitly selected. Auto image selection is disabled over SSH/Mosh and in tmux/screen. |
 | `c` / `C` or **c color** (UI hidden) | Save the other color setting, `color` or `mono`. |
 | Search **Avatar: Display** (`/` or `Ctrl+P`) | Jump to **Display** in Config |
 | Search **Avatar: Diagnostics** (`/` or `Ctrl+P`) | Toggle framing, action, expression, and frame-timing overlay |

@@ -21,15 +21,6 @@ type TextAttributes =
     | Reverse = 16
     | Strikethrough = 32
 
-/// The line drawn by `TextAttributes.Underline`. Terminals without styled
-/// underlines draw every style as a single line.
-type UnderlineStyle =
-    | Single = 1
-    | Double = 2
-    | Curly = 3
-    | Dotted = 4
-    | Dashed = 5
-
 /// How one cell is drawn. `Link` is a hyperlink target, or empty for none.
 [<Struct>]
 type Style =
@@ -37,8 +28,6 @@ type Style =
         Foreground: Color
         Background: Color
         Attributes: TextAttributes
-        Underline: UnderlineStyle
-        UnderlineColor: Color
         Link: string
     }
 
@@ -47,8 +36,6 @@ type Style =
             Foreground = Default
             Background = Default
             Attributes = TextAttributes.None
-            Underline = UnderlineStyle.Single
-            UnderlineColor = Default
             Link = ""
         }
 

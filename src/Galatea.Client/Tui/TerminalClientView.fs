@@ -16,7 +16,6 @@ module internal TerminalClientView =
             pulse: int
             dispatch: ClientAction -> unit
 
-            nextCompanionDisplay: CellDisplay -> CellDisplay
             nextCompanionCharacter: string option
             renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option
         }
@@ -227,7 +226,6 @@ module internal TerminalClientView =
                 Stage.render
                     inputs.palette
                     dispatch
-                    inputs.nextCompanionDisplay
                     inputs.nextCompanionCharacter
                     columns
                     lines
@@ -267,5 +265,3 @@ module internal TerminalClientView =
             element = TerminalTheme.canvas backdrop.IsSome inputs.palette element
             readers = readers
         }
-
-    let render inputs snapshot = (prepare inputs snapshot).element

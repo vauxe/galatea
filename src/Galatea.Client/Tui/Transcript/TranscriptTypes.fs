@@ -243,7 +243,6 @@ type TranscriptRegion =
 [<Struct; RequireQualifiedAccess>]
 type CellRole =
     | Source
-    | Decoration
     | UserBeam
     | DetailRail
     | DetailSuccess
@@ -270,6 +269,15 @@ type TranscriptCell =
         /// A hyperlink target, or empty.
         link: string
     }
+
+module TranscriptCell =
+    /// A displayed cell outside the source text: it has no copy text or source range.
+    let decoration (cell: TranscriptCell) =
+        { cell with
+            copyText = ""
+            sourceStart = -1
+            sourceEnd = -1
+        }
 
 [<RequireQualifiedAccess>]
 type AlertKind =

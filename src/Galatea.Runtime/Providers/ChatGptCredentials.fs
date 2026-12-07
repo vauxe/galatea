@@ -27,7 +27,7 @@ module internal ChatGptCredentials =
     let private plainFile (path: string) =
         check
             (File.GetAttributes path &&& FileAttributes.ReparsePoint = enum 0)
-            (localError "ChatGPT credential paths must not be symbolic links.")
+            (ProviderErrors.localError "ChatGPT credential paths must not be symbolic links.")
 
     let private directory (path: string) =
         let parent = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
@@ -39,11 +39,11 @@ module internal ChatGptCredentials =
              &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite)
                 =
                 enum 0)
-            (localError "Store ChatGPT credentials in a directory writable only by its owner.")
+            (ProviderErrors.localError "Store ChatGPT credentials in a directory writable only by its owner.")
 
     let readText path =
         let regularFileError =
-            localError "ChatGPT credentials must be a regular file owned by the current user."
+            ProviderErrors.localError "ChatGPT credentials must be a regular file owned by the current user."
 
         result {
             let! input =
@@ -66,7 +66,7 @@ module internal ChatGptCredentials =
             do!
                 check
                     (File.GetUnixFileMode input.SafeFileHandle &&& otherAccess = enum 0)
-                    (localError "ChatGPT credential file must be private (chmod 600).")
+                    (ProviderErrors.localError "ChatGPT credential file must be private (chmod 600).")
 
             try
                 let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
@@ -75,8 +75,9 @@ module internal ChatGptCredentials =
                 return Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
             with
             | :? Text.DecoderFallbackException ->
-                return! Error(localError "ChatGPT credential file must be valid UTF-8.")
-            | :? InvalidDataException -> return! Error(localError "ChatGPT credential file exceeds size limit.")
+                return! Error(ProviderErrors.localError "ChatGPT credential file must be valid UTF-8.")
+            | :? InvalidDataException ->
+                return! Error(ProviderErrors.localError "ChatGPT credential file exceeds size limit.")
         }
 
     let private parse raw =
@@ -135,7 +136,7 @@ module internal ChatGptCredentials =
             File.GetAttributes path |> ignore
 
             readText path
-            |> Result.bind (parse >> Result.mapError localError)
+            |> Result.bind (parse >> Result.mapError ProviderErrors.localError)
             |> Result.map Some
         with
         | :? FileNotFoundException
@@ -144,7 +145,7 @@ module internal ChatGptCredentials =
         | :? InvalidDataException
         | :? Text.DecoderFallbackException
         | :? NotSupportedException
-        | :? UnauthorizedAccessException -> Error(localError "ChatGPT credentials could not be read.")
+        | :? UnauthorizedAccessException -> Error(ProviderErrors.localError "ChatGPT credentials could not be read.")
 
     let localStatus now path =
         match tryRead path with
@@ -242,7 +243,7 @@ module internal ChatGptCredentials =
             deadline.CancelAfter(TimeSpan.FromSeconds 30.0)
 
             let unavailable () =
-                localError "ChatGPT credential storage could not be locked."
+                ProviderErrors.localError "ChatGPT credential storage could not be locked."
 
             try
                 match directory path with
@@ -256,7 +257,11 @@ module internal ChatGptCredentials =
             | :? IOException
             | :? UnauthorizedAccessException -> return Error(unavailable ())
             | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                return Error(localError "ChatGPT authentication is busy. Retry after login or refresh completes.")
+                return
+                    Error(
+                        ProviderErrors.localError
+                            "ChatGPT authentication is busy. Retry after login or refresh completes."
+                    )
         }
 
     let hostId cancellation =
@@ -277,7 +282,7 @@ module internal ChatGptCredentials =
                                 check
                                     (value.StartsWith("urn:uuid:", StringComparison.Ordinal)
                                      && fst (Guid.TryParse(value.AsSpan(9))))
-                                    (localError "Invalid ChatGPT host identifier.")
+                                    (ProviderErrors.localError "Invalid ChatGPT host identifier.")
 
                             return value
                         else

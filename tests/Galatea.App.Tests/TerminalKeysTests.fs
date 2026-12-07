@@ -46,7 +46,7 @@ let tests =
             testCase "editor replaces defaults and retains ordinary navigation"
             <| fun () ->
                 let target = bindings ()
-                target.Bind(KeyPress.Of Key.Enter, ignore, BindingRole.Newline)
+                target.Bind(KeyPress.Of Key.Enter, ignore)
                 target.Bind(KeyPress.Of(Key.Character "Z", ctrl), ignore)
                 target.Bind(KeyPress.Of Key.Left, ignore)
                 let editor = TextEditor "abc"

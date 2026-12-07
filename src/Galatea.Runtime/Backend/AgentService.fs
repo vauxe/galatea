@@ -173,17 +173,14 @@ type internal AgentService
                  | Some path -> WorktreeHost.gitCommonDir path cancellation
                  | None -> Task.FromResult None)
 
-        let allowed =
-            HostConfig.worktreeReader
-                store
-                (fun tree _ ->
-                    task {
-                        let! repo = common.Value
-                        return repo |> Option.exists (HostFilePath.samePath tree.repoRoot)
-                    })
-                reader
-
-        fun tree -> allowed tree cancellation
+        HostConfig.worktreeReader
+            store
+            (fun tree ->
+                task {
+                    let! repo = common.Value
+                    return repo |> Option.exists (HostFilePath.samePath tree.repoRoot)
+                })
+            reader
 
     let hostConfig =
         let snapshot = currentTools ()
@@ -220,36 +217,15 @@ type internal AgentService
                                 effort = selected.reasoningEffort
                             }
                     }
-            worktrees.readableWakeTrees =
-                Some(fun reader trees ct ->
-                    task {
-                        let! common =
-                            match reader.settings.directory with
-                            | Some path when trees |> List.exists (fun tree -> tree.ownerSession <> Some reader.id) ->
-                                WorktreeHost.gitCommonDir path ct
-                            | _ -> Task.FromResult None
-
-                        return
-                            trees
-                            |> List.choose (fun tree ->
-                                ct.ThrowIfCancellationRequested()
-
-                                if
-                                    (tree.ownerSession = Some reader.id
-                                     || common |> Option.exists (HostFilePath.samePath tree.repoRoot))
-                                    && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
-                                then
-                                    Some tree.id
-                                else
-                                    None)
-                            |> Set.ofList
-                    })
             worktrees.canRead =
-                fun reader tree ct ->
-                    task {
-                        let! allowed = readableWorktrees reader ct tree
-                        return allowed && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
-                    }
+                fun reader ct ->
+                    let readable = readableWorktrees reader ct
+
+                    fun tree ->
+                        task {
+                            let! allowed = readable tree
+                            return allowed && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
+                        }
             worktrees.discard = WorktreeHost.discardUnclaimedAsync directory store
             worktrees.acquire =
                 fun _ repo lease ct -> WorktreeHost.acquireWorktree directory store lease.Register repo ct
@@ -436,38 +412,11 @@ type internal AgentService
 
             GroupProjection.snapshot row wakes facts)
 
+    /// Listing rows keep only summary fields, so they skip the pending question and its tool suggestions.
     let listingEntries stepping =
-        let busy = agent.Value.BusyWorktrees
-        let tools = currentTools ()
-        let unsandboxed = configuration.Current.permissions.allowUnsandboxed
-
-        let adapters (summary: SessionSummaryRecord) (tree: WorktreeRecord option) =
-            let session = summary.session
-
-            let writable (reference: WorktreeRef) =
-                not (busy.Contains reference.id)
-                && tree |> Option.exists (fun record -> record.state = WorktreeState.Active)
-
-            let workspace = Workspace.effective writable session.settings.workspace
-
-            let caps =
-                ToolCatalog.Capabilities(session.settings, session.parent.IsSome, workspace, unsandboxed)
-
-            ToolCatalog.SelectAdapters(tools, caps) |> Map.values |> Seq.toList
-
         List.map (fun ((summary: SessionSummaryRecord), group, tree) ->
             let active = Set.contains summary.session.id stepping
             let state = SessionState.derive summary.session summary.unfinishedTasks active
-            let selected = lazy (adapters summary tree)
-
-            let context =
-                { context with
-                    suggest = suggest (fun _ -> selected.Value)
-                }
-
-            let question =
-                summary.unfinishedTasks
-                |> List.tryPick (BackendProjection.question context summary.session)
 
             let snapshot =
                 BackendProjection.snapshotSummary
@@ -476,7 +425,7 @@ type internal AgentService
                     tree
                     (context.contextWindow summary.session)
                     (context.providerName summary.session.settings)
-                    question
+                    None
                     state
                     active
                     summary
@@ -641,14 +590,6 @@ type internal AgentService
                     |> Option.bind groupSnapshot
                     |> Option.iter (HostEvent.GroupUpdated >> publish))
 
-    member _.Compact(id, focus) =
-        result {
-            let! focus =
-                traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
-
-            return! agent.Value.Compact(id, ?focus = focus)
-        }
-
     member _.UseRequest(cancellation, action) = requests.Use(cancellation, action)
 
     member _.Host: Host = agent.Value
@@ -677,8 +618,6 @@ type internal AgentService
 
     member _.Context = context
 
-    member _.AcquireWorktree id path ct = agent.Value.AcquireWorktree id path ct
-
     member _.TrySealIfDrained(seal) = not (agent.Value.Busy()) && seal ()
 
     member _.WorktreeRequest(request: WorktreeRequest, cancellation: CancellationToken) =
@@ -701,7 +640,7 @@ type internal AgentService
                         state = BackendProjection.worktreeState wt.state
                         status = status
                         ahead_commits = ahead
-                        borrowers = agent.Value.OpenWorktreeBorrowerCount wt.id
+                        borrowers = store.OpenWorktreeBorrowerCount wt.id
                         diff_summary = wt.diffSummary
                         created_at = wt.createdAt.ToUnixTimeMilliseconds()
                         updated_at = wt.updatedAt.ToUnixTimeMilliseconds()
@@ -710,7 +649,7 @@ type internal AgentService
 
         task {
             match request with
-            | WorktreeRequest.List(cursor, pageSize) ->
+            | WorktreeRequest.List cursor ->
                 let after =
                     match cursor with
                     | None -> Ok None
@@ -725,7 +664,7 @@ type internal AgentService
                 match after with
                 | Error reason -> return Error reason
                 | Ok after ->
-                    let size = defaultArg pageSize 50
+                    let size = 50
                     let page = store.WorktreePage(after, size + 1)
                     let rows = ResizeArray<WorktreeSnapshot>()
                     let mutable bytes = 0
@@ -775,7 +714,7 @@ type internal AgentService
 
                 let failed = ResizeArray<WorktreePruneFailure>()
 
-                for wt in agent.Value.ListWorktrees() do
+                for wt in store.ListWorktrees() do
                     if wt.state = WorktreeState.Sealed || wt.state = WorktreeState.ReclaimPending then
                         let! status, _ = WorktreeHost.inspectWorktree directory wt cancellation
                         cancellation.ThrowIfCancellationRequested()
@@ -789,7 +728,7 @@ type internal AgentService
 
                         if
                             eligible
-                            && agent.Value.OpenWorktreeBorrowerCount wt.id = 0
+                            && store.OpenWorktreeBorrowerCount wt.id = 0
                             && not (owner wt |> Option.exists (fun s -> not s.closed))
                         then
                             let mutable refused = false
@@ -819,7 +758,7 @@ type internal AgentService
 
     member _.GroupPresetRequest request =
         Galatea.Sync.withLock profileGate (fun () ->
-            GroupPresets.request configuration.Bindings.Read directory agent.Value store request)
+            GroupPresets.request configuration.Bindings.Read directory store request)
 
     member _.GetProfile name =
         Galatea.Sync.withLock profileGate (fun () -> Profiles.get directory name)
@@ -880,8 +819,6 @@ type internal AgentService
                 SettingsSnapshot.noModelNotice
             yield! services.tools.notices
         ]
-
-    member _.CloseSession id = agent.Value.Close id
 
     member _.ChangeSessionsAsync(ids, write, ?duringCheckout, ?cancellation) =
         task {
@@ -950,7 +887,7 @@ type internal AgentService
                 let group = GroupId id
 
                 let members =
-                    agent.Value.GetGroup group
+                    store.GetGroup group
                     |> Option.map (fun row -> row.members |> List.map _.sessionId)
                     |> Option.defaultValue []
 
@@ -958,15 +895,14 @@ type internal AgentService
                     reserved
                         (Choice2Of2 group :: (roots members @ existing edit.additions))
                         (acquires edit.additions)
-                        (GroupCommands.edit agent.Value agent.Value.AcquireWorktree discard prepareMember id edit)
+                        (GroupCommands.edit agent.Value store agent.Value.AcquireWorktree discard prepareMember id edit)
             | GroupRequest.Delete id ->
                 return!
                     reserved [ Choice2Of2(GroupId id) ] false (fun _ ->
                         agent.Value.DeleteGroup(GroupId id)
                         |> Result.map (fun () -> GroupReply.Deleted id)
                         |> Task.FromResult)
-            | GroupRequest.List(query, cursor) ->
-                return immediate (fun () -> Ok(GroupListing.page agent.Value query cursor))
+            | GroupRequest.List(query, cursor) -> return immediate (fun () -> Ok(GroupListing.page store query cursor))
             | GroupRequest.Post(group, content, dispatch) ->
                 return immediate (fun () -> GroupCommands.post agent.Value id group content dispatch)
             | GroupRequest.Continue group ->
@@ -974,24 +910,20 @@ type internal AgentService
                     immediate (fun () ->
                         agent.Value.ContinueGroup(GroupId group)
                         |> Result.map (fun () -> GroupReply.Continued group))
-            | GroupRequest.History(group, after) ->
-                return immediate (fun () -> GroupCommands.history agent.Value group after)
+            | GroupRequest.History(group, after) -> return immediate (fun () -> GroupCommands.history store group after)
         }
 
     member _.SideQuestion(id, question, cancellation) =
         let session = SessionId id
 
-        match RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question with
-        | Error reason -> Task.FromResult(Error reason)
-        | Ok value ->
-            match tryReserve (roots [ session ]) with
-            | Ok lease ->
-                use _lease = lease
+        match tryReserve (roots [ session ]) with
+        | Ok lease ->
+            use _lease = lease
 
-                match store.Session session with
-                | None -> Task.FromResult(Error "Session is unavailable.")
-                | Some _ -> agent.Value.SideQuestion(session, value, cancellation)
-            | Error reason -> Task.FromResult(Error reason)
+            match store.Session session with
+            | None -> Task.FromResult(Error "Session is unavailable.")
+            | Some _ -> agent.Value.SideQuestion(session, question, cancellation)
+        | Error reason -> Task.FromResult(Error reason)
 
     member private _.ReloadTools(mounts, cancellation) =
         task {
@@ -1086,7 +1018,7 @@ type internal AgentService
                         use _lease = lease
                         cancellation.ThrowIfCancellationRequested()
                         stopping.Token.ThrowIfCancellationRequested()
-                        let group = agent.Value.GroupOf session.id
+                        let group = store.GroupOf session.id
                         group, agent.Value.Delete(session.id, force)
 
                     let! result = deleting
@@ -1113,34 +1045,6 @@ type internal AgentService
         |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
         |> ofOption "Session is unavailable."
 
-    member _.RequestPreview(id, offset) =
-        let directory = store.SessionDirectory id
-
-        let mediaLength (FileRef reference) =
-            BackendFiles.resolve directory reference
-            |> Result.bind HostFilePath.resolveRealPath
-            |> Result.toOption
-            |> Option.filter (HostFilePath.within directory)
-            |> Option.bind BackendFiles.length
-
-        result {
-            let! preview = agent.Value.PreviewRequest id |> ofOption "Session is unavailable."
-            return! RequestInspection.page (modelProfile >> Option.map _.provider) mediaLength offset preview
-        }
-
-    member _.SendInput(id, parts, client, contextOnly, requireIdle, binding, budget) =
-        if requireIdle then
-            let source =
-                if contextOnly then
-                    Source.System "user-shell"
-                else
-                    Source.User
-
-            agent.Value.SendWhenIdle(id, source, parts, client, binding, budget)
-        elif contextOnly then
-            agent.Value.SendContext(id, Source.System "user-shell", parts, client)
-        else
-            agent.Value.Send(id, parts, client)
 
     member _.PublishSession id = publishSession id
 
@@ -1175,30 +1079,20 @@ type internal AgentService
             return! this.ReadDetail id |> SessionDetail.verifyContinuation workdir
         }
 
-    member _.SessionPage(query: SessionsQuery) =
+    /// Page size is a host-side bound. Tests lower it to exercise continuation.
+    member _.SessionPage(query: SessionsQuery, ?pageSize: int) =
         let query = SessionsQuery.normalize query
         let stepping = agent.Value.SteppingSessions
 
         let accepts state =
-            let state = BackendProjection.runState state
-
-            (query.state |> Option.forall ((=) state))
-            && (not query.attention_only || state = SessionRunState.Waiting)
+            not query.attention_only
+            || BackendProjection.runState state = SessionRunState.Waiting
 
         result {
             let! cursor = traverseOption Listing.parseCursor query.cursor
 
             let rows, count =
-                store.ListingPage(
-                    stepping,
-                    query.include_ended,
-                    accepts,
-                    query.session_id,
-                    query.directory,
-                    query.query,
-                    cursor,
-                    defaultArg query.page_size 30
-                )
+                store.ListingPage(stepping, query.include_ended, accepts, query.query, cursor, defaultArg pageSize 30)
 
             return Listing.finish (listingEntries stepping rows, count)
         }
@@ -1376,10 +1270,8 @@ type internal AgentService
         | Some session -> session.id
         | None -> SessionId(SessionTarget.fromName text)
 
-    member _.FindSession(id: SessionId) = store.Session id
-
-    member this.Resolve(text: string) =
-        this.FindSession(SessionId text) |> ofOption "Session is unavailable."
+    member _.Resolve(text: string) =
+        store.Session(SessionId text) |> ofOption "Session is unavailable."
 
     member private _.Start() = agent.Force() |> ignore
 

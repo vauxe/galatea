@@ -43,7 +43,7 @@ let groupTests =
     let post (f: Fixture) message dispatch =
         f.host.PostGroupMessage(id, message, dispatch) |> Result.defaultWith failtest
 
-    let history (f: Fixture) = f.host.GroupHistory(id, 0L, 100)
+    let history (f: Fixture) = f.store.GroupHistory(id, 0L, 100)
 
     let gate () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -92,19 +92,15 @@ let groupTests =
                 let mutable probes = 0
                 let mutable broken = true
 
-                let probe _ _ _ =
+                let probe _ _ =
                     Interlocked.Increment(&probes) |> ignore
 
                     if broken then
                         raise (IOException "wake probe failed")
 
-                    Task.FromResult Set.empty
+                    fun (_: WorktreeRecord) -> Task.FromResult false
 
-                use f =
-                    fixture (fun c ->
-                        { c with
-                            worktrees.readableWakeTrees = Some probe
-                        })
+                use f = fixture (fun c -> { c with worktrees.canRead = probe })
 
                 create f [ "lead", true ] |> ignore
                 post f "first" (one "lead") |> ignore
@@ -120,18 +116,18 @@ let groupTests =
 
                 Expect.hasLength notices 1 "one diagnostic for one failure"
                 Expect.stringContains notices.Head "wake probe failed" "probe diagnostic"
-                Expect.isNonEmpty (f.host.GroupPendingWakes id) "the wake remains recoverable"
+                Expect.isNonEmpty (f.store.GroupPendingWakes id) "the wake remains recoverable"
                 broken <- false
                 f.model.Reply(fun _ -> turn "recovered" [])
                 post f "retry" (one "lead") |> ignore
                 do! settle f
-                Expect.isEmpty (f.host.GroupPendingWakes id) "explicit post resumes delivery"
+                Expect.isEmpty (f.store.GroupPendingWakes id) "explicit post resumes delivery"
             }
 
         testCaseTask "bounded agent relay preserves posts and resets on human posts and Continue"
         <| fun () ->
             task {
-                use f = fixture (fun c -> { c with maxGroupAutoHops = Some 1 })
+                use f = fixture (fun c -> { c with maxGroupAutoHops = 1 })
                 create f [ "lead", true; "peer", false ] |> ignore
 
                 let notice =
@@ -203,7 +199,7 @@ let groupTests =
                         rows
                         "published both messages in order"
 
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "no residual peer wake"
+                    Expect.isEmpty (f.store.GroupPendingWakes id) "no residual peer wake"
                     Expect.equal f.model.Requests.Length (round * 2) "one hop until next human intervention"
             }
 
@@ -239,7 +235,7 @@ let groupTests =
                     | outcome -> failtestf "Expected accepted private delegation, got %O" outcome
 
                     Expect.equal (history f |> List.map _.content) [ "start" ] "private work never posts a Group reply"
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "yield settles the wake"
+                    Expect.isEmpty (f.store.GroupPendingWakes id) "yield settles the wake"
                     Expect.hasLength f.model.Requests 3 "parent, child and private continuation all run"
                 }
 
@@ -283,7 +279,7 @@ let groupTests =
                 try
                     do! continued.Task.WaitAsync within
                     Expect.isTrue (f.host.IsGroupTurnActive lead.id) "the Group turn still owns its wake"
-                    Expect.hasLength (f.host.GroupPendingWakes id) 1 "the failed batch did not settle the wake"
+                    Expect.hasLength (f.store.GroupPendingWakes id) 1 "the failed batch did not settle the wake"
 
                     match outcomeOf f lead "send" with
                     | Outcome.Returned _ -> ()
@@ -303,7 +299,7 @@ let groupTests =
                     [ "start"; "Group reply" ]
                     "natural Group reply settles the wake"
 
-                Expect.isEmpty (f.host.GroupPendingWakes id) "no pending wake after the natural reply"
+                Expect.isEmpty (f.store.GroupPendingWakes id) "no pending wake after the natural reply"
             }
 
         testCaseTask "group_post yields a member's private turn despite a failed call and a background leaf"
@@ -376,7 +372,7 @@ let groupTests =
 
                     finishWake.SetResult()
                     do! run.Task.WaitAsync within
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the private turn yields while the leaf is still running"
 
                     Expect.equal
@@ -610,7 +606,7 @@ let groupTests =
 
                 f.model.Reply(fun req ->
                     Expect.stringContains
-                        (Loop.textOf (
+                        (Part.text (
                             match (List.last req.messages).body with
                             | MessageBody.Input(_, p) -> p
                             | _ -> []
@@ -688,7 +684,7 @@ let groupTests =
                     "all eligible"
 
                 post f "note" GroupDispatch.NoteOnly |> ignore
-                Expect.isEmpty (f.host.GroupPendingWakes id) "note only"
+                Expect.isEmpty (f.store.GroupPendingWakes id) "note only"
             }
         testCase "invalid handles cannot be added to a Group"
         <| fun () ->
@@ -731,7 +727,7 @@ let groupTests =
                 | other -> failtestf "Unexpected input %O" other
 
                 Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
-                Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
+                Expect.isEmpty (f.store.GroupPendingWakes id) "completed wake"
             }
         for terminalYield in [ true; false ] do
             let name =
@@ -849,7 +845,7 @@ let groupTests =
                 |> ignore
 
                 let inspect privateTurn (req: ModelRequest) =
-                    let live = f.host.GroupPendingWakes id
+                    let live = f.store.GroupPendingWakes id
                     Expect.equal (f.host.IsGroupTurnActive(sid "a")) (not privateTurn) "destination"
 
                     if privateTurn then
@@ -960,7 +956,7 @@ let groupTests =
                         release.SetResult()
 
                     do! settle f
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "settled wakes drain"
+                    Expect.isEmpty (f.store.GroupPendingWakes id) "settled wakes drain"
 
                     Expect.isFalse
                         (history f |> List.exists (fun row -> row.content = "unfinished"))
@@ -973,7 +969,7 @@ let groupTests =
                 create f [ "a", true; "c", false ] |> ignore
 
                 let enqueue dispatch =
-                    f.store.PostGroupMessage(id, None, "request", dispatch, f.config.clock ())
+                    f.store.PostGroupMessage(id, GroupPoster.User, "request", dispatch, f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -1057,7 +1053,7 @@ let groupTests =
                     use f = fixture (fun c -> c)
                     create f [ "first", true; "next", false ] |> ignore
 
-                    f.store.PostGroupMessage(id, None, "pending", one "first", f.config.clock ())
+                    f.store.PostGroupMessage(id, GroupPoster.User, "pending", one "first", f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -1074,7 +1070,7 @@ let groupTests =
                     | _ -> f.host.DeleteGroup id |> Result.defaultWith failtest
 
                     do! settle f
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "no pending wake"
+                    Expect.isEmpty (f.store.GroupPendingWakes id) "no pending wake"
                     Expect.isEmpty f.model.Requests "cancelled wake never starts"
                 }
         testCaseTask "Bypass root cannot edit managed trees and a borrowed tree survives close and deletion"

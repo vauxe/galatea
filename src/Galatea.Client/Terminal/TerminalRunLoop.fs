@@ -162,7 +162,7 @@ type internal TerminalRunLoop<'Layout>
                 |> TerminalCapabilities.resolveOutput environment)
 
             true
-        | Reply(ColorReport(TerminalColor.Foreground, _, _, _) | ColorReport(TerminalColor.Background, _, _, _) as reply) ->
+        | Reply(ColorReport _ as reply) ->
             updateCapabilities (fun current -> TerminalCapabilities.applyReply current reply)
             true
         | _ -> callbacks.Dispatch event

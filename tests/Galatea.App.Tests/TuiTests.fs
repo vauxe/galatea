@@ -13,6 +13,8 @@ open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Transport
 
+let private recordOnly record : HistoryTarget = { record = record; entry = None }
+
 let private ok =
     function
     | Ok value -> value
@@ -125,7 +127,7 @@ let private rename title state =
         ClientAction.PanelMessage(scope, PanelMsg.Rename(RenameMsg.Edit(Galatea.Terminal.TextEditor title)))
 
     let edited, _ = act edit opened
-    act (ClientAction.PanelMessage(scope, PanelMsg.Rename RenameMsg.Submit)) edited
+    act (ClientAction.PanelGesture(scope, [ ClientAction.RenameSession ])) edited
 
 let private sentMessage effects =
     effects
@@ -1465,18 +1467,13 @@ let tests =
                                 initial
 
                         let loading, effects =
-                            act
-                                (ClientAction.LoadHistory(
-                                    None,
-                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
-                                ))
-                                bound
+                            act (ClientAction.LoadHistory(None, Some(recordOnly (RecordId.create "record")))) bound
 
                         Expect.isNonEmpty effects "around request sent"
 
                         Expect.equal
                             (ClientState.conversation loading).reveal
-                            (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                            (Some(recordOnly (RecordId.create "record")))
                             "target retained"
 
                         let cleared, _ = act ClientAction.JumpToLatest loading

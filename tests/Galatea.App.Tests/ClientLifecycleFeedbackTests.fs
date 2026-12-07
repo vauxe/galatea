@@ -46,10 +46,7 @@ let tests =
                 let alerts = openPanel PanelKind.Notice offline
                 let actions = clickActions 100 (panelKey "reconnect" alerts) alerts
 
-                Expect.contains
-                    actions
-                    (panelMessage (PanelMsg.Alerts AlertsMsg.Reconnect) alerts)
-                    "Alerts reconnects without a pending message"
+                Expect.contains actions ClientAction.Reconnect "Alerts reconnects without a pending message"
 
                 let busy, effects = act ClientAction.Reconnect offline
                 shows "Reconnecting…" busy

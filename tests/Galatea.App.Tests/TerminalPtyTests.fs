@@ -2711,7 +2711,6 @@ let private spatialGroup =
         title = "Spatial review"
 
         archived = false
-        created_at = 0L
         updated_at = 0L
         latest_seq = 1L
         members =
@@ -2728,7 +2727,6 @@ let private spatialGroupPost =
         seq = 1L
         sender = GroupSender.User
         content = "Spatial group transcript"
-        created_at = 0L
     }
 
 let tryRunSpatialChild (argv: string array) =
@@ -2824,7 +2822,7 @@ let tryRunSpatialChild (argv: string array) =
                 }
 
             let client =
-                TerminalClient.runWith
+                TestTerminalClient.runWith
                     device
                     (ignore, ignore)
                     (fun _ -> Ok())
@@ -3035,13 +3033,13 @@ let tests =
             testList
                 "integration"
                 [
-                    testCaseTask "standalone setup reads and saves settings on the running host"
+                    testCaseTask "setup reads and saves settings on the running host"
                     <| fun () ->
                         Fixtures.withDirectory "setup-host" (fun directory ->
                             task {
                                 use backend = new PtyBackend(directory)
                                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                                let setup = SetupCommand.standaloneServices directory |> Result.defaultWith failtest
+                                let setup = SetupCommand.services directory
 
                                 let snapshot = SettingsFixtures.unconfigured
 
@@ -3124,7 +3122,7 @@ let tests =
                                 Expect.equal
                                     rejected
                                     (Error(SetupWizard.SaveFailure.Conflict(Ok saved)))
-                                    "online setup refreshes by code"
+                                    "setup refreshes by code"
                             })
                     testCaseTask "Hub spatial shortcuts route real PTY escape bytes"
                     <| fun () ->

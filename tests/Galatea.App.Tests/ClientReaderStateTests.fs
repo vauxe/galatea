@@ -322,15 +322,9 @@ let private existingTests =
                         |> PanelRouter.openPanel PanelPage.Alerts
 
                     let parent =
-                        ReaderKey.Panel(
-                            (fst opened.coveredPanels.Head).scope,
-                            "main",
-                            PanelKind.Close,
-                            Some ReaderSlot.Body
-                        )
+                        ReaderKey.Panel((fst opened.coveredPanels.Head).scope, "main", ReaderSlot.Body)
 
-                    let child =
-                        ReaderKey.Panel(opened.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Body)
+                    let child = ReaderKey.Panel(opened.panel.Value.scope, "main", ReaderSlot.Body)
 
                     let cached =
                         { opened with
@@ -364,15 +358,9 @@ let private existingTests =
                         |> PanelRouter.openPanel PanelPage.Alerts
 
                     let help =
-                        ReaderKey.Panel(
-                            (fst opened.coveredPanels.Head).scope,
-                            "main",
-                            PanelKind.Close,
-                            Some ReaderSlot.Body
-                        )
+                        ReaderKey.Panel((fst opened.coveredPanels.Head).scope, "main", ReaderSlot.Body)
 
-                    let notice =
-                        ReaderKey.Panel(opened.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Body)
+                    let notice = ReaderKey.Panel(opened.panel.Value.scope, "main", ReaderSlot.Body)
 
                     let conversation = ReaderKey.Conversation "other"
 
@@ -423,8 +411,7 @@ let private existingTests =
                         (away.interaction.readers.ContainsKey conversation)
                         "target conversation reader survived"
 
-                    let visited =
-                        ReaderKey.Panel(away.panel.Value.scope, "other", PanelKind.Close, Some ReaderSlot.Body)
+                    let visited = ReaderKey.Panel(away.panel.Value.scope, "other", ReaderSlot.Body)
 
                     let away =
                         { away with
@@ -812,7 +799,7 @@ let private existingTests =
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
-                    let panelKey = ReaderKey.Panel(PanelId 0L, "welcome", PanelKind.Close, None)
+                    let panelKey = ReaderKey.Panel(PanelId 0L, "welcome", ReaderSlot.Body)
                     let otherKey = ReaderKey.Conversation "welcome:reader"
 
                     let state =
@@ -1413,28 +1400,17 @@ let private existingTests =
 
                     Expect.isTrue
                         (current.interaction.readers.ContainsKey(
-                            ReaderKey.Panel(
-                                current.panel.Value.scope,
-                                "main",
-                                PanelKind.Notice,
-                                Some(ReaderSlot.Recovered "one")
-                            )
+                            ReaderKey.Panel(current.panel.Value.scope, "main", ReaderSlot.Recovered "one")
                         ))
                         "first recovered message has its own reader"
 
                     Expect.isTrue
                         (current.interaction.readers.ContainsKey(
-                            ReaderKey.Panel(
-                                current.panel.Value.scope,
-                                "main",
-                                PanelKind.Notice,
-                                Some(ReaderSlot.Recovered "two")
-                            )
+                            ReaderKey.Panel(current.panel.Value.scope, "main", ReaderSlot.Recovered "two")
                         ))
                         "equal second message has an independent reader"
 
-                    let key =
-                        ReaderKey.Panel(current.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Summary)
+                    let key = ReaderKey.Panel(current.panel.Value.scope, "main", ReaderSlot.Summary)
 
                     let reader = current.interaction.readers[key]
 

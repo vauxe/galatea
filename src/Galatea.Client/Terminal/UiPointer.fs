@@ -389,9 +389,6 @@ type internal UiPointer
                         drag.Finish args
                     elif press.Event.Button = Right then
                         drag.Finish args
-
-                        press.Click
-                        |> Option.iter (fun target -> target.Handler(mouseArgs press.Event target.Owner 1))
                     else
                         stationary current event displayed press None (Some(fun () -> drag.Finish args))
                 | _ -> ()
@@ -468,7 +465,7 @@ type internal UiPointer
                             Some(fun (b: Bindings) -> b.Click),
                             Some(fun (b: Bindings) -> b.DoubleClick),
                             Some(fun (b: Bindings) -> b.Drag)
-                        | Right, None -> Some(fun b -> b.RightClick), None, Some(fun b -> b.RightDrag)
+                        | Right, None -> None, None, Some(fun (b: Bindings) -> b.RightDrag)
                         | _ -> None, None, None
 
                     let press =

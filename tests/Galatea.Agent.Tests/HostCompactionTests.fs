@@ -459,8 +459,13 @@ let compactionTests =
                     Expect.isGreaterThan structural window "full replay exceeds the window"
                     Expect.isFalse (report ()).anchoredToReported "restart has no trusted turn"
                     Expect.equal (report ()).estimatedInput structural "breakdown sees the entire tool result"
-                    Expect.equal (host.EstimateContext(current, path)) structural "live estimate"
-                    Expect.equal (host.EstimateCachedContext(current, path)) structural "cached estimate"
+
+                    Expect.equal
+                        (host.ObserveSession(s.id, liveInstructions = true).Value.estimatedTokens)
+                        structural
+                        "live estimate"
+
+                    Expect.equal (host.ObserveSession(s.id).Value.estimatedTokens) structural "cached estimate"
 
                     f.model.Reply(fun _ -> turn "short summary" [])
 
@@ -486,11 +491,6 @@ let compactionTests =
                     | requests -> failtestf "Expected summary then normal request, got %d." requests.Length
 
                     Expect.isTrue (report ()).anchoredToReported "the new unpinned normal turn establishes trust"
-
-                    Expect.equal
-                        (host.EstimateContext(current, path))
-                        structural
-                        "a path without the trusted ID uses structural costs"
 
                     let! rewound = host.Rewind(s.id, current.head)
                     Expect.isOk rewound "rewind onto the pre-summary history"
@@ -560,13 +560,12 @@ let compactionTests =
                      |> Map.ofList)
 
                 Expect.equal stored[old.id] old "full compaction keeps original tool results in history"
-                let current = (f.store.Session s.id).Value
 
                 expectObservation f s.id "persistent compaction and the resumed turn replace cached costs"
                 |> ignore
 
                 Expect.isGreaterThan
-                    (f.host.EstimateContext(current, f.store.Path s.id))
+                    (f.host.ContextBreakdown s.id).Value.estimatedInput
                     925L
                     "the cleared cutoff restores provider-anchored estimation"
             }
@@ -602,7 +601,7 @@ let compactionTests =
                 prefix <- "workspace instructions changed"
 
                 Expect.equal
-                    (f.host.InstructionLength((f.store.Session s.id).Value))
+                    (f.host.PreviewRequest s.id).Value.request.instructions.Length
                     first.Length
                     "estimate uses frozen length"
 

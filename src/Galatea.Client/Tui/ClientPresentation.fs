@@ -434,7 +434,7 @@ module ClientPresentation =
         match position with
         | TranscriptPosition.Summary source ->
             lookupSummary source.entryId
-            |> Option.map (fun entry -> (TranscriptSummaryLayout.summarySource entry).Length)
+            |> Option.map (fun entry -> entry.label.Length)
             |> Option.exists (fun length -> source.offset >= 0 && source.offset <= length)
         | TranscriptPosition.Text source ->
             let length =
@@ -589,7 +589,7 @@ module ClientPresentation =
             | TranscriptPosition.Summary source ->
                 lookup source.entryId
                 |> Option.exists (fun entry ->
-                    let summary = TranscriptSummaryLayout.summarySource entry
+                    let summary = entry.label
                     summary <> "" && source.offset >= 0 && source.offset <= summary.Length)
 
         reader.SetEntriesDeferred(
@@ -616,7 +616,7 @@ module ClientPresentation =
                             None
 
                     let searchReveal =
-                        match FocusReturns.search state.interaction.focusReturns with
+                        match state.interaction.focusReturns.search with
                         | Some returning when returning.target = target && target = state.selected -> reveal
                         | _ -> None
 
@@ -709,11 +709,10 @@ module ClientPresentation =
                             Some "conversation"
                         else
                             match key with
-                            | ReaderKey.Panel(scope, _, _, slot) ->
+                            | ReaderKey.Panel(scope, _, slot) ->
                                 state.panel
                                 |> Option.filter (fun active -> active.scope = scope)
-                                |> Option.bind (fun active ->
-                                    slot |> Option.map (PanelWidgets.readerKey >> active.ControlKey))
+                                |> Option.map (fun active -> active.ControlKey(PanelWidgets.readerKey slot))
                             | _ -> None
 
                     match canvas |> Option.bind bounds with

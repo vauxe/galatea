@@ -412,9 +412,6 @@ module internal StoreMessages =
                 readPath transaction suffix (("@stop", box stop) :: branchParameters session head false false)
             | None -> pathIn transaction session head false false
 
-    let activeBranchIn transaction session =
-        pathIn transaction session None true true
-
     let queuedIn transaction (SessionId id) =
         query
             transaction

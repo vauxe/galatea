@@ -7,7 +7,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bool) =
+type internal ToolCatalog(config: HostConfig, activeWorktree: WorktreeRef -> bool) =
     static member SelectAdapters(snapshot: ToolSnapshot, caps: SessionCapabilities) =
         let tools =
             match snapshot.shell, caps.workspace with
@@ -29,8 +29,7 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
         |> List.map (fun t -> t.spec.name, t)
         |> Map.ofList
 
-    member _.WorktreeWritable wt =
-        defaultArg activeWorktree (fun _ -> true) wt
+    member _.WorktreeWritable wt = activeWorktree wt
 
     static member Capabilities(settings: Settings, child, effective, allowUnsandboxed) =
         {

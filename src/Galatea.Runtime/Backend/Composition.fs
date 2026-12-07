@@ -130,7 +130,7 @@ module internal Composition =
                                             ClientSettings.DiscoveryIdentity.ChatGpt(source.clientId, source.subject)
                                         )
                                     )
-                                    |> Result.mapError (fun (error, _) -> error.message)
+                                    |> Result.mapError _.message
                     with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                         return Error "ChatGPT model discovery timed out."
                 }

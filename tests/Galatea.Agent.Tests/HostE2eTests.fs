@@ -37,7 +37,7 @@ let runCrashHost directory =
         Host.Start(store, HostConfig.defaults store (fun _ -> model.Adapter) [ probe ])
 
     let parent =
-        host.CreateSession(settings PermissionMode.Bypass, id = SessionId "parent")
+        host.CreateSession(store, settings PermissionMode.Bypass, id = SessionId "parent")
         |> Result.defaultWith failtest
 
     host.Send(parent.id, [ Part.Text "start" ])
@@ -408,13 +408,17 @@ let tests =
                     let s = createdIn f (settings PermissionMode.Ask)
                     f.model.Reply(fun _ -> turn "starting" [ call "c1" "slow" "" ])
                     f.model.Reply(fun _ -> turn "running" [])
-                    f.model.Reply(fun _ -> turn "noted the stop" [])
                     send f s.id "go"
 
                     do! eventually (fun () -> lastText (List.rev (f.Bodies s.id)) = Some "running") "task running"
 
                     let running = f.store.Tasks s.id |> List.exactlyOne
-                    f.host.StopTask running.id
+                    let (TaskId target) = running.id
+                    f.model.Reply(fun _ -> turn "" [ call "c2" "task_stop" $"""{{"task":"{target}"}}""" ])
+                    // The report can attach with the stop result or start one more step.
+                    f.model.Reply(fun _ -> turn "noted the stop" [])
+                    f.model.Reply(fun _ -> turn "noted the stop" [])
+                    send f s.id "stop it"
 
                     do!
                         eventually
@@ -422,6 +426,13 @@ let tests =
                             "stop notifies"
 
                     do! settle f
+
+                    Expect.isTrue
+                        (f.Bodies s.id
+                         |> hasResult "c2" ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "Stop requested." ]))))
+                        "the task_stop call requests the stop"
+
+                    Expect.hasLength (notifications (f.Bodies s.id)) 1 "one stop report"
 
                     Expect.equal
                         (f.store.Task running.id).Value.state
@@ -683,16 +694,16 @@ let tests =
                     use f = fixture id
 
                     let s =
-                        match f.host.CreateSession(settings PermissionMode.Ask, id = SessionId "picked") with
+                        match f.host.CreateSession(f.store, settings PermissionMode.Ask, id = SessionId "picked") with
                         | Ok session -> session
                         | Error message -> failtest message
 
                     Expect.equal s.id (SessionId "picked") "a chosen ID is used"
-                    Expect.equal (f.host.State s.id) (Some SessionState.Idle) "new Session is idle"
+                    Expect.equal (sessionState f s.id) (Some SessionState.Idle) "new Session is idle"
                     f.model.Block()
                     send f s.id "think"
                     do! eventually (fun () -> f.model.Requests.Length = 1) "request started"
-                    Expect.equal (f.host.State s.id) (Some SessionState.Running) "running while the step runs"
+                    Expect.equal (sessionState f s.id) (Some SessionState.Running) "running while the step runs"
                     f.host.Interrupt s.id
                     do! settle f
                     f.model.Reply(fun _ -> turn "run it" [ call "c1" "run" "make" ])
@@ -701,13 +712,13 @@ let tests =
                     let waiting = f.store.Tasks s.id |> List.exactlyOne
 
                     Expect.equal
-                        (f.host.State s.id)
+                        (sessionState f s.id)
                         (Some(SessionState.WaitingForUser [ waiting.id ]))
                         "an open prompt waits for the user"
 
                     f.host.Close s.id
-                    Expect.equal (f.host.State s.id) (Some SessionState.Closed) "closed"
-                    Expect.isNone (f.host.State(SessionId "missing")) "unknown Session"
+                    Expect.equal (sessionState f s.id) (Some SessionState.Closed) "closed"
+                    Expect.isNone (sessionState f (SessionId "missing")) "unknown Session"
                 }
 
             testCaseTask "compaction keeps summaries and usage scoped to each Session"
@@ -916,7 +927,7 @@ let tests =
                             "waiting task cancelled"
 
                     for session in tree do
-                        Expect.equal (f.host.State session.id) (Some SessionState.Closed) "closed"
+                        Expect.equal (sessionState f session.id) (Some SessionState.Closed) "closed"
 
                         Expect.isError (f.host.Send(session.id, [ Part.Text "late" ])) "closed Sessions refuse input"
                 }
@@ -1261,7 +1272,7 @@ let tests =
             <| fun () ->
                 use f = fixture id
 
-                let catalog = ToolCatalog(f.config)
+                let catalog = ToolCatalog(f.config, fun _ -> true)
 
                 let root = createdIn f (settings PermissionMode.Plan)
                 let names = catalog.Adapters root |> Map.keys |> Seq.toList
@@ -1317,7 +1328,7 @@ let tests =
 
                     do! settle f
 
-                    Expect.isEmpty (f.store.Descendants root.id) "the stale writable delegation creates no child"
+                    Expect.isEmpty (f.store.DirectChildren root.id) "the stale writable delegation creates no child"
 
                     let attempt = f.store.Tasks root.id |> List.exactlyOne
 
@@ -1390,7 +1401,7 @@ let tests =
                         release.TrySetResult() |> ignore
 
                     do! settle f
-                    Expect.isEmpty (f.store.Descendants root.id) "no child was created under a closed parent"
+                    Expect.isEmpty (f.store.DirectChildren root.id) "no child was created under a closed parent"
                     let task = f.store.Tasks root.id |> List.exactlyOne
 
                     match task.state with
@@ -1444,7 +1455,7 @@ let tests =
                     let! deletion = deleting.WaitAsync within
                     Expect.equal deletion (Error DeleteSessionError.Stopping) "new open work blocks row removal"
                     Expect.isSome (f.store.Session root.id) "the parent row is preserved"
-                    Expect.hasLength (f.store.Descendants root.id) 1 "the new child row is preserved"
+                    Expect.hasLength (f.store.DirectChildren root.id) 1 "the new child row is preserved"
                 }
 
             testCaseTask "four child agents finish with only two leaf slots"
@@ -1604,7 +1615,7 @@ let tests =
                     do!
                         eventually
                             (fun () ->
-                                match f.host.State s.id with
+                                match sessionState f s.id with
                                 | Some(SessionState.WaitingForUser _) -> true
                                 | _ -> false)
                             "the Session waits for the user"
@@ -1737,20 +1748,20 @@ let tests =
                     f.model.Reply(fun _ -> turn "working in background" [])
                     send f s.id "keep"
 
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the first step ends"
                     let kept = f.store.Tasks s.id |> List.exactlyOne
                     Expect.equal kept.state (TaskState.Active ActiveTaskState.Running) "the first task remains active"
 
                     f.model.Reply(fun _ -> turn "summary" [])
                     Expect.isOk (f.host.Compact s.id) "the first call is behind a summary"
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "compaction ends"
                     let head = (f.store.Session s.id).Value.head
 
                     f.model.Reply(fun _ -> turn "abandon these tasks" [ slow; question ])
                     send f s.id "rewind this input"
-                    let! parked = f.host.WhenStepsIdle within
+                    let! parked = whenStepsIdle f.host f.store within
                     Expect.isTrue parked "the tool turn parks with background tasks running"
                     Expect.equal f.model.Requests.Length 4 "the question parks the fourth request"
                     Expect.isFalse (f.host.IsStepping s.id) "the turn is parked"
@@ -1763,7 +1774,7 @@ let tests =
                     Expect.equal blocked (Error "Stop the Session before rewinding it.") "step guard"
 
                     f.host.Interrupt s.id
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "interrupt stops the step"
 
                     let abandoned =
@@ -1882,13 +1893,13 @@ let tests =
                     f.model.Reply(fun _ -> turn "slot held" [])
                     send f s.id "hold the slot"
                     do! started.Task.WaitAsync within
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the first turn left a running task"
 
                     f.model.Reply(fun _ -> turn "pending" [ call "second" "probe" "must not run" ])
                     f.model.Reply(fun _ -> turn "queued" [])
                     send f s.id "queue the second task"
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "the second turn left a pending task"
 
                     let pending = f.store.Tasks s.id |> List.find (fun task -> task.callId = "second")
@@ -2067,7 +2078,7 @@ let tests =
                     f.model.Reply(fun _ -> turn "started" [])
                     send f parent.id "start both"
                     do! Task.WhenAll(firstStarted.Task :> Task, secondStarted.Task :> Task).WaitAsync within
-                    let! idle = f.host.WhenStepsIdle within
+                    let! idle = whenStepsIdle f.host f.store within
                     Expect.isTrue idle "background tasks outlive the turn"
                     let children = [ (childOf f parent).id; (childOf f parent).id ] |> Set.ofList
                     failingPublications <- children
@@ -2484,7 +2495,7 @@ let tests =
                              | _ -> false))
                         "the call is denied"
 
-                    Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the question never opened"
+                    Expect.equal (sessionState f s.id) (Some SessionState.Idle) "the question never opened"
                 }
 
             testCaseTask "ask_user without a question fails at once"

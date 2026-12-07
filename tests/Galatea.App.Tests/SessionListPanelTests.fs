@@ -229,8 +229,7 @@ let private existingTests =
 
                     let panel = initial.panel.Value
 
-                    let itemKey =
-                        ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some ReaderSlot.Body)
+                    let itemKey = ReaderKey.Panel(panel.scope, panel.owner, ReaderSlot.Body)
 
                     let reader =
                         TranscriptState().SetEntries
@@ -343,7 +342,11 @@ let private existingTests =
                             interaction =
                                 { initial.interaction with
                                     editors =
-                                        Map.ofList [ EditorKey.Message "draft", (TextEditor "draft text").SelectAll() ]
+                                        Map.ofList
+                                            [
+                                                EditorKey.Message "draft",
+                                                (TextEditor "draft text").MoveDocumentStart().MoveDocumentEnd(true)
+                                            ]
                                     readers = Map.ofList [ ReaderKey.Conversation "draft", reader ]
                                 }
                         }
@@ -709,7 +712,6 @@ let private existingTests =
                 <| fun () ->
                     let query =
                         { SessionsQuery.empty with
-                            page_size = Some 1
                             query = Some "needle"
                         }
 
@@ -1139,7 +1141,6 @@ let private existingTests =
 
 
                                 terminalLink = None
-                                nextCompanionDisplay = fun display -> display.Next
                                 nextCompanionCharacter = None
                                 renderAvatar = None
                             }
@@ -1148,7 +1149,10 @@ let private existingTests =
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let app, running =
-                            startView presentation (fun () -> TerminalClientView.render inputs state) cancellation.Token
+                            startView
+                                presentation
+                                (fun () -> ClientPresentationFixture.renderView inputs state)
+                                cancellation.Token
 
                         invalidate <- app.Invalidate
 

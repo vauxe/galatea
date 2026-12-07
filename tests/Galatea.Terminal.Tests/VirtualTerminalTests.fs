@@ -11,7 +11,6 @@ let private full =
         ColorDepth = TrueColor
         SynchronizedOutput = true
         Hyperlinks = true
-        StyledUnderlines = true
     }
 
 let tests =
@@ -136,12 +135,11 @@ let tests =
                                             cell.Style.Link
 
                                     let expected =
-                                        canonical
-                                            { cell with
-                                                Style = { cell.Style with Link = link }
-                                            }
+                                        { cell with
+                                            Style = { cell.Style with Link = link }
+                                        }
 
-                                    let actual = canonical terminal[x, y]
+                                    let actual = terminal[x, y]
 
                                     if actual <> expected then
                                         failtestf "frame %d: (%d, %d) shows %O, expected %O" index x y actual expected

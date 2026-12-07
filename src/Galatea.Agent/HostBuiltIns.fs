@@ -32,16 +32,6 @@ module internal HostBuiltIns =
         | Bind of ModelBindingRequest
         | Apply of reclaim: bool
 
-    let private isOpen (host: Context) id =
-        host.store.Session id |> Option.exists (fun current -> not current.closed)
-
-    let private onBranch (host: Context) id origin =
-        isOpen host id && host.store.IsOnBranch(id, origin)
-
-    let private session (host: Context) id =
-        host.store.Session id
-        |> Option.defaultWith (fun () -> invalidArg (nameof id) "The Session does not exist.")
-
     let todo arguments =
         let parseItem (item: JsonElement) =
             if item.ValueKind <> JsonValueKind.Object then
@@ -112,10 +102,7 @@ module internal HostBuiltIns =
                         runtime.Run(fun () ->
                             checkCancellation ()
 
-                            if
-                                (store.Session session |> Option.exists (fun s -> not s.closed))
-                                && store.IsOnBranch(session, origin)
-                            then
+                            if store.IsOpenOnBranch(session, origin) then
                                 store.ActivateTools(session, loaded |> List.map _.spec.name)
                                 |> Result.map (fun activated ->
                                     if activated <> current.activatedTools then
@@ -152,13 +139,13 @@ module internal HostBuiltIns =
         host.runtime.Run(fun () ->
             if
                 not (authorized ())
-                || not (isOpen host child)
+                || not (host.store.IsOpen child)
                 || not (host.store.UnfinishedTasks child).IsEmpty
                 || not (host.runtime.IsIdle child)
             then
                 Error "An idle owned child Session is required."
             else
-                let previous = (session host child).settings
+                let previous = (host.store.RequireSession child).settings
 
                 host.config.resolveBindModel previous request
                 |> Result.bind (fun resolved ->
@@ -203,7 +190,7 @@ module internal HostBuiltIns =
             | SpawnWorkspace.ReadOnlyWorktree id ->
                 match host.store.ReviewMount(current.id, id) with
                 | Some reviewed when reviewed.workspace = current.settings.workspace ->
-                    let! allowed = host.config.worktrees.canRead current reviewed.tree cancellation
+                    let! allowed = host.config.worktrees.canRead current cancellation reviewed.tree
 
                     if allowed then
                         return
@@ -411,7 +398,7 @@ module internal HostBuiltIns =
                 | Some child when
                     child.parent = Some current.id
                     && not child.closed
-                    && onBranch host current.id origin
+                    && host.store.IsOpenOnBranch(current.id, origin)
                     ->
                     host.store.QueueFromAgent(child.id, origin, current.id, message, host.config.clock ())
                     |> ignore
@@ -476,7 +463,7 @@ module internal HostBuiltIns =
 
                 let authorized () =
                     not token.IsCancellationRequested
-                    && onBranch host current.id origin
+                    && host.store.IsOpenOnBranch(current.id, origin)
                     && (store.Session child
                         |> Option.exists (fun s -> (action = Close || not s.closed) && s.parent = Some current.id))
 
@@ -507,7 +494,7 @@ module internal HostBuiltIns =
                                 match store.Session current.id, store.Session child with
                                 | Some parent, Some target when
                                     not token.IsCancellationRequested
-                                    && onBranch host parent.id origin
+                                    && host.store.IsOpenOnBranch(parent.id, origin)
                                     && target.parent = Some parent.id
                                     && target.closed
                                     ->
@@ -593,7 +580,7 @@ module internal HostBuiltIns =
         let store = host.store
 
         let active () =
-            isOpen host id && onBranch host id origin && not token.IsCancellationRequested
+            host.store.IsOpenOnBranch(id, origin) && not token.IsCancellationRequested
 
         task {
             let caller = runtime.Run(fun () -> if active () then store.GroupMember id else None)
@@ -613,11 +600,10 @@ module internal HostBuiltIns =
                             else
                                 store.PostGroupMessage(
                                     group,
-                                    Some id,
+                                    GroupPoster.Agent(id, host.config.maxGroupAutoHops),
                                     message,
                                     GroupDispatch.Handles handles,
-                                    host.config.clock (),
-                                    ?maxAutoHops = host.config.maxGroupAutoHops
+                                    host.config.clock ()
                                 )
                                 |> Result.map (fun result ->
                                     if wait then
@@ -649,7 +635,7 @@ module internal HostBuiltIns =
                             then
                                 failed "The Group member is unavailable."
                             else
-                                store.ReadGroupHistory(group, after, seqs, limit)
+                                store.GroupHistory(group, after, limit, ?seqs = seqs)
                                 |> List.map (fun post -> $"[#%d{post.seq}] @%s{post.handle}: %s{post.content}")
                                 |> String.concat "\n"
                                 |> success)

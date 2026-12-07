@@ -114,18 +114,12 @@ type CompanionScenario
         directory: string option,
         invalidate: unit -> unit,
         ?inactivitySleepSeconds: float,
-        ?glyphAtlas: Lazy<GlyphFitter.Template array>,
         ?discoverOnCreate: bool,
         ?renderFrame: CompanionRenderRequest -> TerminalFrame.Image,
         ?getTimestamp: unit -> int64
     ) =
     let view =
-        new CompanionView(
-            invalidate,
-            ?glyphAtlas = glyphAtlas,
-            ?renderFrame = renderFrame,
-            ?getTimestamp = getTimestamp
-        )
+        new CompanionView(invalidate, ?renderFrame = renderFrame, ?getTimestamp = getTimestamp)
 
     let director =
         AvatarDirectorRunner(
@@ -222,7 +216,6 @@ type CompanionScenario
         view.RenderDiagnostics(columns, avatar, palette)
 
     member _.CanRenderBackdrop(width, height, _avatar: AvatarInteraction) = view.CanRenderBackdrop(width, height)
-    member _.NextDisplay(mode) = view.NextDisplay(mode)
     member _.NotifyUserActivity() = director.NotifyUserActivity()
     member _.ConfigureTerminal(caps) = view.ConfigureTerminal caps
 

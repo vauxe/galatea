@@ -15,7 +15,6 @@ type internal PanelTone =
     | SecondaryAccent
     | Muted
     | Attention
-    | Error
     | Foreground
     | Styled of Style
 
@@ -102,8 +101,7 @@ module internal PanelWidgets =
         | PanelTone.Styled style -> ListValueTone.Styled style
         | PanelTone.SecondaryAccent -> ListValueTone.SecondaryAccent
         | PanelTone.Muted -> ListValueTone.Muted
-        | PanelTone.Attention
-        | PanelTone.Error -> ListValueTone.Attention
+        | PanelTone.Attention -> ListValueTone.Attention
         | PanelTone.Accent
         | PanelTone.Foreground -> ListValueTone.Accent
 
@@ -203,17 +201,8 @@ module internal PanelWidgets =
 
         let editorElement =
             Ui.editor
-                {
-                    Editor = editor
-                    OnChange = onChange
-                    Prompt = innerPrompt
-                    PromptStyle = TerminalTheme.foreground palette.Accent
-                    ShowPlaceholderWhenFocused = false
+                { Ui.lineInput palette innerPrompt editor onChange with
                     Placeholder = safeDisplay placeholder
-                    Wrap = false
-                    Multiline = false
-                    MinimumRows = 1
-                    MaximumRows = 1
                 }
             |> Ui.key key
             |> Ui.fixedHeight 1
@@ -297,7 +286,7 @@ module internal PanelWidgets =
             }
             (TerminalTheme.inputWell frame.palette editorElement)
 
-    let listWithStyles key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
+    let list key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
         let keys = rows |> List.map (fun (id, _, _) -> Some id)
         let rows = Array.ofList rows
 
@@ -327,15 +316,6 @@ module internal PanelWidgets =
         |> Ui.key key
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min height rows.Length))
-
-    let listWithColumns key height selected select columns rows =
-        listWithStyles key height selected select Map.empty columns rows
-
-    let listWithKey key height selected select rows =
-        listWithColumns key height selected select [] rows
-
-    let list (scope: PanelKeyScope) key height selected select rows =
-        listWithKey (scope.key key) height selected select rows
 
     let renderRows
         (frame: PanelRenderFrame)
@@ -441,21 +421,11 @@ module internal PanelWidgets =
 
             widget.FixedHeight(rows)
 
-    let renderGroupedList frame slot selected select height emptyFocus rows =
-        renderRows
-            frame
-            slot
-            selected
-            select
-            height
-            emptyFocus
-            (fun (id, label, activate) -> id, PanelRowText.Plain label, activate)
-            rows
-
     let renderList frame slot selected select height emptyFocus values =
         values
         |> List.map PanelListRow.Item
-        |> renderGroupedList frame slot selected select height emptyFocus
+        |> renderRows frame slot selected select height emptyFocus (fun (id, label, activate) ->
+            id, PanelRowText.Plain label, activate)
 
     let standardListHeight (frame: PanelRenderFrame) = max 1 (frame.height - 4)
 
@@ -593,8 +563,6 @@ module internal PanelWidgets =
             ]
         |> Ui.fixedHeight 1
 
-    let renderRule (frame: PanelRenderFrame) = rule frame.palette frame.width
-
     let keybarRule palette width hint footerStatus =
         match footerStatus with
         | [] -> rule palette width hint ""
@@ -692,7 +660,7 @@ module internal PanelWidgets =
                         ]
                     |> Ui.fixedHeight 1
                 else
-                    renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } label "")
+                    renderFilterRule frame field hint (fun width -> rule frame.palette width label "")
 
             if configFilter then
                 heading |> Ui.key (frame.panel.ControlKey "settings:heading")
@@ -733,19 +701,7 @@ module internal PanelWidgets =
                     if prefixWidth > 0 then
                         Ui.spans Clip [ [ Ui.decoration leftRule hairline; Ui.span prefix Style.Default ] ]
                         |> Ui.fixedWidth prefixWidth
-                    Ui.editor
-                        {
-                            Editor = editor
-                            OnChange = change
-                            Prompt = "⌕ "
-                            PromptStyle = TerminalTheme.foreground frame.palette.Accent
-                            ShowPlaceholderWhenFocused = false
-                            Placeholder = ""
-                            Wrap = false
-                            Multiline = false
-                            MinimumRows = 1
-                            MaximumRows = 1
-                        }
+                    Ui.editor (Ui.lineInput frame.palette "⌕ " editor change)
                     |> Ui.key (entryKey frame.panel field)
                     |> (if configFilter then id else Ui.fillWidth)
                     |> Ui.bind (fun bindings ->
@@ -765,10 +721,8 @@ module internal PanelWidgets =
                 ]
             |> Ui.fixedHeight 1
 
-    let bindListFilter (frame: PanelRenderFrame) field (bindings: Bindings) =
-        let activate () =
-            renderDispatch frame (ClientAction.FocusPanelFilter field)
-
+    /// `/`, or Up from the first row, opens the list's filter.
+    let bindFilterKeys activate (bindings: Bindings) =
         bindings.Bind("/", activate)
         let up = bindings.TryFind(KeyPress.Of Key.Up)
 
@@ -780,6 +734,9 @@ module internal PanelWidgets =
                 else
                     up |> Option.iter (fun run -> run ())
         )
+
+    let bindListFilter (frame: PanelRenderFrame) field =
+        bindFilterKeys (fun () -> renderDispatch frame (ClientAction.FocusPanelFilter field))
 
     let requestActivity request =
         match request with
@@ -889,7 +846,6 @@ module internal PanelWidgets =
         | PanelTone.SecondaryAccent -> TerminalTheme.foreground palette.SecondaryAccent
         | PanelTone.Muted -> TerminalTheme.foreground palette.Muted
         | PanelTone.Attention -> TerminalTheme.foreground palette.Attention
-        | PanelTone.Error -> TerminalTheme.foreground palette.Error
         | PanelTone.Foreground -> TerminalTheme.foreground palette.Foreground
 
     let kvGridWithLabels (palette: TerminalPalette) width labelSpans (pairs: (string * PanelValue) list) =
@@ -917,41 +873,26 @@ module internal PanelWidgets =
     let kvGrid palette width =
         kvGridWithLabels palette width (fun key -> [ TerminalTheme.fieldLabelSpan palette ("  " + key) ])
 
-    let renderSectionHeader (frame: PanelRenderFrame) = sectionHeader frame.palette frame.width
-
-    let renderMenuHint (_frame: PanelRenderFrame) hint =
+    let menuHint hint =
         { PanelContent.empty with
             hint = Some(safeDisplay hint)
         }
 
-    let blastRadiusBanner (palette: TerminalPalette) (headline: string) (detail: string) =
-        let barChar = "┃ "
-
+    let blastRadiusBanner (palette: TerminalPalette) (headline: string) =
         Ui.vertical
             [
                 Ui.spans
                     Clip
                     [
                         [
-                            Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
+                            Ui.decoration "┃ " (TerminalTheme.foreground palette.Attention)
                             Ui.span
                                 (safeDisplay headline)
                                 (TerminalTheme.foreground palette.Attention
                                  |> Style.withAttributes TextAttributes.Bold)
                         ]
                     ]
-                if detail <> "" then
-                    Ui.spans
-                        Clip
-                        [
-                            [
-                                Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
-                                Ui.span (safeDisplay detail) (TerminalTheme.foreground palette.Muted)
-                            ]
-                        ]
             ]
-
-    let renderBlastRadiusBanner (frame: PanelRenderFrame) = blastRadiusBanner frame.palette
 
     let readerKey (slot: ReaderSlot) = "reader-" + slot.key
 
@@ -961,19 +902,7 @@ module internal PanelWidgets =
         |> Ui.bind TerminalKeys.configureControl
 
     let filterEntry (palette: TerminalPalette) key (editor: TextEditor) change dismiss submit down copy =
-        Ui.editor
-            {
-                Editor = editor
-                OnChange = change
-                Prompt = "⌕ "
-                PromptStyle = TerminalTheme.foreground palette.Accent
-                ShowPlaceholderWhenFocused = false
-                Placeholder = ""
-                Wrap = false
-                Multiline = false
-                MinimumRows = 1
-                MaximumRows = 1
-            }
+        Ui.editor (Ui.lineInput palette "⌕ " editor change)
         |> Ui.key key
         |> Ui.fillWidth
         |> Ui.bind (fun bindings ->
@@ -1012,7 +941,19 @@ module internal PanelWidgets =
             bindShortcuts = ignore
         }
 
-    let reader state (panel: ClientPanel) palette width height dismiss dispatch source slot title content =
-        let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)
-        let displayKey = panel.ControlKey(readerKey slot)
-        renderReader state key displayKey palette width height dismiss (dispatch slot) source title content
+    let reader (frame: PanelRenderFrame) source slot title content =
+        let panel = frame.panel
+        let key = ReaderKey.Panel(panel.scope, panel.owner, slot)
+
+        renderReader
+            frame.state
+            key
+            (panel.ControlKey(readerKey slot))
+            frame.palette
+            frame.width
+            frame.height
+            (fun () -> renderDispatch frame ClientAction.Escape)
+            (fun action -> renderDispatch frame (ClientAction.Reader(key, action)))
+            source
+            title
+            content

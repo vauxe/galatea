@@ -1,24 +1,15 @@
 namespace Galatea.Avatar
 
 open System
-open System.IO
 open System.Numerics
 open System.Runtime.Intrinsics
 open System.Threading.Tasks
 
-exception internal CompanionAtlasUnavailable of string
-
 module internal CompanionEncoder =
     open GlyphFitter
 
-    let atlas load =
-        lazy
-            (try
-                compile (load ())
-             with (:? IOException | :? InvalidDataException | :? UnauthorizedAccessException) as error ->
-                 raise (CompanionAtlasUnavailable $"Companion chars unavailable (glyphs.bin): %s{error.Message}"))
-
-    let packagedAtlas = atlas GlyphCatalog.glyphs
+    /// The build verifies the embedded atlas, so a load failure is a bug that faults its caller.
+    let packagedAtlas = lazy (compile (GlyphCatalog.glyphs ()))
 
     let private linearPremul =
         Array.init (256 * 256) (fun index ->

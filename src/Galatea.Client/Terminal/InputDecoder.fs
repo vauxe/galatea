@@ -38,7 +38,6 @@ type MouseEvent =
 type TerminalColor =
     | Foreground
     | Background
-    | Palette of index: int
 
 [<RequireQualifiedAccess>]
 type ModeSetting =
@@ -56,7 +55,7 @@ type TerminalReply =
     | DeviceAttributes of string
     /// The terminal's current enhanced keyboard flags.
     | KeyboardFlags of int
-    /// OSC 10 foreground, OSC 11 background, or an OSC 4 palette entry.
+    /// OSC 10 foreground or OSC 11 background.
     | ColorReport of color: TerminalColor * red: byte * green: byte * blue: byte
     | ModeReport of mode: int * setting: ModeSetting
     /// A DEC mode 2031 notification: 1 is dark, 2 is light.
@@ -242,15 +241,6 @@ type InputDecoder() =
                             b
                         )
                     ))
-            | "4" ->
-                let parts = rest.Split(';', 2)
-
-                match parts with
-                | [| index; color |] ->
-                    match parseNumber index, parseColor color with
-                    | Some index, Some(r, g, b) -> Some(Reply(ColorReport(TerminalColor.Palette index, r, g, b)))
-                    | _ -> None
-                | _ -> None
             | _ -> None
 
     static let sgrMouse (parameters: string) final =

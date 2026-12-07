@@ -1348,7 +1348,8 @@ module private Presentation =
                         |> Ui.key "list"
 
                     let ansi =
-                        TerminalTheme.createForCapabilities
+                        TerminalTheme.resolve
+                            ClientTheme.Auto
                             { TerminalCapabilities.Unknown with
                                 Background = Some(18uy, 20uy, 26uy)
                                 Output =
@@ -1594,15 +1595,9 @@ module private ContextBar =
                             | action -> [ action ])
                         |> Seq.toList
 
-                    Expect.contains
-                        flattened
-                        (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Context ContextMsg.Compact))
-                        "c compacts directly"
+                    Expect.contains flattened (ClientAction.CompactContext None) "c compacts directly"
 
-                    Expect.contains
-                        flattened
-                        (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Context ContextMsg.BrowseTools))
-                        "t opens tools directly"
+                    Expect.contains flattened ClientAction.BrowseTools "t opens tools directly"
             ]
 
 

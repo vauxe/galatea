@@ -41,7 +41,6 @@ let rec private write (w: Utf8JsonWriter) (value: obj | null) =
     | :? WorkspaceSnapshot as v -> JsonCodec.encode ProtocolCodecs.workspaceSnapshot w v
     | :? SessionListEntry as v -> JsonCodec.encode ProtocolCodecs.sessionListEntry w v
     | :? ProviderReadiness as v -> JsonCodec.encode ProtocolCodecs.providerReadiness w v
-    | :? ChatGptReadiness as v -> JsonCodec.encode ProtocolCodecs.chatGptReadiness w v
     | :? IEnumerable as items ->
         w.WriteStartArray()
 

@@ -422,6 +422,3 @@ module internal StoreJson =
     let encodeTaskState value = render (taskState value)
     let decodeTaskState json = read readTaskState json
     let decodeActiveTaskState json = read readActiveTaskState json
-
-    let encodeCalls calls = render (items call calls)
-    let decodeCalls json = read (list readCall) json

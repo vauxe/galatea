@@ -201,7 +201,6 @@ type GroupSnapshot =
         group_id: string
         title: string
         archived: bool
-        created_at: int64
         updated_at: int64
         latest_seq: int64
         members: GroupMember list
@@ -240,7 +239,6 @@ type GroupMessage =
         id: string
         sender: GroupSender
         content: string
-        created_at: int64
     }
 
 type GroupHistory =
@@ -460,7 +458,7 @@ type WorktreeSnapshot =
 
 [<RequireQualifiedAccess>]
 type WorktreeRequest =
-    | List of cursor: string option * page_size: int option
+    | List of cursor: string option
     | Apply of worktree_id: WorktreeId * target_dir: AbsolutePath * reclaim: bool
     | Reclaim of worktree_id: WorktreeId
     | Prune of all_sealed: bool

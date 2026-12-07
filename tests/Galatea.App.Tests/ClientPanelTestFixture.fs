@@ -36,6 +36,9 @@ let panelKey local (state: ClientSnapshot) = state.panel.Value.ControlKey local
 let panelMessage message (state: ClientSnapshot) =
     ClientAction.PanelMessage(state.panel.Value.scope, message)
 
+let panelGesture actions (state: ClientSnapshot) =
+    ClientAction.PanelGesture(state.panel.Value.scope, actions)
+
 let panelState value state =
     state |> ready |> PanelRouter.update (fun panel -> { panel with state = value })
 
@@ -329,7 +332,6 @@ let group: GroupSnapshot =
         title = "Review"
 
         archived = false
-        created_at = 0L
         updated_at = 0L
         latest_seq = 0L
         members = [ worker ]

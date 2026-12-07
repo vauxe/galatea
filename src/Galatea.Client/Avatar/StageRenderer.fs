@@ -19,17 +19,9 @@ module StageRenderer =
         let springs = motion |> Option.filter (fun profile -> profile.Springs.Length > 0)
         Animator.Evaluator(model, ?motion = springs, ?vmd = vmd)
 
+    /// The native renderer validates `GALATEA_GPU_BACKEND`.
     type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?motionProfile: string, ?bounds: Vector3 array)
         =
-        do
-            let backend =
-                Environment.GetEnvironmentVariable("GALATEA_GPU_BACKEND")
-                |> Option.ofObj
-                |> Option.defaultValue "auto"
-
-            if not (List.contains backend [ "auto"; "vulkan"; "gl"; "dx12"; "metal" ]) then
-                invalidArg "GALATEA_GPU_BACKEND" "Use auto, vulkan, gl, dx12, or metal."
-
         let animator = createAnimator model motionProfile
         let modelHeight = model.Height
 

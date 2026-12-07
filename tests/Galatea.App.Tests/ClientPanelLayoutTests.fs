@@ -424,9 +424,7 @@ let private existingTests =
                             inPanel PanelKind.Question (("submit-answer:" + "root" + ":" + "approval")),
                             ClientAction.SubmitQuestionAnswer("root", "approval"),
                             approval
-                            panelKey "submit" search,
-                            panelMessage (PanelMsg.Search(SearchMsg.Submit None)) search,
-                            search
+                            panelKey "submit" search, ClientAction.SearchHistory None, search
                         ] do
                         Expect.equal (clickActions 110 control state) [ action ] "panel mouse action"
 
@@ -922,7 +920,10 @@ module private ListScaling =
                     let screen = check (panelKey "prompts" state) 15 state
 
                     let palette = TerminalTheme.createForBackground None
-                    let dock = PanelView.render ignore palette None state state.panel.Value 110 10
+
+                    let dock =
+                        ClientPresentationFixture.renderPanel ignore palette None state state.panel.Value 110 10
+
                     Expect.equal (UiMeasure.height dock 110) 10 "prompt rows use the dock's full height budget"
 
                     let _, tree = frame 110 40 ignore state

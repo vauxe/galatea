@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 5 between the shared host and its clients. The [JSON Schema](../src/Galatea.Protocol/Protocol/protocol.schema.json) describes the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 6 between the shared host and its clients. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
@@ -11,15 +11,15 @@ Attached terminal and print clients exchange UTF-8 NDJSON over the user-private 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":5,"type":"event","event":"host.hello","data":{"instance":"example"}}
+{"v":6,"type":"event","event":"host.hello","data":{"instance":"example"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":5,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":5,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":5,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":6,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":6,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":6,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
 Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
@@ -28,7 +28,7 @@ Clients check the reply variant and target before completing a pending request. 
 
 | Operation | Purpose |
 |---|---|
-| `session.list` | Page through summaries with optional filters and a keyset cursor. |
+| `session.list` | Page through summaries with an optional text `query`, the `include_ended` and `attention_only` flags, and a keyset cursor. |
 | `session.get` | Read a single Session detail by canonical ID in `args.target`. |
 | `session.continue` | Find the most recently active open standalone root in the absolute `args.workdir` and return its detail. |
 | `session.subscribe` | Follow one detail stream on this connection. |
@@ -51,7 +51,7 @@ Each connection can follow one Session and one Group independently. Use `canonic
 A message supplies text, an attachment list, a context-only flag and a typed target. A new root uses a selector and creation settings. Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":5,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":6,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
 An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Channel posts accept text only.
@@ -96,7 +96,7 @@ Read the initial directory with `session.list`. Global `session.updated` events 
 
 ### Session snapshots
 
-A list entry contains a `summary`, activity label, priority and last activity time. Its summary contains the canonical ID, selector, optional title and parent, Group membership, preview, run state and workspace. Display titles and previews each fit in 512 UTF-8 bytes. Pagination uses the ordering tuple of priority, last activity and Session ID. The cursor survives changes above the boundary. The directory is live: a row that moves ahead of the cursor appears on a refreshed first page. A bounded page can contain fewer rows than the requested page size.
+A list entry contains a `summary`, activity label, priority and last activity time. Its summary contains the canonical ID, selector, optional title and parent, Group membership, preview, run state and workspace. Display titles and previews each fit in 512 UTF-8 bytes. Pagination uses the ordering tuple of priority, last activity and Session ID. The cursor survives changes above the boundary. The directory is live: a row that moves ahead of the cursor appears on a refreshed first page. The host chooses the page size. A bounded page can contain fewer rows.
 
 Use `session.get` to read one detail without changing subscriptions. Detail carries the active head, binding, budget, todos, question and context. It is also the baseline for the selected Session's live stream.
 
@@ -108,7 +108,7 @@ Committed messages carry their parent and arrival sequence. Their bodies disting
 
 `session.history` takes a Session and a tagged view. A record-text field selects a named field such as `{"kind":"text"}` or a numbered part such as `{"kind":"part","index":0}`. Conversation pages return active-path messages and referenced tasks from one bounded transaction. A backward cursor anchors to both the initial tip and exclusive boundary. Text search scans up to 4,096 new records per page. A cursor can accompany an empty page when older records remain. When replaying a tool-result checkpoint, the host reads up to 4,096 additional records. A tool result spanning more records than that checkpoint budget requires the separate Session query tool. If rewind removes the anchor, the host refuses the stale cursor. A forward read verifies that its sequence still belongs to the active branch or ordinary queue.
 
-On reconnect, clients compare the detail head with retained history and page forward to fill gaps. A rewind to an earlier retained head drops the abandoned suffix and provisional text. Other views read a UTF-8-aligned record slice, an input draft, the context breakdown or a host-redacted request preview. See [context breakdown](agent.md#context-breakdown).
+On reconnect, clients compare the detail head with retained history and page forward to fill gaps. A rewind to an earlier retained head drops the abandoned suffix and provisional text. Other views read a UTF-8-aligned record slice, an input draft or the context breakdown. See [context breakdown](agent.md#context-breakdown).
 
 ## Settings
 
@@ -120,4 +120,4 @@ Socket lines are capped at 1 MiB before decoding. Blank lines are ignored. Inval
 
 ## Wire codec flow
 
-`ClientProtocol.encode` and `Protocol.decode` share the request codec. `Protocol.encode` and `ClientProtocol.decode` share the server codec. The schema test renders the combined frame codec with `JsonCodec.toJsonSchema` and compares its output with the checked-in schema. Run the schema test with `GALATEA_UPDATE_SCHEMA=1` to regenerate it.
+`ClientProtocol.encode` and `Protocol.decode` share the request codec. `Protocol.encode` and `ClientProtocol.decode` share the server codec.

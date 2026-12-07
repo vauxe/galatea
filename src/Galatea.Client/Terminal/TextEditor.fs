@@ -224,14 +224,6 @@ module private EditorText =
             PreferredColumn = None
         }
 
-    let selectAll state =
-        { state with
-            Typing = false
-            PreferredColumn = None
-            Anchor = Some 0
-            Cursor = state.Text.Length
-        }
-
     let selectWordAt offset state =
         let offset = boundaryAtOrBefore state offset
 
@@ -412,7 +404,6 @@ type TextEditor private (snapshot: EditorSnapshot) =
         snapshot.Text.Substring(start, finish - start)
 
     member this.ClearSelection() = update this EditorText.clearSelection
-    member this.SelectAll() = update this EditorText.selectAll
 
     member this.DeleteBackward() =
         update this (EditorText.delete true EditorText.previousBoundary)

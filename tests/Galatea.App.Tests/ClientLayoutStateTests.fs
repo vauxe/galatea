@@ -153,7 +153,6 @@ let tests =
 
 
                                     terminalLink = None
-                                    nextCompanionDisplay = fun display -> display.Next
                                     nextCompanionCharacter = None
                                     renderAvatar =
                                         Some(fun columns rows _ ->
@@ -174,7 +173,12 @@ let tests =
                                     Height = height
                                 }
 
-                            UiLayout.arrange UiViewState.Empty "" (TerminalClientView.render inputs state) bounds bounds
+                            UiLayout.arrange
+                                UiViewState.Empty
+                                ""
+                                (ClientPresentationFixture.renderView inputs state)
+                                bounds
+                                bounds
 
                         let find key frame =
                             UiLayout.tryFind (fun node -> node.Element.Key = key) frame
@@ -286,7 +290,6 @@ let tests =
 
 
                                     terminalLink = None
-                                    nextCompanionDisplay = fun display -> display.Next
                                     nextCompanionCharacter = None
                                     renderAvatar =
                                         Some(fun _ _ _ ->
@@ -310,7 +313,7 @@ let tests =
                                 UiLayout.arrange
                                     UiViewState.Empty
                                     ""
-                                    (TerminalClientView.render inputs state)
+                                    (ClientPresentationFixture.renderView inputs state)
                                     viewport
                                     viewport
 
@@ -613,8 +616,7 @@ let tests =
                         Expect.equal (List.distinct names).Length names.Length "command names are unique"
 
                         for entry in CommandRegistry.registry do
-                            let updated =
-                                CommandCompletion.empty |> CommandCompletion.updateQuery entry.name choices
+                            let updated = CommandCompletion.ofQuery entry.name choices
 
                             Expect.equal
                                 (CommandCompletion.selected updated |> Option.map _.name)

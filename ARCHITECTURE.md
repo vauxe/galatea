@@ -26,7 +26,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  Local: drafts, scroll, selection    | |  stream-json;      | |  restore,   |
 |  Avatar: 2D in-proc / 3D wgpu IPC    | |  list/status/del   | |  setup/auth |
 +------------------+-------------------+ +---------+----------+ +------+------+
-                   | host.sock (NDJSON, v5)        |                   |
+                   | host.sock (NDJSON, v6)        |                   |
                    +--------------+----------------+                   |
                                   v                                    |
 +===================================================================+  |
@@ -187,7 +187,7 @@ All five production projects link `src/Shared/Sync.fs` for in-process `System.Th
 
 ### Startup path
 
-`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `-p`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. Each project lists its sources in F# compile order.
+`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches (including `setup`), `attach`, `-p`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. Each project lists its sources in F# compile order.
 
 ## Guarantees and limits
 

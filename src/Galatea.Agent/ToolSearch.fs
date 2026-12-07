@@ -18,16 +18,14 @@ module internal ToolSearch =
 
     /// The catalog has already applied workspace and child capability restrictions.
     let deferred threshold (adapters: Map<string, ToolAdapter>) (settings: Settings) =
-        threshold
-        |> Option.bind (fun limit ->
-            let selected =
-                adapters
-                |> Map.filter (fun name adapter -> adapter.kind = ToolKind.External && settings.tools.Contains name)
+        let selected =
+            adapters
+            |> Map.filter (fun name adapter -> adapter.kind = ToolKind.External && settings.tools.Contains name)
 
-            if selected.Count > limit && not selected.IsEmpty then
-                Some selected
-            else
-                None)
+        if selected.Count > threshold && not selected.IsEmpty then
+            Some selected
+        else
+            None
 
     let describe selected =
         let servers =

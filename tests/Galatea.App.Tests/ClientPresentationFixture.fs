@@ -12,6 +12,14 @@ let refresh previous _columns _lines (state: ClientSnapshot) =
 
 let prepareSources (state: ClientSnapshot) = state
 
+/// Replace `tui.json` through the client's own writer.
+let savePreferences path preferences =
+    (ClientPreferences.updateAsync path (fun _ -> preferences)).GetAwaiter().GetResult()
+    |> Result.map ignore
+
+let updatePreferences path edit =
+    (ClientPreferences.updateAsync path edit).GetAwaiter().GetResult()
+
 /// Write a `tui.json` fixture; the client itself only reads this file.
 let writePreferences path (preferences: ClientPreferences) : Result<unit, string> =
     let text =
@@ -30,8 +38,14 @@ type PanelActions =
         palette: TerminalPalette
     }
 
+let internal renderView inputs state =
+    (TerminalClientView.prepare inputs state).element
+
+let internal renderPanel dispatch palette terminalLink state panel width height =
+    (PanelView.prepare dispatch palette terminalLink state panel width height).element
+
 let renderPanels (actions: PanelActions) (state: ClientSnapshot) width height =
-    PanelView.render actions.dispatch actions.palette None state state.panel.Value width height
+    renderPanel actions.dispatch actions.palette None state state.panel.Value width height
 
 let internal preparePanels (actions: PanelActions) (state: ClientSnapshot) width height =
     PanelView.prepare actions.dispatch actions.palette None state state.panel.Value width height

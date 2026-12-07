@@ -159,7 +159,7 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
             let copies = ConcurrentQueue<string>()
 
             let running =
-                TerminalClient.runWithPreferences
+                TestTerminalClient.runWithPreferences
                     presentation.Device
                     presentation.Attachments
                     (fun text ->
@@ -3219,8 +3219,7 @@ let tests =
                             }
 
                         let completion =
-                            CommandCompletion.empty
-                            |> CommandCompletion.updateQuery
+                            CommandCompletion.ofQuery
                                 "copy"
                                 [
                                     choice "notice details" "Read or copy the complete notice"

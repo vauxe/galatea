@@ -588,10 +588,14 @@ let tests =
             <| fun _ ->
                 let bytes = Array.zeroCreate<byte> 20
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x2580u)
-                use valid = WorkerProtocol.decodeFrame 1 1 bytes
+
+                let decode rows =
+                    match WorkerProtocol.decodeFrameWithKind WorkerProtocol.frame 1 rows (ReadOnlyMemory bytes) with
+                    | RenderedViewport.Frame cells -> cells
+                    | RenderedViewport.Unavailable -> failtest "Expected a rendered viewport"
+
+                use valid = decode 1
                 Expect.equal valid.Words[0] 0x2580u "packed glyph is preserved"
 
-                Expect.throwsT<InvalidDataException>
-                    (fun () -> use frame = WorkerProtocol.decodeFrame 1 2 bytes in ())
-                    "truncated cell data"
+                Expect.throwsT<InvalidDataException> (fun () -> use frame = decode 2 in ()) "truncated cell data"
         ]

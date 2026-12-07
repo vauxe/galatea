@@ -54,7 +54,6 @@ type ClientOperation =
     static member ofHistory(request: HistoryRead) =
         match request.view with
         | HistoryReadView.InputDraft _ -> ClientOperation.Control
-        | HistoryReadView.RequestPreview _
         | HistoryReadView.Context -> ClientOperation.Context
         | HistoryReadView.RecordText _ -> ClientOperation.RecordText
         | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search

@@ -1285,8 +1285,7 @@ let private rendererTests =
                         Mode = CellDisplay.Pixel
                     }
 
-                use renderer =
-                    new CompanionRenderer(64, CompanionEncoder.packagedAtlas, maxCachedFrameBytes = 2880L)
+                use renderer = new CompanionRenderer(64, maxCachedFrameBytes = 2880L)
 
                 let first = renderer.Render req
                 let second = { req with FaceKey = "weary_open" }

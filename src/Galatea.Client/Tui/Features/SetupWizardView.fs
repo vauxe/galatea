@@ -433,7 +433,7 @@ module internal SetupWizardView =
         else
             let candidates = modelCandidates data state form
             let hasCatalog = not candidates.IsEmpty
-            let reserveList = hasCatalog || (discoverySource state form.credential).IsSome
+            let reserveList = hasCatalog || (discoverySource form.credential).IsSome
             let query = form.query.Text.Trim()
             let support = reasoning data state form
 
@@ -484,9 +484,6 @@ module internal SetupWizardView =
                                      $"{catalogMatches} matching models")
                     | None when not hasCatalog -> yield note palette.Muted "Enter a model ID."
                     | _ -> ()
-
-                    for hint in Option.toList state.sandbox do
-                        yield note palette.Muted hint
 
                     yield! Option.toList feedback
                 ]
@@ -794,19 +791,14 @@ module internal SetupWizardView =
                                 ("↑↓ · Tab · Enter · " + esc)
                     else
                         let refresh =
-                            if (discoverySource state form.credential).IsSome then
+                            if (discoverySource form.credential).IsSome then
                                 "Ctrl+R refresh · "
                             else
                                 ""
 
                         keybar innerWidth ("Enter save · Tab switch · " + refresh + "Esc back") "Enter · Tab · Esc back"
 
-                "Choose a default model.",
-                keys,
-                [
-                    primary "advance" (if state.attached then "Save & launch" else "Save & finish") Msg.Advance
-                    back
-                ]
+                "Choose a default model.", keys, [ primary "advance" "Save & launch" Msg.Advance; back ]
             | Companion _ -> "", "", []
 
         let step = stepNumber state
@@ -868,9 +860,6 @@ module internal SetupWizardView =
                             ]
                         ]
                     |> hint
-                if not editingModel then
-                    for hint in Option.toList state.sandbox do
-                        yield note palette.Muted hint
             ]
 
         let headerRows =
@@ -940,7 +929,7 @@ module internal SetupWizardView =
             |> Ui.fixedHeight cardHeight
             |> Ui.bind (fun bindings ->
                 match state.step with
-                | Model form when form.save = Editing && (discoverySource state form.credential).IsSome ->
+                | Model form when form.save = Editing && (discoverySource form.credential).IsSome ->
                     bindings.Bind("Ctrl+R", fun () -> dispatch Msg.RefreshModels)
                     bindings.Bind("r", fun () -> dispatch Msg.RefreshModels)
                 | _ -> ())
@@ -1027,6 +1016,3 @@ module internal SetupWizardView =
                 bindings.Bind("Down", fun () -> bindings.Focus.FocusVertical 1)
 
             bindings.Bind("Ctrl+C", fun () -> dispatch Msg.Cancel))
-
-    let render data palette dispatch state columns rows layout stage =
-        renderWithGallery id (fun _ _ _ _ -> None) data palette dispatch state columns rows layout stage

@@ -19,6 +19,34 @@ module internal CommandResults =
         | ClientAction.Avatar AvatarAction.ToggleUiOverlay -> "avatar:toggle-ui"
         | _ -> "command:" + choice.name
 
+    /// A list canvas showing `rows` of `count` items from `first`, with pointer rows, clicks, and wheel steps.
+    let rowCanvas (palette: TerminalPalette) key rows first count rowKey draw activate move =
+        Ui.canvas
+            {
+                Measure = fun _ -> rows
+                Focusable = false
+                Draw =
+                    fun painter ->
+                        painter.FillAll(TerminalTheme.canvasStyle palette painter)
+                        draw painter
+            }
+        |> Ui.fixedHeight rows
+        |> Ui.key key
+        |> Ui.pointerRows
+            [
+                for index = first to min (count - 1) (first + rows - 1) do
+                    yield Some(rowKey index)
+            ]
+        |> Ui.bind (fun bindings ->
+            bindings.Click <-
+                Some(fun args ->
+                    let index = first + args.LocalRow
+
+                    if args.LocalRow >= 0 && args.LocalRow < rows && index < count then
+                        activate index)
+
+            bindings.Wheel <- Some(fun delta _ -> move (if delta < 0 then -1 else 1)))
+
     let canvasFrom (palette: TerminalPalette) slash width rows first completion onAccept onMove =
         let matches = CommandCompletion.matches completion |> List.toArray
         let selected = CommandCompletion.index completion
@@ -28,125 +56,100 @@ module internal CommandResults =
             |> Array.fold (fun n choice -> max n (TextWidth.measure choice.name + (if slash then 3 else 2))) 2
             |> min (min (max 16 (width / 3)) (width / 2))
 
-        Ui.canvas
-            {
-                Measure = fun _ -> rows
-                Focusable = false
-                Draw =
-                    fun painter ->
-                        painter.FillAll(TerminalTheme.canvasStyle palette painter)
+        let draw (painter: Painter) =
+            for y in 0 .. rows - 1 do
+                let index = first + y
 
-                        for y in 0 .. rows - 1 do
-                            let index = first + y
+                if matches.Length = 0 && y = 0 then
+                    painter.Write(0, y, "  No matching commands", TerminalTheme.foreground palette.Muted)
+                    |> ignore
+                elif index < matches.Length then
+                    let choice = matches[index]
+                    let active = index = selected
 
-                            if matches.Length = 0 && y = 0 then
-                                painter.Write(0, y, "  No matching commands", TerminalTheme.foreground palette.Muted)
-                                |> ignore
-                            elif index < matches.Length then
-                                let choice = matches[index]
-                                let active = index = selected
+                    let textStyle =
+                        TerminalTheme.foreground (
+                            if choice.disabledReason.IsSome then palette.Muted
+                            elif slash then palette.SlashCommand
+                            else palette.Foreground
+                        )
+                        |> Style.withBackground (
+                            if
+                                slash
+                                && active
+                                && not (painter.Buffer.HasBackdrop || painter.Buffer.HasGraphics)
+                            then
+                                palette.SlashCommandBackground
+                            else
+                                Default
+                        )
+                        |> Style.withAttributes (if active then TextAttributes.Bold else TextAttributes.None)
 
-                                let textStyle =
-                                    TerminalTheme.foreground (
-                                        if choice.disabledReason.IsSome then palette.Muted
-                                        elif slash then palette.SlashCommand
-                                        else palette.Foreground
-                                    )
-                                    |> Style.withBackground (
-                                        if
-                                            slash
-                                            && active
-                                            && not (painter.Buffer.HasBackdrop || painter.Buffer.HasGraphics)
-                                        then
-                                            palette.SlashCommandBackground
-                                        else
-                                            Default
-                                    )
-                                    |> Style.withAttributes (
-                                        if active then TextAttributes.Bold else TextAttributes.None
-                                    )
+                    painter.Write(0, y, (if active then "❯ " else "  "), TerminalTheme.foreground palette.Accent)
+                    |> ignore
 
-                                painter.Write(
-                                    0,
-                                    y,
-                                    (if active then "❯ " else "  "),
-                                    TerminalTheme.foreground palette.Accent
-                                )
-                                |> ignore
+                    let writeMatches x width (prefix: string) fuzzy highlight value (style: Style) =
+                        let text = prefix + value
+                        let label = ClientChrome.abbreviate (max 0 width) text
+                        let visible = if label = text then label.Length else label.Length - 1
 
-                                let writeMatches x width (prefix: string) fuzzy highlight value (style: Style) =
-                                    let text = prefix + value
-                                    let label = ClientChrome.abbreviate (max 0 width) text
-                                    let visible = if label = text then label.Length else label.Length - 1
+                        let ranges =
+                            (if highlight then
+                                 CommandCompletion.matchRanges fuzzy completion value
+                             else
+                                 [])
+                            |> List.choose (fun (start, length) ->
+                                let start = start + prefix.Length
 
-                                    let ranges =
-                                        (if highlight then
-                                             CommandCompletion.matchRanges fuzzy completion value
-                                         else
-                                             [])
-                                        |> List.choose (fun (start, length) ->
-                                            let start = start + prefix.Length
+                                if start >= visible then
+                                    None
+                                else
+                                    Some(
+                                        start,
+                                        min length (visible - start),
+                                        { style with
+                                            Foreground = palette.MatchHighlight
+                                        }
+                                    ))
 
-                                            if start >= visible then
-                                                None
-                                            else
-                                                Some(
-                                                    start,
-                                                    min length (visible - start),
-                                                    { style with
-                                                        Foreground = palette.MatchHighlight
-                                                    }
-                                                ))
+                        painter.Write(x, y, label, style, ranges = ranges) |> ignore
 
-                                    painter.Write(x, y, label, style, ranges = ranges) |> ignore
+                    writeMatches
+                        2
+                        (nameWidth - 2)
+                        (if slash then "/" else "")
+                        true
+                        choice.disabledReason.IsNone
+                        choice.name
+                        textStyle
 
-                                writeMatches
-                                    2
-                                    (nameWidth - 2)
-                                    (if slash then "/" else "")
-                                    true
-                                    choice.disabledReason.IsNone
-                                    choice.name
-                                    textStyle
+                    let badge = if slash then "" else CommandRegistry.category choice.action
+                    let badgeWidth = if badge = "" then 0 else TextWidth.measure badge + 2
+                    let description = defaultArg choice.disabledReason choice.description
 
-                                let badge = if slash then "" else CommandRegistry.category choice.action
-                                let badgeWidth = if badge = "" then 0 else TextWidth.measure badge + 2
-                                let description = defaultArg choice.disabledReason choice.description
+                    writeMatches
+                        (nameWidth + 2)
+                        (width - nameWidth - 2 - badgeWidth)
+                        ""
+                        false
+                        choice.disabledReason.IsNone
+                        description
+                        (TerminalTheme.foreground palette.Muted)
 
-                                writeMatches
-                                    (nameWidth + 2)
-                                    (width - nameWidth - 2 - badgeWidth)
-                                    ""
-                                    false
-                                    choice.disabledReason.IsNone
-                                    description
-                                    (TerminalTheme.foreground palette.Muted)
+                    if badge <> "" then
+                        painter.Write(width - TextWidth.measure badge, y, badge, TerminalTheme.foreground palette.Muted)
+                        |> ignore
 
-                                if badge <> "" then
-                                    painter.Write(
-                                        width - TextWidth.measure badge,
-                                        y,
-                                        badge,
-                                        TerminalTheme.foreground palette.Muted
-                                    )
-                                    |> ignore
-            }
-        |> Ui.fixedHeight rows
-        |> Ui.key (if slash then "slash:results" else "omni:results")
-        |> Ui.pointerRows
-            [
-                for index = first to min (matches.Length - 1) (first + rows - 1) do
-                    yield Some(rowKey matches[index])
-            ]
-        |> Ui.bind (fun bindings ->
-            bindings.Click <-
-                Some(fun args ->
-                    let index = first + args.LocalRow
-
-                    if args.LocalRow >= 0 && args.LocalRow < rows && index < matches.Length then
-                        onAccept matches[index].action)
-
-            bindings.Wheel <- Some(fun delta _ -> onMove (if delta < 0 then -1 else 1)))
+        rowCanvas
+            palette
+            (if slash then "slash:results" else "omni:results")
+            rows
+            first
+            matches.Length
+            (fun index -> rowKey matches[index])
+            draw
+            (fun index -> onAccept matches[index].action)
+            onMove
 
     let canvas palette slash width rows completion onAccept onMove =
         let first = max 0 (CommandCompletion.index completion - rows + 1)
@@ -242,7 +245,7 @@ module internal OmniPalette =
             @ avatarPrimaryActions
             @ recoveries
             @ (if
-                   FocusReturns.search snapshot.interaction.focusReturns
+                   snapshot.interaction.focusReturns.search
                    |> Option.exists (fun returning -> returning.target = snapshot.selected)
                then
                    [ "Back to search", "Return to search results", ClientAction.ReturnToSearch ]
@@ -330,7 +333,7 @@ module internal OmniPalette =
         let query = palette.editor.Text
 
         let completion =
-            CommandCompletion.updateQuery query (choicesForQuery query state) CommandCompletion.empty
+            CommandCompletion.ofQuery query (choicesForQuery query state)
             |> CommandCompletion.prioritize (fun choice ->
                 choice.disabledReason.IsNone
                 && (match choice.action with
@@ -348,7 +351,7 @@ module internal OmniPalette =
     let clear (state: ClientSnapshot) =
         if
             state.interaction.omniPalette.IsNone
-            && (FocusReturns.omni state.interaction.focusReturns).IsNone
+            && (state.interaction.focusReturns.omni).IsNone
         then
             state
         else
@@ -356,7 +359,10 @@ module internal OmniPalette =
                 interaction =
                     { state.interaction with
                         omniPalette = None
-                        focusReturns = FocusReturns.setOmni None state.interaction.focusReturns
+                        focusReturns =
+                            { state.interaction.focusReturns with
+                                omni = None
+                            }
                     }
             }
 
@@ -446,10 +452,12 @@ module internal OmniPalette =
                                         state.interaction.focusReturns
                                     else
                                         let focus =
-                                            FocusReturns.avatarOverlay state.interaction.focusReturns
+                                            state.interaction.focusReturns.avatarOverlay
                                             |> Option.defaultValue state.focusOrigin
 
-                                        FocusReturns.setOmni (Some focus) state.interaction.focusReturns
+                                        { state.interaction.focusReturns with
+                                            omni = Some focus
+                                        }
                             }
                     },
                     [])
@@ -485,19 +493,12 @@ module internal OmniPalette =
 
         let header =
             Ui.editor
-                {
-                    Editor = editor
-                    OnChange = setEditor
-                    Prompt = "◇ "
+                { Ui.lineInput palette "◇ " editor setEditor with
                     PromptStyle =
                         TerminalTheme.foreground palette.Accent
                         |> Style.withAttributes TextAttributes.Bold
                     ShowPlaceholderWhenFocused = true
                     Placeholder = "Search commands, sessions, models…"
-                    Wrap = false
-                    Multiline = false
-                    MinimumRows = 1
-                    MaximumRows = 1
                 }
             |> Ui.key OmniControl.Editor.key
             |> Ui.inRegion FocusRegion.Omni

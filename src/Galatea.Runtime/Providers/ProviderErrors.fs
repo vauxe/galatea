@@ -395,12 +395,11 @@ module internal ProviderErrors =
         | Ok failure -> failure
         | Error _ -> refusal status None None None requestId delay details, None
 
-    /// An unsuccessful credential-service response and its bounded body.
+    /// An unsuccessful credential-service response, described by `details` instead of its body.
     let credentialFailure (response: HttpResponseMessage) details =
-        let failure, code = statusFailure ProviderKind.ChatGpt response details
-        let status = int response.StatusCode
-        let uncertain = status < 400 || status >= 500 || status = 408
-        Fault.toProviderError uncertain failure, code
+        statusFailure ProviderKind.ChatGpt response details
+        |> fst
+        |> Fault.toProviderError false
 
     /// An OAuth refusal: only the safe string code is kept, because descriptions may echo secrets.
     let oauthError (response: HttpResponseMessage) (code: string) =
@@ -414,7 +413,7 @@ module internal ProviderErrors =
                 (responseDelay response.Headers)
                 "ChatGPT authentication request was rejected."
 
-        Fault.toProviderError false fault, Some code
+        Fault.toProviderError false fault
 
     let notSentError (failure: exn) =
         Fault.create ProviderErrorKind.Unavailable (Fault.bounded 300 failure.Message)

@@ -303,7 +303,7 @@ module internal ResponsesDialect =
         | Some "incomplete", None -> Ok(StopReason.Other "incomplete")
         | _ -> Error(Fault.malformed "Response is not terminal.")
 
-    let private decodeOutput model streamedReasoning status root (output: JsonElement list) =
+    let internal decodeOutput model streamedReasoning status root (output: JsonElement list) =
         result {
             let items, acc =
                 output
@@ -334,17 +334,6 @@ module internal ResponsesDialect =
 
     let private cancelled =
         Fault.create ProviderErrorKind.Other "Provider cancelled the response."
-
-    /// Decodes a terminal response object into a turn.
-    let decode model streamedReasoning root =
-        result {
-            if Json.peekText "status" root = Some "cancelled" then
-                return! Error cancelled
-
-            do! ProviderErrors.check root
-            let! output = Json.items "output" root
-            return! decodeOutput model streamedReasoning (Json.peekText "status" root) root output
-        }
 
     /// Stream state. `summary` holds reasoning deltas newest first.
     [<NoComparison>]

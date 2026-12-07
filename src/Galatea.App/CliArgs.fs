@@ -42,12 +42,6 @@ type internal MigrateOptions =
     }
 
 module internal CliArgs =
-    let setup =
-        function
-        | [| "setup" |] -> Ok()
-        | _ -> Error "Usage: galatea setup"
-
-
     let isHelp (arguments: string array) =
         arguments
         |> Array.takeWhile ((<>) "--")
@@ -203,21 +197,11 @@ module internal CliArgs =
             value "apply" (validateWorktreeId "id") rest
             |> Result.bind (fun (id, rest) -> apply id None false false rest)
         | [ "worktrees" ]
-        | [ "worktrees"; "list" ] -> Ok(WorktreeRequest.List(None, None), false)
+        | [ "worktrees"; "list" ] -> Ok(WorktreeRequest.List None, false)
         | [ "worktrees"; "--json" ]
-        | [ "worktrees"; "list"; "--json" ] -> Ok(WorktreeRequest.List(None, None), true)
+        | [ "worktrees"; "list"; "--json" ] -> Ok(WorktreeRequest.List None, true)
         | "worktrees" :: "prune" :: rest -> prune (WorktreeRequest.Prune false) false rest
         | _ -> Error usage
-
-    let debugRequest =
-        function
-        | [| "debug"; "request"; session |]
-        | [| "debug"; "request"; session; "--json" |] as args when
-            not (session.StartsWith("-", StringComparison.Ordinal))
-            ->
-            RequestChecks.identity "session" session
-            |> Result.map (fun id -> id, args.Length = 4)
-        | _ -> Error "Usage: galatea debug request <session> [--json]"
 
     let migrate arguments =
         let usage = "Usage: galatea migrate <old-dir> <new-dir> [--dry-run]"

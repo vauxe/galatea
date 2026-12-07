@@ -363,7 +363,7 @@ let private existingTests =
                         let presentation = TestPresentation(110, 32)
 
                         let running =
-                            TerminalClient.runWith
+                            TestTerminalClient.runWith
                                 presentation.Device
                                 presentation.Attachments
                                 (fun _ -> Ok())
@@ -475,7 +475,7 @@ let private existingTests =
                         Expect.equal restored.focusOrigin.region FocusRegion.Panel "focus stays inside restored Config"
 
                         Expect.isNone
-                            (FocusReturns.surface restored.interaction.focusReturns)
+                            (restored.interaction.focusReturns.surface)
                             "nested budget does not save panel focus as a surface"
 
 
@@ -501,9 +501,7 @@ let private existingTests =
                         Expect.isEmpty closed.coveredPanels "the panel stack is consumed"
                         Expect.isTrue (ClientState.composerFocused closed) "typing reaches the composer"
 
-                        Expect.isNone
-                            (FocusReturns.surface closed.interaction.focusReturns)
-                            "the focus return is consumed"
+                        Expect.isNone (closed.interaction.focusReturns.surface) "the focus return is consumed"
 
                         let typed = closed |> act (ClientAction.TypeComposerText "/status")
 
@@ -1150,9 +1148,7 @@ let private existingTests =
 
                     let state =
                         initial PanelKind.Settings
-                        |> PanelRouter.update (
-                            PanelRouter.selectRow PanelMsg.Config (FormField.Session SettingField.Tools).key
-                        )
+                        |> PanelRouter.update (PanelRouter.selectRow (FormField.Session SettingField.Tools).key)
                         |> ClientConversations.change "draft" (fun view ->
                             { view with
                                 capabilities =

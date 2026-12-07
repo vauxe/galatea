@@ -69,8 +69,6 @@ module ClientLimits =
 
     let internal maxToolNames = 4096
 
-    let requestPreviewPageSize = 64
-
     /// Maximum UTF-8 bytes in one approval or user question prompt.
     let maxQuestionUtf8Bytes = 32_768
 

@@ -180,14 +180,6 @@ type Store
             true
         )
 
-        connection.CreateFunction(
-            "listing_directory",
-            Func<string, string | null, bool>(fun target path ->
-                match path with
-                | Null -> false
-                | NonNull path -> Galatea.HostPaths.samePath target path)
-        )
-
         let contains (needle: string) =
             function
             | Null -> false
@@ -569,6 +561,28 @@ type Store
             use connection = openReader directory
             action connection)
 
+    /// Stores bound settings and their workspace columns. A missing budget keeps the current one.
+    let updateSettings transaction (SessionId id) (next: Settings) (budget: int64 option) =
+        execute
+            transaction
+            "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access, budget=coalesce(@budget,budget) WHERE id=@id;"
+            (workspaceParameters next.workspace
+             @ [
+                 "@settings", box (StoreJson.encodeSettings next)
+                 "@budget", optional budget
+                 "@id", box id
+             ])
+        |> ignore
+
+    /// Attaches client input under the head and moves the head to it, or queues it for the next step.
+    let admitClientInput transaction session head attached client body now =
+        if attached then
+            let stored = insertMessage transaction session head 0L (Some client) None body now
+            setHead transaction session stored.message (needsRecovery body)
+            stored
+        else
+            queueMessage transaction session 1L (Some client) None body now
+
     let hasQueuedIn transaction (SessionId id) requiringStep =
         query
             transaction
@@ -579,25 +593,6 @@ type Store
         |> List.isEmpty
         |> not
 
-
-    let deliverChildReport tx childId now allowClosedAutoClose =
-        match sessionIn tx childId with
-        | Some child when
-            (not child.closed || (allowClosedAutoClose && child.autoClose))
-            && child.parent.IsSome
-            ->
-            match unreportedHead tx childId with
-            | Some head ->
-                ChildReport.parts head.body
-                |> Option.bind (fun parts ->
-                    markChildReported tx childId head.id
-
-                    parentForReport tx child
-                    |> Option.map (fun parent ->
-                        queueMessage tx parent.id 1L None None (childReport childId parts) now |> ignore
-                        parent.id))
-            | None -> None
-        | _ -> None
 
     let validateBinding tx (current: Session) (next: Settings) =
         let next = sessionSettings current.parent next
@@ -641,11 +636,12 @@ type Store
             })
 
         |> Option.filter (fun mount ->
-            mount.tree.ownerSession = Some reader.id
-            || (reader.settings.workspace <> Workspace.None
-                && not (Workspace.isBlindReview reader.settings.workspace)
-                && (mount.ownerParent = Some reader.id
-                    || (mount.readerGroup.IsSome && mount.readerGroup = mount.ownerGroup))))
+            (WorktreeRelation.visible
+                reader
+                mount.tree.ownerSession
+                (fun _ -> mount.ownerParent = Some reader.id)
+                (fun _ -> mount.readerGroup.IsSome && mount.readerGroup = mount.ownerGroup))
+                .IsSome)
 
     let summaryColumns =
         $"%s{sessionColumns}, last_activity_at, %s{previewColumn}, "
@@ -766,9 +762,6 @@ type Store
                  + " WHERE owner_session_id IN (SELECT value FROM json_each(@owners)) ORDER BY id")
                 [ "@owners", box (StoreJson.strings owners) ]
                 StoreWorktrees.read)
-
-    member _.RegisterWorktree(wt, owner, now) =
-        writeResult (fun tx -> StoreWorktrees.register tx wt owner now)
 
     member _.ActiveWorktreeCount() = read StoreWorktrees.activeCount
 
@@ -1077,26 +1070,6 @@ type Store
 
             reraise ()
 
-    /// Creates a Session. A child shares its parent's root; a missing parent is refused. A caller-chosen `id`
-    /// names files, so it must be a plain, unused file name.
-    member this.CreateSession
-        (
-            settings: Settings,
-            lineage: SessionLineage,
-            title: string option,
-            now: DateTimeOffset,
-            ?id: SessionId,
-            ?budget: int64,
-            ?activatedTools: Set<string>
-        ) =
-        this.WriteTransaction(fun transaction ->
-            let inherited =
-                match lineage with
-                | SessionLineage.Child _ -> Set.empty
-                | SessionLineage.Root _ -> Set.intersect settings.tools (defaultArg activatedTools Set.empty)
-
-            createSession transaction settings lineage title now id budget false inherited)
-
     member internal _.StageSession() =
         new SessionStaging(Path.Combine(directory, "sessions"))
 
@@ -1109,14 +1082,7 @@ type Store
         writeResult (fun tx ->
             createSession tx settings (SessionLineage.Root(Some selector)) title now (Some id) budget false Set.empty
             |> Result.map (fun session ->
-                let stored =
-                    if attached then
-                        let stored = insertMessage tx id None 0L (Some client) None body now
-                        setHead tx id stored.message (needsRecovery body)
-                        stored
-                    else
-                        queueMessage tx id 1L (Some client) None body now
-
+                let stored = admitClientInput tx id None attached client body now
                 stage.Move(this.SessionDirectory id)
                 session, stored))
         |> Result.map (fun result ->
@@ -1233,6 +1199,17 @@ type Store
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
 
+    member internal this.RequireSession(id: SessionId) =
+        this.Session id
+        |> Option.defaultWith (fun () -> invalidArg (nameof id) "The Session does not exist.")
+
+    member internal this.IsOpen(id: SessionId) =
+        this.Session id |> Option.exists (fun current -> not current.closed)
+
+    /// Whether the Session is open and the attached message is on its active branch.
+    member internal this.IsOpenOnBranch(id, origin) =
+        this.IsOpen id && this.IsOnBranch(id, origin)
+
     member internal _.ChargingSessions(id) =
         read (fun transaction ->
             sessionIn transaction id
@@ -1268,8 +1245,6 @@ type Store
                 $"SELECT %s{sessionColumns} FROM sessions WHERE parent_id = @parent ORDER BY created_at;"
                 [ "@parent", box parent ]
                 readSession)
-
-    member this.Descendants(id) = this.DirectChildren id
 
     member internal _.SetTitle(SessionId id, title: string option) =
         write (fun transaction ->
@@ -1309,7 +1284,7 @@ type Store
                     ]
                 |> ignore)
 
-    member internal _.Bind(SessionId id as session, change: Settings -> Settings) =
+    member internal _.Bind(session, change: Settings -> Settings) =
         writeResult (fun transaction ->
             match sessionIn transaction session with
             | None -> Error "The Session does not exist."
@@ -1329,13 +1304,7 @@ type Store
                     then
                         Error "Resolve the open permission prompts before changing the working directory."
                     else
-                        execute
-                            transaction
-                            "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access WHERE id=@id;"
-                            (workspaceParameters next.workspace
-                             @ [ "@settings", box (StoreJson.encodeSettings next); "@id", box id ])
-                        |> ignore
-
+                        updateSettings transaction session next None
                         Ok()))
 
     member internal _.CloseSessions(sessions, now, ?rewind) =
@@ -1359,10 +1328,6 @@ type Store
 
             for sid in owners do
                 GroupRows.cancelWhere transaction "session_id=@session" [ GroupRows.session sid ])
-
-    /// Points the Session at an earlier message and can detach queued reports without deleting them.
-    member internal _.MoveHead(session, head: MessageId option, ?detachQueued: MessageId list) =
-        write (fun transaction -> moveHead transaction session head (defaultArg detachQueued []))
 
     /// Appends a message after the current head and moves the head to it.
     member _.Append(session, body: MessageBody, now: DateTimeOffset) =
@@ -1463,7 +1428,7 @@ type Store
                     else
                         Ok(queueMessage transaction session 1L client None body now))
 
-    member internal _.QueueWhenIdle(SessionId id as session, body, now, client: ClientRequest, binding, budget, busy) =
+    member internal _.QueueWhenIdle(session, body, now, client: ClientRequest, binding, budget, busy) =
         writeResult (fun transaction ->
             match replayReceipt transaction session client with
             | Ok(Some existing) -> Ok(existing, None)
@@ -1487,28 +1452,15 @@ type Store
                     settings
                     |> Result.map (fun next ->
                         if next <> current.settings || budget <> None then
-                            execute
-                                transaction
-                                "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access, budget=coalesce(@budget,budget) WHERE id=@id;"
-                                (workspaceParameters next.workspace
-                                 @ [
-                                     "@settings", box (StoreJson.encodeSettings next)
-                                     "@budget", optional budget
-                                     "@id", box id
-                                 ])
-                            |> ignore
+                            updateSettings transaction session next budget
 
-                        let stored =
+                        let attached =
                             match body with
-                            | MessageBody.Input(Source.User, _) ->
-                                let stored =
-                                    insertMessage transaction session current.head 0L (Some client) None body now
+                            | MessageBody.Input(Source.User, _) -> true
+                            | _ -> false
 
-                                setHead transaction session stored.message (needsRecovery body)
-                                stored
-                            | _ -> queueMessage transaction session 1L (Some client) None body now
-
-                        stored, Some(current, next)))
+                        admitClientInput transaction session current.head attached client body now,
+                        Some(current, next)))
 
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =
@@ -1539,9 +1491,6 @@ type Store
                    FROM recent r JOIN messages m ON m.id = r.id ORDER BY r.depth;"""
                 [ "@head", box head; "@session", box session; "@limit", box limit ]
                 readMessage)
-
-    member internal _.ActiveBranch(id: SessionId) =
-        read (fun transaction -> activeBranchIn transaction id)
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
@@ -1598,10 +1547,6 @@ type Store
     /// Unfinished tasks and the current arrival sequence from one snapshot.
     member _.ObserveUnfinishedTasks(id) =
         read (fun transaction -> unfinishedTasksIn transaction id, latestSequenceIn transaction id)
-
-    /// Every message of a Session with its sequence, attached or queued, in arrival order.
-    member _.Log(id) =
-        read (fun transaction -> logIn transaction id)
 
     /// The Session, its message log, and its tasks from one committed snapshot.
     member _.Observe(id: SessionId) : (Session * StoredMessage list * TaskRecord list) option =
@@ -1858,26 +1803,14 @@ type Store
             stepping: Set<SessionId>,
             includeClosed,
             accepts,
-            sessionId: string option,
-            directoryFilter: string option,
             search: string option,
             cursor: (int64 * int64 * string) option,
             size
         ) =
         read (fun tx ->
             let tasks =
-                query
-                    tx
-                    ("SELECT session_id,id,state FROM tasks WHERE done=0"
-                     + (if sessionId.IsSome then " AND session_id=@id" else ""))
-                    [
-                        match sessionId with
-                        | Some id -> "@id", box id
-                        | None -> ()
-                    ]
-                    (fun r ->
-                        SessionId(r.GetString 0),
-                        (TaskId(r.GetString 1), StoreJson.decodeActiveTaskState (r.GetString 2)))
+                query tx "SELECT session_id,id,state FROM tasks WHERE done=0" [] (fun r ->
+                    SessionId(r.GetString 0), (TaskId(r.GetString 1), StoreJson.decodeActiveTaskState (r.GetString 2)))
                 |> List.groupBy fst
                 |> List.map (fun (id, rows) -> id, List.map snd rows)
                 |> Map.ofList
@@ -1885,15 +1818,10 @@ type Store
             let active =
                 Set.union stepping (Set.ofSeq tasks.Keys)
                 |> Seq.choose (fun (SessionId key as id) ->
-                    if sessionId |> Option.exists ((<>) key) then
-                        None
-                    else
-                        match
-                            SessionState.fromTasks false (stepping.Contains id) (defaultArg (tasks.TryFind id) [])
-                        with
-                        | SessionState.WaitingForUser _ -> Some(0L, key)
-                        | SessionState.Running -> Some(1L, key)
-                        | _ -> None)
+                    match SessionState.fromTasks false (stepping.Contains id) (defaultArg (tasks.TryFind id) []) with
+                    | SessionState.WaitingForUser _ -> Some(0L, key)
+                    | SessionState.Running -> Some(1L, key)
+                    | _ -> None)
                 |> Seq.toList
 
             // SQLite orders supplementary characters after the BMP. Only stores containing such IDs need the ordinal collation.
@@ -1948,15 +1876,11 @@ type Store
                                     let conditions =
                                         [
                                             $"closed={closed}"
-                                            if sessionId.IsSome then
-                                                "sessions.id=@id"
                                             if closed = 0 && not ids.IsEmpty then
                                                 if priority = 2L then
                                                     "id NOT IN (SELECT value FROM json_each(@active))"
                                                 else
                                                     "sessions.id=candidate.value"
-                                            if directoryFilter.IsSome then
-                                                $"listing_directory(@directory,{workspaceDirectory})"
                                             if search.IsSome then
                                                 $"listing_search(@search,sessions.id,title,selector,{workspaceDirectory},coalesce({previewColumn},'[]'))"
                                         ]
@@ -1990,12 +1914,6 @@ type Store
                             | Some(_, at, key) ->
                                 "@at", box at
                                 "@last", box key
-                            | None -> ()
-                            match sessionId with
-                            | Some id -> "@id", box id
-                            | None -> ()
-                            match directoryFilter with
-                            | Some path -> "@directory", box path
                             | None -> ()
                             match search with
                             | Some text ->
