@@ -802,10 +802,13 @@ type Host
             messages |> List.iter (Event.MessageAppended >> publish)
             publish (Event.SessionChanged id)
         finally
-            token |> Option.iter cancel
+            // Inside a lifecycle operation the events above dispatch when it ends. Cancel after them so a
+            // cancelled step cannot finish its receipt before clients see the recovery.
+            runtime.Defer(fun () ->
+                token |> Option.iter cancel
 
-            for task in tasks do
-                taskRunner.Cancel task |> ignore
+                for task in tasks do
+                    taskRunner.Cancel task |> ignore)
 
         match released with
         | Some turn -> publish (Event.TurnFinished(id, turn.receipt))

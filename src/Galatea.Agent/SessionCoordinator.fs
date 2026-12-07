@@ -166,8 +166,9 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let mutable stopped = false
     let mutable sealedAdmission = 0
     let mutable workerRevision = 0L
-    let events = ResizeArray<Event>()
-    let lifecycleEvents = ResizeArray<Event>()
+    /// Publications and deferred actions queued while the gate or the lifecycle lock is held.
+    let pending = ResizeArray<unit -> unit>()
+    let lifecyclePending = ResizeArray<unit -> unit>()
 
     let newSignal () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -262,7 +263,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let chargeSignal () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let dispatchAfter (mutex: Lock) (events: ResizeArray<Event>) action =
+    let dispatchAfter (mutex: Lock) (queue: ResizeArray<unit -> unit>) action =
         let outcome, queued =
             Galatea.Sync.withLock mutex (fun () ->
                 let outcome =
@@ -272,8 +273,8 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     with error ->
                         Error(ExceptionDispatchInfo.Capture error)
 
-                let queued = events.ToArray()
-                events.Clear()
+                let queued = queue.ToArray()
+                queue.Clear()
                 outcome, queued)
 
         let mutable failure =
@@ -281,9 +282,9 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | Ok _ -> None
             | Error failure -> Some failure
 
-        for event in queued do
+        for queuedAction in queued do
             try
-                publish event
+                queuedAction ()
             // boundary: Keep dispatching committed events and propagate the first failure.
             with error ->
                 if failure.IsNone then
@@ -303,7 +304,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         elif closing.IsHeldByCurrentThread then
             Galatea.Sync.withLock gate action
         else
-            dispatchAfter gate events action
+            dispatchAfter gate pending action
 
     let close action =
         if closing.IsHeldByCurrentThread then
@@ -312,7 +313,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             if gate.IsHeldByCurrentThread then
                 invalidOp "Lock order violation: Close cannot be entered while Run gate is held."
 
-            dispatchAfter closing lifecycleEvents action
+            dispatchAfter closing lifecyclePending action
 
     let admit enter refused action =
         if Volatile.Read(&sealedAdmission) = 0 then
@@ -559,13 +560,17 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member _.Run<'T>(action: unit -> 'T) : 'T = run action
     member _.Close<'T>(action: unit -> 'T) : 'T = close action
 
-    member _.Publish(event) =
+    /// Runs `action` after the events queued by the current gate or lifecycle operation dispatch,
+    /// or immediately when neither is held.
+    member _.Defer(action: unit -> unit) =
         if closing.IsHeldByCurrentThread then
-            lifecycleEvents.Add event
+            lifecyclePending.Add action
         elif gate.IsHeldByCurrentThread then
-            events.Add event
+            pending.Add action
         else
-            publish event
+            action ()
+
+    member this.Publish(event) = this.Defer(fun () -> publish event)
 
     member _.Stepping =
         owner.ReadOrChange(fun () ->
