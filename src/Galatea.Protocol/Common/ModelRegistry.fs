@@ -22,7 +22,7 @@ module internal ModelRegistry =
         | Claude
         | Compatible of vendor: string
 
-    type CatalogModel =
+    type private CatalogModel =
         {
             slug: string
             acceptsImages: bool
@@ -337,4 +337,15 @@ module internal ModelRegistry =
         entries
         |> List.exists (fun row -> row.adaptiveThinking && matches slug row.names)
 
-    let catalogModels = entries |> List.choose _.catalog
+    let imageDetail (kind: ProviderKind) endpoint slug =
+        let catalog =
+            if kind <> ProviderKind.Anthropic && endpoint = kind.defaultBaseUrl then
+                entries
+                |> List.tryPick (fun row -> row.catalog |> Option.filter (fun model -> model.slug = slug))
+            else
+                None
+
+        match catalog with
+        | Some { acceptsImages = false } -> None
+        | Some { originalImageDetail = true } -> Some "original"
+        | _ -> Some "high"

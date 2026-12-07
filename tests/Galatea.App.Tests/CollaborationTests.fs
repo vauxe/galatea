@@ -486,7 +486,7 @@ let private profileServiceTests =
                         let row = List.exactlyOne page.sessions
                         Expect.equal row.state SessionRunState.Waiting "waiting task may be on another page"
                         Expect.isNonEmpty row.tasks "every continuation advances"
-                        let frame = Protocol.encode (ServerFrame.Reply(HostReply.HostStatus("q", page)))
+                        let frame = Protocol.encode (ServerFrame.Reply("q", HostReply.HostStatus(page)))
                         Expect.isLessThanOrEqual (Utf8.byteCount frame) ClientLimits.maxObjectUtf8Bytes "wire envelope"
 
                         Expect.isLessThanOrEqual
@@ -609,7 +609,7 @@ let private profileServiceTests =
                         "status limits titles before escaping"
 
                     let wire =
-                        Protocol.encode (ServerFrame.Reply(HostReply.HostStatus("status", status)))
+                        Protocol.encode (ServerFrame.Reply("status", HostReply.HostStatus(status)))
 
                     Expect.isLessThan
                         (System.Text.Encoding.UTF8.GetByteCount wire)
@@ -646,7 +646,7 @@ let private profileServiceTests =
                     Expect.isFalse
                         (Response.matches
                             delete
-                            (ServerFrame.Reply(HostReply.Deleted("del", BackendProjection.sessionText b.id, 1))))
+                            (ServerFrame.Reply("del", HostReply.Deleted(BackendProjection.sessionText b.id, 1))))
                         "selector collision cannot acknowledge deletion"
 
                     Expect.equal (service.Store.Session b.id) (Some b) "other root preserved"
@@ -657,7 +657,7 @@ let private profileServiceTests =
 
                     Expect.equal
                         (send (Request.SubscribeSession("sub", id)))
-                        (ServerFrame.Reply(HostReply.Subscribed("sub", Some id)))
+                        (ServerFrame.Reply("sub", HostReply.Subscribed(Some id)))
                         "bound subscription cannot move to B")
 
             testCase "deletion waits for an ordinary mutation and observes cancellation while waiting"
@@ -883,7 +883,7 @@ let private profileServiceTests =
 
                                     Expect.equal
                                         reply
-                                        (ServerFrame.Reply(HostReply.Subscribed("fork-probe", Some id)))
+                                        (ServerFrame.Reply("fork-probe", HostReply.Subscribed(Some id)))
                                         "subscription resolved the actual fork destination"
 
                                     let listed = service.SessionPage SessionsQuery.empty |> ok
@@ -1219,7 +1219,7 @@ let private requestId () = Guid.NewGuid().ToString("N")
 let private groupRequest (service: AgentService) id operation =
     task {
         match! AgentRequests.handle service (Request.Group(id, operation)) CancellationToken.None with
-        | Ok(ServerFrame.Reply(HostReply.Group(_, reply))) -> return Ok reply
+        | Ok(ServerFrame.Reply(_, HostReply.Group(reply))) -> return Ok reply
         | Ok(ServerFrame.Problem problem) -> return Error problem.text
         | Ok other -> return failtestf "Unexpected notification %O" other
         | Error problem -> return Error problem
@@ -1317,7 +1317,7 @@ let private drain (service: AgentService) =
     eventually 5. "Host and routing both drain" (fun () -> service.TrySealIfDrained(fun () -> true))
 
 let private expectWirePage reply =
-    let notification = ServerFrame.Reply(HostReply.Group("page", reply))
+    let notification = ServerFrame.Reply("page", HostReply.Group(reply))
     let line = (NotificationLine.encode notification).bytes
 
     Expect.isLessThanOrEqual (line.Length - 1) ClientLimits.maxReplyUtf8Bytes "the entire reply fits the byte budget"
@@ -1355,11 +1355,7 @@ let private wireTests =
                         )
                         GroupRequest.Delete "group"
                         GroupRequest.Post("group", "@writer", Galatea.Protocol.GroupDispatch.NoteOnly)
-                        GroupRequest.Post(
-                            "group",
-                            "hello",
-                            Galatea.Protocol.GroupDispatch.All Galatea.Protocol.GroupOrder.Parallel
-                        )
+                        GroupRequest.Post("group", "hello", Galatea.Protocol.GroupDispatch.All)
                         GroupRequest.Continue "group"
                         GroupRequest.History("group", Some 42L)
                         GroupRequest.Subscribe None
@@ -1370,11 +1366,7 @@ let private wireTests =
                     let encoded = ClientProtocol.encode request
                     Expect.equal (Protocol.decode ClientLimits.maxObjectUtf8Bytes encoded) (Ok request) "group request"
 
-                for notification in
-                    [
-                        ServerFrame.Event(HostEvent.GroupDeleted "group")
-                        ServerFrame.Event(HostEvent.GroupDelta("group", "root", "writer", "chunk"))
-                    ] do
+                for notification in [ ServerFrame.Event(HostEvent.GroupDeleted "group") ] do
                     Expect.equal
                         (Protocol.encode notification
                          |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes)
@@ -1496,7 +1488,7 @@ let private wireTests =
 
                 let invalidNotice =
                     (TestJson.currentFrame
-                        """{"type":"event","event":"group.message","data":{"group_id":"r","handle":"x","message":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}}""")
+                        """{"type":"event","event":"group.message","data":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}""")
 
                 Expect.isError (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes invalidNotice) "old actor"
         ]
@@ -1715,7 +1707,6 @@ let private creationTests =
                                                 group.group_id,
                                                 "@writer",
                                                 Galatea.Protocol.GroupDispatch.All
-                                                    Galatea.Protocol.GroupOrder.Parallel
                                             ))
 
                                     do! drain service
@@ -1899,7 +1890,7 @@ let private routingTests =
                                     let! opened =
                                         ask service (GroupRequest.Create("Approvals", List.map snd sessions))
 
-                                    let receipt = ServerFrame.Reply(HostReply.Group("create", opened))
+                                    let receipt = ServerFrame.Reply("create", HostReply.Group(opened))
                                     let wire = Protocol.encode receipt
 
                                     Expect.isLessThan
@@ -1921,7 +1912,6 @@ let private routingTests =
                                                 group.group_id,
                                                 "@all",
                                                 Galatea.Protocol.GroupDispatch.All
-                                                    Galatea.Protocol.GroupOrder.Parallel
                                             ))
 
                                     let current () =
@@ -1950,8 +1940,7 @@ let private routingTests =
                                                 List.map2
                                                     (fun ((session: Session), _) (member_: GroupMember) ->
                                                         let question =
-                                                            (service.ObserveSession session.id)
-                                                                .Value.snapshot.question.Value
+                                                            (service.ReadDetail session.id).Value.question.Value
 
                                                         let preview = member_.question.Value
 
@@ -1987,7 +1976,8 @@ let private routingTests =
                                     for notification in
                                         [
                                             ServerFrame.Reply(
-                                                HostReply.Group("subscribe", GroupReply.Subscribed(Some projected))
+                                                "subscribe",
+                                                HostReply.Group(GroupReply.Subscribed(Some projected))
                                             )
                                             ServerFrame.Event(HostEvent.GroupUpdated projected)
                                         ] do
@@ -2123,7 +2113,6 @@ let private routingTests =
                                                 group.group_id,
                                                 "@all",
                                                 Galatea.Protocol.GroupDispatch.All
-                                                    Galatea.Protocol.GroupOrder.Parallel
                                             ))
 
                                     do! drain service
@@ -2165,7 +2154,7 @@ let private routingTests =
         ]
 
 let private restoreStartup =
-    testCaseTask "frozen v2 restore and exclusive host startup agree on lineage and recover marked root directories"
+    testCaseTask "frozen v3 restore and exclusive host startup agree on lineage and recover marked root directories"
     <| fun () ->
         withDirectory "root-startup" (fun directory ->
             task {
@@ -2177,7 +2166,7 @@ let private restoreStartup =
                 do
                     use compressed =
                         File.OpenRead(
-                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v2.sqlite.gz")
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v3.sqlite.gz")
                         )
 
                     use input =
@@ -2214,7 +2203,12 @@ let private restoreStartup =
                     ] do
                     change $"UPDATE sessions SET {invalid} WHERE id='child'"
                     let refusal = Error "Invalid stored Session lineage."
-                    Expect.equal (Backup.restore archive target) refusal "invalid restore never publishes its database"
+
+                    Expect.equal
+                        (Maintenance.restore app archive)
+                        refusal
+                        "invalid restore never publishes its database"
+
                     Expect.isEmpty (Directory.GetFileSystemEntries target) "restore target remains retryable"
                     File.Copy(database, installed)
                     let! refused = start ()
@@ -2224,14 +2218,14 @@ let private restoreStartup =
                 change "UPDATE sessions SET selector=NULL WHERE id='child'"
                 change "UPDATE tasks SET state='{}' WHERE done=0"
                 let refusal = Error "Invalid stored union tag."
-                Expect.equal (Backup.restore archive target) refusal "invalid unfinished task rejected"
+                Expect.equal (Maintenance.restore app archive) refusal "invalid unfinished task rejected"
                 Expect.isEmpty (Directory.GetFileSystemEntries target) "unstartable database was never published"
                 File.Copy(database, installed)
                 let! refused = start ()
                 Expect.equal refused refusal "Host rejects the same unfinished task"
                 File.Delete installed
                 change """UPDATE tasks SET state='{"WaitingForPermission":["/work"]}' WHERE done=0"""
-                Backup.restore archive target |> ok
+                Maintenance.restore app archive |> ok
                 let folder name = Path.Combine(target, "sessions", name)
                 let payload path = Path.Combine(path, "payload")
 
@@ -2486,8 +2480,7 @@ let private subscriptionBoundary =
                 try
                     do! ready.Task.WaitAsync(deadline.Token)
 
-                    let! attached =
-                        SocketClientConnection.Attach(root, sharedSocketPath root, deadline.Token)
+                    let! attached = SocketClientConnection.AttachRunning(root, deadline.Token)
 
                     let client = ok attached
 
@@ -2519,7 +2512,7 @@ let private subscriptionBoundary =
                     let! update = read ()
 
                     match snapshot, update with
-                    | ServerFrame.Reply(HostReply.Group("sub", GroupReply.Subscribed(Some current))),
+                    | ServerFrame.Reply("sub", HostReply.Group(GroupReply.Subscribed(Some current))),
                       ServerFrame.Event(HostEvent.GroupUpdated next) ->
                         Expect.equal
                             (current.title, next.title)
@@ -2540,7 +2533,7 @@ let private subscriptionBoundary =
             })
 
 let private ordering =
-    testCaseTask "parallel and serial posts and Continue share one history"
+    testCaseTask "explicit, broadcast and Continue dispatch share one history"
     <| fun () ->
         withDirectory "mixed-order" (fun directory ->
             task {
@@ -2559,18 +2552,15 @@ let private ordering =
 
                             let gid = savedId opened
 
-                            let post text order =
+                            let post text dispatch =
                                 task {
-                                    let! _ =
-                                        ask
-                                            service
-                                            (GroupRequest.Post(gid, text, Galatea.Protocol.GroupDispatch.All order))
+                                    let! _ = ask service (GroupRequest.Post(gid, text, dispatch))
 
                                     do! drain service
                                 }
 
-                            do! post "together" Galatea.Protocol.GroupOrder.Parallel
-                            do! post "in order" Galatea.Protocol.GroupOrder.Serial
+                            do! post "together" Galatea.Protocol.GroupDispatch.All
+                            do! post "targeted" (Galatea.Protocol.GroupDispatch.Handles [ "first" ])
                             let! _ = ask service (GroupRequest.Continue gid)
                             do! drain service
                             let! page = ask service (GroupRequest.History(gid, None))
@@ -2578,8 +2568,8 @@ let private ordering =
 
                             Expect.equal
                                 (rows |> List.skip 4 |> List.map (fun row -> row.sender.handle))
-                                [ "first"; "second"; "first" ]
-                                "serial order and next speaker"
+                                [ "first"; "second" ]
+                                "explicit target and next speaker"
 
                             Expect.equal
                                 (rows
@@ -2638,7 +2628,7 @@ let private admission =
                                 Expect.isError refused "interactive and print messages refused"
 
                             Expect.equal
-                                (service.ObserveSession a.id).Value.snapshot.group_id
+                                (service.ReadDetail a.id).Value.group_id
                                 (Some gid)
                                 "inspection shows membership"
 
@@ -2820,7 +2810,7 @@ exec {{realGit}} "$@"
                                         let receipt () =
                                             task {
                                                 match! (send b).WaitAsync(TimeSpan.FromSeconds 3.) with
-                                                | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, sid, _, _))) ->
+                                                | Ok(ServerFrame.Reply(_, HostReply.Accepted(_, sid, _, _))) ->
                                                     Expect.equal
                                                         sid
                                                         (BackendProjection.sessionText b.id)
@@ -2966,7 +2956,7 @@ exec {{realGit}} "$@"
                                                     (GroupRequest.Post(
                                                         gid,
                                                         "wake reader",
-                                                        GroupDispatch.Handles([ "reader" ], GroupOrder.Parallel)
+                                                        GroupDispatch.Handles [ "reader" ]
                                                     ))
 
                                             do!

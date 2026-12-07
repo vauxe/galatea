@@ -12,12 +12,30 @@ module internal ClientNotifications =
     open ClientState
     open ClientDrafts
 
+    let private showsWorkdir workdir (state: ClientSnapshot) =
+        state.activeGroup.IsNone
+        && (conversation state).Workdir(state.sessions) = workdir
+
     let private applySessionFacts live key (snapshot: SessionDetail) (state: ClientSnapshot) =
+        let rebound =
+            state.conversations.TryFind key
+            |> Option.exists (fun view -> view.session <> Some snapshot.session)
+
         let next =
             { state with
                 sessions = state.sessions.observe (if live then DetailSource.Live else DetailSource.Read) snapshot
                 metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
                 feedback = ClientFeedback.resolve (operationOwner key ClientOperation.SessionMetadata) state.feedback
+                pending =
+                    if rebound then
+                        state.pending
+                        |> Map.map (fun _ request ->
+                            match request.context with
+                            | RequestContext.ConversationHistory _ when request.target = key ->
+                                { request with current = false }
+                            | _ -> request)
+                    else
+                        state.pending
             }
 
         let next =
@@ -33,11 +51,6 @@ module internal ClientNotifications =
                         historyRepair =
                             if v.session = Some snapshot.session then
                                 v.historyRepair
-                            else
-                                None
-                        historyRequest =
-                            if v.session = Some snapshot.session then
-                                v.historyRequest
                             else
                                 None
                         desiredHistoryTarget =
@@ -80,7 +93,6 @@ module internal ClientNotifications =
                         historyLoaded = false
                         historyThrough = None
                         historyRepair = None
-                        historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
                         expanded = Set.empty
@@ -323,7 +335,7 @@ module internal ClientNotifications =
                 if
                     (pathChanged || view.historyRepair.IsSome || missingHead snapshot current)
                     && (key = current.selected || view.historyLoaded || wasLoaded)
-                    && view.historyRequest.IsNone
+                    && (historyRead key current).IsNone
                 then
                     history false key None None current
                 else
@@ -571,16 +583,12 @@ module internal ClientNotifications =
         match state.pending.TryFind id with
         | None -> state, []
         | Some pending ->
-            let active = state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+            let active = state.panel |> Option.exists (PanelRouter.matchesRequest pending)
 
             let state =
                 match pending.request with
                 | Request.Control(_, ControlRequest.Close _) when pending.current ->
-                    PanelRouter.replyWithFocus
-                        pending
-                        id
-                        (HubActions.completed "Session closed. History is kept.")
-                        state
+                    PanelRouter.replyWithFocus pending (HubActions.completed "Session closed. History is kept.") state
                 | _ -> state
 
             let next = confirmAdmission id pending state
@@ -644,24 +652,30 @@ module internal ClientNotifications =
             | Some {
                        request = Request.Settings(_, SettingsRequest.Capabilities query)
                    } as request,
-              Some id ->
+              Some _ ->
                 request
-                |> Option.filter (fun pending -> (capabilityRequestView pending id query state).IsSome)
+                |> Option.filter (fun pending -> (capabilityRequestView pending query state).IsSome)
             | _ -> pending
 
         let state =
-            match owned, problem.id with
-            | Some pending, Some id ->
+            match owned with
+            | Some pending when pending.current && pending.context = RequestContext.SettingsRead ->
+                PanelRouter.mapSettingsReaders
+                    (fun panel ->
+                        { panel with
+                            notice = Some(PanelNotice.Attention problem.text)
+                        })
+                    state
+            | Some pending ->
                 let accept panel =
                     let updated, outcome = HubActions.refuse problem pending panel
 
-                    { ClientPanel.withRequest None updated with
+                    { updated with
                         notice = Some(PanelNotice.Attention problem.text)
                     },
                     outcome
 
-                PanelRouter.replyWithFocus pending id accept state
-            | None, Some id when pending.IsSome -> PanelRouter.complete pending.Value id state
+                PanelRouter.replyWithFocus pending accept state
             | _ -> state
 
         let pending = owned
@@ -711,31 +725,20 @@ module internal ClientNotifications =
                 | _ -> true
 
             let next =
-                if request.current && applies then
+                if applies then
                     { next with
-                        feedback =
-                            ClientFeedback.report
-                                (requestOwner request)
-                                problemId
-                                (Some request.target)
-                                problem.text
-                                next.feedback
+                        feedback = requestFeedback request problemId problem.text next
                     }
                 else
                     next
 
             let next =
-                if request.context = RequestContext.Configuration && applies then
-                    change
-                        request.target
-                        (fun v ->
-                            (v
-                             |> ConversationState.providerChoice (v.providerChoice.withDefault None)
-                             |> ConversationState.modelChoice (v.modelChoice.withDefault None)
-                             |> ConversationState.effortChoice (v.effortChoice.withDefault None)))
-                        next
-                else
-                    next
+                match projectDefaultsRead request initialState with
+                | Some workdir when showsWorkdir workdir next ->
+                    { next with
+                        projectDefaults = Some(workdir, Error())
+                    }
+                | _ -> next
 
             match request.request with
             | Request.GetSession(_, session) when
@@ -782,7 +785,7 @@ module internal ClientNotifications =
 
                 next, []
             | Request.Settings(_, SettingsRequest.Capabilities query) ->
-                match capabilityRequestView request problemId query initialState with
+                match capabilityRequestView request query initialState with
                 | Some view ->
                     change
                         request.target
@@ -806,7 +809,7 @@ module internal ClientNotifications =
                 request.operation = ClientOperation.History
                 && problem.code = ProblemCode.Refused
                 && (query.cursor.IsSome || query.after.IsSome)
-                && currentHistory request.target problemId request.request initialState
+                && currentHistory request initialState
                 ->
                 { resetSessionHistory request.target next with
                     records = next.records.Remove session
@@ -815,29 +818,23 @@ module internal ClientNotifications =
                     false
                     request.target
                     None
+                    []
                     { ConversationQuery.empty with
                         pageSize = 32
                     }
-            | _ when
-                request.operation = ClientOperation.History
-                && (match request.request with
-                    | Request.ReadHistory(_,
-                                          {
-                                              view = HistoryReadView.Conversation _
-                                          }) -> true
-                    | _ -> false)
-                ->
-                let next =
+            | Request.ReadHistory _ when currentHistory request initialState ->
+                match request.context with
+                | RequestContext.ConversationHistory(around, _) ->
                     change
                         request.target
                         (fun view ->
-                            match view.historyRequest with
-                            | Some(current, around) when current = problemId && view.reveal = around ->
+                            if view.reveal = around then
                                 { view with reveal = None }
-                            | _ -> view)
+                            else
+                                view)
                         next
-
-                finishHistory request.target problemId next
+                    |> finishHistory request.target
+                | _ -> next, []
             | _ -> next, []
         | None, None ->
             let target = problem.session |> Option.map (fun session -> keyFor session next)
@@ -864,61 +861,45 @@ module internal ClientNotifications =
                     pending = state.pending.Remove id
                 }
 
-            let settings =
-                match pending.context, pending.request, settings.project with
-                | RequestContext.Configuration, _, _ -> settings
-                | _,
-                  Request.Settings(_, (SettingsRequest.Get None | SettingsRequest.Update _ | SettingsRequest.Reload)),
-                  None ->
-                    { settings with
-                        project = state.conversationDefaults |> Option.bind _.project
+            let configureProject next =
+                let configured = applySettings settings next
+
+                match pending.request with
+                | Request.Settings(_, SettingsRequest.Get(Some workdir)) when showsWorkdir workdir configured ->
+                    let project =
+                        match settings.project with
+                        | None -> Ok None
+                        | Some project when project.workdir = workdir -> Ok(Some project)
+                        | Some project ->
+                            let normalized =
+                                HostFilePath.fullPathFrom configured.workdir
+                                >> Result.map IO.Path.TrimEndingDirectorySeparator
+
+                            match normalized workdir, normalized project.workdir with
+                            | Ok directory, Ok reported when directory = reported -> Ok(Some project)
+                            | _ -> Error()
+
+                    { configured with
+                        projectDefaults = Some(workdir, project)
                     }
-                | _ -> settings
+                | _ -> configured
 
-            let configured state =
-                { state with
-                    conversationDefaults = Some settings
-                }
-
-            let inheritDefaults state (view: ConversationState) =
-                if view.session.IsSome then
-                    view
-                else
-                    let provider, model, effort = draftDefaults state (view.Workdir(state.sessions))
-
-                    view
-                    |> ConversationState.providerChoice (view.providerChoice.withDefault provider)
-                    |> ConversationState.modelChoice (view.modelChoice.withDefault model)
-                    |> ConversationState.effortChoice (view.effortChoice.withDefault effort)
-
-            let refreshCredentials next =
-                let next = next |> invalidateModelCapabilities settings
-
+            let refreshCredentials (next: ClientSnapshot) =
                 if
                     pending.target = next.selected
                     && pending.request = Request.Settings(id, credentialSettingsRequest next)
                 then
-                    let next = configured next
-                    change pending.target (inheritDefaults next) next
+                    configureProject next
                 else
-                    next
+                    invalidateModelCapabilities settings next
 
             if not pending.current then
                 next, []
             elif pending.context = RequestContext.Configuration then
-                let projectMatches =
-                    settings.project
-                    |> Option.forall (fun project ->
-                        state.conversations.TryFind pending.target
-                        |> Option.exists (fun view -> (view.Workdir(state.sessions)) = project.workdir))
-
-                if not (currentDefaults pending state) || not projectMatches then
+                if not (currentDefaults pending state) then
                     next, []
                 else
-                    let next = invalidateModelCapabilities settings next
-
-                    let configured = configured next
-                    let next = change pending.target (inheritDefaults configured) configured
+                    let next = configureProject next
 
                     { next with
                         feedback =
@@ -945,21 +926,19 @@ module internal ClientNotifications =
                     | _ when reload -> PanelNotice.Info "Reloaded MCP servers and Skills."
                     | _ -> PanelNotice.Info ClientFeedback.defaultsSavedNotice
 
-                let retired, remaining =
+                let remaining =
                     next.pending
-                    |> Map.partition (fun _ pending ->
+                    |> Map.filter (fun _ pending ->
                         match pending.context with
-                        | RequestContext.SettingsRead _
+                        | RequestContext.SettingsRead
                         | RequestContext.CredentialSettingsRead
-                        | RequestContext.VerifyChatGptProvider _ -> true
-                        | _ -> false)
+                        | RequestContext.VerifyChatGptProvider _ -> false
+                        | _ -> true)
 
                 let feedback =
-                    (ClientFeedback.resolve (requestOwner pending) next.feedback, next.conversations)
-                    ||> Map.fold (fun feedback target _ ->
-                        (feedback, [ PanelKind.Settings; PanelKind.ModelPicker ])
-                        ||> List.fold (fun feedback panel ->
-                            ClientFeedback.resolve (ClientRequests.settingsReadOwner target panel) feedback))
+                    next.feedback
+                    |> ClientFeedback.resolve (requestOwner pending)
+                    |> ClientFeedback.resolve (FeedbackOwner.Global(ClientOperation.Settings SettingsOperation.Get))
 
                 let feedback =
                     match pending.request with
@@ -969,29 +948,12 @@ module internal ClientNotifications =
                             ClientFeedback.resolve (FeedbackOwner.ChatDefaultSave section) feedback)
                     | _ -> feedback
 
-                let next = invalidateModelCapabilities settings next
-
-                let next =
-                    PanelRouter.mapConfiguration
-                        (fun panel ->
-                            { panel with
-                                request =
-                                    panel.request
-                                    |> Option.filter (fun request ->
-                                        request <> id && not (retired.ContainsKey request))
-                                notice = Some notice
-                            })
-                        next
-
-                let configured = configured next
-
-                let conversations =
-                    configured.conversations |> Map.map (fun _ -> inheritDefaults configured)
+                let configured =
+                    applySettings settings { next with pending = remaining }
+                    |> PanelRouter.mapConfiguration (fun panel -> { panel with notice = Some notice })
 
                 let saved =
                     { configured with
-                        conversations = conversations
-                        pending = remaining
                         feedback =
                             match notice with
                             | PanelNotice.Attention warning -> ClientFeedback.attention warning feedback
@@ -1008,11 +970,11 @@ module internal ClientNotifications =
                 match pending.context with
                 | RequestContext.DetailSettingsSave(DetailSaveDestination.ChatGptSignIn name) when
                     state.connected
-                    && state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+                    && state.panel |> Option.exists (PanelRouter.matchesRequest pending)
                     ->
                     openChatGptCredentials name settings saved
                 | RequestContext.DetailSettingsSave(DetailSaveDestination.Collection selection) ->
-                    let matches = PanelRouter.matchesRequest pending id
+                    let matches = PanelRouter.matchesRequest pending
 
                     let selectRow (panel: ClientPanel) =
                         match selection, panel.state with
@@ -1031,9 +993,11 @@ module internal ClientNotifications =
                         | None -> saved, []
                 | _ -> saved, []
             elif pending.context = RequestContext.CredentialSettingsRead then
-                refreshCredentials next |> PanelRouter.complete pending id, []
-            elif not (PanelRouter.exists (PanelRouter.matchesRequest pending id) state) then
-                next, []
+                refreshCredentials next, []
+            elif pending.context = RequestContext.SettingsRead then
+                applySettings settings next
+                |> PanelRouter.mapSettingsReaders (fun panel -> { panel with notice = None }),
+                []
             else
                 match pending.context with
                 | RequestContext.VerifyChatGptProvider name ->
@@ -1058,7 +1022,6 @@ module internal ClientNotifications =
                             { panel with
                                 state =
                                     PanelPage.SettingsDetail(ConfigDetailModel.Create(detail, Some settings.version))
-                                request = None
                                 notice =
                                     Some(
                                         PanelNotice.Attention
@@ -1067,34 +1030,22 @@ module internal ClientNotifications =
                             }
                             |> DetailForms.seedValues fields
                         else
-                            ClientPanel.withRequest None panel
+                            panel
 
-                    let refreshed = PanelRouter.reply pending id refreshForm (refreshCredentials next)
+                    let refreshed = PanelRouter.reply pending refreshForm (refreshCredentials next)
 
                     match state.panel with
                     | Some panel when
                         state.connected
-                        && PanelRouter.matchesRequest pending id panel
+                        && PanelRouter.matchesRequest pending panel
                         && not (registrationChanged panel)
                         ->
                         openChatGptCredentials name settings refreshed
                     | _ -> refreshed, []
+                | _ when not (PanelRouter.exists (PanelRouter.matchesRequest pending) state) -> next, []
                 | _ ->
-                    let next =
-                        match pending.context with
-                        | RequestContext.SettingsRead _ when next.settingsPanelRead <> Some id -> next
-                        | _ -> invalidateModelCapabilities settings next |> configured
-
-                    PanelRouter.reply
-                        pending
-                        id
-                        (fun panel ->
-                            { panel with
-                                request = None
-                                notice = None
-                            })
-                        next,
-                    []
+                    let next = applySettings settings next
+                    PanelRouter.reply pending (fun panel -> { panel with notice = None }) next, []
 
     let private updateRecords session update (state: ClientSnapshot) =
         { state with
@@ -1191,10 +1142,8 @@ module internal ClientNotifications =
             | HistoryReply.Context breakdown ->
                 PanelRouter.reply
                     pending
-                    id
                     (fun panel ->
                         { panel with
-                            request = None
                             notice = None
                             state = PanelPage.Context(Some breakdown)
                         })
@@ -1219,7 +1168,7 @@ module internal ClientNotifications =
                     && (conversation next).session = Some session
                     && (next.panel
                         |> Option.exists (fun panel ->
-                            PanelRouter.matchesRequest pending id panel
+                            PanelRouter.matchesRequest pending panel
                             && (match panel.state with
                                 | PanelPage.Rewind local -> rewindSelection local next = Some draft.input
                                 | PanelPage.Item local ->
@@ -1237,7 +1186,7 @@ module internal ClientNotifications =
                         (RequestContext.RestorePrompt draft)
                         (Request.Control(controlId, ControlRequest.Rewind(session, draft.input)))
                         next
-                | _ -> PanelRouter.complete pending id next, []
+                | _ -> next, []
             | HistoryReply.RecordText slice ->
                 match pending.recordRead with
                 | Some read -> ClientReads.textReceived pending id read slice next
@@ -1248,7 +1197,7 @@ module internal ClientNotifications =
                     []
             | HistoryReply.Conversation _ when
                 pending.operation = ClientOperation.History
-                && not (currentHistory pending.target id pending.request next)
+                && not (currentHistory pending state)
                 ->
                 next, []
             | HistoryReply.Conversation records ->
@@ -1266,7 +1215,7 @@ module internal ClientNotifications =
 
                     let pages =
                         match pending.context with
-                        | RequestContext.ConversationCatchUp previous -> records :: previous
+                        | RequestContext.ConversationHistory(_, previous) -> records :: previous
                         | _ -> [ records ]
 
                     // The host sends newer pages first. Keep at most 32 frames before publishing a batch.
@@ -1312,42 +1261,34 @@ module internal ClientNotifications =
                                 })
                             next
 
-                    let next, effects = finishHistory target id next
+                    let next, effects = finishHistory target next
 
                     if not effects.IsEmpty then
                         next, effects
                     elif catchingUp && freshCursor.IsSome then
-                        let updated, effects =
-                            requestHistory
-                                false
-                                target
-                                next.conversations[target].reveal
-                                { query with cursor = freshCursor }
-                                next
-
-                        let updated =
-                            match updated.conversations[target].historyRequest with
-                            | Some(id, _) when not publish ->
-                                { updated with
-                                    pending =
-                                        updated.pending
-                                        |> Map.change
-                                            id
-                                            (Option.map (fun pending ->
-                                                { pending with
-                                                    context = RequestContext.ConversationCatchUp pages
-                                                }))
-                                }
-                            | _ -> updated
-
-                        updated, effects
+                        requestHistory
+                            false
+                            target
+                            next.conversations[target].reveal
+                            (if publish then [] else pages)
+                            { query with cursor = freshCursor }
+                            next
                     else
-                        loadRewindHistory target next
+                        let next, effects =
+                            if query.around.IsSome then
+                                synchronizeHistory false target next
+                            else
+                                next, []
+
+                        if effects.IsEmpty then
+                            loadRewindHistory target next
+                        else
+                            next, effects
                 | ClientOperation.History, _ ->
                     { next with
                         feedback = requestFeedback pending id "History response has no conversation request." next
-                    }
-                    |> finishHistory pending.target id
+                    },
+                    []
                 | _ ->
                     let data: HistoryPage =
                         {
@@ -1358,20 +1299,14 @@ module internal ClientNotifications =
 
                     PanelRouter.reply
                         pending
-                        id
                         (fun panel ->
                             match panel.state with
                             | PanelPage.Search local ->
                                 { panel with
                                     state = PanelPage.Search { local with page = Some data }
-                                    request = None
                                     notice = None
                                 }
-                            | _ ->
-                                { panel with
-                                    request = None
-                                    notice = None
-                                })
+                            | _ -> { panel with notice = None })
                         next,
                     []
 
@@ -1413,16 +1348,15 @@ module internal ClientNotifications =
                                         }
                                 )
 
-                            request = None
                             notice = None
                         }
                     | _ -> panel
 
-                PanelRouter.reply pending id apply next, []
+                PanelRouter.reply pending apply next, []
             | Request.Sessions(_, query), true ->
                 let owner =
                     Seq.append (Option.toList next.panel) (Seq.map fst next.coveredPanels)
-                    |> Seq.tryFind (PanelRouter.matchesRequest pending id)
+                    |> Seq.tryFind (PanelRouter.matchesRequest pending)
                     |> Option.bind _.sessions
 
                 match owner with
@@ -1438,10 +1372,8 @@ module internal ClientNotifications =
 
                     PanelRouter.reply
                         pending
-                        id
                         (fun panel ->
                             { ClientPanel.updateSessions (HubModel.accept query data index) panel with
-                                request = None
                                 notice = None
                             })
                         { next with sessions = index },
@@ -1454,14 +1386,11 @@ module internal ClientNotifications =
                    request = Request.Settings(_, SettingsRequest.Capabilities query)
                } as pending) ->
             let next =
-                PanelRouter.complete
-                    pending
-                    id
-                    { state with
-                        pending = state.pending.Remove id
-                    }
+                { state with
+                    pending = state.pending.Remove id
+                }
 
-            match capabilityRequestView pending id query state with
+            match capabilityRequestView pending query state with
             | Some view ->
                 let firstDraftPage =
                     query.session_id.IsNone && query.query = "" && query.cursor.IsNone
@@ -1513,7 +1442,7 @@ module internal ClientNotifications =
                 match pending.context with
                 | RequestContext.CapabilitySearch(Some search) when
                     updated.status = CapabilityStatus.Ready
-                    && (state.panel |> Option.exists (PanelRouter.matchesRequest pending id))
+                    && (state.panel |> Option.exists (PanelRouter.matchesRequest pending))
                     ->
                     requestCapabilities search None next
                 | _ -> next, []
@@ -1672,8 +1601,9 @@ module internal ClientNotifications =
         if
             next.active = ActiveSurface.Session target
             && next.connected
-            && next.conversations.TryFind target
-               |> Option.exists (fun view -> not view.historyLoaded && view.historyRequest.IsNone)
+            && (next.conversations.TryFind target
+                |> Option.exists (fun view -> not view.historyLoaded))
+            && (historyRead target next).IsNone
         then
             history false target None None next
         else
@@ -1712,36 +1642,34 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
-        | ServerFrame.Reply(HostReply.Btw(id, session, answer)) ->
+        | ServerFrame.Reply(id, HostReply.Btw(session, answer)) ->
             match state.pending.TryFind id with
             | Some({ request = Request.Btw(_, target, _) } as pending) when target = session ->
                 PanelRouter.acceptBtw
                     pending
-                    id
                     answer
                     { state with
                         pending = state.pending.Remove id
                     },
                 []
             | _ -> state, []
-        | ServerFrame.Reply(HostReply.GroupPreset(id, reply)) -> ClientManagementReplies.groupPresetReply id reply state
-        | ServerFrame.Reply(HostReply.Profile(id, reply)) -> ClientManagementReplies.profileReply id reply state
-        | ServerFrame.Reply(HostReply.HostStatus(id, status)) -> ClientManagementReplies.hostStatus id status state
-        | ServerFrame.Reply(HostReply.Worktree(id, reply)) -> ClientManagementReplies.worktreeReply id reply state
-        | ServerFrame.Reply(HostReply.Deleted(id, session, count)) ->
+        | ServerFrame.Reply(id, HostReply.GroupPreset(reply)) -> ClientManagementReplies.groupPresetReply id reply state
+        | ServerFrame.Reply(id, HostReply.Profile(reply)) -> ClientManagementReplies.profileReply id reply state
+        | ServerFrame.Reply(id, HostReply.HostStatus(status)) -> ClientManagementReplies.hostStatus id status state
+        | ServerFrame.Reply(id, HostReply.Worktree(reply)) -> ClientManagementReplies.worktreeReply id reply state
+        | ServerFrame.Reply(id, HostReply.Deleted(session, count)) ->
             ClientManagementReplies.deleted id session count state
-        | ServerFrame.Reply(HostReply.Group _)
+        | ServerFrame.Reply(_, HostReply.Group _)
         | ServerFrame.Event(HostEvent.GroupUpdated _)
         | ServerFrame.Event(HostEvent.GroupDeleted _)
-        | ServerFrame.Event(HostEvent.GroupMessage _)
-        | ServerFrame.Event(HostEvent.GroupDelta _) -> ClientGroups.receive notification state
-        | ServerFrame.Reply(HostReply.Subscribed(id, _)) ->
+        | ServerFrame.Event(HostEvent.GroupMessage _) -> ClientGroups.receive notification state
+        | ServerFrame.Reply(id, HostReply.Subscribed(_)) ->
             { state with
                 pending = state.pending.Remove id
             },
             []
         | ServerFrame.Event HostEvent.Stopping
-        | ServerFrame.Reply(HostReply.Quitting _) ->
+        | ServerFrame.Reply(_, HostReply.Quitting) ->
             { state with
                 feedback = ClientFeedback.progress "Shutting down…" state.feedback
             },
@@ -1749,7 +1677,7 @@ module internal ClientNotifications =
         | ServerFrame.Event(HostEvent.Host host) when state.hostInstance |> Option.exists ((<>) host.instance) ->
             state, []
         | ServerFrame.Event(HostEvent.Host host) -> { state with host = Some host }, []
-        | ServerFrame.Reply(HostReply.SessionDetail(id, detail)) ->
+        | ServerFrame.Reply(id, HostReply.SessionDetail(detail)) ->
             match state.pending.TryFind id with
             | None -> state, []
             | Some pending ->
@@ -1786,7 +1714,7 @@ module internal ClientNotifications =
             PanelRouter.map
                 (fun panel ->
                     ClientPanel.updateSessions
-                        (HubModel.updateSummary (referenced && panel.request.IsSome) entry)
+                        (HubModel.updateSummary (referenced && (PanelRouter.activeRequest state panel).IsSome) entry)
                         panel)
                 next,
             []
@@ -1838,7 +1766,7 @@ module internal ClientNotifications =
                     settleStep snapshot.session (Some "Stopped.") next
 
             Tools.afterSessionChanged state (next, effects @ refresh)
-        | ServerFrame.Reply(HostReply.Accepted(_, id, session, input, sequence)) ->
+        | ServerFrame.Reply(id, HostReply.Accepted(_, session, input, sequence)) ->
             receivedAccepted id session input sequence state
             |> Tools.afterSessionChanged state
         | ServerFrame.Problem problem ->
@@ -1876,15 +1804,15 @@ module internal ClientNotifications =
                     ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback
             },
             []
-        | ServerFrame.Reply(HostReply.Settings(id, settings)) -> receivedSettings id settings state
-        | ServerFrame.Reply(HostReply.AvailableModels(id, reply)) ->
+        | ServerFrame.Reply(id, HostReply.Settings(settings)) -> receivedSettings id settings state
+        | ServerFrame.Reply(id, HostReply.AvailableModels(reply)) ->
             receiveAvailableModels id reply.provider (Ok reply.models) state
-        | ServerFrame.Reply(HostReply.History(id, _, reply)) -> receivedHistory id reply state
-        | ServerFrame.Reply(HostReply.Sessions(id, data)) ->
+        | ServerFrame.Reply(id, HostReply.History(_, reply)) -> receivedHistory id reply state
+        | ServerFrame.Reply(id, HostReply.Sessions(data)) ->
             receivedSessions id data state |> Tools.afterSessionChanged state
-        | ServerFrame.Reply(HostReply.Capabilities(id, data)) -> receivedCapabilities id data state
+        | ServerFrame.Reply(id, HostReply.Capabilities(data)) -> receivedCapabilities id data state
         | ServerFrame.Event(HostEvent.ToolCatalogChanged) -> invalidateCapabilities state |> Tools.initialize false
-        | ServerFrame.Reply(HostReply.Renamed(id, _)) -> receivedRenamed id state
+        | ServerFrame.Reply(id, HostReply.Renamed(_)) -> receivedRenamed id state
         | ServerFrame.Event(HostEvent.Message message) -> receivedMessage message state
         | ServerFrame.Event(HostEvent.Task task) -> receivedTask task state
         | ServerFrame.Event(HostEvent.Delta(session, after, reasoning, text)) ->

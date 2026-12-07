@@ -259,7 +259,7 @@ let binaryFiles =
             ] do
             let path = Path.Combine(binaryDirectory, name)
             yield path, hashFile path
-        for name in AvatarAssets.gpuNames do
+        for name in AvatarAssets.gpuNames () do
             let resource = "avatar/shaders/" + name
             yield resource, Convert.ToHexString(SHA256.HashData(AvatarAssets.read resource))
     |]

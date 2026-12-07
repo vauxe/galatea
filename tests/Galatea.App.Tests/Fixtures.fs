@@ -96,8 +96,7 @@ let eventually (seconds: float) label predicate =
             do! Task.Delay 20
     }
 
-let internal sharedSocketPath directory =
-    BackendDiscovery.socketPath directory |> Result.defaultWith failtest
+let internal sharedSocketPath directory = Path.Combine(directory, "host.sock")
 
 let internal hasSharedHost directory =
     BackendDiscovery.running directory
@@ -203,7 +202,6 @@ let internal fixedToolCatalog snapshot : ToolSet =
     {
         snapshot = fun () -> snapshot
         getNotices = fun () -> []
-        fileTracker = FileTracker()
         loadedMcp = fun () -> []
         reload = fun _ _ _ -> Task.FromResult(Error "Live MCP and Skills reload is unavailable.")
         close = fun () -> Task.CompletedTask

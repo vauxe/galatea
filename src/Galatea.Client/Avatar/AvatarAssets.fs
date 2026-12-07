@@ -1,18 +1,24 @@
 namespace Galatea.Avatar
 
+open System
+
 module AvatarAssets =
     type private Anchor = Anchor
 
-    let gpuNames =
+    let gpuNames () =
+        let prefix = "avatar/shaders/"
+        let studio = "studio.bin"
+
         [
-            "scene.wgsl"
-            "bloom.wgsl"
-            "adaptive.wgsl"
-            "resolve.wgsl"
-            "skinning.wgsl"
-            "stage-visuals.wgsl"
-            "glyphs.bin"
-            "studio.bin"
+            for name in typeof<Anchor>.Assembly.GetManifestResourceNames() |> Array.sort do
+                if name.StartsWith(prefix, StringComparison.Ordinal) then
+                    let name = name.Substring prefix.Length
+
+                    if name <> studio then
+                        yield name
+
+            // Managed-only builds may omit the generated asset. GPU clients still require it.
+            yield studio
         ]
 
     let read (name: string) =

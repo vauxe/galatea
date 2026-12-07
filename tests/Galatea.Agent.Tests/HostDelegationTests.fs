@@ -164,7 +164,7 @@ let todoTests =
         |> JsonOutput.todoArguments
 
     let active (f: Fixture) session =
-        (f.store.ObserveActive(session).Value |> fst).todos
+        f.host.ObserveSession(session).Value.summary.todos
 
     let waitSteps (f: Fixture) =
         task {
@@ -705,11 +705,7 @@ let delegationPolicyTests =
                             if requiresApproval then
                                 do!
                                     eventually
-                                        (fun () ->
-                                            f.events
-                                            |> Seq.exists (function
-                                                | Event.PermissionRequested _ -> true
-                                                | _ -> false))
+                                        (fun () -> f.events |> Seq.exists (permissionPrompt >> Option.isSome))
                                         "the child requested approval"
                             else
                                 do! settle f
@@ -735,11 +731,7 @@ let delegationPolicyTests =
                             let fetch = f.store.Tasks child.id |> List.exactlyOne
 
                             let prompts =
-                                f.events
-                                |> Seq.choose (function
-                                    | Event.PermissionRequested prompt -> Some prompt.id
-                                    | _ -> None)
-                                |> List.ofSeq
+                                f.events |> Seq.choose (permissionPrompt >> Option.map _.id) |> List.ofSeq
 
                             if requiresApproval then
                                 Expect.equal

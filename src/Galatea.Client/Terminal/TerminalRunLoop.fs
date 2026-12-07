@@ -8,29 +8,33 @@ open System.Threading
 open System.Threading.Tasks
 
 [<RequireQualifiedAccess>]
-[<NoComparison>]
+[<NoEquality; NoComparison>]
 type private UiRunPhase =
     | Starting
     | Running of occupancy: obj
-    | Suspended
+    | Suspended of (CancellationToken -> Task<unit -> unit>)
     | Stopping
 
 type private UiRun() =
     [<VolatileField>]
-    let mutable suspension: (CancellationToken -> Task<unit -> unit>) option = None
+    let mutable phase = UiRunPhase.Starting
 
     member val Inbox = new UiMailbox()
     member val Cancellation = new CancellationTokenSource()
-    member val Phase = UiRunPhase.Starting with get, set
+
+    member _.Phase
+        with get () = phase
+        and set value = phase <- value
 
     member this.Running =
         match this.Phase with
         | UiRunPhase.Running _ -> true
         | _ -> false
 
-    member _.Suspension
-        with get () = suspension
-        and set value = suspension <- value
+    member _.Stopping =
+        match phase with
+        | UiRunPhase.Stopping -> true
+        | _ -> false
 
     member val CancellationCompletion = Task.CompletedTask with get, set
 
@@ -54,7 +58,7 @@ type internal TerminalRunCallbacks<'Layout> =
         Starting: unit -> unit
         Stopped: unit -> unit
         ClearSelection: unit -> unit
-        Render: OutputOptions -> PreparedTerminalFrame<'Layout>
+        Render: unit -> Frame * 'Layout * int64
         PrepareLayout: unit -> unit
         Dispatch: InputEvent -> bool
         AfterUpdate: unit -> unit
@@ -87,7 +91,7 @@ type internal TerminalRunLoop<'Layout>
 
     let requestStopLocked (run: UiRun) =
         match currentRun with
-        | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
+        | Some active when obj.ReferenceEquals(active, run) && not run.Stopping ->
             run.Inbox.CloseClipboard()
             run.Phase <- UiRunPhase.Stopping
             // The token changes synchronously; callbacks execute outside this lock.
@@ -174,7 +178,7 @@ type internal TerminalRunLoop<'Layout>
     let activeInbox () =
         Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
+            | Some run when not run.Stopping -> Some run.Inbox
             | _ -> None)
 
     member _.ClipboardWriter =
@@ -183,7 +187,7 @@ type internal TerminalRunLoop<'Layout>
 
         fun text (cancellation: CancellationToken) ->
             match occupancy with
-            | Some(UiRunPhase.Running _ as phase) ->
+            | Some(UiRunPhase.Running owner) ->
                 if cancellation.IsCancellationRequested then
                     Task.FromResult(Error "Terminal copy cancelled.")
                 else
@@ -191,9 +195,14 @@ type internal TerminalRunLoop<'Layout>
                     | Error reason -> Task.FromResult(Error reason)
                     | Ok control ->
                         Galatea.Sync.withLock lifecycleGate (fun () ->
-                            match currentRun with
-                            | Some run when run.Phase = phase -> run.Inbox.WriteClipboardAsync(control, cancellation)
-                            | _ -> Task.FromResult(Error "Terminal is not available for copying."))
+                            currentRun
+                            |> Option.bind (fun run ->
+                                match run.Phase with
+                                | UiRunPhase.Running active when obj.ReferenceEquals(active, owner) -> Some run.Inbox
+                                | _ -> None)
+                            |> function
+                                | Some inbox -> inbox.WriteClipboardAsync(control, cancellation)
+                                | None -> Task.FromResult(Error "Terminal is not available for copying."))
             | _ -> Task.FromResult(Error "Terminal is not available for copying.")
 
     member this.NotifyAttention(applicationId, message, forceBell) =
@@ -210,13 +219,13 @@ type internal TerminalRunLoop<'Layout>
     member _.Invalidate() =
         Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.Signal UiSignal.Invalidate
+            | Some run when not run.Stopping -> run.Inbox.Signal UiSignal.Invalidate
             | _ -> ())
 
     member _.TryPost action =
         Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost action
+            | Some run when not run.Stopping -> run.Inbox.TryPost action
             | _ -> false)
 
     member _.PostAsync(action, cancellation) =
@@ -237,9 +246,8 @@ type internal TerminalRunLoop<'Layout>
         Galatea.Sync.withLock lifecycleGate (fun () ->
             match currentRun with
             | Some run when run.Running ->
-                run.Suspension <- Some work
                 run.Inbox.CloseClipboard()
-                run.Phase <- UiRunPhase.Suspended
+                run.Phase <- UiRunPhase.Suspended work
                 run.Inbox.Signal UiSignal.Invalidate
                 true
             | _ -> false)
@@ -302,8 +310,9 @@ type internal TerminalRunLoop<'Layout>
                 run.Cancellation.Token.Register(fun () -> stopInput.Value |> ignore)
 
             let stopTerminal () =
-                if run.Suspension.IsNone then
-                    requestStop run
+                match run.Phase with
+                | UiRunPhase.Suspended _ -> ()
+                | _ -> requestStop run
 
                 stopInput.Value
 
@@ -328,12 +337,21 @@ type internal TerminalRunLoop<'Layout>
             let outputReady () = inbox.Signal UiSignal.OutputReady
 
             let draw () =
-                let frame = callbacks.Render(modes.Capabilities.Value.Output)
+                let frame, layout, startedAt = callbacks.Render()
 
-                presentation.SubmitFrame(writer, frame, stop.Token, outputReady)
-                |> Option.iter callbacks.FrameCompleted
+                let timing =
+                    presentation.SubmitFrame(
+                        writer,
+                        modes.Capabilities.Value.Output,
+                        frame,
+                        layout,
+                        startedAt,
+                        stop.Token,
+                        outputReady
+                    )
 
-                frame.Output.Length > 0
+                timing |> Option.iter callbacks.FrameCompleted
+                timing.IsNone
 
             let mutable failure: ExceptionDispatchInfo option = None
 
@@ -488,7 +506,7 @@ type internal TerminalRunLoop<'Layout>
                             run.Cancellation.Token.ThrowIfCancellationRequested()
                             applyResult ())
 
-                        if run.Suspension.IsNone then
+                        if run.Running then
                             drawFrame ()
 
                     let mutable writingAttention = false
@@ -546,9 +564,7 @@ type internal TerminalRunLoop<'Layout>
                             pendingText <- if finish < text.Length then Some(text, finish) else None
                             TextInput(text.Substring(start, finish - start))
 
-                    while not finished
-                          && run.Suspension.IsNone
-                          && not run.Cancellation.IsCancellationRequested do
+                    while not finished && run.Running && not run.Cancellation.IsCancellationRequested do
                         // Control notifications bypass queued input and posted work.
                         let signals = inbox.TakeSignals()
 
@@ -620,7 +636,7 @@ type internal TerminalRunLoop<'Layout>
                             while (pendingText.IsSome || not pendingInput.IsEmpty)
                                   && handled < 64
                                   && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 8.
-                                  && run.Suspension.IsNone
+                                  && run.Running
                                   && not run.Cancellation.IsCancellationRequested do
                                 if dispatch (nextInput ()) then
                                     inputChanged <- true
@@ -633,7 +649,7 @@ type internal TerminalRunLoop<'Layout>
                                 dirty <- true
 
                                 // Reconcile the input owner's selection before a posted update can change it again.
-                                if run.Suspension.IsNone && not run.Cancellation.IsCancellationRequested then
+                                if run.Running && not run.Cancellation.IsCancellationRequested then
                                     callbacks.PrepareLayout()
 
                         else
@@ -734,11 +750,19 @@ type internal TerminalRunLoop<'Layout>
                     while running && not token.IsCancellationRequested do
                         do! this.RunTerminal(run, buffered, resume)
 
-                        match run.Suspension with
-                        | Some work when not token.IsCancellationRequested ->
+                        match run.Phase with
+                        | UiRunPhase.Suspended work when not token.IsCancellationRequested ->
                             let! applyResult = this.RunSuspended(run, buffered, work)
-                            run.Suspension <- None
-                            resume <- Some applyResult
+
+                            resume <-
+                                Galatea.Sync.withLock lifecycleGate (fun () ->
+                                    match run.Phase with
+                                    | UiRunPhase.Suspended _ ->
+                                        run.Phase <- UiRunPhase.Starting
+                                        Some applyResult
+                                    | _ -> None)
+
+                            running <- resume.IsSome
                         | _ -> running <- false
                 with :? OperationCanceledException when run.Cancellation.IsCancellationRequested ->
                     ()

@@ -6,11 +6,28 @@ open Galatea.Protocol
 
 /// Request identity, response ownership, supersession, and admission to the transport.
 module internal ClientRequests =
+    let currentHistory (pending: PendingRequest) (state: ClientSnapshot) =
+        match pending.context, pending.request with
+        | RequestContext.ConversationHistory _, Request.ReadHistory(_, read) when pending.current ->
+            state.conversations.TryFind pending.target
+            |> Option.exists (fun view -> view.session = Some read.session)
+        | _ -> false
+
+    let historyRead target (state: ClientSnapshot) =
+        state.pending
+        |> Map.tryPick (fun id pending ->
+            match pending.context with
+            | RequestContext.ConversationHistory(reveal, _) when
+                pending.target = target && currentHistory pending state
+                ->
+                Some(id, reveal)
+            | _ -> None)
+
     let correlate event (state: ClientSnapshot) =
         match event with
         | ClientEvent.Received frame ->
             match Response.requestId frame with
-            | None -> if Response.consistent frame then Some event else None
+            | None -> Some event
             | Some id ->
                 match state.pending.TryFind id with
                 | None -> None
@@ -48,29 +65,18 @@ module internal ClientRequests =
     let operationOwner target operation =
         FeedbackOwner.Request(target, operation, RequestSource.Operation)
 
-    let settingsReadOwner target panel =
-        FeedbackOwner.Request(
-            target,
-            (ClientOperation.Settings SettingsOperation.Get),
-            RequestSource.SettingsPanel panel
-        )
-
     let requestOwner (pending: PendingRequest) =
-        match pending.request with
-        | Request.Message message -> FeedbackOwner.Message(pending.target, message.id)
-        | request ->
+        match pending.context, pending.request with
+        | RequestContext.SettingsRead, _ -> FeedbackOwner.Global pending.operation
+        | _, Request.Message message -> FeedbackOwner.Message(pending.target, message.id)
+        | _, request ->
             let source =
-                match request, pending.context with
-                | Request.AnswerPayload(session, question, _), _ -> RequestSource.Answer(session, question)
-                | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
-                    RequestSource.SettingsPanel panel
-                | Request.ReadHistory(_,
-                                      {
-                                          view = HistoryReadView.RecordText(record, field, _)
-                                      }),
-                  (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
-                    RequestSource.RecordText(record, entry, field)
-                | _ -> RequestSource.Operation
+                match request with
+                | Request.AnswerPayload(session, question, _) -> RequestSource.Answer(session, question)
+                | _ ->
+                    match pending.recordRead with
+                    | Some read -> RequestSource.RecordText(read.source.record, read.source.entry, read.field)
+                    | None -> RequestSource.Operation
 
             FeedbackOwner.Request(pending.target, pending.operation, source)
 
@@ -94,7 +100,13 @@ module internal ClientRequests =
         let owner = requestOwner pending
 
         if pending.current then
-            ClientFeedback.report owner id (Some pending.target) text state.feedback
+            let target =
+                if pending.context = RequestContext.SettingsRead then
+                    None
+                else
+                    Some pending.target
+
+            ClientFeedback.report owner id target text state.feedback
         else
             state.feedback
 
@@ -145,11 +157,19 @@ module internal ClientRequests =
 
             let owner = requestOwner pending
 
-            let supersedes previous =
+            let toolsScope =
+                state.panel
+                |> Option.exists (fun panel -> panel.name = PanelKind.Tools && panelScope = Some panel.scope)
+
+            let supersedes (previous: PendingRequest) =
+                let sameScope = previous.panelScope = panelScope
+
+                let capabilities =
+                    operation = ClientOperation.Settings SettingsOperation.Capabilities
+
                 not (isDefaultSave previous.request)
-                && (previous.panelScope = panelScope
-                    || operation = ClientOperation.Settings SettingsOperation.Capabilities)
-                && requestOwner previous = owner
+                && (sameScope && panelScope.IsSome && not toolsScope
+                    || (sameScope || capabilities) && requestOwner previous = owner)
 
             let order =
                 match request with
@@ -180,9 +200,7 @@ module internal ClientRequests =
                     PanelRouter.map
                         (fun panel ->
                             if panel.scope = scope then
-                                { ClientPanel.withRequest (Some id) panel with
-                                    notice = None
-                                }
+                                { panel with notice = None }
                             else
                                 panel)
                         next

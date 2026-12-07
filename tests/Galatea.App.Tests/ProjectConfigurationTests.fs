@@ -405,7 +405,7 @@ let tests =
                                         | _ -> ()
 
                                     match! CliRequest.exchange connection token token observe create with
-                                    | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, target, input, _))) ->
+                                    | Ok(ServerFrame.Reply(_, HostReply.Accepted(_, target, input, _))) ->
                                         Expect.equal target session "the receipt matches the subscription"
 
                                         while finished <> Some input do

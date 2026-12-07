@@ -47,13 +47,13 @@ module internal ClientActions =
                     }
                 lastSession = id
                 groupReturn = None
-                conversations = state.conversations.Add(id, draft state state.workdir)
+                conversations = state.conversations.Add(id, ClientConversations.fresh state.workdir)
                 presentationUpdates = state.presentationUpdates.Add id
                 feedback = { state.feedback with progress = None }
             }
             |> PanelRouter.showConversation
 
-        let configured, effects = queryConfiguration next
+        let configured, effects = queryConfiguration true next
 
         if selectionChanged then
             { configured with
@@ -148,9 +148,7 @@ module internal ClientActions =
                 let next, groups = ClientGroups.list next
                 next, sessions @ groups
             | PanelKind.Settings
-            | PanelKind.ModelPicker when next.connected ->
-                let request = SettingsRequest.Get None
-                querySettings (RequestContext.SettingsRead panel.name) request next
+            | PanelKind.ModelPicker -> readSettings next
             | PanelKind.Context -> requestContext next
             | PanelKind.Profiles -> listProfiles next
             | PanelKind.Rewind when (conversation next).cursor.IsSome -> loadRewindHistory next.selected next
@@ -252,7 +250,6 @@ module internal ClientActions =
         let selected =
             { selected with
                 panelStack = covered.panelStack
-                themePicker = covered.themePicker
                 interaction =
                     { selected.interaction with
                         focusReturns =
@@ -274,7 +271,7 @@ module internal ClientActions =
     let actLoadHistory cursor around (state: ClientSnapshot) =
         let view = conversation state
 
-        match around, view.historyRequest with
+        match around, historyRead state.selected state with
         | _ when rewindBusy state -> state, []
         | Some target, Some(_, activeAround) when view.session.IsSome && state.connected ->
             change
@@ -291,7 +288,8 @@ module internal ClientActions =
     let actSearchHistory (cursor: string option) (state: ClientSnapshot) =
         match state.panel with
         | Some({ state = PanelPage.Search local } as panel) when
-            cursor.IsNone || cursor = SearchState.moreCursor panel.request.IsSome local
+            cursor.IsNone
+            || cursor = SearchState.moreCursor (PanelRouter.activeRequest state panel).IsSome local
             ->
             let query = local.query.Text.Trim()
 
@@ -373,9 +371,17 @@ module internal ClientActions =
         | _ -> state, []
 
     let actRewindPrompt input (state: ClientSnapshot) =
+        let scope =
+            match state.panel with
+            | Some {
+                       state = (PanelPage.Rewind _ | PanelPage.Item _)
+                       scope = scope
+                   } -> Some scope
+            | _ -> None
+
         match pendingRewind state with
         | Some(pending, draft) when draft.input = input ->
-            sendAs pending.target (state.panel |> Option.map _.scope) pending.context pending.request state
+            sendAs pending.target scope pending.context pending.request state
         | Some _ ->
             { state with
                 feedback =
@@ -412,7 +418,7 @@ module internal ClientActions =
 
                 sendAs
                     state.selected
-                    (state.panel |> Option.map _.scope)
+                    scope
                     (RequestContext.PrepareRewind(fst version, snd version))
                     (Request.ReadHistory(
                         id,
@@ -537,7 +543,12 @@ module internal ClientActions =
 
             match state.active with
             | ActiveSurface.Session _ ->
-                sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
+                let scope =
+                    state.panel
+                    |> Option.filter (fun panel -> panel.name = PanelKind.Question)
+                    |> Option.map _.scope
+
+                sendRequest scope RequestContext.Default (Request.Answer(id, session, question, text)) next
             | ActiveSurface.Group cid ->
                 sendAs cid None (RequestContext.GroupAnswer cid) (Request.Answer(id, session, question, text)) next
 
@@ -677,7 +688,7 @@ module internal ClientActions =
 
     let actOpenPanelExternalEditor field (state: ClientSnapshot) =
         match state.panel with
-        | Some panel when panel.request.IsSome ->
+        | Some panel when (PanelRouter.activeRequest state panel).IsSome ->
             actNotice "Wait for the current request to finish before opening $EDITOR." state
         | Some panel when
             (panelMultilineFields state.conversationDefaults panel |> List.contains field)
@@ -720,7 +731,7 @@ module internal ClientActions =
                 | Some panel when
                     panel.scope = scope
                     && state.active = origin
-                    && panel.request.IsNone
+                    && (PanelRouter.activeRequest state panel).IsNone
                     && (panel.tryEditor field |> Option.exists (fun editor -> editor.Version = version))
                     ->
                     let next =
@@ -816,7 +827,7 @@ module internal ClientActions =
         | Some session ->
             let id, next = requestId state
             let opened = PanelRouter.openPanel (PanelPage.Btw(Dialogs.Btw.init question)) next
-            sendRequest RequestContext.Default (Request.Btw(id, session, question)) opened
+            sendPanelRequest RequestContext.Default (Request.Btw(id, session, question)) opened
         | None -> state, []
 
     let actSessionControl create (state: ClientSnapshot) =
@@ -896,8 +907,11 @@ module internal ClientActions =
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with
-        | PanelPage.Hub { confirmation = Some _ } when panel.request.IsNone -> "Esc Back"
-        | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } when panel.request.IsNone -> "Esc Back"
+        | PanelPage.Hub { confirmation = Some _ } when (PanelRouter.activeRequest state panel).IsNone -> "Esc Back"
+        | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } when
+            (PanelRouter.activeRequest state panel).IsNone
+            ->
+            "Esc Back"
         | PanelPage.Search { query = query } when query.Length > 0 -> "Esc Clear filter"
         | _ when (panelDismissFilter state panel).IsSome -> "Esc Clear filter"
         | _ when panel.settingField.IsSome || not state.coveredPanels.IsEmpty -> "Esc Back"
@@ -917,15 +931,14 @@ module internal ClientActions =
                 []
             )
         | None,
-          Some {
+          Some({
                    state = PanelPage.Hub { confirmation = Some _ }
-                   request = None
-               } -> Some(HubActions.act DetailAction.CancelHubConfirmation state)
+               } as panel) when (PanelRouter.activeRequest state panel).IsNone ->
+            Some(HubActions.act DetailAction.CancelHubConfirmation state)
         | None,
-          Some {
+          Some({
                    state = PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ }
-                   request = None
-               } -> Some(closePanel state)
+               } as panel) when (PanelRouter.activeRequest state panel).IsNone -> Some(closePanel state)
         | None, Some { state = PanelPage.Search local } when local.query.Length > 0 ->
             let cleared =
                 PanelRouter.update
@@ -1109,16 +1122,16 @@ module internal ClientActions =
         | None when executionActive state -> actInterrupt state
         | None -> state, []
 
-    let finish before next effects =
+    let finish (before: ClientSnapshot) next effects =
         let next = next |> QuestionActions.reconcileQuestion |> selectFeedback
 
-        let previousGroup = desiredGroupSubscription before
-
         let next =
-            if previousGroup <> desiredGroupSubscription next then
-                ClientGroups.leaveSubscription previousGroup next
-            else
-                next
+            match next.groupSubscription with
+            | GroupSubscription.Confirmed group when desiredGroupSubscription next <> Some group ->
+                { next with
+                    groupSubscription = GroupSubscription.Requested group
+                }
+            | _ -> next
 
         let rec refresh current =
             match current.metadataRefresh with
@@ -1132,13 +1145,13 @@ module internal ClientActions =
 
         let next, panelEffects =
             match next.panel with
-            | Some {
+            | Some({
                        state = PanelPage.Hub {
                                                  refreshNeeded = true
                                                  confirmation = None
                                              }
-                       request = None
-                   } when next.connected -> HubActions.search None next
+                   } as panel) when next.connected && (PanelRouter.activeRequest next panel).IsNone ->
+                HubActions.search None next
             | Some {
                        state = PanelPage.PathPicker({ root = None; reading = None } as picker)
                        scope = scope
@@ -1153,13 +1166,30 @@ module internal ClientActions =
                 initializePanel panel next
             | Some({
                        state = PanelPage.Status { snapshot = None }
-                       request = None
                    } as panel) when before.panel |> Option.forall (fun previous -> previous.scope <> panel.scope) ->
-                initializePanel panel next
+                if (PanelRouter.activeRequest next panel).IsNone then
+                    initializePanel panel next
+                else
+                    next, []
             | _ -> next, []
 
         let next, refreshEffects = refresh next
-        next, effects @ panelEffects @ refreshEffects
+
+        let next, projectEffects =
+            match next.active, next.setup, (conversation next).binding with
+            | ActiveSurface.Session _, None, Conversation.Draft draft when
+                next.connected
+                && (projectResolution next draft.workdir).IsNone
+                && not (readingProjectDefaults next draft.workdir)
+                && (before.active <> next.active
+                    || before.setup.IsSome
+                    || (conversation before).Workdir(before.sessions) <> draft.workdir
+                    || (before.projectDefaults.IsSome && next.projectDefaults.IsNone))
+                ->
+                queryConfiguration false next
+            | _ -> next, []
+
+        next, effects @ panelEffects @ refreshEffects @ projectEffects
 
 
     let actCopy text (state: ClientSnapshot) =

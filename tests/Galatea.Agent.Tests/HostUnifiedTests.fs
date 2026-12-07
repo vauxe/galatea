@@ -53,7 +53,7 @@ let unifiedHostTests =
                 |> Result.defaultWith failtest
                 |> ignore
 
-                f.host.PostGroupMessage(group, "group request", GroupDispatch.All GroupOrder.Parallel)
+                f.host.PostGroupMessage(group, "group request", GroupDispatch.All)
                 |> Result.defaultWith failtest
                 |> ignore
 
@@ -71,12 +71,12 @@ let unifiedHostTests =
                     [ [ "direct request" ] ]
                     "only direct human requests reach the classifier"
 
-                Expect.isTrue (f.store.HasAttachedInput(s.id, receipt.message.id)) "peer receipt attached"
+                Expect.isTrue (isAttached f.store s.id receipt.message.id) "peer receipt attached"
 
                 f.CloseStore()
                 use reopened = Store.Open f.directory
                 use recovered = HostTestSupport.recoverHost (reopened, f.config)
-                Expect.isTrue (reopened.HasAttachedInput(s.id, receipt.message.id)) "Peer receipt survives restart"
+                Expect.isTrue (isAttached reopened s.id receipt.message.id) "Peer receipt survives restart"
                 Expect.isFalse (recovered.Busy()) "startup does not reschedule the attached Peer input"
             }
 
@@ -352,12 +352,16 @@ let unifiedHostTests =
 
                     let seals = ConcurrentQueue<string>()
                     let mutable attempts = 0
-                    let mutable onCleared = ignore
+                    let mutable reentrantReclaim = ignore
 
                     let writer =
                         tool "writer" ToolKind.Edit TimeSpan.Zero (fun _ token ->
                             task {
-                                use _cancel = token.Register(fun () -> stopped.TrySetResult() |> ignore)
+                                use _cancel =
+                                    token.Register(fun () ->
+                                        reentrantReclaim ()
+                                        stopped.TrySetResult() |> ignore)
+
                                 entered.SetResult()
                                 do! release.Task
                                 return Outcome.Returned [ Part.Text "last write" ]
@@ -366,7 +370,6 @@ let unifiedHostTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                onSessionCleared = fun id -> onCleared id
                                 toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
                                 worktrees.seal =
                                     fun wt _ ->
@@ -410,13 +413,12 @@ let unifiedHostTests =
                         (Some s.id)
                         "owner claimed in Session transaction"
 
-                    let mutable reentrantReclaim = None
+                    let mutable reclaimResult = None
 
-                    onCleared <-
-                        fun id ->
-                            if id = s.id then
-                                reentrantReclaim <-
-                                    Some(f.host.ReclaimWorktree(wt.id, CancellationToken.None).GetAwaiter().GetResult())
+                    reentrantReclaim <-
+                        fun () ->
+                            reclaimResult <-
+                                Some(f.host.ReclaimWorktree(wt.id, CancellationToken.None).GetAwaiter().GetResult())
 
                     f.model.Reply(fun _ -> turn "" [ call "write" "writer" "{}" ])
                     f.model.Reply(fun _ -> turn "wait" [])
@@ -435,7 +437,7 @@ let unifiedHostTests =
                         do! stopped.Task.WaitAsync within
 
                         Expect.equal
-                            reentrantReclaim
+                            reclaimResult
                             (Some(
                                 Error(
                                     if rewind then
@@ -447,7 +449,6 @@ let unifiedHostTests =
                             "open writer or pending seal blocks reentrant reclaim"
 
                         Expect.isEmpty seals "writer must exit before capturing diff"
-                        onCleared <- ignore
                         // Snapshot exactly the committed crash window, without letting the old worker finish.
                         let copy = Directory.CreateDirectory(Path.Combine(f.directory, "restart")).FullName
 

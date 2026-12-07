@@ -167,15 +167,13 @@ module internal SocketInput =
                 | _ -> notification
 
             let session = NotificationRouting.detailSession notification
-            let channel = NotificationRouting.detailChannel notification
+            let group = NotificationRouting.detailGroup notification
             let line = lazy (NotificationLine.encode notification)
 
             for KeyValue(writer, (selectedSession, selectedGroup)) in clients do
                 if
                     (session.IsNone || selectedSession = session)
-                    && (channel.IsNone
-                        || selectedGroup = channel
-                        || NotificationRouting.isGroupDeletion notification)
+                    && (group.IsNone || selectedGroup = group)
                 then
                     writer.Post line.Value
 
@@ -192,7 +190,7 @@ module internal SocketInput =
                 use connection =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
 
-                use sideQuestionLifetime =
+                use sideRequestLifetime =
                     CancellationTokenSource.CreateLinkedTokenSource cancellation
 
                 let token = connection.Token
@@ -240,7 +238,7 @@ module internal SocketInput =
                                     |> Option.iter (fun (target, detail) ->
                                         let _, group = clients[writer]
                                         clients[writer] <- target, group
-                                        send (ServerFrame.Reply(HostReply.Subscribed(id, target)))
+                                        send (ServerFrame.Reply(id, HostReply.Subscribed(target)))
 
                                         detail
                                         |> Option.iter (stamp >> HostEvent.Session >> ServerFrame.Event >> send)))
@@ -251,14 +249,14 @@ module internal SocketInput =
                                     match snapshot id token (fun () -> handlers.groupSnapshot target) with
                                     | Some(Ok snapshot) ->
                                         clients[writer] <- session, (snapshot |> Option.map _.group_id)
-                                        send (ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed snapshot)))
+                                        send (ServerFrame.Reply(id, HostReply.Group(GroupReply.Subscribed snapshot)))
                                     | Some(Error reason) ->
                                         clients[writer] <- session, None
                                         problem ProblemCode.Refused (Some id) reason
                                     | None -> ())
                             | _ ->
                                 match! handlers.request request token with
-                                | ServerFrame.Reply(HostReply.Quitting _) as response ->
+                                | ServerFrame.Reply(_, HostReply.Quitting) as response ->
                                     publications.Run(fun () ->
                                         send response
                                         publish (ServerFrame.Event HostEvent.Stopping))
@@ -282,7 +280,7 @@ module internal SocketInput =
                 let requests =
                     Channel.CreateBounded<Request>(BoundedChannelOptions(8, SingleReader = true, SingleWriter = true))
 
-                let sideQuestions = SideQuestionRequests()
+                let sideRequests = ResizeArray<Task>()
 
                 let dispatch () =
                     task {
@@ -305,13 +303,18 @@ module internal SocketInput =
                                         | Request.Btw _
                                         | Request.Settings(_, SettingsRequest.AvailableModels _) ->
                                             // Admission reserves the Session in order. The reply can arrive after later requests.
-                                            if
-                                                not (
-                                                    sideQuestions.TryStart(fun () ->
-                                                        respond request sideQuestionLifetime.Token)
-                                                )
-                                            then
-                                                send (SideQuestionRequests.Busy request)
+                                            sideRequests.RemoveAll(_.IsCompleted) |> ignore
+
+                                            if sideRequests.Count < 8 then
+                                                sideRequests.Add(respond request sideRequestLifetime.Token)
+                                            else
+                                                let text =
+                                                    match request with
+                                                    | Request.Btw _ ->
+                                                        "This connection has too many pending side questions."
+                                                    | _ -> "This connection has too many pending requests."
+
+                                                problem ProblemCode.Unavailable (Some(Request.id request)) text
                                         | _ -> do! respond request token
                     }
 
@@ -356,9 +359,9 @@ module internal SocketInput =
                         do! receive ()
                         requests.Writer.TryComplete() |> ignore
                         // Join side requests after the receiver stops accepting input.
-                        do! sideQuestionLifetime.CancelAsync()
+                        do! sideRequestLifetime.CancelAsync()
                         do! processing
-                        do! sideQuestions.Complete()
+                        do! Task.WhenAll sideRequests
                         do! writer.Complete()
                     with
                     | :? SqliteException as failure -> fail handlers failure

@@ -19,13 +19,6 @@ module internal ChatGptAuth =
             authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>>
         }
 
-    type RefreshResult =
-        | Refreshed of Tokens
-        | Rejected of error: ProviderError * code: string option
-        | Uncertain of error: ProviderError * code: string option
-        /// The refresh token never left this process, so the server cannot have consumed the grant.
-        | NotSent of ProviderError
-
     let private refresh (registration: Registration) (current: Tokens) cancellation =
         task {
             let! response =
@@ -39,28 +32,30 @@ module internal ChatGptAuth =
                     cancellation
 
             match response with
-            | ChatGptOAuth.Rejected(error, code) -> return Rejected(error, code)
-            | ChatGptOAuth.NotSent failure -> return NotSent failure
-            | ChatGptOAuth.Uncertain failure -> return Uncertain(failure, None)
-            | InvalidReply reason -> return Uncertain(localError reason)
-            | Granted root ->
+            | Error failure -> return Error failure
+            | Ok root ->
                 match tokens DateTimeOffset.UtcNow (Some current) root with
-                | Error reason -> return Uncertain(localError reason)
-                | Ok next when next.idToken = current.idToken -> return Refreshed next
+                | Error reason -> return Error(GrantFailure.Uncertain(localError reason))
+                | Ok next when next.idToken = current.idToken -> return Ok next
                 | Ok next ->
                     let! keys = signingKeys cancellation
 
                     match keys with
-                    | Error error -> return Uncertain error
+                    | Error error -> return Error(GrantFailure.Uncertain error)
                     | Ok keys ->
                         let! verified =
                             verifyIdentity keys registration.clientId None DateTimeOffset.UtcNow next.idToken
 
                         return
                             match verified with
-                            | Ok identity when identity.subject = registration.subject -> Refreshed next
-                            | Ok _ -> Uncertain(localError "ChatGPT refresh changed identity. Sign in again.")
-                            | Error reason -> Uncertain(localError reason)
+                            | Ok identity when identity.subject = registration.subject -> Ok next
+                            | Ok _ ->
+                                Error(
+                                    GrantFailure.Uncertain(
+                                        localError "ChatGPT refresh changed identity. Sign in again."
+                                    )
+                                )
+                            | Error reason -> Error(GrantFailure.Uncertain(localError reason))
         }
 
     let private currentRegistration path marker (pinned: Registration) =
@@ -111,7 +106,7 @@ module internal ChatGptAuth =
                     return
                         result {
                             match refreshed with
-                            | Refreshed next ->
+                            | Ok next ->
                                 do! ChatGptCredentials.write path { registration with tokens = Some next }
                                 SafeFs.delete marker
 
@@ -124,7 +119,7 @@ module internal ChatGptAuth =
                                             "ChatGPT plan permission is no longer granted. Run galatea auth consent.")
 
                                 return next
-                            | Rejected(error, code) ->
+                            | Error(GrantFailure.Rejected(error, code)) ->
                                 let revoked = Option.exists ProviderErrors.isInvalidGrant code
 
                                 if revoked then
@@ -146,8 +141,8 @@ module internal ChatGptAuth =
                                         },
                                         code
                                     )
-                            | Uncertain(error, code) -> return! Error(error, code)
-                            | NotSent error ->
+                            | Error(GrantFailure.Uncertain(error, code)) -> return! Error(error, code)
+                            | Error(GrantFailure.NotSent error) ->
                                 SafeFs.delete marker
                                 return! Error(error, None)
                         }

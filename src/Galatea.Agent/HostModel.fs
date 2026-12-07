@@ -47,12 +47,9 @@ module internal HostModel =
     let private publishRetry (config: HostConfig) id number wait message =
         config.publish (Event.Retry(id, number, wait, message))
 
-    let stream charge (config: HostConfig) (current: Session) after groupDelta request cancellation =
+    let stream charge (config: HostConfig) (current: Session) after request cancellation =
         let emit reasoning text =
             config.publish (Event.Delta(current.id, after, reasoning, text))
-
-            if not reasoning then
-                groupDelta text
 
         streamWith charge config current emit (publishRetry config current.id) request cancellation
 

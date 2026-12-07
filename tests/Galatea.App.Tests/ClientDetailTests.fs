@@ -65,7 +65,7 @@ let private config snapshot =
     |> act (ClientAction.OpenPanel PanelKind.Settings)
     |> fun (opened, effects) ->
         let id = sent effects |> List.exactlyOne |> Request.id
-        receive (ServerFrame.Reply(HostReply.Settings(id, snapshot))) opened |> fst
+        receive (ServerFrame.Reply(id, HostReply.Settings snapshot)) opened |> fst
 
 let private save state =
     let saving, effects = detail DetailAction.Save state
@@ -148,7 +148,7 @@ let private existingTests =
                     let renamed = snapshotWith patch example
                     let picker = apply ClientAction.OpenModelSettings saving
                     Expect.equal picker.panel.Value.name PanelKind.ModelPicker "the shortcut covers the saving form"
-                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, renamed))) picker
+                    let updated, _ = receive (ServerFrame.Reply(id, HostReply.Settings(renamed))) picker
                     Expect.equal updated.panel.Value.scope picker.panel.Value.scope "the picker stays open"
                     let returned = apply ClientAction.Escape updated
                     let collection = returned.panel.Value
@@ -234,7 +234,7 @@ let private existingTests =
                         let updated = host.Update(version, patch, []) |> Fixtures.requireOk "save"
 
                         let returned, _ =
-                            receive (ServerFrame.Reply(HostReply.Settings(id, updated))) saving
+                            receive (ServerFrame.Reply(id, HostReply.Settings(updated))) saving
 
                         let reopened = openDetail (SettingsDetail.Provider(Some "openai")) returned
                         Expect.equal (DetailForms.read reopened.panel.Value keyFile) path "reopened file path"
@@ -289,7 +289,7 @@ let private existingTests =
                         (Some(PanelNotice.Attention "The configuration changed."))
                         "host error is inline"
 
-                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, renamed))) saving
+                    let updated, _ = receive (ServerFrame.Reply(id, HostReply.Settings(renamed))) saving
 
                     Expect.equal
                         updated.panel.Value.scope
@@ -316,7 +316,7 @@ let private existingTests =
                         (ProviderDto.ChatGpt(Some "/work/auth.json"))
                         "ChatGPT saves only its own credentials fields"
 
-                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, added))) saving
+                    let updated, _ = receive (ServerFrame.Reply(id, HostReply.Settings(added))) saving
 
                     let saving, effects =
                         updated
@@ -340,7 +340,7 @@ let private existingTests =
                     let deleted = snapshotWith patch added
 
                     let returned, _ =
-                        receive (ServerFrame.Reply(HostReply.Settings(id, deleted))) saving
+                        receive (ServerFrame.Reply(id, HostReply.Settings(deleted))) saving
 
                     Expect.equal
                         returned.panel.Value.state
@@ -577,8 +577,8 @@ let private existingTests =
                     let collection, _ =
                         receive
                             (ServerFrame.Reply(
+                                id,
                                 HostReply.Settings(
-                                    id,
                                     { snapshot with
                                         restart_required = true
                                     }
@@ -628,7 +628,7 @@ let private existingTests =
                     let cleared = snapshotWith patch snapshot
 
                     let returned, _ =
-                        receive (ServerFrame.Reply(HostReply.Settings(id, cleared))) saving
+                        receive (ServerFrame.Reply(id, HostReply.Settings(cleared))) saving
 
                     Expect.equal
                         returned.panel.Value.state
@@ -661,7 +661,7 @@ let private existingTests =
                     let id, _, patch = settingsUpdate effects
                     let saved = snapshotWith patch snapshot
                     Expect.equal saved.config.mcp (Some [ mount ]) "the first mount survives"
-                    let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
+                    let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings(saved))) saving
 
                     Expect.equal
                         (ClientConfigTestFixture.detailSelection returned.panel.Value)
@@ -692,7 +692,7 @@ let private existingTests =
                     let id, _, patch = settingsUpdate effects
                     let saved = snapshotWith patch snapshot
                     Expect.isEmpty (ConfigForms.hookList group saved.config) "the Stop group is empty"
-                    let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
+                    let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings(saved))) saving
 
                     Expect.equal
                         (ClientConfigTestFixture.detailSelection returned.panel.Value)
@@ -757,7 +757,7 @@ let private existingTests =
                             "append maintains order and matcher rules"
 
                         let collection, _ =
-                            receive (ServerFrame.Reply(HostReply.Settings(id, updated))) saving
+                            receive (ServerFrame.Reply(id, HostReply.Settings(updated))) saving
 
                         let _, (_, _, patch) =
                             collection
@@ -780,7 +780,7 @@ let private existingTests =
 
                         Expect.equal (ConfigForms.hookList group moved.config) [ second; first ] "reorder on the host"
 
-                        let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, moved))) moving
+                        let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings(moved))) moving
 
                         Expect.equal
                             returned.panel.Value.state
@@ -905,7 +905,7 @@ let private existingTests =
                         snapshotWith [ ConfigForms.hookSection group example.config [ hook ] ] example
 
                     let refreshed, _ =
-                        receive (ServerFrame.Reply(HostReply.Settings(id, updated))) reconnecting
+                        receive (ServerFrame.Reply(id, HostReply.Settings(updated))) reconnecting
 
                     Expect.equal refreshed.conversationDefaults (Some updated) "the active collection shows the refresh"
 
@@ -935,7 +935,7 @@ let private existingTests =
                         | actual -> failtestf "Expected profiles list, got %O" actual
 
                     let choosing, _ =
-                        receive (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ]))) profiles
+                        receive (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ]))) profiles
 
                     let ready, _ = detail (DetailAction.SetSessionProfile(Some "reviewer")) choosing
                     let ready, _ = detail DetailAction.ToggleRawPrompt ready
@@ -946,7 +946,7 @@ let private existingTests =
                     let id, _, patch = settingsUpdate effects
 
                     let ready, _ =
-                        receive (ServerFrame.Reply(HostReply.Settings(id, snapshotWith patch example))) saving
+                        receive (ServerFrame.Reply(id, HostReply.Settings(snapshotWith patch example))) saving
 
                     let editing = ready |> openDetail SettingsDetail.Instructions
 
@@ -990,7 +990,8 @@ let private existingTests =
                     let loaded, _ =
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Capabilities(id, CapabilityPage.Draft(entries, None, Some [ "probe"; "run" ]))
+                                id,
+                                HostReply.Capabilities(CapabilityPage.Draft(entries, None, Some [ "probe"; "run" ]))
                             ))
                             browsing
 
@@ -1062,7 +1063,8 @@ let private existingTests =
 
                     let page id baseline =
                         ServerFrame.Reply(
-                            HostReply.Capabilities(id, CapabilityPage.Draft([ entry ], Some "1", baseline))
+                            id,
+                            HostReply.Capabilities(CapabilityPage.Draft([ entry ], Some "1", baseline))
                         )
 
                     let opened, effects =
@@ -1162,13 +1164,99 @@ let private existingTests =
                     let stale, _ = receive (page profileId (Some [ "stale" ])) bound
 
                     Expect.equal
-                        stale.panel.Value.request
+                        (PanelRouter.activeRequest stale stale.panel.Value)
                         (Some liveId)
                         "a late draft reply cannot settle the bound panel"
 
                     Expect.isEmpty
                         (ClientState.conversation stale).capabilities.Value.entries
                         "the bound catalog does not retain draft data"
+
+                testCase "live Tools refreshes and toggles settle independently"
+                <| fun () ->
+                    let initial = ClientConfigTestFixture.session ()
+
+                    let entry: CapabilityEntry =
+                        {
+                            name = "probe"
+                            description = "Find files"
+                            description_truncated = None
+                            source = "Galatea"
+                            selected = false
+                        }
+
+                    let load effects state =
+                        let id =
+                            sent effects
+                            |> List.pick (function
+                                | Request.Settings(id, SettingsRequest.Capabilities _) -> Some id
+                                | _ -> None)
+
+                        receive
+                            (ServerFrame.Reply(
+                                id,
+                                HostReply.Capabilities(CapabilityPage.Session("root", [ entry ], None))
+                            ))
+                            state
+                        |> fst
+
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) initial
+                    let ready = load effects opened
+
+                    let ready =
+                        { ready with
+                            requestPrefix = "p"
+                            requestSequence = 8L
+                        }
+
+                    let loading, refresh = act (ClientAction.RefreshCapabilities("", None)) ready
+                    let binding, effects = act (ClientAction.ToggleTool "probe") loading
+                    let id, _ = ClientConfigTestFixture.binding effects
+
+                    Expect.equal (sent refresh |> List.exactlyOne |> Request.id) "p-9" "older catalog request"
+                    Expect.equal id "p-10" "newer Bind crosses a digit boundary"
+
+                    Expect.equal
+                        (PanelRouter.activeRequest binding binding.panel.Value)
+                        (Some id)
+                        "the newest request owns loading"
+
+                    let ready = load refresh binding
+
+                    Expect.equal
+                        (ClientState.conversation ready).capabilities.Value.status
+                        CapabilityStatus.Ready
+                        "refresh settles during Bind"
+
+                    Expect.isTrue ready.pending[id].current "the catalog reply leaves Bind current"
+
+                    let searching, search = act ClientAction.SearchCapabilities ready
+                    let searchId = sent search |> List.exactlyOne |> Request.id
+                    Expect.equal searchId "p-11" "a newer search shares the Bind's digit count"
+
+                    Expect.equal
+                        (PanelRouter.activeRequest searching searching.panel.Value)
+                        (Some searchId)
+                        "the latest catalog request owns loading"
+
+                    let failed = refuse id ProblemCode.Refused "Bind refused" searching
+
+                    Expect.equal
+                        failed.panel.Value.notice
+                        (Some(PanelNotice.Attention "Bind refused"))
+                        "Bind failure reaches Tools"
+
+                    let settled = load search failed
+
+                    Expect.equal
+                        (ClientState.conversation settled).capabilities.Value.status
+                        CapabilityStatus.Ready
+                        "search also settles"
+
+                    Expect.equal
+                        settled.panel.Value.notice
+                        failed.panel.Value.notice
+                        "search does not discard Bind failure"
 
                 testCase "refreshing filtered inherited Tools replaces the baseline before toggles"
                 <| fun () ->
@@ -1192,7 +1280,8 @@ let private existingTests =
 
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Capabilities(id, CapabilityPage.Draft(entries, None, inherited))
+                                id,
+                                HostReply.Capabilities(CapabilityPage.Draft(entries, None, inherited))
                             ))
                             state
 
@@ -1270,7 +1359,7 @@ let private existingTests =
 
                     let loaded, _ =
                         receive
-                            (ServerFrame.Reply(HostReply.Capabilities(id, CapabilityPage.Draft([ entry ], None, None))))
+                            (ServerFrame.Reply(id, HostReply.Capabilities(CapabilityPage.Draft([ entry ], None, None))))
                             opened
 
                     let refused = apply (ClientAction.ToggleTool "probe") loaded
@@ -1424,13 +1513,13 @@ let private existingTests =
                             initial
 
                     Expect.equal
-                        ((ClientState.conversation running).Provider(running.sessions))
+                        (QueryResponseFixtures.provider running)
                         (Some "openai")
                         "the host has pinned a provider"
 
                     let opened, effects = act ClientAction.OpenModelSettings running
                     let id = sent effects |> List.exactlyOne |> Request.id
-                    let picker, _ = receive (ServerFrame.Reply(HostReply.Settings(id, example))) opened
+                    let picker, _ = receive (ServerFrame.Reply(id, HostReply.Settings(example))) opened
 
                     for picker in
                         [
@@ -1466,9 +1555,9 @@ let private existingTests =
                     for panel, reply in
                         [
                             PanelKind.Profiles,
-                            fun id -> ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ]))
+                            fun id -> ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ]))
                             PanelKind.Status,
-                            fun id -> ServerFrame.Reply(HostReply.HostStatus(id, QueryResponseFixtures.hostStatus))
+                            fun id -> ServerFrame.Reply(id, HostReply.HostStatus(QueryResponseFixtures.hostStatus))
                         ] do
                         let opened, effects = act (ClientAction.OpenPanel panel) initial
                         let id = sent effects |> List.exactlyOne |> Request.id
@@ -1494,7 +1583,7 @@ let private existingTests =
 
                     let browsing, _ =
                         receive
-                            (ServerFrame.Reply(HostReply.Sessions(id, SessionPage.create [ listed root ] None)))
+                            (ServerFrame.Reply(id, HostReply.Sessions(SessionPage.create [ listed root ] None)))
                             opened
 
                     let confirming, _ = detail (DetailAction.ConfirmSessionDelete "root") browsing
@@ -1527,7 +1616,7 @@ let private existingTests =
                     let id = sent effects |> List.exactlyOne |> Request.id
 
                     let recovered, _ =
-                        receive (ServerFrame.Reply(HostReply.Deleted(id, "root", 2))) deleting
+                        receive (ServerFrame.Reply(id, HostReply.Deleted("root", 2))) deleting
 
                     Expect.equal recovered.selected draft.selected "the originating draft survives deletion"
                     Expect.isEmpty recovered.feedback.conditions "the preceding refusal is resolved"
@@ -1635,10 +1724,8 @@ let private existingTests =
                     let browsing, _ =
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Sessions(
-                                    id,
-                                    SessionPage.create (List.map listed [ root; child; survivor ]) None
-                                )
+                                id,
+                                HostReply.Sessions(SessionPage.create (List.map listed [ root; child; survivor ]) None)
                             ))
                             loading
 
@@ -1680,7 +1767,7 @@ let private existingTests =
                         | actual -> failtestf "Expected forced subtree deletion, got %O" actual
 
                     let next, interrupted =
-                        receive (ServerFrame.Reply(HostReply.Deleted(id, "root", 2))) deleting
+                        receive (ServerFrame.Reply(id, HostReply.Deleted("root", 2))) deleting
 
                     Expect.contains
                         interrupted
@@ -1724,6 +1811,15 @@ let private existingTests =
 
                     Expect.isFalse (next.conversations.ContainsKey "draft") "old selected conversation is evicted"
                     Expect.isNone (ClientState.conversation next).session "selection lands on a fresh draft"
+
+                    Expect.equal
+                        (sent interrupted
+                         |> List.choose (function
+                             | Request.Settings(_, SettingsRequest.Get workdir) -> Some workdir
+                             | _ -> None))
+                        [ Some start.workdir ]
+                        "the new draft resolves project defaults at the launch directory"
+
                     Expect.isEmpty next.records "descendant records are gone"
                     Expect.isEmpty next.attention "descendant attention is cleared"
                     Expect.isNone next.panel "old panels cannot retain the deleted conversation"
@@ -1829,7 +1925,7 @@ module private ReadOnlyPanels =
                     let state =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, status))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.HostStatus(status))))
                             opened
                         |> fst
 

@@ -627,12 +627,11 @@ let private existingTests =
                         let settled = initial PanelKind.Settings
 
                         let pending =
-                            PanelRouter.update
-                                (fun panel ->
-                                    { panel with
-                                        request = Some "settings-get"
-                                    })
+                            ClientState.sendPanelRequest
+                                RequestContext.Default
+                                (Request.Settings("settings-get", SettingsRequest.Get None))
                                 settled
+                            |> fst
 
                         do!
                             inspect pending (fun presentation token _ replace _ ->
@@ -921,7 +920,7 @@ let private existingTests =
                     let state, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, status))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.HostStatus(status))))
                             opened
 
                     inspectSized 110 43 state (fun presentation token _ replace snapshot ->
@@ -1004,10 +1003,6 @@ let private existingTests =
 
                     let state =
                         start
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view
-                             |> ConversationState.providerChoice (BindingChoice.Inherited(Some "openai"))
-                             |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
                         |> (QueryResponseFixtures.configured
                                 { snapshot with
                                     config =
@@ -1050,14 +1045,11 @@ let private existingTests =
                     let catalog =
                         { SettingsFixtures.defaults with
                             provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
-                            model_choices = [ "fixture"; "next" ]
                         }
 
                     let state =
                         initial PanelKind.Settings
                         |> PanelRouter.showConversation
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
                         |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
                         |> ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter)
                         |> fst
@@ -1244,8 +1236,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.Capabilities(
-                                        id,
                                         CapabilityPage.Session(
                                             "root",
                                             [
@@ -1304,8 +1296,6 @@ let private existingTests =
 
                             let state =
                                 initial PanelKind.ModelPicker
-                                |> ClientConversations.change "draft" (fun view ->
-                                    view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
                                 |> (QueryResponseFixtures.configured
                                         { saved with
                                             config =
@@ -1355,7 +1345,7 @@ let private existingTests =
                                             ClientTransition.update
                                                 0L
                                                 (ClientEvent.Received(
-                                                    ServerFrame.Reply(HostReply.AvailableModels(request, reply))
+                                                    ServerFrame.Reply(request, HostReply.AvailableModels(reply))
                                                 ))
                                                 current
 
@@ -1420,7 +1410,6 @@ let private existingTests =
                             |> (QueryResponseFixtures.configured
                                     { SettingsFixtures.defaults with
                                         provider_models = Map.ofList [ "openai", [ "gpt-5.4"; "gpt-5.1" ] ]
-                                        model_choices = [ "gpt-5.4"; "gpt-5.1" ]
                                     })
 
                         for model in [ "gpt-5.1"; "custom-id" ] do
@@ -1481,9 +1470,9 @@ let private existingTests =
                                                 0L
                                                 (ClientEvent.Received(
                                                     ServerFrame.Reply(
+                                                        id,
                                                         HostReply.Accepted(
                                                             AdmissionKind.Control,
-                                                            id,
                                                             "root",
                                                             "control-" + id,
                                                             0L
@@ -2180,7 +2169,7 @@ module private PanelInteraction =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Deleted "reviewer"))
+                                    ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
                                 ))
                                 deleting
                             |> fst
@@ -2266,7 +2255,7 @@ module private PanelInteraction =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Deleted "reviewer"))
+                                    ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Deleted "reviewer"))
                                 ))
                                 waiting
 
@@ -2308,8 +2297,8 @@ module private PanelInteraction =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.Capabilities(
-                                        id,
                                         CapabilityPage.Session(
                                             "root",
                                             (ClientState.conversation refreshing).capabilities.Value.entries,
@@ -2365,10 +2354,8 @@ module private PanelInteraction =
                                     0L
                                     (ClientEvent.Received(
                                         ServerFrame.Reply(
-                                            HostReply.Profile(
-                                                state.panel.Value.request.Value,
-                                                ProfileReply.Listed [ "late" ]
-                                            )
+                                            (PanelRouter.activeRequest state state.panel.Value).Value,
+                                            HostReply.Profile(ProfileReply.Listed [ "late" ])
                                         )
                                     ))
                                     created

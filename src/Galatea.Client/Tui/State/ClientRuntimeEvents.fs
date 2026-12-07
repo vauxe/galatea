@@ -142,6 +142,7 @@ module internal ClientRuntimeEvents =
                     | _ -> false)
                 |> Map.map (fun _ pending ->
                     match pending.request with
+                    | Request.Message _
                     | Request.AnswerPayload _
                     | Request.Group(_, GroupRequest.Post _) -> { pending with unconfirmed = true }
                     | _ -> pending)
@@ -149,6 +150,8 @@ module internal ClientRuntimeEvents =
             let next =
                 { state with
                     connection = ConnectionState.Disconnected
+                    sessionSubscription = None
+                    groupSubscription = GroupSubscription.Inactive
                     pendingCopy = None
                     compactingSessions = Set.empty
                     recordProgress = Map.empty
@@ -214,7 +217,6 @@ module internal ClientRuntimeEvents =
                 next.conversations
                 |> Map.map (fun _ view ->
                     { view with
-                        historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
                         timeline =
@@ -282,12 +284,11 @@ module internal ClientRuntimeEvents =
                 (fun panel ->
                     { panel with
                         notice =
-                            if panel.name = PanelKind.Btw && panel.request.IsSome then
+                            if panel.name = PanelKind.Btw && (PanelRouter.activeRequest state panel).IsSome then
                                 Some(PanelNotice.Attention "Connection dropped before the answer arrived.")
                             else
                                 panel.notice
-                    }
-                    |> ClientPanel.withRequest (panel.request |> Option.filter retained.ContainsKey))
+                    })
                 (ClientGroups.disconnected
                     { next with
                         availableModels = availableModels
@@ -315,12 +316,7 @@ module internal ClientRuntimeEvents =
         let refreshed, effects =
             match next.panel with
             | Some { state = PanelPage.Hub _ } -> HubActions.search None next
-            | Some({
-                       state = PanelPage.Settings _ | PanelPage.ModelPicker _
-                   } as panel)
-            | Some({
-                       state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ }
-                   } as panel) -> querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+            | Some panel when PanelRouter.usesSettings panel -> readSettings next
             | Some { state = PanelPage.Context _ } -> requestContext next
             | Some { state = PanelPage.Tools _ } -> Tools.initialize true next
             | Some {

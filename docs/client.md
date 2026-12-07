@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 4 between the shared host and its clients. The [JSON Schema](../src/Galatea.Protocol/Protocol/protocol.schema.json) describes the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 5 between the shared host and its clients. The [JSON Schema](../src/Galatea.Protocol/Protocol/protocol.schema.json) describes the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
@@ -11,15 +11,15 @@ Attached terminal and print clients exchange UTF-8 NDJSON over the user-private 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":4,"type":"event","event":"host.hello","data":{"instance":"example"}}
+{"v":5,"type":"event","event":"host.hello","data":{"instance":"example"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":4,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":4,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":4,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":5,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":5,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":5,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
 Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
@@ -51,7 +51,7 @@ Each connection can follow one Session and one Group independently. Use `canonic
 A message supplies text, an attachment list, a context-only flag and a typed target. A new root uses a selector and creation settings. Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":4,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":5,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
 An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Channel posts accept text only.
@@ -82,7 +82,9 @@ The `group` operation creates, lists, reads, edits and subscribes to Groups. A G
 
 ### Dispatch and ordering
 
-Group subscriptions and Session subscriptions have separate lifetimes. A post receipt must match the submitted Group, user author and content. History sequences strictly increase from the requested boundary. A continuation cursor equals the last sequence on a nonempty page. Clients merge live Group messages with paged history and discard provisional member text when the turn commits.
+Group subscriptions and Session subscriptions have separate lifetimes. A post receipt must match the submitted Group, user author and content. History sequences strictly increase from the requested boundary. A continuation cursor equals the last sequence on a nonempty page. A post targets the Coordinator, all eligible members, named handles, or no recipients. Each target can start independently. Clients merge committed Group messages with paged history. Member Sessions stream their own provisional text.
+
+A `group.message` event carries the committed message as its `data` object.
 
 ## Worktrees
 

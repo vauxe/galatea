@@ -89,7 +89,8 @@ module internal Maintenance =
                 let parent = Path.GetDirectoryName destination |> nonNull
 
                 return!
-                    copyStore Galatea.Agent.Backup.create source parent (fun staged -> publishCopy staged destination)
+                    copyStore (Galatea.Agent.Backup.stage ignore) source parent (fun staged ->
+                        publishCopy staged destination)
             })
 
     let restore directory source =
@@ -113,7 +114,7 @@ module internal Maintenance =
                         Path.GetDirectoryName directory |> nonNull
 
                 return!
-                    copyStore Galatea.Agent.Backup.restore source parent (fun staged ->
+                    copyStore (Galatea.Agent.Backup.stage Galatea.Agent.Store.Validate) source parent (fun staged ->
                         result {
                             use! _claim = BackendDiscovery.claimSupervisor directory
                             do! emptyDestination store

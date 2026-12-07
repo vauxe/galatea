@@ -28,6 +28,19 @@ let historyTests =
                     "no saved file"
             }
 
+        testCaseTask "history bounds an execution error before recording and returning it"
+        <| fun () ->
+            task {
+                use f = fixture (fun c -> { c with inlineChars = 12 })
+                let caller = createdIn f (settings PermissionMode.Ask)
+                let! replies = historyCalls f caller.id [ """{"action":"SELECT 1"}""" ]
+                let outcome = Outcome.Failed "Use {\"sql\":\""
+                let recorded = f.store.Tasks caller.id |> List.exactlyOne
+
+                Expect.equal replies [ outcome ] "the model receives the bounded error"
+                Expect.equal recorded.state (TaskState.Done outcome) "the stored task has the same bounded error"
+            }
+
         testCaseTask "three history calls in one turn return their own rows"
         <| fun () ->
             task {

@@ -605,8 +605,8 @@ let private integrationTests =
                     do!
                         client.Notify(
                             ServerFrame.Reply(
+                                readId,
                                 HostReply.History(
-                                    readId,
                                     "s",
                                     HistoryReply.RecordText
                                         {

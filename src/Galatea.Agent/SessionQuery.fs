@@ -34,6 +34,13 @@ module internal SessionQuery =
 
         ToolArguments.parse spec.name decode arguments
 
+    let run (store: Store) current maxChars arguments cancellation =
+        parse arguments
+        |> Result.bind (fun sql -> store.QueryHistory(current, sql, maxChars, cancellation))
+        |> function
+            | Ok text -> Outcome.Returned [ Part.Text text ]
+            | Error reason -> Outcome.Failed reason
+
     let boundOutcome maxChars outcome =
         let bound = TextBoundary.prefix (max 0 maxChars)
 

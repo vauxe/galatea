@@ -10,7 +10,6 @@
     <Compile Include="Media/GifValidation.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
     <Compile Include="Providers/ProviderTypes.fs" />
-    <Compile Include="Providers/ModelCapabilities.fs" />
     <Compile Include="Providers/ProviderErrors.fs" />
     <Compile Include="Providers/ChatGptOAuth.fs" />
     <Compile Include="Providers/ChatGptCredentials.fs" />
@@ -32,8 +31,6 @@
     <Compile Include="Tools/HookRunner.fs" />
     <Compile Include="Tools/Skills.fs" />
     <Compile Include="Tools/ToolInput.fs" />
-    <Compile Include="Tools/FileTracker.fs" />
-    <Compile Include="Tools/UnifiedDiff.fs" />
     <Compile Include="Tools/FileTools.fs" />
     <Compile Include="Tools/ShellTool.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />

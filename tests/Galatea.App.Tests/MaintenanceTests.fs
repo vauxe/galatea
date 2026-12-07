@@ -7,6 +7,7 @@ open Galatea.App.Fixtures
 open Galatea.App.Backend
 open Galatea.App.Common
 open Galatea.App.Providers
+open Galatea.App.Transport
 
 [<Runtime.InteropServices.DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)>]
 extern int private mkfifo(string path, uint32 mode)
@@ -215,6 +216,19 @@ let tests =
                             let archive = Path.Combine(root, "archive")
                             Maintenance.backup source archive |> ok
                             let target = Path.Combine(root, "target")
+
+                            do
+                                use _claim = BackendDiscovery.claimSupervisor target |> ok
+                                Expect.isError (Maintenance.restore target archive) "the target Host owns publication"
+
+                                Expect.isFalse
+                                    (File.Exists(Config.configurationPath target))
+                                    "defaults were not installed"
+
+                                Expect.isFalse
+                                    (Directory.Exists(Config.storeDirectory target))
+                                    "no store was published"
+
                             Maintenance.restore target archive |> ok
 
                             do
@@ -249,7 +263,7 @@ let tests =
                             Expect.isError
                                 (Maintenance.backup source archive)
                                 "backup refuses a non-empty destination"))
-                    testCase "backup refuses while a host has the store open" (fun () ->
+                    testCase "maintenance refuses a source while a Store holds its shared lock" (fun () ->
                         withDirectorySync "galatea-maintenance-busy-" (fun root ->
                             let source = Path.Combine(root, "source")
                             AgentDirectory.initialize source
@@ -258,7 +272,15 @@ let tests =
 
                             Expect.isError
                                 (Maintenance.backup source (Path.Combine(root, "archive")))
-                                "an open store cannot be copied consistently"))
+                                "an open store cannot be copied consistently"
+
+                            let target = Path.Combine(root, "target")
+
+                            Expect.isError
+                                (Maintenance.restore target (Config.storeDirectory source))
+                                "restore takes the source Store lock"
+
+                            Expect.isFalse (Directory.Exists target) "the blocked restore leaves the target untouched"))
                     testCase "invalid restore sources leave the target untouched" (fun () ->
                         withDirectorySync "galatea-restore-path-" (fun root ->
                             let archive = Path.Combine(root, "archive")

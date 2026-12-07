@@ -7,13 +7,26 @@ type ChoiceValue =
         description: string
     }
 
+[<RequireQualifiedAccess>]
+type ChoiceDestination =
+    | ThemeShortcut
+    | Settings of parent: PanelId * field: FormField
+
+    member this.field =
+        match this with
+        | ChoiceDestination.ThemeShortcut -> FormField.Theme
+        | ChoiceDestination.Settings(_, field) -> field
+
 type ChoicePickerState =
     {
+        destination: ChoiceDestination
         title: string
-        colorEffortLevels: bool
         options: ChoiceValue list
         selected: string option
     }
+
+    member this.colorEffortLevels =
+        this.destination.field = FormField.Session SettingField.ReasoningEffort
 
 [<RequireQualifiedAccess>]
 type ChoicePickerAction =
@@ -27,10 +40,10 @@ type ChoiceOutcome =
     | Cancelled
 
 module internal ChoicePicker =
-    let init title options selected colorEffortLevels =
+    let init destination title options selected =
         {
+            destination = destination
             title = title
-            colorEffortLevels = colorEffortLevels
             options = options
             selected = selected
         }

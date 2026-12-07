@@ -11,7 +11,7 @@ module internal ProfileActions =
     let private send make (state: ClientSnapshot) =
         if state.connected then
             let id, next = ClientRequests.requestId state
-            sendRequest RequestContext.Default (make id) next
+            sendPanelRequest RequestContext.Default (make id) next
         else
             notice "Reconnect to send." state
 
@@ -41,7 +41,7 @@ module internal ProfileActions =
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create ProfileDetail.New)) state
             |> PanelRouter.update (DetailForms.seedValues (DetailForms.profileValues None)),
             []
-        | _ when panel.request.IsSome -> state, []
+        | _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | DetailAction.Save, PanelPage.ProfileDetail { mode = ProfileDetail.New } -> saveProfile None panel state
         | DetailAction.Save, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
             saveProfile (Some name) panel state

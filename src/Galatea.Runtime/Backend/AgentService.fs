@@ -56,18 +56,6 @@ type internal AgentService
     let stateOf (agent: Host) id =
         agent.State id |> Option.defaultValue SessionState.Idle
 
-    let observeSession (agent: Host) liveInstructions id =
-        agent.ObserveSession(id, liveInstructions = liveInstructions)
-        |> Option.map (fun observed ->
-            let summary = observed.summary
-
-            {
-                summary = summary
-                estimatedTokens = observed.estimatedTokens
-                state = SessionState.derive summary.session summary.unfinishedTasks observed.stepping
-                stepping = observed.stepping
-            })
-
     let fileLength id =
         let folder = store.SessionDirectory id
         fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
@@ -272,7 +260,6 @@ type internal AgentService
             worktrees.seal = WorktreeHost.sealWorktree directory
             worktrees.reclaim = WorktreeHost.reclaimWorktree directory
             stop = services.stop
-            onSessionCleared = services.tools.fileTracker.ClearSession
             permissionScope =
                 fun session scope ct ->
                     task {
@@ -394,10 +381,9 @@ type internal AgentService
             inlineToolFacts = fun stored call -> store.InlineToolFacts(stored, call)
             toolKind =
                 fun name ->
-                    ToolCatalog.Find(
-                        ToolSet.rootAdapters directory (configuration.AllowUnsandboxed()) (currentTools ()),
+                    HostTools.find
+                        (ToolSet.rootAdapters directory (configuration.AllowUnsandboxed()) (currentTools ()))
                         name
-                    )
                     |> Option.map fst
             suggest = fun session name arguments -> suggest agent.Value.SessionAdapters session name arguments
             // Compaction runs when the request plus the reserved output reaches the window, so clients
@@ -406,7 +392,7 @@ type internal AgentService
             contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings
         }
 
-    let observationContext (observed: Observed) =
+    let observationContext (observed: SessionObservation) =
         let session = observed.summary.session
 
         { context with
@@ -415,6 +401,9 @@ type internal AgentService
                 Workspace.worktreeRef session.settings.workspace
                 |> Option.bind (fun tree -> store.GetWorktree tree.id)
         }
+
+    let observedDetail observation =
+        BackendProjection.snapshot (observationContext observation) observation
 
     let groupSnapshot id =
         let stepping, active = agent.Value.GroupActivity()
@@ -457,7 +446,7 @@ type internal AgentService
             (BackendProjection.sessionText session.id)
 
 
-    let listingFacts stepping =
+    let listingEntries stepping =
         let busy = agent.Value.BusyWorktrees
         let tools = currentTools ()
         let unsandboxed = configuration.Current.permissions.allowUnsandboxed
@@ -479,31 +468,30 @@ type internal AgentService
         List.map (fun ((summary: SessionSummaryRecord), group, tree) ->
             let active = Set.contains summary.session.id stepping
             let state = SessionState.derive summary.session summary.unfinishedTasks active
-            summary, group, tree, state, active, lazy (adapters summary tree))
+            let selected = lazy (adapters summary tree)
 
-    let listingRow ((summary: SessionSummaryRecord), group, tree, state, active, adapters: Lazy<ToolAdapter list>) =
-        let context =
-            { context with
-                suggest = suggest (fun _ -> adapters.Value)
-            }
+            let context =
+                { context with
+                    suggest = suggest (fun _ -> selected.Value)
+                }
 
-        let question =
-            summary.unfinishedTasks
-            |> List.tryPick (BackendProjection.question context summary.session)
+            let question =
+                summary.unfinishedTasks
+                |> List.tryPick (BackendProjection.question context summary.session)
 
-        let snapshot =
-            BackendProjection.snapshotSummary
-                instance
-                group
-                tree
-                (context.contextWindow summary.session)
-                (context.providerName summary.session.settings)
-                question
-                state
-                active
-                summary
+            let snapshot =
+                BackendProjection.snapshotSummary
+                    instance
+                    group
+                    tree
+                    (context.contextWindow summary.session)
+                    (context.providerName summary.session.settings)
+                    question
+                    state
+                    active
+                    summary
 
-        Listing.row snapshot state summary
+            BackendProjection.listEntry snapshot summary)
 
     // Reserve all affected roots together, including both ends of a fork.
     let reservationGate = Lock()
@@ -584,7 +572,7 @@ type internal AgentService
 
     let publishSession id =
         transport.Order(fun () ->
-            observeSession agent.Value false id
+            agent.Value.ObserveSession id
             |> Option.iter (fun observed ->
                 Presentation.session (observationContext observed) observed presentation
                 |> publishPresentation))
@@ -645,22 +633,14 @@ type internal AgentService
                 members |> List.iter publishSession
                 publish (HostEvent.GroupDeleted id))
         | Event.GroupMessage row ->
-            let m = GroupProjection.wireMessage row
-
-            transport.Order(fun () ->
-                publish (HostEvent.GroupMessage(m.group_id, m.sender.sessionId, m.sender.handle, m)))
-        | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
-            publish (HostEvent.GroupDelta(id, sid, handle, text))
+            let message = GroupProjection.wireMessage row
+            transport.Order(fun () -> publish (HostEvent.GroupMessage message))
         | event ->
             match Presentation.sessionOf event with
             | ValueNone -> ()
             | ValueSome(struct (id, observe)) ->
                 transport.Order(fun () ->
-                    let observed =
-                        if observe then
-                            observeSession agent.Value false id
-                        else
-                            None
+                    let observed = if observe then agent.Value.ObserveSession id else None
 
                     let facts = observed |> Option.map observationContext |> Option.defaultValue context
 
@@ -1181,15 +1161,10 @@ type internal AgentService
 
     member _.PublishSession id = publishSession id
 
-    member _.ObserveSession id =
-        observeSession agent.Value true id
-        |> Option.map (fun observed ->
-            Listing.row (observed.Snapshot(observationContext observed)) observed.state observed.summary)
-
     member _.ReadDetail id =
         transport.ReadDetail(fun () ->
-            observeSession agent.Value true id
-            |> Option.map (fun observed -> observed.Snapshot(observationContext observed)))
+            agent.Value.ObserveSession(id, liveInstructions = true)
+            |> Option.map observedDetail)
 
     member this.SubscribeSession request target =
         let resolved =
@@ -1199,8 +1174,8 @@ type internal AgentService
 
         let detail =
             resolved
-            |> Option.bind (SessionId >> observeSession agent.Value false)
-            |> Option.map (fun observed -> observed.Snapshot(observationContext observed))
+            |> Option.bind (fun id -> agent.Value.ObserveSession(SessionId id))
+            |> Option.map observedDetail
 
         resolved, detail
 
@@ -1242,7 +1217,7 @@ type internal AgentService
                     defaultArg query.page_size 30
                 )
 
-            return Listing.finish (rows |> listingFacts stepping |> List.map listingRow, count)
+            return Listing.finish (listingEntries stepping rows, count)
         }
 
     member _.HostStatus(cursor, pageSize, cancellation) =

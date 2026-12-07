@@ -72,23 +72,114 @@ type internal TaskOutput(path: string) =
                 if file.IsValueCreated then
                     file.Value.Dispose())
 
+[<NoEquality; NoComparison>]
+type private ToolWork =
+    {
+        id: TaskId
+        completion: TaskCompletionSource<unit>
+        worker: TaskCompletionSource
+        execute: CancellationToken option -> Task<unit>
+    }
+
+[<NoEquality; NoComparison>]
+type private ToolExecution =
+    | Queued of LinkedListNode<ToolWork>
+    | Running of OperationCancellation
+    | Settling
+
 type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, owner: ScheduleOwner) =
-    // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in SessionCoordinator.
-    let slots = new SemaphoreSlim(config.maxTasks)
-    let tokens = Dictionary<TaskId, OperationCancellation * Task>()
+    let pending = LinkedList<ToolWork>()
+    let tasks = Dictionary<TaskId, ToolExecution * Task>()
+    let maxTasks = max 1 config.maxTasks
     let mutable leafRunning = 0
-    let mutable leafPending = 0
 
     let publishTask id =
         store.Task id |> Option.iter (Event.TaskChanged >> config.publish)
 
-    member _.Counts = Volatile.Read(&leafRunning), Volatile.Read(&leafPending)
+    let dispatch work operation =
+        let execute () =
+            match operation with
+            | Some(cancellation: OperationCancellation) ->
+                cancellation.Run(fun () -> work.execute (Some cancellation.Token))
+            | None -> work.execute None
 
-    member _.TryGet(id) =
-        owner.ReadOrChange(fun () -> tokens.TryGetValue id)
+        Task
+            .Run(Func<Task>(fun () -> execute ()))
+            .ContinueWith(
+                (fun (finished: Task) -> work.worker.SetFromTask finished),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            )
+        |> ignore
+
+    // Called only by the scheduling owner. The worker enters the host outside the owner.
+    let start work leaf turnCancellation =
+        let operation =
+            OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource(shutdown, turnCancellation))
+
+        if leaf then
+            leafRunning <- leafRunning + 1
+
+        tasks[work.id] <- Running operation, work.completion.Task
+        dispatch work (Some operation)
+
+    let settleCancelled work =
+        tasks[work.id] <- Settling, work.completion.Task
+        dispatch work None
+
+    let cancelQueued (node: LinkedListNode<ToolWork>) =
+        pending.Remove node
+        settleCancelled node.Value
+
+    let rec cancelPending () =
+        match pending.First with
+        | NonNull node ->
+            cancelQueued node
+            cancelPending ()
+        | _ -> ()
+
+    let releaseSlot () =
+        owner.Settle(fun () ->
+            leafRunning <- leafRunning - 1
+
+            if shutdown.IsCancellationRequested then
+                cancelPending ()
+            else
+                match pending.First with
+                | NonNull node ->
+                    pending.Remove node
+                    start node.Value true CancellationToken.None
+                | _ -> ())
+
+    let registration = shutdown.Register(fun () -> owner.Settle cancelPending)
+
+    interface IDisposable with
+        member _.Dispose() = registration.Dispose()
+
+    member _.MaxTasks = maxTasks
+
+    member _.Counts = owner.ReadOrChange(fun () -> leafRunning, pending.Count)
+
+    member _.Completion(id) =
+        owner.ReadOrChange(fun () ->
+            match tasks.TryGetValue id with
+            | true, (_, completion) -> Some completion
+            | _ -> None)
 
     member _.IsActive(id) =
-        owner.ReadOrChange(fun () -> tokens.ContainsKey id)
+        owner.ReadOrChange(fun () -> tasks.ContainsKey id)
+
+    member _.Cancel(id) =
+        owner.Settle(fun () ->
+            match tasks.TryGetValue id with
+            | true, (Queued node, _) ->
+                cancelQueued node
+                None
+            | true, (Running operation, _) -> Some operation
+            | _ -> None)
+        |> Option.map _.Cancel()
+        |> Option.defaultValue Task.CompletedTask
 
     member _.Start
         (
@@ -97,39 +188,30 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
             tryStart: CancellationToken -> bool,
             run: (string -> unit) -> CancellationToken -> Task<ToolResult>,
             settle: ToolResult -> bool,
-            finished,
-            report
+            finished: Outcome option -> (unit -> unit) -> Outcome option,
+            report: Outcome -> unit
         ) =
-        let cancellation =
-            OperationCancellation(CancellationTokenSource.CreateLinkedTokenSource(shutdown, turnCancellation))
+        let leaf = HostTools.usesLeafSlot record.name
 
         let completion =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        owner.ReadOrChange(fun () -> tokens.Add(record.id, (cancellation, completion.Task)))
+        let worker =
+            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        let execute () =
-            cancellation.Run(fun () ->
-                task {
-                    let mutable started = false
-                    let leaf = HostTools.usesLeafSlot record.name
-
-                    let! outcome =
+        let execute (token: CancellationToken option) =
+            task {
+                let! outcome =
+                    match token with
+                    | None -> Task.FromResult(ToolResult.ofOutcome Outcome.Cancelled)
+                    | Some token ->
                         task {
+                            let mutable started = false
+
                             try
-                                if leaf then
-                                    Interlocked.Increment(&leafPending) |> ignore
-
-                                    try
-                                        do! slots.WaitAsync cancellation.Token
-                                    finally
-                                        Interlocked.Decrement(&leafPending) |> ignore
-
-                                    Interlocked.Increment(&leafRunning) |> ignore
-
                                 try
-                                    if not cancellation.IsCancellationRequested then
-                                        started <- tryStart cancellation.Token
+                                    if not token.IsCancellationRequested then
+                                        started <- tryStart token
 
                                     if started then
                                         publishTask record.id
@@ -139,7 +221,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                         let! result =
                                             task {
                                                 use writer = new TaskOutput(Path.Combine(directory, output))
-                                                return! run writer.Write cancellation.Token
+                                                return! run writer.Write token
                                             }
 
                                         if record.name = SessionQuery.spec.name then
@@ -152,70 +234,79 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                             return { result with outcome = outcome }
                                     else
                                         return ToolResult.ofOutcome Outcome.Cancelled
-                                finally
-                                    if leaf then
-                                        Interlocked.Decrement(&leafRunning) |> ignore
-                                        slots.Release() |> ignore
-                            with
-                            | :? OperationCanceledException when not started ->
-                                return ToolResult.ofOutcome Outcome.Cancelled
-                            | :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                                return ToolResult.ofOutcome (Outcome.Unknown Recovery.interrupted)
-                            | :? OperationCanceledException ->
-                                return ToolResult.ofOutcome (Outcome.Unknown "Stopped before it finished.")
-                            // boundary: A tool fault becomes that task's failure; the host keeps serving other work.
-                            | failure -> return ToolResult.ofOutcome (Outcome.Failed failure.Message)
+                                with
+                                | :? OperationCanceledException when not started ->
+                                    return ToolResult.ofOutcome Outcome.Cancelled
+                                | :? OperationCanceledException when shutdown.IsCancellationRequested ->
+                                    return ToolResult.ofOutcome (Outcome.Unknown Recovery.interrupted)
+                                | :? OperationCanceledException ->
+                                    return ToolResult.ofOutcome (Outcome.Unknown "Stopped before it finished.")
+                                // boundary: A tool fault becomes that task's failure; the host keeps serving other work.
+                                | failure -> return ToolResult.ofOutcome (Outcome.Failed failure.Message)
+                            finally
+                                if leaf then
+                                    releaseSlot ()
                         }
 
-                    let outcome =
-                        if record.name = SessionQuery.spec.name then
-                            { outcome with
-                                outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome
-                            }
-                        else
-                            outcome
+                let outcome =
+                    if record.name = SessionQuery.spec.name then
+                        { outcome with
+                            outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome
+                        }
+                    else
+                        outcome
 
-                    let release () =
-                        owner.Settle(fun () -> tokens.Remove record.id |> ignore)
+                let release () =
+                    owner.Settle(fun () -> tasks.Remove record.id |> ignore)
 
-                    let settleAndPublish () =
-                        let failCompletion (failure: exn) =
-                            try
-                                finished None release |> ignore
-                            finally
-                                completion.SetException failure
-                                // A background call may have no inline waiter. SessionCoordinator also observes the worker.
-                                completion.Task.Exception |> ignore
+                let failCompletion (failure: exn) =
+                    try
+                        finished None release |> ignore
+                    finally
+                        completion.SetException failure
+                        // A background call may have no inline waiter. SessionCoordinator also observes the worker.
+                        completion.Task.Exception |> ignore
 
-                        let changed =
-                            try
-                                settle outcome
-                            with failure ->
-                                failCompletion failure
-                                reraise ()
+                let changed =
+                    try
+                        settle outcome
+                    // boundary: Release the task's waiters before propagating a settlement failure.
+                    with failure ->
+                        failCompletion failure
+                        reraise ()
 
-                        // A subscriber can fail after commit. The model must still receive the durable result.
+                // A subscriber can fail after commit. The model must still receive the durable result.
+                try
+                    if changed then
+                        publishTask record.id
+                finally
+                    let notification =
                         try
-                            if changed then
-                                publishTask record.id
-                        finally
-                            let decision =
-                                try
-                                    finished (Some outcome.outcome) release
-                                with failure ->
-                                    failCompletion failure
-                                    reraise ()
+                            finished (Some outcome.outcome) release
+                        // boundary: Release the task's waiters before propagating a delivery failure.
+                        with failure ->
+                            failCompletion failure
+                            reraise ()
 
-                            completion.SetResult()
+                    completion.SetResult()
 
-                            match decision with
-                            | Report.Notify outcome -> report outcome
-                            | _ -> ()
+                    notification |> Option.iter report
+            }
 
-                    settleAndPublish ()
-                })
+        let work =
+            {
+                id = record.id
+                completion = completion
+                worker = worker
+                execute = execute
+            }
 
-        completion.Task :> Task, Task.Run(fun () -> execute () :> Task)
+        owner.ReadOrChange(fun () ->
+            if shutdown.IsCancellationRequested then
+                settleCancelled work
+            elif leaf && leafRunning >= maxTasks then
+                tasks.Add(record.id, (Queued(pending.AddLast work), completion.Task))
+            else
+                start work leaf turnCancellation)
 
-    interface IDisposable with
-        member _.Dispose() = slots.Dispose()
+        completion.Task :> Task, worker.Task

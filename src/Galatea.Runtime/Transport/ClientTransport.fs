@@ -51,59 +51,6 @@ module internal ClientHandlers =
                 return problem ProblemCode.Internal ("The host could not complete the request: " + failure.Message)
         }
 
-type internal SideQuestionRequests() =
-    let gate = Lock()
-    let active = ResizeArray<Task>()
-    let mutable closed = false
-
-    member _.TryStart(start: unit -> Task<unit>) =
-        let completion =
-            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-        let admitted =
-            Galatea.Sync.withLock gate (fun () ->
-                active.RemoveAll(_.IsCompleted) |> ignore
-
-                if closed || active.Count >= 8 then
-                    false
-                else
-                    active.Add completion.Task
-                    true)
-
-        if admitted then
-            try
-                let running = start ()
-
-                running.ContinueWith(
-                    (fun (finished: Task<unit>) -> completion.SetFromTask finished),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default
-                )
-                |> ignore
-            with error ->
-                completion.TrySetException error |> ignore
-                reraise ()
-
-        admitted
-
-    member _.Complete() =
-        Galatea.Sync.withLock gate (fun () ->
-            closed <- true
-            Task.WhenAll(active.ToArray()))
-
-    static member Busy request =
-        ServerFrame.Problem
-            {
-                owner = ProblemOwner.Request(Request.id request)
-                code = ProblemCode.Unavailable
-                text =
-                    match request with
-                    | Request.Settings(_, SettingsRequest.AvailableModels _) ->
-                        "This connection has too many pending requests."
-                    | _ -> "This connection has too many pending side questions."
-            }
-
 module internal NotificationRouting =
     let detailSession =
         function
@@ -115,19 +62,13 @@ module internal NotificationRouting =
         | ServerFrame.Problem problem -> problem.session
         | _ -> None
 
-    let detailChannel =
+    let detailGroup =
         function
-        | ServerFrame.Event(HostEvent.GroupDelta(channel, _, _, _))
-        | ServerFrame.Event(HostEvent.GroupMessage(channel, _, _, _))
-        | ServerFrame.Event(HostEvent.GroupDeleted channel) -> Some channel
+        | ServerFrame.Event(HostEvent.GroupMessage message) -> Some message.group_id
         | ServerFrame.Event(HostEvent.GroupUpdated snapshot) -> Some snapshot.group_id
+        // Deletion invalidates cached Groups even when they are no longer selected.
         | _ -> None
 
-
-    let isGroupDeletion =
-        function
-        | ServerFrame.Event(HostEvent.GroupDeleted _) -> true
-        | _ -> false
 
 [<NoComparison>]
 type internal NotificationLine = { bytes: ReadOnlyMemory<byte> }

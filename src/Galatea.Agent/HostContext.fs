@@ -225,7 +225,6 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
             metadata =
                 {
                     head = snapshot.session.head
-                    firstUserId = rows.attachedPreview
                     todos = snapshot.todos
                 }
             firstUserParts = rows.preview |> Option.filter cacheablePreview
@@ -264,14 +263,13 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
         let reuse =
             metadata
             |> Option.filter (fun entry -> entry.head = snapshot.session.head && List.isEmpty missingQueued)
-            |> Option.bind (fun entry ->
-                let previewId = entry.firstUserId |> Option.orElse snapshot.queuedPreview
+            |> Option.bind (fun _ ->
+                let previewId = snapshot.previewId
                 let preview = cachedPreview |> Option.filter (fun (id, _) -> Some id = previewId)
 
                 if previewId.IsNone || preview.IsSome then
                     Some
                         {
-                            attachedPreview = entry.firstUserId
                             preview = preview
                             extendsCachedHead = true
                             suffix = []

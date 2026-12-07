@@ -30,7 +30,7 @@ type ClientConnectionFixture
 
     member _.DetailReply(id, target) =
         match details.TryGetValue target with
-        | true, detail -> ServerFrame.Reply(HostReply.SessionDetail(id, detail))
+        | true, detail -> ServerFrame.Reply(id, HostReply.SessionDetail(detail))
         | _ ->
             ServerFrame.Problem
                 {
@@ -68,7 +68,7 @@ type ClientConnectionFixture
                     | Request.SessionSubscription(id, session) when not (defaultArg exposeSubscriptions false) ->
                         do!
                             notifications.Writer.WriteAsync(
-                                ServerFrame.Reply(HostReply.Subscribed(id, session)),
+                                ServerFrame.Reply(id, HostReply.Subscribed(session)),
                                 cancellation
                             )
                     | Request.ReadHistory(id, read) ->

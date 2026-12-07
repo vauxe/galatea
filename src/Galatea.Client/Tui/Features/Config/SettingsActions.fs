@@ -41,16 +41,21 @@ module internal SettingsActions =
             Some(snapshot.version, ConfigurationSection.Model(Some updated))
         | _ -> None
 
-    let bindWithDefault session binding defaults state =
+    let bindWithDefault scope session binding defaults state =
         let control = ControlRequest.Bind(session, binding)
 
         match defaults with
         | Some(version, section) ->
             let id, next = requestId (resolveLocal ClientOperation.Binding state)
-            sendRequest (RequestContext.SaveDefaultAfterBind(version, section)) (Request.Control(id, control)) next
-        | None -> sendControlRequest control state
 
-    let private setBinding workdir model effort defaults (state: ClientSnapshot) =
+            sendRequest
+                scope
+                (RequestContext.SaveDefaultAfterBind(version, section))
+                (Request.Control(id, control))
+                next
+        | None -> sendControlRequest scope control state
+
+    let private setBinding scope workdir model effort defaults (state: ClientSnapshot) =
         let state = resolveLocal ClientOperation.Binding state
 
         let view = conversation state
@@ -59,15 +64,6 @@ module internal SettingsActions =
         | None ->
             let directoryChanged =
                 workdir |> Option.exists ((<>) (view.Workdir(state.sessions)))
-
-            let choose (current: BindingChoice) selection =
-                let current =
-                    if directoryChanged then
-                        current.withDefault None
-                    else
-                        current
-
-                current.choose selection
 
             let summary =
                 match workdir, model, Option.flatten effort with
@@ -81,16 +77,12 @@ module internal SettingsActions =
             let next =
                 change
                     state.selected
-                    (fun v ->
-                        (v
-                         |> ConversationState.workdir (defaultArg workdir (v.Workdir(state.sessions)))
-                         |> ConversationState.providerChoice (choose v.providerChoice None)
-                         |> ConversationState.modelChoice (choose v.modelChoice model)
-                         |> ConversationState.effortChoice (
-                             effort
-                             |> Option.map BindingChoice.effort
-                             |> Option.defaultWith (fun () -> choose v.effortChoice None)
-                         )))
+                    (ConversationState.editDraft (fun draft ->
+                        { draft with
+                            workdir = defaultArg workdir draft.workdir
+                            model = Option.orElse draft.model model
+                            effort = effort |> Option.map Change.replace |> Option.defaultValue draft.effort
+                        }))
                     state
 
             let next =
@@ -103,7 +95,7 @@ module internal SettingsActions =
 
             match defaults with
             | Some(version, section) -> saveChatDefault state.selected true version section next
-            | None when directoryChanged -> queryConfiguration next
+            | None when directoryChanged -> queryConfiguration true next
             | None -> next, []
         | Some _ when workdir.IsNone && model.IsNone && effort.IsNone -> state, []
         | Some session ->
@@ -117,22 +109,20 @@ module internal SettingsActions =
                         reasoning_effort = Change.ofOverride effort
                     }
 
-                bindWithDefault session change defaults state
+                bindWithDefault scope session change defaults state
 
     let actSetBinding workdir model effort state =
         if workdir |> Option.exists String.IsNullOrWhiteSpace then
             reportValidation ClientOperation.Binding "Enter a working directory." state
         else
-            setBinding workdir model (Option.map Some effort) None state
+            setBinding None workdir model (Option.map Some effort) None state
 
     let private effortDefault effort (state: ClientSnapshot) =
-        let settings = state.conversationDefaults
-        let provider = bindingProvider settings state
-        let model, _ = modelBinding settings state
+        let provider, model = modelNavigationHint state
         modelDefault provider model effort state
 
-    let private setEffort effort state =
-        setBinding None None (Some effort) (effortDefault effort state) state
+    let private setEffort scope effort state =
+        setBinding scope None None (Some effort) (effortDefault effort state) state
 
     let setManualEffort (text: string) state =
         let effort =
@@ -141,16 +131,16 @@ module internal SettingsActions =
             else
                 Some(text.Trim())
 
-        setEffort effort state
+        setEffort None effort state
 
     let switchModel model (state: ClientSnapshot) =
         let settings = state.conversationDefaults
-        let provider = bindingProvider settings state
-        let activeModel, current = modelBinding settings state
+        let provider, _ = modelNavigationHint state
+        let _, activeModel, current = activeModelBinding state
         let support = reasoningSupport settings provider (Some model) state
         let effort = reconcileEffort support (activeModel = Some model) current
         let defaults = modelDefault provider (Some model) effort state
-        setBinding None (Some model) (Some effort) defaults state
+        setBinding None None (Some model) (Some effort) defaults state
 
     let private savePreferences origin retryAvatar updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
@@ -336,7 +326,7 @@ module internal SettingsActions =
                     elif companionEdit then
                         "Companion settings saved."
                     elif notificationEdit then
-                        "ServerFrame preferences saved."
+                        "Notification preferences saved."
                     elif saved.avatar.IsSome then
                         "Avatar settings saved."
                     else
@@ -415,7 +405,12 @@ module internal SettingsActions =
         | _ -> state, []
 
 
-    let sessionPermission (mode: SessionPermissionMode) (defaults: SettingsSnapshot option) (state: ClientSnapshot) =
+    let sessionPermission
+        scope
+        (mode: SessionPermissionMode)
+        (defaults: SettingsSnapshot option)
+        (state: ClientSnapshot)
+        =
         let current = permissionMode (state.conversationDefaults) state
 
         let section =
@@ -474,19 +469,18 @@ module internal SettingsActions =
                         permission_mode = Some mode
                     }
 
-                let next, effects = bindWithDefault session binding section state
+                let next, effects = bindWithDefault scope session binding section state
 
                 if effects.IsEmpty then
                     next, effects
                 else
                     change state.selected remember next, effects
 
-    let setSessionPermission mode state = sessionPermission mode None state
+    let setSessionPermission mode state = sessionPermission None mode None state
 
     let conversationReasoning state =
         let settings = state.conversationDefaults
-        let provider = bindingProvider settings state
-        let model, effort = modelBinding settings state
+        let provider, model, effort = modelPickerBinding state
         reasoningSupport settings provider model state, effort
 
     let private themeChoices state =
@@ -571,6 +565,8 @@ module internal SettingsActions =
         | _ -> None
 
     let private applyChoice field value (state: ClientSnapshot) =
+        let scope = state.panel |> Option.map _.scope
+
         let save updated =
             if state.preferencesPending.IsSome then
                 ClientState.savingPreferences state
@@ -586,12 +582,13 @@ module internal SettingsActions =
                 }
 
         match field, value with
-        | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value -> setEffort (Some value) state
+        | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
+            setEffort scope (Some value) state
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
         | FormField.SettingsRow SettingsRowId.SessionPermissionMode, SettingChoice.Permission mode ->
-            sessionPermission mode state.conversationDefaults state
+            sessionPermission scope mode state.conversationDefaults state
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed, SettingChoice.AllowUnsandboxed enabled ->
             match state.conversationDefaults with
             | Some snapshot ->
@@ -746,15 +743,6 @@ module internal SettingsActions =
         if catalog = state.customThemes then
             next, []
         else
-            let pickerScopes =
-                PanelRouter.pages state
-                |> List.choose (fun panel ->
-                    match panel.state with
-                    | PanelPage.Settings local ->
-                        local.pendingPick
-                        |> Option.bind (fun (scope, field) -> if field = FormField.Theme then Some scope else None)
-                    | _ -> None)
-
             let options = themeChoices next |> choiceOptions next
 
             let available key =
@@ -762,9 +750,7 @@ module internal SettingsActions =
 
             let refresh (panel: ClientPanel) =
                 match panel.state with
-                | PanelPage.ChoicePicker picker when
-                    Some panel.scope = state.themePicker || List.contains panel.scope pickerScopes
-                    ->
+                | PanelPage.ChoicePicker picker when picker.destination.field = FormField.Theme ->
                     let selected =
                         picker.selected
                         |> Option.filter available
@@ -788,7 +774,9 @@ module internal SettingsActions =
 
             PanelRouter.map refresh next, []
 
-    let private openChoice field state show =
+    let private openChoice (destination: ChoiceDestination) state =
+        let field = destination.field
+
         match settingChoices field state with
         | None -> state, []
         | Some(current, choices) ->
@@ -821,10 +809,9 @@ module internal SettingsActions =
                 elif field = FormField.Theme then None
                 else choices |> List.tryHead |> Option.map _.key
 
-            let picker =
-                ChoicePicker.init title options selected (field = FormField.Session SettingField.ReasoningEffort)
+            let picker = ChoicePicker.init destination title options selected
 
-            show picker,
+            PanelRouter.openPanel (PanelPage.ChoicePicker picker) state,
             (if field = FormField.Theme then
                  [ ClientEffect.ReloadThemes ]
              else
@@ -840,43 +827,23 @@ module internal SettingsActions =
             let text = string<int>(backdropDim state)
 
             PanelRouter.openPanel (PanelPage.BackdropDim(Galatea.Terminal.TextEditor text)) state, []
-        | Some { state = PanelPage.Settings _ } ->
+        | Some {
+                   state = PanelPage.Settings _
+                   scope = scope
+               } ->
             let state =
                 if field = FormField.Theme then
                     dismissCoveredThemePicker state
                 else
                     state
 
-            openChoice field state (fun picker ->
-                let scope = PanelId(state.panelSequence + 1L)
-
-                state
-                |> PanelRouter.update (fun panel ->
-                    match panel.state with
-                    | PanelPage.Settings local ->
-                        { panel with
-                            state =
-                                PanelPage.Settings
-                                    { local with
-                                        pendingPick = Some(scope, field)
-                                    }
-                        }
-                    | _ -> panel)
-                |> PanelRouter.openPanel (PanelPage.ChoicePicker picker))
+            openChoice (ChoiceDestination.Settings(scope, field)) state
         | _ -> state, []
 
     let openThemePicker themeArg (state: ClientSnapshot) =
         match themeArg with
         | None when ClientState.choiceTarget state = Some FormField.Theme -> state, []
-        | None ->
-            openChoice FormField.Theme state (fun picker ->
-                let next =
-                    dismissCoveredThemePicker state
-                    |> PanelRouter.openPanel (PanelPage.ChoicePicker picker)
-
-                { next with
-                    themePicker = next.panel |> Option.map _.scope
-                })
+        | None -> state |> dismissCoveredThemePicker |> openChoice ChoiceDestination.ThemeShortcut
         | Some raw ->
             match VsCodeTheme.parseArgument state.customThemes raw with
             | Error reason -> reportValidation ClientOperation.Preferences reason state
@@ -896,25 +863,11 @@ module internal SettingsActions =
             | Ok theme -> saveConfigPreferences { state.preferences with theme = theme } state
 
     let completeChoice outcome (state: ClientSnapshot) =
-        let close state =
-            let next, effects = closePanel state
-
-            PanelRouter.update
-                (fun panel ->
-                    match panel.state with
-                    | PanelPage.Settings local ->
-                        { panel with
-                            state = PanelPage.Settings { local with pendingPick = None }
-                        }
-                    | _ -> panel)
-                next,
-            effects
-
         let rejected message =
             PanelRouter.notify (PanelNotice.Attention message) state
 
         match outcome with
-        | ChoiceOutcome.Cancelled -> close state
+        | ChoiceOutcome.Cancelled -> closePanel state
         | ChoiceOutcome.Confirmed selection ->
             match
                 choiceTarget state
@@ -943,42 +896,50 @@ module internal SettingsActions =
                         && view.session.IsNone
                         && view.setup.permissionMode.IsNone
 
-                    let busyTheme = field = FormField.Theme && state.preferencesPending.IsSome
+                    let preferencesBusy =
+                        state.preferencesPending.IsSome
+                        && match field with
+                           | FormField.Theme
+                           | FormField.Notifications
+                           | FormField.Companion _
+                           | FormField.Avatar _ -> true
+                           | _ -> false
 
-                    if value = current && not defaultDiffers && not pinPermission && not busyTheme then
-                        close state
+                    if preferencesBusy then
+                        rejected "Choice not applied. Retry after the current save."
+                    elif value = current && not defaultDiffers && not pinPermission then
+                        closePanel state
                     else
-                        let next, effects = applyChoice field value state
+                        let parent, cleanup = closePanel state
+
+                        let next, effects =
+                            match state.panel |> Option.map _.state, value with
+                            | Some(PanelPage.ChoicePicker {
+                                                              destination = ChoiceDestination.ThemeShortcut
+                                                          }),
+                              SettingChoice.Theme theme ->
+                                savePreferences
+                                    (PreferenceSaveOrigin.Config None)
+                                    false
+                                    { parent.preferences with
+                                        theme = theme
+                                    }
+                                    parent
+                            | _ -> applyChoice field value parent
 
                         let refusal =
                             next.feedback.actionOwner
                             |> Option.bind (fun owner ->
                                 match next.feedback.conditions.TryFind owner with
-                                | Some current when state.feedback.conditions.TryFind owner <> Some current ->
+                                | Some current when parent.feedback.conditions.TryFind owner <> Some current ->
                                     Some current.text
                                 | _ -> None)
 
-                        if
-                            effects.IsEmpty
-                            && state.preferencesPending.IsSome
-                            && (match field with
-                                | FormField.Theme
-                                | FormField.Notifications
-                                | FormField.Companion _
-                                | FormField.Avatar _ -> true
-                                | _ -> false)
-                        then
-                            PanelRouter.notify
-                                (PanelNotice.Attention "Choice not applied. Retry after the current save.")
-                                next
-                        elif effects.IsEmpty && obj.ReferenceEquals(next, state) then
+                        match effects, refusal with
+                        | [], Some text -> rejected text
+                        | [], None when obj.ReferenceEquals(next, parent) ->
                             rejected "This setting cannot be updated right now."
-                        else
-                            match effects, refusal with
-                            | [], Some text -> PanelRouter.notify (PanelNotice.Attention text) next
-                            | _ ->
-                                let closed, cleanup = close next
-                                closed, effects @ cleanup
+                        | _ -> next, cleanup @ effects
             | None -> rejected "This setting is no longer available."
 
     let actChoicePicker action (state: ClientSnapshot) =

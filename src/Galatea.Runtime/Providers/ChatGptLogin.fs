@@ -23,7 +23,7 @@ module internal ChatGptLogin =
         {
             hostId: CancellationToken -> Task<Result<string, ProviderError * string option>>
             openBrowser: string -> CancellationToken -> Task
-            grant: (string * string) list -> CancellationToken -> Task<GrantResult>
+            grant: (string * string) list -> CancellationToken -> Task<Result<JsonElement, GrantFailure>>
             signingKeys:
                 CancellationToken
                     -> Task<Result<System.Text.Json.JsonElement, Galatea.Agent.ProviderError * string option>>
@@ -189,7 +189,7 @@ module internal ChatGptLogin =
                     ]
                     deadline.Token
             with
-            | Rejected(error, code) ->
+            | Error(GrantFailure.Rejected(error, code)) ->
                 return
                     Error(
                         { error with
@@ -198,10 +198,9 @@ module internal ChatGptLogin =
                         },
                         code
                     )
-            | InvalidReply reason -> return Error(localError reason)
-            | NotSent error
-            | Uncertain error -> return Error(error, None)
-            | Granted root ->
+            | Error(GrantFailure.NotSent error) -> return Error(error, None)
+            | Error(GrantFailure.Uncertain(error, code)) -> return Error(error, code)
+            | Ok root ->
                 match tokens DateTimeOffset.UtcNow None root with
                 | Error reason -> return Error(localError reason)
                 | Ok credentials ->

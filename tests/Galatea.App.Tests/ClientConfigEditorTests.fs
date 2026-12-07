@@ -46,8 +46,11 @@ let private sessionAndDraft model effort =
         config ()
         |> ClientConversations.change "draft" (fun view ->
             view
-            |> ConversationState.modelChoice (BindingChoice.Explicit model)
-            |> ConversationState.effortChoice (BindingChoice.Explicit effort))
+            |> ConversationState.editDraft (fun draft -> { draft with model = Some model })
+            |> ConversationState.editDraft (fun draft ->
+                { draft with
+                    effort = Change.Set effort
+                }))
 
     [ session; draft ]
 
@@ -66,14 +69,19 @@ let private expectEffortSave model expected initial updated effects =
                     "Bind changes only Session effort before saving defaults"
 
                 receive
-                    (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, session, "control-" + id, 0L)))
+                    (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Control, session, "control-" + id, 0L)))
                     updated
                 |> snd
             | other -> failtestf "Expected an effort Bind, got %O" other
         | None ->
-            let draft = ClientState.conversation updated
-            Expect.equal draft.effortChoice.patch (Some expected) "draft effort patch"
-            Expect.equal (draft.Effort(updated.sessions)) expected "effective draft effort"
+            let view = ClientState.conversation updated
+
+            match view.binding with
+            | Conversation.Draft draft -> Expect.equal draft.effort (Change.replace expected) "draft effort patch"
+            | Conversation.Bound _ -> failtest "Expected a draft"
+
+            let _, _, effort = ClientState.conversationBinding updated view
+            Expect.equal effort expected "effective draft effort"
             effects
 
     let _, version, sections = defaultSave saves
@@ -147,11 +155,15 @@ let private formTests =
                 let field = FormField.Session SettingField.ReasoningEffort
 
                 let state model effort =
+                    let saved =
+                        settings.saved
+                        |> Option.map (fun saved -> { saved with reasoning_effort = effort })
+
                     config ()
-                    |> ClientConversations.change "draft" (fun view ->
-                        view
-                        |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                        |> ConversationState.effortChoice (BindingChoice.Inherited effort))
+                    |> QueryResponseFixtures.configured { settings with saved = saved }
+                    |> ClientConversations.change
+                        "draft"
+                        (ConversationState.editDraft (fun draft -> { draft with model = Some model }))
 
                 let choices = SettingsActions.settingChoices field
 
@@ -214,10 +226,7 @@ let private formTests =
                 for delta, expected in [ -1, "high"; 1, "low" ] do
                     let stepped, _ = SettingsActions.actStepSetting field delta refreshed
 
-                    Expect.equal
-                        ((ClientState.conversation stepped).Effort(stepped.sessions))
-                        (Some expected)
-                        "step into the valid list"
+                    Expect.equal (QueryResponseFixtures.effort stepped) (Some expected) "step into the valid list"
 
                 for model, label, expectedTone in
                     [
@@ -252,7 +261,10 @@ let private formTests =
                     |> ClientState.cacheModels (Some settings) "openai" [ model ]
                     |> ClientConversations.change
                         "draft"
-                        (ConversationState.effortChoice (BindingChoice.Explicit "ultra"))
+                        (ConversationState.editDraft (fun draft ->
+                            { draft with
+                                effort = Change.Set "ultra"
+                            }))
 
                 let picker, _ = SettingsActions.openSettingChoice field configured
                 let modelPicker = openPicker configured
@@ -292,7 +304,7 @@ let private formTests =
                     let defaultEffort =
                         ClientConversations.change
                             "draft"
-                            (ConversationState.effortChoice (BindingChoice.Inherited None))
+                            (ConversationState.editDraft (fun draft -> { draft with effort = Change.Keep }))
                             status
 
                     expectRow defaultEffort "Reasoning effort" "low"
@@ -424,10 +436,11 @@ let private formTests =
                         (current.panel |> Option.exists (fun panel -> panel.name = PanelKind.ModelPicker))
                         "Enter closes the model picker"
 
-                    let view = ClientState.conversation current
+                    let _, displayedModel, effort =
+                        ClientState.conversationBinding current (ClientState.conversation current)
 
                     Expect.equal
-                        (view.Model(current.sessions), view.Effort(current.sessions))
+                        (displayedModel, effort)
                         (Some model.slug, Some "high")
                         "Enter applies the highlighted model and chosen tier"
 
@@ -472,10 +485,7 @@ let private formTests =
                 let models = (find pickerKey tree).Bounds
                 Expect.isGreaterThanOrEqual editor.Bounds.Y models.Bottom "the editor is below the list"
 
-                Expect.equal
-                    (ClientState.conversation current).modelChoice
-                    before.modelChoice
-                    "draft binding is unchanged"
+                Expect.equal (ClientState.conversation current).binding before.binding "draft binding is unchanged"
 
                 Expect.isEmpty sent "opening the editor sends no default write"
 
@@ -640,7 +650,8 @@ let private formTests =
                     let _, saves =
                         receive
                             (ServerFrame.Reply(
-                                HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                id,
+                                HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                             ))
                             pending
 
@@ -884,7 +895,7 @@ let private externalTests =
 
                 let pending, effects = act (ClientAction.Detail DetailAction.Save) state
                 let id, _, _ = defaultSave effects
-                Expect.equal pending.panel.Value.request (Some id) "form save is pending"
+                Expect.equal (PanelRouter.activeRequest pending pending.panel.Value) (Some id) "form save is pending"
                 let refused, effects = act (ClientAction.OpenPanelExternalEditor key) pending
                 Expect.isEmpty effects "editor is not launched"
 
@@ -893,7 +904,10 @@ let private externalTests =
                     pending.panel.Value.editors
                     "form text and revisions stay intact"
 
-                Expect.equal refused.panel.Value.request (Some id) "pending save stays owned"
+                Expect.equal
+                    (PanelRouter.activeRequest refused refused.panel.Value)
+                    (Some id)
+                    "pending save stays owned"
 
                 Expect.equal
                     refused.notice
@@ -914,7 +928,11 @@ let private externalTests =
 
                 let saving, effects = act (ClientAction.Detail DetailAction.Save) editing
                 let saveId, _, _ = defaultSave effects
-                Expect.equal saving.panel.Value.request (Some saveId) "save started while editor owns terminal"
+
+                Expect.equal
+                    (PanelRouter.activeRequest saving saving.panel.Value)
+                    (Some saveId)
+                    "save started while editor owns terminal"
 
                 let recovered, effects =
                     update (ClientEvent.ExternalEditFinished(target, version, Ok "edited rules")) saving
@@ -932,7 +950,7 @@ let private externalTests =
 
                 let saved, _ =
                     receive
-                        (ServerFrame.Reply(HostReply.Settings(saveId, { settings with version = "saved" })))
+                        (ServerFrame.Reply(saveId, HostReply.Settings({ settings with version = "saved" })))
                         recovered
 
                 Expect.equal saved.panel.Value.name PanelKind.Settings "save ACK closes form"

@@ -80,6 +80,7 @@ module internal SettingsPanel =
         let state = frame.state
         let view = ClientState.conversation state
         let current = ClientState.selectedSession state
+        let provider, model, _ = ClientState.conversationBinding state view
         let config = settings |> Option.map _.config
         let dispatch = renderDispatch frame
         let choose = send frame << PanelMsg.Config << ListInput.Invoke
@@ -107,15 +108,7 @@ module internal SettingsPanel =
         let detail id label value target =
             match settings with
             | Some _ -> row (sf id) label value (openDetail target)
-            | None ->
-                row
-                    (sf id)
-                    label
-                    (if frame.panel.request.IsSome then
-                         "Loading…"
-                     else
-                         "Unavailable")
-                    RowMode.ReadOnly
+            | None -> row (sf id) label (if frame.request.IsSome then "Loading…" else "Unavailable") RowMode.ReadOnly
 
         let providers =
             config |> Option.map ConfigForms.providers |> Option.defaultValue Map.empty
@@ -157,7 +150,7 @@ module internal SettingsPanel =
                 row
                     (session SettingField.Model)
                     "Model"
-                    (match (view.Provider(state.sessions)), (view.Model(state.sessions)) with
+                    (match provider, model with
                      | Some provider, Some model -> provider + " / " + model
                      | _, model -> defaultArg model "Not set")
                     picker

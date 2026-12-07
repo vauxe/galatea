@@ -4,7 +4,7 @@ open System.Text.Json
 
 [<RequireQualifiedAccess>]
 type internal GroupCall =
-    | Post of string * string list * GroupOrder * bool
+    | Post of string * string list * bool
     | Read of int64 * int64 list option * int
 
 module internal GroupToolArguments =
@@ -46,21 +46,11 @@ module internal GroupToolArguments =
             let invalid = Error $"Invalid %s{name} arguments."
 
             match name with
-            | BuiltInTool.GroupPost when only [ "message"; "wake"; "order"; "wait" ] ->
-                let order =
-                    optional
-                        "order"
-                        (ToolArguments.tryText
-                         >> Option.bind (function
-                             | "parallel" -> Some GroupOrder.Parallel
-                             | "serial" -> Some GroupOrder.Serial
-                             | _ -> None))
-                        GroupOrder.Parallel
-
+            | BuiltInTool.GroupPost when only [ "message"; "wake"; "wait" ] ->
                 let wait = ToolArguments.optionalBool root "wait" false
 
-                match field "message", optional "wake" (vector ToolArguments.tryText) [], order, wait with
-                | Some message, Some names, Some order, Some wait -> Ok(GroupCall.Post(message, names, order, wait))
+                match field "message", optional "wake" (vector ToolArguments.tryText) [], wait with
+                | Some message, Some names, Some wait -> Ok(GroupCall.Post(message, names, wait))
                 | _ -> invalid
             | BuiltInTool.GroupRead when only [ "after"; "seqs"; "limit" ] ->
                 match

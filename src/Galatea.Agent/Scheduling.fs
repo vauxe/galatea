@@ -141,21 +141,3 @@ type internal RootCharges =
         active: int
         released: TaskCompletionSource<unit>
     }
-
-/// What happened to a task that a step was waiting for.
-type internal TaskSlot =
-    | WaitingInline
-    | FinishedInline of Outcome
-    | Background
-
-/// How a task's result reaches the model. Every task produces exactly one report.
-[<RequireQualifiedAccess>]
-type internal Report =
-    /// The waiting step answers the call with this outcome.
-    | Inline of Outcome
-    /// The step answers the call with a handle; the outcome follows as a notification.
-    | Background
-    /// The outcome is delivered as a notification now.
-    | Notify of Outcome
-    /// Nothing to report: another transition already reported this task.
-    | None

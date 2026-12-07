@@ -257,7 +257,7 @@ module internal AgentInstructions =
                         |> List.choose (workspaceEntry working (tools.Contains "read"))
                         |> renderWorkspace
 
-                    yield "Project memory file (optional persistent notes across sessions): " + memory
+                    yield "Project memory file (user-maintained, read-only for the assistant): " + memory
                     yield! projectMemory directory working memory |> Option.toList
             ]
             |> String.concat separator

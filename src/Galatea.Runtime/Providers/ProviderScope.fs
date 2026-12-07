@@ -342,8 +342,8 @@ module ProviderScope =
         let authorize
             (cancellation: CancellationToken)
             : Task<Result<(string * string) list * string list option, ProviderError>> =
-            match configuration.auth with
-            | ProviderAuth.ChatGptAuthFile path ->
+            match configuration.definition with
+            | ProviderDefinition.ChatGpt(_, path) ->
                 match sources.Get path with
                 | Error error -> Task.FromResult(Error error)
                 | Ok(path, source) ->
@@ -364,12 +364,12 @@ module ProviderScope =
                                     ])
                             |> Result.mapError (fun (error, _) -> { error with started = false })
                     }
-            | ProviderAuth.ApiKeyEnv name ->
+            | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) ->
                 match Environment.GetEnvironmentVariable name with
                 | NonNull key when not (String.IsNullOrWhiteSpace key) ->
                     Task.FromResult(Ok(apiKey "api-key-env" name key))
                 | _ -> Task.FromResult(Error(Credentials.missingKey name))
-            | ProviderAuth.ApiKeyFile path ->
+            | ProviderDefinition.ApiKey(_, _, CredentialSource.File path) ->
                 ApiKeyStore.read path
                 |> Result.map (apiKey "api-key-file" path)
                 |> Result.mapError Credentials.apiKeyError

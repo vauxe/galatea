@@ -94,45 +94,6 @@ let private launchAttached autoSetup selector =
         connect
         CancellationToken.None
 
-let private unexpectedReply expected reply =
-    let kind =
-        match reply with
-        | ServerFrame.Reply(HostReply.History _) -> "History"
-        | ServerFrame.Reply(HostReply.Settings _) -> "Settings"
-        | ServerFrame.Reply(HostReply.AvailableModels _) -> "AvailableModels"
-        | ServerFrame.Event(HostEvent.Host _) -> "Host"
-        | ServerFrame.Reply(HostReply.Accepted _) -> "Accepted"
-        | ServerFrame.Event(HostEvent.Session _) -> "Session"
-        | ServerFrame.Event(HostEvent.Message _) -> "Message"
-        | ServerFrame.Event(HostEvent.Task _) -> "Task"
-        | ServerFrame.Event(HostEvent.Delta _) -> "Delta"
-        | ServerFrame.Event(HostEvent.TurnFinished _) -> "TurnFinished"
-        | ServerFrame.Problem _ -> "Problem"
-        | ServerFrame.Event(HostEvent.StartupNotice _) -> "StartupNotice"
-        | ServerFrame.Reply(HostReply.Quitting _) -> "Quitting"
-        | ServerFrame.Reply(HostReply.Sessions _) -> "Sessions"
-        | ServerFrame.Reply(HostReply.Capabilities _) -> "Capabilities"
-        | ServerFrame.Event HostEvent.Stopping -> "HostStopping"
-        | ServerFrame.Event(HostEvent.ToolCatalogChanged) -> "ToolCatalogChanged"
-        | ServerFrame.Reply(HostReply.Renamed _) -> "Renamed"
-        | ServerFrame.Reply(HostReply.Profile _) -> "Profile"
-        | ServerFrame.Reply(HostReply.Worktree _) -> "Worktree"
-        | ServerFrame.Reply(HostReply.GroupPreset _) -> "GroupPreset"
-        | ServerFrame.Reply(HostReply.Group _) -> "Group"
-        | ServerFrame.Event(HostEvent.GroupUpdated _) -> "GroupUpdated"
-        | ServerFrame.Event(HostEvent.GroupDeleted _) -> "GroupDeleted"
-        | ServerFrame.Event(HostEvent.GroupMessage _) -> "GroupMessage"
-        | ServerFrame.Event(HostEvent.GroupDelta _) -> "GroupDelta"
-        | ServerFrame.Reply(HostReply.Subscribed _) -> "Subscribed"
-        | ServerFrame.Reply(HostReply.Btw _) -> "Btw"
-        | ServerFrame.Reply(HostReply.HostStatus _) -> "HostStatus"
-        | ServerFrame.Reply(HostReply.SessionDetail _) -> "Session detail"
-        | ServerFrame.Event(HostEvent.SummaryUpdated _) -> "Session summary"
-        | ServerFrame.Event(HostEvent.SessionRemoved _) -> "Session removed"
-        | ServerFrame.Reply(HostReply.Deleted _) -> "Deleted"
-
-    $"Unexpected host reply {kind} while waiting for {expected}."
-
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
         task {
@@ -151,7 +112,7 @@ let private listSessions () =
 
                 match! CliRequest.send connection CancellationToken.None query with
                 | Error detail -> outcome <- Some(Error detail)
-                | Ok(ServerFrame.Reply(HostReply.Sessions(_, page))) ->
+                | Ok(ServerFrame.Reply(_, HostReply.Sessions(page))) ->
                     for entry in page.entries do
                         let session = entry.snapshot
 
@@ -167,7 +128,7 @@ let private listSessions () =
 
                     if cursor.IsNone then
                         outcome <- Some(Ok())
-                | Ok reply -> outcome <- Some(Error(unexpectedReply "a Session page" reply))
+                | Ok _ -> outcome <- Some(Error Response.mismatch)
 
             return outcome.Value
         })
@@ -387,7 +348,7 @@ let private status watch json =
                                 let query = Request.HostStatus(CliRequest.id (), cursor, None)
 
                                 match! CliRequest.send connection cancellation query with
-                                | Ok(ServerFrame.Reply(HostReply.HostStatus(_, snapshot))) ->
+                                | Ok(ServerFrame.Reply(_, HostReply.HostStatus(snapshot))) ->
                                     if json then
                                         pages.Add snapshot
                                     else
@@ -405,7 +366,7 @@ let private status watch json =
                                 | reply ->
                                     outcome <-
                                         match reply with
-                                        | Ok frame -> Error(unexpectedReply "the host status" frame)
+                                        | Ok _ -> Error Response.mismatch
                                         | Error detail -> Error detail
 
                                     more <- false
@@ -443,7 +404,7 @@ let private listWorktrees send cursor pageSize json =
 
         while outcome.IsNone do
             match! send (WorktreeRequest.List(cursor, pageSize)) with
-            | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(rows, next)))) ->
+            | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, next)))) ->
                 if json then
                     jsonRows.AddRange rows
                 else
@@ -480,7 +441,7 @@ let private listWorktrees send cursor pageSize json =
                         Console.WriteLine("Use galatea worktrees prune to reclaim eligible sealed checkouts.")
 
                     outcome <- Some(Ok())
-            | Ok reply -> outcome <- Some(Error(unexpectedReply "a worktree page" reply))
+            | Ok _ -> outcome <- Some(Error Response.mismatch)
             | Error reason -> outcome <- Some(Error reason)
 
         return outcome.Value
@@ -496,10 +457,10 @@ let private worktrees request json =
         | _ ->
             task {
                 match! send request with
-                | Ok(ServerFrame.Reply(HostReply.Worktree(_, reply))) when json ->
+                | Ok(ServerFrame.Reply(_, HostReply.Worktree(reply))) when json ->
                     Console.WriteLine(Protocol.encodeWorktreeReply reply)
                     return Ok()
-                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(wt, target, stat)))) ->
+                | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Applied(wt, target, stat)))) ->
                     Console.WriteLine($"Applied worktree {wt.id} to {target}.")
                     Console.WriteLine(stat)
 
@@ -511,10 +472,10 @@ let private worktrees request json =
                         )
 
                     return Ok()
-                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt))) ->
+                | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Reclaimed wt))) ->
                     Console.WriteLine($"Reclaimed worktree {wt.id} (Session history kept).")
                     return Ok()
-                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned(reclaimed, skipped, failed)))) ->
+                | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Pruned(reclaimed, skipped, failed)))) ->
                     Console.WriteLine("Reclaimed {0} worktree(s). {1}", reclaimed.Length, String.concat " " reclaimed)
 
                     if not skipped.IsEmpty then
@@ -532,7 +493,7 @@ let private worktrees request json =
                             Ok()
                         else
                             Error "Worktree pruning failed."
-                | Ok reply -> return Error(unexpectedReply "the pruning result" reply)
+                | Ok _ -> return Error Response.mismatch
                 | Error reason -> return Error reason
             })
     |> finish
@@ -543,10 +504,10 @@ let private deleteSession selector force =
             let command = Request.DeleteSession(CliRequest.id (), session, force)
 
             match! CliRequest.send connection CancellationToken.None command with
-            | Ok(ServerFrame.Reply(HostReply.Deleted(_, _, count))) ->
+            | Ok(ServerFrame.Reply(_, HostReply.Deleted(_, count))) ->
                 Console.WriteLine($"Deleted {selector} ({count} Session(s) removed).")
                 return Ok()
-            | Ok reply -> return Error(unexpectedReply "the deletion receipt" reply)
+            | Ok _ -> return Error Response.mismatch
             | Error detail -> return Error detail
         }
 

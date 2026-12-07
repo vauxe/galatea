@@ -858,7 +858,7 @@ let private journeys =
                             | Request.Settings(id, SettingsRequest.Get _) ->
                                 do!
                                     peer.Notify(
-                                        ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured)),
+                                        ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.unconfigured)),
                                         cancellation.Token
                                     )
                             | other -> failtestf "Expected startup settings request, got %O" other

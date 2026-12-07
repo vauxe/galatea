@@ -62,8 +62,8 @@ module internal Composition =
             let saved = context.save name image.bytes
             [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
 
-    let readFile tracker =
-        FileTools.read tracker BackendContent.maximumImageBytes ContentMedia.detect readImage
+    let readFile =
+        FileTools.read BackendContent.maximumImageBytes ContentMedia.detect readImage
 
     let private unconfigured _ : ModelAdapter =
         {
@@ -138,31 +138,17 @@ module internal Composition =
             let availableModels (provider: ProviderDefinition) cancellation =
                 let remember = settings.BeginModelDiscovery provider
 
-                match provider.kind, provider.auth with
-                | ProviderKind.ChatGpt, ProviderAuth.ChatGptAuthFile path -> chatGptModels remember path cancellation
-                | (ProviderKind.Anthropic | ProviderKind.OpenAi | ProviderKind.OpenAiCompat), auth ->
-                    let key =
-                        match auth with
-                        | ProviderAuth.ApiKeyEnv name -> ApiKeyStore.environmentKey name
-                        | ProviderAuth.ApiKeyFile path -> ApiKeyStore.read path
-                        | ProviderAuth.ChatGptAuthFile _ -> Error "Expected a provider API key."
-
-                    match key with
+                match provider with
+                | ProviderDefinition.ChatGpt(_, path) -> chatGptModels remember path cancellation
+                | ProviderDefinition.ApiKey(dialect, endpoint, source) ->
+                    match ApiKeyStore.readSource source with
                     | Ok secret ->
-                        let query =
-                            if provider.kind = ProviderKind.Anthropic then
-                                AnthropicModels.queryModels
-                            else
-                                OpenAiModels.queryModels
-
                         task {
-                            let! result =
-                                query (ProviderKinds.apiBase provider.kind provider.baseUrl) secret cancellation
+                            let! result = ApiKeyModels.query dialect endpoint secret cancellation
 
                             return result |> Result.map (remember (ClientSettings.apiKeyIdentity secret))
                         }
                     | Error reason -> Task.FromResult(Error reason)
-                | _ -> Task.FromResult(Error "Expected a ChatGPT registration.")
 
             let secretEnvironment config =
                 Set.union initialSecrets (Config.secretEnvironment config)
@@ -230,7 +216,6 @@ module internal Composition =
                                 >> Option.flatten
                                 >> Option.map _.provider
                             profileNames = fun () -> Profiles.list directory
-                            skillDirectories = [ Path.Combine(directory, "skills") ]
                         }
 
                     let! toolSet = ToolSet.create options cancellation

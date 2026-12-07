@@ -420,14 +420,13 @@ let private bridgeTests =
 
                 let view =
                     {
-                        order = GroupOrder.Parallel
+
                         note = false
                         snapshot = group
                         messages = Map.empty
                         answerOptions = Map.empty
-                        streams = Map.empty
+
                         syncedThrough = 0L
-                        historyRequest = None
                     }
 
                 let claude =
@@ -562,7 +561,7 @@ let private outcomeTests =
 
                 let accepted =
                     sending
-                    |> receive (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, id, "main", "next", 1L)))
+                    |> receive (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Message, "main", "next", 1L)))
 
                 Expect.isFalse (accepted.sessions.detail "main").Value.stepping "receipt arrives before stepping"
                 Expect.isFalse (accepted.pending.ContainsKey id) "the send is acknowledged"
@@ -601,7 +600,7 @@ let private outcomeTests =
                 let receivedShare =
                     sharing
                     |> receive (
-                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "share", "main", "shell-input", 1L))
+                        ServerFrame.Reply("share", HostReply.Accepted(AdmissionKind.Message, "main", "shell-input", 1L))
                     )
 
                 let receivedAge, _ = observe 244. receivedShare sharingTracker
@@ -619,6 +618,7 @@ let private outcomeTests =
                     let initial = state stepping
 
                     { initial with
+                        projectDefaults = Some("/tmp", Ok None)
                         sessions =
                             QueryResponseFixtures.cached
                                 [
@@ -677,7 +677,7 @@ let private outcomeTests =
 
                 let view =
                     {
-                        order = GroupOrder.Parallel
+
                         note = false
                         snapshot =
                             {
@@ -692,9 +692,8 @@ let private outcomeTests =
                             }
                         messages = Map.empty
                         answerOptions = Map.empty
-                        streams = Map.empty
+
                         syncedThrough = 0L
-                        historyRequest = None
                     }
 
                 let running =
@@ -744,8 +743,8 @@ let private outcomeTests =
                     sending
                     |> receive (
                         ServerFrame.Reply(
+                            id,
                             HostReply.Group(
-                                id,
                                 GroupReply.Posted
                                     {
                                         group_id = "group"
@@ -904,7 +903,7 @@ let private outcomeTests =
 
                 let refreshed =
                     reconnecting
-                    |> receive (ServerFrame.Reply(HostReply.SessionDetail(id, session false)))
+                    |> receive (ServerFrame.Reply(id, HostReply.SessionDetail(session false)))
 
                 Expect.equal
                     (ClientState.activeCalls "main" refreshed |> List.map _.call)
@@ -979,12 +978,8 @@ let private outcomeTests =
                     beforeOutage
                     |> withItems (tail :: (history |> List.mapi (fun i entry -> ordered (5L + int64 i) entry)))
 
-                let loading =
-                    beforeOutage
-                    |> ClientConversations.change "main" (fun view ->
-                        { view with
-                            historyRequest = Some("history", None)
-                        })
+                let loading, _ =
+                    ClientState.requestHistory false "main" None [] ConversationQuery.empty beforeOutage
 
                 let _, awaitingHistory = observe 2. loading offline
 
@@ -1083,12 +1078,13 @@ let private outcomeTests =
                         false
                         "main"
                         None
+                        []
                         { ConversationQuery.empty with
                             after = Some 1L
                         }
                         running
 
-                let historyId = loading.conversations["main"].historyRequest |> Option.get |> fst
+                let historyId = ClientRequests.historyRead "main" loading |> Option.get |> fst
                 let _, tracker = observe 1. loading tracker
 
                 let historical =
@@ -1098,9 +1094,9 @@ let private outcomeTests =
 
                 let replayed =
                     loading
-                    |> receive (ServerFrame.Reply(HostReply.History(historyId, "main", page)))
+                    |> receive (ServerFrame.Reply(historyId, HostReply.History("main", page)))
 
-                Expect.isNone replayed.conversations["main"].historyRequest "catch-up finished"
+                Expect.isNone (ClientRequests.historyRead "main" replayed) "catch-up finished"
                 Expect.isTrue (replayed.conversations["main"].items.ContainsKey "input:historical") "notice was loaded"
 
                 let catchUp, tracker = observe 2. replayed tracker

@@ -40,7 +40,7 @@ let inlineDeadlineTest =
                     [|
                         for _ in 1..64 ->
                             HostTools.reply
-                                (fun _ -> Report.Inline outcome)
+                                (fun _ -> Some outcome)
                                 record
                                 completion.Task
                                 (TimeSpan.FromMinutes 10.)
@@ -134,7 +134,7 @@ let lifecycleRegressions =
                 let admitted = sendWhenIdle f session.id "isolated prompt"
                 let doneEvent = Event.TurnFinished(session.id, admitted.message.id)
                 Expect.isFalse admitted.queued "the receipt starts attached"
-                Expect.isTrue (f.store.HasAttachedInput(session.id, admitted.message.id)) "durable attachment"
+                Expect.isTrue (isAttached f.store session.id admitted.message.id) "durable attachment"
                 Expect.isFalse (f.host.IsGroupTurnActive session.id) "client receipt is private"
 
                 do! toolEntered.Task.WaitAsync within
@@ -445,7 +445,7 @@ let lifecycleRegressions =
                     session.id,
                     fun settings ->
                         let receipt = (accept f.host).message.id
-                        Expect.isTrue (f.store.HasAttachedInput(session.id, receipt)) "already attached before the step"
+                        Expect.isTrue (isAttached f.store session.id receipt) "already attached before the step"
                         f.host.Interrupt(session.id, input = receipt)
                         Ok settings
                 )
@@ -457,7 +457,7 @@ let lifecycleRegressions =
                 f.CloseStore()
                 use reopened = Store.Open f.directory
                 use restarted = HostTestSupport.recoverHost (reopened, f.config)
-                Expect.isTrue (reopened.HasAttachedInput(session.id, receipt)) "startup preserves the receipt"
+                Expect.isTrue (isAttached reopened session.id receipt) "startup preserves the receipt"
                 Expect.equal (accept restarted).message.id receipt "redelivery can find the original input"
             }
 

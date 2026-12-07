@@ -7,16 +7,6 @@ open Galatea.App.Common
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
 
-[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type SkillsFailure =
-    | InvalidDirectory of string
-    | InvalidSkill of string
-
-    member this.Message =
-        match this with
-        | SkillsFailure.InvalidDirectory reason -> "Invalid Skills directory: " + reason
-        | SkillsFailure.InvalidSkill reason -> "Invalid Skill: " + reason
-
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
 type internal SkillContent =
@@ -31,12 +21,14 @@ type internal ActivatedSkill =
         content: SkillContent
     }
 
-type SkillNotice = { source: string; reason: string }
+module internal Skills =
+    [<Literal>]
+    let maximumInstructionBytes = 256 * 1024
 
-module Skills =
+    let private invalidSkill source reason = Error($"{source}: {reason}")
 
-    let private invalidSkill source reason =
-        Error(SkillsFailure.InvalidSkill($"{source}: {reason}"))
+    let private invalidDirectory reason =
+        Error("Invalid Skills directory: " + reason)
 
     let private containsLink path =
         Path.GetFullPath path |> HostFilePath.containsLink
@@ -153,12 +145,14 @@ module Skills =
                 with :? YamlException as failure ->
                     invalidSkill source ("frontmatter is invalid YAML: " + failure.Message)
 
-    let private readInstructions maximumBytes source =
+    let private readInstructions source =
         BoundedIO.tryFile (fun () ->
             if containsLink source then
                 invalidSkill source "SKILL.md path must not contain links"
             else
-                let bytes = BoundedIO.readDirectFile maximumBytes "skill instructions" source
+                let bytes =
+                    BoundedIO.readDirectFile maximumInstructionBytes "skill instructions" source
+
                 Ok(Utf8.decode bytes))
         |> Result.mapError (fun failure ->
             let reason =
@@ -166,24 +160,15 @@ module Skills =
                 | :? DecoderFallbackException -> "SKILL.md must be strict UTF-8"
                 | _ -> failure.Message
 
-            SkillsFailure.InvalidSkill(source + ": " + reason))
+            source + ": " + reason)
         |> Result.bind id
 
-    let private notice source =
-        function
-        | SkillsFailure.InvalidSkill reason -> { source = source; reason = reason }
-        | failure ->
-            {
-                source = source
-                reason = failure.Message
-            }
-
-    let internal discover maximumBytes directory =
+    let discover directory =
         try
             if containsLink directory then
-                Error(SkillsFailure.InvalidDirectory "the skills path must not contain links")
+                invalidDirectory "the skills path must not contain links"
             elif File.Exists directory then
-                Error(SkillsFailure.InvalidDirectory "the skills path must be a directory")
+                invalidDirectory "the skills path must be a directory"
             elif not (Directory.Exists directory) then
                 Ok([], [])
             else
@@ -196,49 +181,31 @@ module Skills =
                     function
                     | [] -> Ok(List.rev activated, List.rev notices)
                     | skillDirectory :: tail when containsLink skillDirectory ->
-                        collect
-                            activated
-                            ({
-                                source = skillDirectory
-                                reason = "skill directories must not be links"
-                             }
-                             :: notices)
-                            tail
+                        collect activated ($"{skillDirectory}: skill directories must not be links" :: notices) tail
                     | skillDirectory :: tail ->
                         let source = Path.Combine(skillDirectory, "SKILL.md")
 
                         if not (File.Exists source) then
                             collect activated notices tail
                         else
-                            match readInstructions maximumBytes source with
-                            | Error failure -> collect activated (notice source failure :: notices) tail
-                            | Ok body ->
-                                match metadata source body with
-                                | Error failure -> collect activated (notice source failure :: notices) tail
-                                | Ok(name, description) ->
-                                    let directoryName = Path.GetFileName skillDirectory
+                            match readInstructions source |> Result.bind (metadata source) with
+                            | Error reason -> collect activated (reason :: notices) tail
+                            | Ok(name, _) when Path.GetFileName skillDirectory <> name ->
+                                collect
+                                    activated
+                                    ($"{source}: metadata name must equal the skill directory name" :: notices)
+                                    tail
+                            | Ok(name, description) ->
+                                let skill =
+                                    {
+                                        name = name
+                                        description = description
+                                        content = SkillContent.File source
+                                    }
 
-                                    if directoryName <> name then
-                                        collect
-                                            activated
-                                            ({
-                                                source = source
-                                                reason = "metadata name must equal the skill directory name"
-                                             }
-                                             :: notices)
-                                            tail
-                                    else
-                                        collect
-                                            ({
-                                                name = name
-                                                description = description
-                                                content = SkillContent.File source
-                                             }
-                                             :: activated)
-                                            notices
-                                            tail
+                                collect (skill :: activated) notices tail
 
                 collect [] [] directories
         with
-        | :? IOException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
-        | :? UnauthorizedAccessException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
+        | :? IOException
+        | :? UnauthorizedAccessException as failure -> invalidDirectory failure.Message

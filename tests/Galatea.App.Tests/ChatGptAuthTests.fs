@@ -164,8 +164,8 @@ let private unitTests =
                                     ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
 
                                 match sent, outcome with
-                                | false, ChatGptOAuth.NotSent _
-                                | true, ChatGptOAuth.Uncertain _ -> ()
+                                | false, Error(GrantFailure.NotSent _)
+                                | true, Error(GrantFailure.Uncertain _) -> ()
                                 | _ -> failtestf "Unexpected grant classification: %O" outcome
 
                                 let! discovery =
@@ -208,7 +208,7 @@ let private unitTests =
                                 ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
 
                             match outcome with
-                            | ChatGptOAuth.Uncertain error ->
+                            | Error(GrantFailure.Uncertain(error, None)) ->
                                 Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
                             | other -> failtestf "Expected uncertain grant, got %O" other
                         }
@@ -600,7 +600,7 @@ let private unitTests =
                                                 do! release.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
                                                 return
-                                                    ChatGptAuth.Refreshed
+                                                    Ok
                                                         { current with
                                                             accessToken = "replacement"
                                                             refreshToken = Some "rotated"
@@ -692,14 +692,17 @@ let private unitTests =
                                             createSourceWith
                                                 (fun _ _ _ ->
                                                     Task.FromResult(
-                                                        ChatGptAuth.Rejected(
-                                                            {
-                                                                kind = Galatea.Agent.ProviderErrorKind.Authentication
-                                                                message = "refused"
-                                                                started = false
-                                                                retryAfter = None
-                                                            },
-                                                            Some "invalid_grant"
+                                                        Error(
+                                                            GrantFailure.Rejected(
+                                                                {
+                                                                    kind =
+                                                                        Galatea.Agent.ProviderErrorKind.Authentication
+                                                                    message = "refused"
+                                                                    started = false
+                                                                    retryAfter = None
+                                                                },
+                                                                Some "invalid_grant"
+                                                            )
                                                         )
                                                     ))
                                                 path
@@ -762,10 +765,8 @@ let private unitTests =
                                                             [ "refresh_token", "secret" ]
                                                             token
                                                     with
-                                                    | ChatGptOAuth.Uncertain error ->
-                                                        return ChatGptAuth.Uncertain(error, None)
-                                                    | ChatGptOAuth.Rejected(error, code) ->
-                                                        return ChatGptAuth.Rejected(error, code)
+                                                    | Error(GrantFailure.Uncertain _ as failure)
+                                                    | Error(GrantFailure.Rejected _ as failure) -> return Error failure
                                                     | other -> return failtestf "Unexpected grant: %O" other
                                                 }
 
@@ -807,14 +808,16 @@ let private unitTests =
                                             createSourceWith
                                                 (fun _ _ _ ->
                                                     Task.FromResult(
-                                                        ChatGptAuth.Rejected(
-                                                            {
-                                                                kind = Galatea.Agent.ProviderErrorKind.Unavailable
-                                                                message = "unavailable"
-                                                                started = false
-                                                                retryAfter = None
-                                                            },
-                                                            None
+                                                        Error(
+                                                            GrantFailure.Rejected(
+                                                                {
+                                                                    kind = Galatea.Agent.ProviderErrorKind.Unavailable
+                                                                    message = "unavailable"
+                                                                    started = false
+                                                                    retryAfter = None
+                                                                },
+                                                                None
+                                                            )
                                                         )
                                                     ))
                                                 path
@@ -856,7 +859,7 @@ let private unitTests =
                                                 (fun _ _ _ ->
                                                     count <- count + 1
 
-                                                    Task.FromException<ChatGptAuth.RefreshResult>(
+                                                    Task.FromException<Result<Tokens, GrantFailure>>(
                                                         IOException "interrupted"
                                                     ))
                                                 path
@@ -894,9 +897,12 @@ let private unitTests =
                                                     count <- count + 1
 
                                                     Task.FromResult(
-                                                        ChatGptAuth.NotSent(
-                                                            ProviderErrors.notSentError (
-                                                                Net.Http.HttpRequestException "name resolution failed"
+                                                        Error(
+                                                            GrantFailure.NotSent(
+                                                                ProviderErrors.notSentError (
+                                                                    Net.Http.HttpRequestException
+                                                                        "name resolution failed"
+                                                                )
                                                             )
                                                         )
                                                     ))
@@ -932,7 +938,7 @@ let private unitTests =
                             match!
                                 grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token
                             with
-                            | NotSent error when not error.started -> ()
+                            | Error(GrantFailure.NotSent error) when not error.started -> ()
                             | other -> failtestf "Expected an unsent grant, got %O" other
                         }
                     testCaseTask "running source cannot silently adopt a different account"
@@ -1273,7 +1279,7 @@ let private browserLogin validIdentity idleConnection =
                                     let token = sign rsa (identity.ToJsonString())
 
                                     Task.FromResult(
-                                        Granted(
+                                        Ok(
                                             objectOf (
                                                 TestJson.text (
                                                     TestJson.objectValue
@@ -1721,7 +1727,7 @@ let private runningHostSettings () =
                     let! saved = apply "first"
 
                     match valid saved with
-                    | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
+                    | ServerFrame.Reply(_, HostReply.Settings(settings)) ->
                         Expect.notEqual settings.version version "running Host accepted the new version"
                         Expect.equal settings.saved.Value.model "first" "running Host publishes the selected model"
                         Expect.equal settings.config.shell config.document.shell "unrelated settings preserved"
@@ -1738,7 +1744,7 @@ let private runningHostSettings () =
                             (Request.Settings(CliRequest.id (), SettingsRequest.Get None))
 
                     match valid reply with
-                    | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
+                    | ServerFrame.Reply(_, HostReply.Settings(settings)) ->
                         Expect.equal
                             settings.saved.Value.model
                             "first"

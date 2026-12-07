@@ -553,65 +553,10 @@ module internal ClientRuntime =
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
             | ClientEffect.Quit -> requestExit ()
 
-        let mutable lastSubscribedSession = None
-        let mutable lastSubscribedGroup = None
-
-        let syncSubscription reconnected reopenedGroup =
-            let sync desired previous retry makeRequest =
-                if desired <> previous || (retry && Option.isSome desired) then
-                    let id = Guid.NewGuid().ToString("N")
-                    let request = makeRequest id desired
-
-                    if transport.TrySend request then
-                        post (ClientEvent.SubscriptionRegistered request)
-                        desired
-                    else
-                        transport.Disconnect(transport.Generation, "Could not synchronize live subscriptions.")
-                        previous
-                else
-                    previous
-
-            if not state.connected then
-                lastSubscribedSession <- None
-                lastSubscribedGroup <- None
-            else
-                let desired =
-                    ClientState.desiredSubscription state
-                    |> Option.map (fun session ->
-                        if (ClientState.conversation state).session = Some session then
-                            Choice1Of2 session
-                        else
-                            Choice2Of2 session)
-
-                lastSubscribedSession <-
-                    sync desired lastSubscribedSession reconnected (fun id target ->
-                        match target with
-                        | Some(Choice1Of2 session) -> Request.SubscribeSession(id, session)
-                        | Some(Choice2Of2 name) -> Request.Subscribe(id, Some name)
-                        | None -> Request.Subscribe(id, None))
-
-                let retry =
-                    reopenedGroup
-                    && state.subscribedGroup.IsNone
-                    && not (
-                        state.pending
-                        |> Map.exists (fun _ owner ->
-                            match owner.request with
-                            | Request.Group(_, GroupRequest.Subscribe _) -> true
-                            | _ -> false)
-                    )
-
-                lastSubscribedGroup <-
-                    sync
-                        (ClientState.desiredGroupSubscription state)
-                        lastSubscribedGroup
-                        (reconnected || retry)
-                        (fun id target -> Request.Group(id, GroupRequest.Subscribe target))
-
         let handle event =
             for id, reply in Option.toList shutdownReply do
                 match event with
-                | ClientEvent.Received(ServerFrame.Reply(HostReply.Quitting confirmed)) when confirmed = id ->
+                | ClientEvent.Received(ServerFrame.Reply(confirmed, HostReply.Quitting)) when confirmed = id ->
                     reply.TrySetResult(Ok()) |> ignore
                 | ClientEvent.Received(ServerFrame.Problem problem) when problem.id = Some id ->
                     reply.TrySetResult(Error problem.text) |> ignore
@@ -634,14 +579,11 @@ module internal ClientRuntime =
                 | None -> ()
             | _ -> ()
 
-            let connected = state.connected
-            let groupOpenVersion = state.groupOpenVersion
             let next, effects = ClientTransition.update Environment.TickCount64 event state
             state <- next
 
             match event with
-            | ClientEvent.ReadersPrepared _
-            | ClientEvent.SubscriptionRegistered _ -> false
+            | ClientEvent.ReadersPrepared _ -> false
             | ClientEvent.Tick ->
                 pulseTick <- pulseTick + 1
                 false
@@ -649,6 +591,8 @@ module internal ClientRuntime =
                 syncConfirmationTimer ()
                 false
             | _ ->
+                let next, subscriptions = ClientState.prepareSubscriptions next
+                state <- next
                 directorInput <- lazy (DirectorInput.project next)
                 paths.Reconcile(pathReadId next, next.interaction.reference |> Option.map _.queryId)
                 syncConfirmationTimer ()
@@ -657,7 +601,9 @@ module internal ClientRuntime =
                 | ClientEvent.Act ClientAction.ReloadSettings -> stage.Reload()
                 | _ -> ()
 
-                syncSubscription (not connected && state.connected) (groupOpenVersion <> state.groupOpenVersion)
+                if subscriptions |> List.exists (transport.TrySend >> not) then
+                    transport.Disconnect(transport.Generation, "Could not synchronize live subscriptions.")
+
                 List.iter execute effects
 
                 true

@@ -21,10 +21,7 @@ type Host
     private (store: Store, configuration: HostConfig, shutdownDrainWait: TimeSpan, cancellation: CancellationToken) =
     let startedAt = configuration.clock ()
 
-    let runtime =
-        SessionCoordinator (function
-            | Event.SessionCleared id -> configuration.onSessionCleared id
-            | event -> configuration.publish event)
+    let runtime = SessionCoordinator configuration.publish
 
     let config =
         { configuration with
@@ -36,6 +33,7 @@ type Host
 
         try
             shutdown, new HostTaskRunner(store, config, shutdown.Token, runtime.Owner)
+        // boundary: Release the scheduling owner if task runner construction fails.
         with _ ->
             shutdown.Dispose()
             runtime.Complete()
@@ -83,7 +81,6 @@ type Host
             runtime.ReleaseGroupTurn id |> ignore
             runtime.FinishSuspension id
             runtime.ClearSessionProgress id
-            publish (Event.SessionCleared id)
 
     let isStepping id = runtime.IsStepping id
 
@@ -159,6 +156,9 @@ type Host
 
                         let! _ = SessionCoordinator.WaitForIdle(None, pendingWork)
 
+                        // Join any external cancellation callback before closing the settlement lane.
+                        (taskRunner :> IDisposable).Dispose()
+
                         runtime.Run(fun () ->
                             for id, _ in runtime.Suspensions() do
                                 runtime.FinishSuspension id
@@ -167,8 +167,8 @@ type Host
 
                         cancellationError |> Option.iter (fun failure -> failure.Throw())
                     finally
-                        shutdown.Dispose()
                         (taskRunner :> IDisposable).Dispose()
+                        shutdown.Dispose()
                 }
                 :> Task
 
@@ -254,9 +254,9 @@ type Host
     member private this.PrepareStop (task: TaskRecord) notify =
         let noChange () = Task.CompletedTask
 
-        match task.state, taskRunner.TryGet task.id with
+        match task.state, taskRunner.IsActive task.id with
         | TaskState.Done _, _ -> noChange
-        | _, (true, (operation, _)) -> operation.Cancel
+        | _, true -> fun () -> taskRunner.Cancel task.id
         | ((TaskState.Active ActiveTaskState.Pending) | (TaskState.Active ActiveTaskState.Approved) | (TaskState.Active(ActiveTaskState.WaitingForPermission _)) | (TaskState.Active ActiveTaskState.WaitingForAnswer)),
           _ ->
             store.SetTaskState(task.id, TaskState.Done Outcome.Cancelled, now ()) |> ignore
@@ -286,8 +286,8 @@ type Host
                 runtime.InterruptSuspended id
                 |> Option.map (
                     List.choose (function
-                        | _, CallReply.Waiting(record, _, _) ->
-                            store.Task record.id |> Option.map (fun task -> this.PrepareStopTask task false)
+                        | _, CallReply.Waiting(id, _, _) ->
+                            store.Task id |> Option.map (fun task -> this.PrepareStopTask task false)
                         | _ -> None)
                 )))
 
@@ -347,8 +347,8 @@ type Host
         reviewedTarget
         yieldTurn
         =
-        if delivery <> TaskDelivery.Suspended then
-            runtime.StartTask(record.id, (delivery = TaskDelivery.Background))
+        if delivery = TaskDelivery.Inline then
+            runtime.BeginInlineWait record.id
 
         let canRun () = onBranch current.id origin
 
@@ -366,16 +366,16 @@ type Host
                             this.Wake current.id
                         | _ -> ()
 
-                    runtime.AbandonTask record.id
+                    runtime.AbandonInlineWait record.id
 
-                    Report.None
+                    None
                 | Some outcome ->
                     if canRun () then
                         runtime.RecordToolOutcome(current.id, outcome)
 
                     if delivery = TaskDelivery.Suspended then
                         this.Wake current.id
-                        Report.None
+                        None
                     else
                         runtime.FinishTask(record.id, outcome))
 
@@ -391,13 +391,18 @@ type Host
                 (fun cancellation ->
                     runtime.Run(fun () ->
                         if not cancellation.IsCancellationRequested && canRun () then
-                            store.SetTaskState(record.id, (TaskState.Active ActiveTaskState.Running), config.clock ())
-                            |> ignore
-
-                            true
+                            match
+                                store.SetTaskState(
+                                    record.id,
+                                    TaskState.Active ActiveTaskState.Running,
+                                    config.clock ()
+                                )
+                            with
+                            | Some(TaskState.Active _) -> true
+                            | _ -> false
                         else
                             false)),
-                (this.RunTool current origin record adapter reviewedTarget yieldTurn),
+                (this.RunTool current origin record adapter reviewedTarget delivery yieldTurn),
                 (fun outcome ->
                     runtime.Run(fun () ->
                         match
@@ -564,9 +569,8 @@ type Host
 
         let announce () =
             settled
-            |> Option.iter (fun (group, message) ->
+            |> Option.iter (fun group ->
                 try
-                    message |> Option.iter (Event.GroupMessage >> publish)
                     publish (Event.GroupUpdated(group, []))
                 finally
                     runtime.Run(fun () ->
@@ -581,12 +585,10 @@ type Host
             | Some active ->
                 let wake = active.wake
 
-                let message =
-                    match active.post with
-                    | GroupTurnPost.Settled -> None
-                    | _ -> store.CancelGroupWake(wake.inputId, now ())
+                if active.post <> GroupTurnPost.Settled then
+                    store.CancelGroupWake wake.inputId
 
-                settled <- Some(wake.groupId, message)
+                settled <- Some wake.groupId
             | _ -> ()
 
             let released = if suspended then None else release ()
@@ -796,12 +798,7 @@ type Host
 
                 let token = runtime.StepCancellation id
 
-                let tasks =
-                    store.UnfinishedTasks id
-                    |> List.choose (fun task ->
-                        match taskRunner.TryGet task.id with
-                        | true, (token, _) -> Some token
-                        | _ -> None)
+                let tasks = store.UnfinishedTasks id |> List.map _.id
 
                 let changed, messages = store.Recover(id, Recovery.close, now ())
 
@@ -813,7 +810,9 @@ type Host
             publish (Event.SessionChanged id)
         finally
             token |> Option.iter cancel
-            tasks |> List.iter cancel
+
+            for task in tasks do
+                taskRunner.Cancel task |> ignore
 
         match released with
         | Some turn -> publish (Event.TurnFinished(id, turn.receipt))
@@ -955,13 +954,10 @@ type Host
                     this.Wake child.id
                     child))
 
-    member private _.GroupWaitError =
-        "wait=true on agent_spawn or agent_send is unavailable during a Group turn; finish the Group turn or call group_post(wait=true)."
-
-    member private this.YieldPrivateTurn id yieldTurn =
+    member private _.YieldPrivateTurn id (yieldTurn: YieldSignal) =
         runtime.Run(fun () ->
             if not (runtime.HasClientTurn id) then
-                yieldTurn ())
+                yieldTurn.Request())
 
     member private this.RunAgent (current: Session) origin yieldTurn request (cancellation: CancellationToken) =
         let failed reason =
@@ -979,8 +975,6 @@ type Host
 
             match resolved with
             | Error reason -> return failed reason
-            | Ok(request, _) when request.wait && runtime.Run(fun () -> (runtime.GroupTurn current.id).IsSome) ->
-                return failed this.GroupWaitError
             | Ok(request, resolved) when
                 request.workspace = SpawnWorkspace.Worktree
                 && resolved.mode = PermissionMode.Plan
@@ -1083,7 +1077,6 @@ type Host
                     cancellation.ThrowIfCancellationRequested()
 
                     match store.Session target with
-                    | _ when wait && (runtime.GroupTurn current.id).IsSome -> Outcome.Failed this.GroupWaitError
                     | Some child when
                         child.parent = Some current.id
                         && Workspace.isWritable child.settings.workspace
@@ -1269,7 +1262,14 @@ type Host
                 | None ->
                     Task.FromResult(Outcome.Failed "No task with that ID belongs to this Session or its descendants.")
 
-    member private this.RunGroup (current: Session) origin name arguments yieldTurn (token: CancellationToken) =
+    member private this.RunGroup
+        (current: Session)
+        origin
+        name
+        arguments
+        (yieldTurn: YieldSignal)
+        (token: CancellationToken)
+        =
         let failed = Outcome.Failed >> ToolResult.ofOutcome
 
         let success text =
@@ -1291,7 +1291,7 @@ type Host
                 let group = m.groupId
 
                 match call with
-                | GroupCall.Post(message, handles, order, wait) ->
+                | GroupCall.Post(message, handles, wait) ->
                     let result =
                         runtime.Run(fun () ->
                             if not (active ()) then
@@ -1301,26 +1301,22 @@ type Host
                                     group,
                                     Some current.id,
                                     message,
-                                    GroupDispatch.Handles(handles, order),
+                                    GroupDispatch.Handles handles,
                                     config.clock (),
                                     ?maxAutoHops = config.maxGroupAutoHops
                                 )
-                                |> Result.map (fun ((post, _) as result) ->
+                                |> Result.map (fun result ->
+                                    if wait then
+                                        yieldTurn.RequestGroupPost()
+
                                     match runtime.GroupTurn current.id with
                                     | Some active when active.wake.groupId = group ->
-                                        let waitRequested =
-                                            (wait)
-                                            || (match active.post with
-                                                | GroupTurnPost.WaitRequested _ -> true
-                                                | _ -> false)
-
-                                        let state =
-                                            if waitRequested then
-                                                GroupTurnPost.WaitRequested post.seq
-                                            else
-                                                GroupTurnPost.Published post.seq
-
-                                        runtime.SetGroupTurn(current.id, { active with post = state })
+                                        runtime.SetGroupTurn(
+                                            current.id,
+                                            { active with
+                                                post = GroupTurnPost.Published
+                                            }
+                                        )
                                     | _ -> ()
 
                                     result))
@@ -1329,10 +1325,6 @@ type Host
                     | Error reason -> return failed reason
                     | Ok result ->
                         let post = this.AnnouncePost result
-
-                        if wait then
-                            yieldTurn ()
-
                         return success $"Posted [#%d{post.seq}]."
                 | GroupCall.Read(after, seqs, limit) ->
                     return
@@ -1356,7 +1348,8 @@ type Host
         (task: TaskRecord)
         adapter
         reviewedTarget
-        yieldTurn
+        delivery
+        (yieldTurn: YieldSignal)
         : (string -> unit) -> CancellationToken -> Task<ToolResult> =
         match task.name with
         | name when current.parent.IsSome && BuiltInTool.delegation.Contains name ->
@@ -1391,7 +1384,7 @@ type Host
         | BuiltInTool.SessionQuery ->
             fun _ cancellation ->
                 Task.FromResult(
-                    HostHistory.run store config current task.arguments cancellation
+                    SessionQuery.run store current config.inlineChars task.arguments cancellation
                     |> ToolResult.ofOutcome
                 )
         | _ ->
@@ -1427,7 +1420,10 @@ type Host
                             (match reviewedTarget with
                              | Target.Path path -> Some path
                              | _ -> None)
-                            yieldTurn
+                            (if delivery = TaskDelivery.Background then
+                                 ignore
+                             else
+                                 yieldTurn.Request)
 
                     if not (Workspace.isWritable workspace) && adapter.kind = ToolKind.Edit then
                         Task.FromResult(ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only."))
@@ -1555,7 +1551,7 @@ type Host
         (cancellation: CancellationToken)
         =
         task {
-            let! decision, _, reviewedTarget =
+            let! decision, reviewedTarget =
                 HostTools.decide
                     store
                     config
@@ -1633,7 +1629,7 @@ type Host
                                          TaskDelivery.Inline)
                                     adapter
                                     reviewedTarget
-                                    (if background then ignore else yieldTurn)
+                                    yieldTurn
                             else
                                 Task.CompletedTask
 
@@ -1649,13 +1645,11 @@ type Host
                 | TaskState.Done outcome ->
                     publish (Event.TaskChanged record)
                     return CallReply.Settled(SettledCallReply.Answered(TaskReply.Finished outcome))
-                | (TaskState.Active(ActiveTaskState.WaitingForPermission _)) ->
-                    publish (Event.PermissionRequested record)
-                    return CallReply.Waiting(record, reviewedTarget, adapter)
+                | (TaskState.Active(ActiveTaskState.WaitingForPermission _))
                 | (TaskState.Active ActiveTaskState.Approved)
                 | (TaskState.Active ActiveTaskState.WaitingForAnswer) ->
                     publish (Event.TaskChanged record)
-                    return CallReply.Waiting(record, reviewedTarget, adapter)
+                    return CallReply.Waiting(record.id, reviewedTarget, adapter)
                 | (TaskState.Active ActiveTaskState.Pending) when background ->
                     return CallReply.Settled(SettledCallReply.Answered(TaskReply.Started(record.id, record.output)))
                 | _ ->
@@ -1700,14 +1694,16 @@ type Host
                  | SettledCallReply.Answered answer -> answer
                  | SettledCallReply.Inline(_, outcome) -> TaskReply.Finished outcome))
 
-        let requested = notice.IsNone && requested.IsRequested
+        let yielded =
+            notice.IsNone
+            && (requested.GroupPostRequested
+                || (requested.IsRequested
+                    && (results
+                        |> List.forall (function
+                            | _, TaskReply.Finished(Outcome.Returned _) -> true
+                            | _ -> false))))
 
-        let groupYield =
-            match runtime.GroupTurn session with
-            | Some({
-                       post = GroupTurnPost.WaitRequested seq
-                   } as active) when requested -> Some(active, seq)
-            | _ -> None
+        let groupYield = if yielded then runtime.GroupTurn session else None
 
         let messages =
             store.AppendTurnResults(
@@ -1716,11 +1712,11 @@ type Host
                 now (),
                 completed = completed,
                 ?notice = notice,
-                ?groupYield = (groupYield |> Option.map (fun (active, seq) -> active.wake, seq))
+                ?groupYield = (groupYield |> Option.map (fun active -> active.wake.inputId))
             )
 
         groupYield
-        |> Option.iter (fun (active, _) ->
+        |> Option.iter (fun active ->
             runtime.SetGroupTurn(
                 session,
                 { active with
@@ -1730,14 +1726,6 @@ type Host
 
         for _, outcome in completed do
             runtime.RecordToolOutcome(session, outcome)
-
-        let yielded =
-            groupYield.IsSome
-            || (requested
-                && (results
-                    |> List.forall (function
-                        | _, TaskReply.Finished(Outcome.Returned _) -> true
-                        | _ -> false)))
 
         messages, List.map fst completed, yielded
 
@@ -1778,8 +1766,8 @@ type Host
                                         match admitted[index] |> Option.bind store.Task with
                                         | Some record when taskRunner.IsActive record.id ->
                                             match runtime.EndInlineWait record.id with
-                                            | Report.Inline outcome -> TaskReply.Finished outcome
-                                            | _ -> TaskReply.Started(record.id, record.output)
+                                            | Some outcome -> TaskReply.Finished outcome
+                                            | None -> TaskReply.Started(record.id, record.output)
                                         | Some({ state = TaskState.Done outcome } as record) ->
                                             runtime.EndInlineWait record.id |> ignore
                                             TaskReply.Finished outcome
@@ -1832,7 +1820,7 @@ type Host
                                 finalBatchStart
                                 (ordered && waitingMutation)
                                 (fun id -> admitted[index] <- Some id)
-                                yieldRequested.Request
+                                yieldRequested
                                 stopAdmission.Token
 
                         replies[index] <- Some reply
@@ -1856,7 +1844,7 @@ type Host
 
                 let batches =
                     indexed
-                    |> List.map (fun (index, call) -> index, (call, ToolCatalog.Find(adapters, call.name)))
+                    |> List.map (fun (index, call) -> index, (call, HostTools.find adapters call.name))
                     |> Loop.toolBatches (fun (_, (call, tool)) ->
                         not (HostTools.isOrderedMutation call.name)
                         && Option.exists (fst >> Loop.isConcurrencySafe) tool)
@@ -1875,7 +1863,7 @@ type Host
 
                     if concurrent then
                         let isLeaf (_, (call: ToolCall, _)) = HostTools.usesLeafSlot call.name
-                        let mutable slots = max 1 config.maxTasks
+                        let mutable slots = taskRunner.MaxTasks
                         let mutable suffix = batch
 
                         let started =
@@ -1995,8 +1983,8 @@ type Host
                     let tasks =
                         turn.replies
                         |> List.choose (function
-                            | _, CallReply.Waiting(record, target, adapter) ->
-                                store.Task record.id |> Option.map (fun task -> task, target, adapter)
+                            | _, CallReply.Waiting(id, target, adapter) ->
+                                store.Task id |> Option.map (fun task -> task, target, adapter)
                             | _ -> None)
 
                     if
@@ -2032,7 +2020,7 @@ type Host
                                 TaskDelivery.Suspended
                                 adapter
                                 target
-                                turn.yieldRequested.Request
+                                turn.yieldRequested
                             |> ignore
 
                             false, [], []
@@ -2047,20 +2035,21 @@ type Host
                                 | CallReply.Settled(SettledCallReply.Inline(id, _)) when turn.interrupted ->
                                     Some(SettledCallReply.Inline(id, Outcome.Cancelled))
                                 | CallReply.Settled answer -> Some answer
-                                | CallReply.Waiting(record, _, _) ->
-                                    match tasksById.TryFind record.id with
+                                | CallReply.Waiting(id, _, _) ->
+                                    match tasksById.TryFind id with
                                     | Some { state = TaskState.Done outcome } -> finished outcome
                                     | Some {
                                                state = TaskState.Active ActiveTaskState.Approved
                                                name = name
+                                               arguments = arguments
                                            } when name = BuiltInTool.Todo ->
                                         let outcome =
                                             if turn.interrupted then
                                                 Outcome.Cancelled
                                             else
-                                                HostBuiltIns.todo record.arguments
+                                                HostBuiltIns.todo arguments
 
-                                        Some(SettledCallReply.Inline(record.id, outcome))
+                                        Some(SettledCallReply.Inline(id, outcome))
                                     | Some { state = TaskState.Active _ } -> None
                                     | None -> finished (Outcome.Unknown "The task record is missing.")
 
@@ -2212,21 +2201,9 @@ type Host
                 let charge invoke =
                     runtime.ChargeTurn(store, current.id, cancellation, invoke)
 
-                let groupDelta text =
-                    runtime.Run(fun () ->
-                        match runtime.GroupTurn current.id with
-                        | Some {
-                                   wake = wake
-                                   post = GroupTurnPost.Unposted
-                               } ->
-                            store.GroupWakeHandle wake.inputId
-                            |> Option.map (fun handle -> Event.GroupDelta(wake.groupId, current.id, handle, text))
-                        | _ -> None)
-                    |> Option.iter publish
-
                 let! result =
                     task {
-                        match! HostModel.stream charge config current after groupDelta request cancellation with
+                        match! HostModel.stream charge config current after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
                             let plan = (context.ContextView current.id).Compaction
 
@@ -2242,7 +2219,6 @@ type Host
                                         config
                                         current
                                         (List.tryLast path |> Option.map _.id)
-                                        groupDelta
                                         (snd (buildRequest path))
                                         cancellation
                             else
@@ -2268,11 +2244,7 @@ type Host
                                 let stored, groupPost =
                                     match completion, runtime.GroupTurn current.id with
                                     | TurnCompletion.Natural, Some active when not cancellation.IsCancellationRequested ->
-                                        let posted =
-                                            match active.post with
-                                            | GroupTurnPost.Published seq
-                                            | GroupTurnPost.WaitRequested seq -> Some seq
-                                            | _ -> None
+                                        let posted = active.post <> GroupTurnPost.Unposted
 
                                         let committed =
                                             store.AppendGroupReply(current.id, active.wake.inputId, posted, turn, now)
@@ -2626,26 +2598,22 @@ type Host
         runtime.AdmitLifecycle(
             [],
             fun () ->
-                let seals, notices, groups =
+                let seals, groups =
                     runtime.Run(fun () ->
                         match store.Session id with
                         | Some current when defaultArg condition (fun _ -> true) current ->
                             let active = subtree current |> List.filter openOrActive
                             let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
 
-                            let notices =
-                                if closed.IsEmpty then
-                                    []
-                                else
-                                    store.CloseSessions(closed, now ())
+                            if not closed.IsEmpty then
+                                store.CloseSessions(closed, now ())
 
                             let seal = defaultArg seal (this.SealStopped true)
                             let seals = active |> List.map (fun s -> s.id, seal s.id)
                             clearClosed closed
-                            seals, notices, closed |> List.choose store.GroupOf |> List.distinct
-                        | _ -> [], [], [])
+                            seals, closed |> List.choose store.GroupOf |> List.distinct
+                        | _ -> [], [])
 
-                notices |> List.iter (Event.GroupMessage >> publish)
                 groups |> List.iter (fun group -> publish (Event.GroupUpdated(group, [])))
                 seals |> List.iter (fst >> this.StopClosed)
                 seals
@@ -2687,7 +2655,7 @@ type Host
                                 let finished =
                                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                runtime.BeginLifecycle(ids, finished.Task, false)
+                                runtime.BeginLifecycle(ids, SessionLifecycle.Deleting finished.Task)
                                 Choice2Of2(ids, finished))
             )
 
@@ -2735,17 +2703,22 @@ type Host
                             match! worktrees.ReclaimForDelete(trees, marked, shutdown.Token) with
                             | Error reason -> return Error(DeleteSessionError.StorageFailure reason)
                             | Ok reclaimed ->
-                                return
-                                    finalize (fun () -> ())
-                                    |> Result.bind (fun () ->
-                                        store.DeleteDirectories ids
-                                        |> Result.mapError (fun failure ->
-                                            DeleteSessionError.StorageFailure failure.Message))
-                                    |> Result.bind (fun () ->
-                                        finalize (fun () ->
-                                            let deleted = store.DeleteRows(id, now (), reclaimed = reclaimed)
-                                            clearClosed deleted
-                                            deleted))
+                                let committed =
+                                    finalize (fun () ->
+                                        let deleted = store.DeleteRows(id, reclaimed = reclaimed)
+                                        clearClosed deleted
+                                        deleted)
+
+                                if Result.isOk committed then
+                                    try
+                                        store.ReclaimDeletedDirectories()
+                                    // boundary: Deletion is committed and startup can retry directory reclamation.
+                                    with :? Microsoft.Data.Sqlite.SqliteException as failure ->
+                                        Trace.TraceWarning(
+                                            $"Could not reclaim deleted Session directories: {failure.Message}"
+                                        )
+
+                                return committed
                 finally
                     runtime.EndLifecycle(ids, finished)
         }
@@ -2799,23 +2772,21 @@ type Host
                                     |> List.filter (fun child -> not child.closed)
                                     |> List.map _.id
 
-                                let notices =
-                                    store.CloseSessions(
-                                        closed,
-                                        now (),
-                                        rewind = (id, head, detached, abandonedChildren |> List.map _.id)
-                                    )
+                                store.CloseSessions(
+                                    closed,
+                                    now (),
+                                    rewind = (id, head, detached, abandonedChildren |> List.map _.id)
+                                )
 
                                 let finished =
                                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                runtime.BeginLifecycle(id :: closed, finished.Task, true)
+                                runtime.BeginLifecycle(id :: closed, SessionLifecycle.Rewinding finished.Task)
 
                                 for session in closed do
                                     attempt (fun () -> (this.SealStopped true) session |> ignore)
 
                                 attempt (fun () -> runtime.ClearSessionProgress id)
-                                attempt (fun () -> publish (Event.SessionCleared id))
                                 attempt (fun () -> clearClosed closed)
 
                                 let stops = ResizeArray<unit -> Task>()
@@ -2830,16 +2801,13 @@ type Host
 
                                 let mutable group = None
                                 attempt (fun () -> group <- store.GroupOf id)
-                                closed, stops, notices, group, finished))))
+                                closed, stops, group, finished))))
 
         task {
             match prepared with
             | Error reason -> return Error reason
-            | Ok(closed, stops, notices, group, finished) ->
+            | Ok(closed, stops, group, finished) ->
                 try
-                    for notice in notices do
-                        attempt (fun () -> publish (Event.GroupMessage notice))
-
                     group
                     |> Option.iter (fun id -> attempt (fun () -> publish (Event.GroupUpdated(id, []))))
 
@@ -3117,7 +3085,7 @@ type Host
                         group.members |> Seq.map _.sessionId |> Set.ofSeq
 
                     store.EditGroup(id, edit, now ())
-                    |> Result.map (fun (row, notices) ->
+                    |> Result.map (fun row ->
                         let afterEligible = eligible row
 
                         Set.union (beforeEligible - afterEligible) (afterEligible - beforeEligible)
@@ -3133,9 +3101,8 @@ type Host
                         let oldMembers = before |> Option.map members |> Option.defaultValue Set.empty
                         let newMembers = members row
                         let changed = Set.union (oldMembers - newMembers) (newMembers - oldMembers)
-                        row, notices, Set.toList changed)))
-            |> Result.map (fun (row, notices, changed) ->
-                notices |> List.iter (Event.GroupMessage >> publish)
+                        row, Set.toList changed)))
+            |> Result.map (fun (row, changed) ->
                 publish (Event.GroupUpdated(id, changed))
                 row))
 
@@ -3144,7 +3111,7 @@ type Host
             runtime.Run(fun () ->
                 let members = store.GetGroup id |> Option.map _.members |> Option.defaultValue []
 
-                store.DeleteGroup(id, now ())
+                store.DeleteGroup id
                 |> Result.map (fun () ->
                     for m in members do
                         runtime.InvalidateBinding m.sessionId
@@ -3215,7 +3182,7 @@ type Host
 
     member _.RuntimeMetrics() =
         let running, pending = taskRunner.Counts
-        startedAt, running, pending, config.maxTasks
+        startedAt, running, pending, taskRunner.MaxTasks
 
     member _.SessionMetrics(id: SessionId) : int * int = runtime.Metrics id
 
@@ -3343,13 +3310,10 @@ type Host
                                 let pending =
                                     turn.replies
                                     |> List.choose (function
-                                        | _, CallReply.Waiting(record, _, _) ->
-                                            match runtime.PromptNotification record.id with
+                                        | _, CallReply.Waiting(id, _, _) ->
+                                            match runtime.PromptNotification id with
                                             | Some announced -> Some(announced.Task :> Task)
-                                            | _ ->
-                                                match taskRunner.TryGet record.id with
-                                                | true, (_, completed) -> Some completed
-                                                | _ -> None
+                                            | _ -> taskRunner.Completion id
                                         | _ -> None)
 
                                 if not pending.IsEmpty then

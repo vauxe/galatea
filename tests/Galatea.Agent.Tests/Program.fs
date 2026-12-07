@@ -23,12 +23,4 @@ let main argv =
     match argv with
     | [| "--write-hot-wal"; directory |] -> StoreTests.runHotWalWriter directory
     | [| "--crash-host"; directory |] -> HostTests.runCrashHost directory
-    | [| "--list-test-kinds" |] ->
-        match testKinds (suite ()) with
-        | Ok kinds ->
-            printfn "%s" (StoreJson.strings kinds)
-            0
-        | Error detail ->
-            eprintfn "%s" detail
-            2
     | _ -> runTests argv (suite ())

@@ -94,6 +94,11 @@ module ApiKeyStore =
 
     let check path = read path |> Result.map ignore
 
+    let readSource =
+        function
+        | CredentialSource.Environment name -> environmentKey name
+        | CredentialSource.File path -> read path
+
     let write directory provider secret =
         result {
             let! secret = validateSecret secret

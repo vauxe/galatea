@@ -404,14 +404,12 @@ module internal ChatGptOAuth =
     let signingKeys cancellation =
         getJson (issuer + "/.well-known/jwks.json") cancellation
 
-    [<NoComparison>]
-    type GrantResult =
-        | Granted of JsonElement
-        | InvalidReply of string
+    [<RequireQualifiedAccess; NoComparison>]
+    type GrantFailure =
         | Rejected of error: Galatea.Agent.ProviderError * code: string option
         /// The request failed before its form body was sent, so the server cannot have consumed the grant.
         | NotSent of Galatea.Agent.ProviderError
-        | Uncertain of Galatea.Agent.ProviderError
+        | Uncertain of error: Galatea.Agent.ProviderError * code: string option
 
     /// Records whether serialization of the request body began. Until then, no credential in the body was sent.
     type private SendTrackingContent(pairs: (string * string) list) =
@@ -454,16 +452,13 @@ module internal ChatGptOAuth =
                     }
 
                 match sent with
-                | Error failure -> return NotSent failure
+                | Error failure -> return Error(GrantFailure.NotSent failure)
                 | Ok response ->
                     use response = response
                     let! body = HttpBody.readUtf8 limit response.Content cancellation
 
                     if response.IsSuccessStatusCode then
-                        return
-                            match objectOf body with
-                            | Ok root -> Granted root
-                            | Error reason -> InvalidReply reason
+                        return objectOf body |> Result.mapError (localError >> GrantFailure.Uncertain)
                     else
                         // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
                         let code =
@@ -483,9 +478,9 @@ module internal ChatGptOAuth =
                                 || response.StatusCode = System.Net.HttpStatusCode.TooManyRequests
                                 || int response.StatusCode >= 500
                             then
-                                Uncertain(fst error)
+                                Error(GrantFailure.Uncertain(fst error, None))
                             else
-                                Rejected error
+                                Error(GrantFailure.Rejected error)
             with
             | :? HttpRequestException
             | :? System.Net.Sockets.SocketException
@@ -493,8 +488,11 @@ module internal ChatGptOAuth =
             | :? System.IO.InvalidDataException
             | :? OperationCanceledException ->
                 return
-                    Uncertain(
-                        ProviderErrors.notSentError (HttpRequestException "ChatGPT token exchange did not finish.")
+                    Error(
+                        GrantFailure.Uncertain(
+                            ProviderErrors.notSentError (HttpRequestException "ChatGPT token exchange did not finish."),
+                            None
+                        )
                     )
         }
 

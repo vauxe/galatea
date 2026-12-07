@@ -196,6 +196,7 @@ module PrivateChildRecovery =
 module internal StartupRecovery =
     let run (store: Store) now reconcile =
         store.RecoverSessionDirectories()
+        store.ReclaimDeletedDirectories()
         Recovery.recover store (store.RecoveryCandidates()) now
         store.RecoverGroupWakes now
         store.RecoverPrivateChildren now

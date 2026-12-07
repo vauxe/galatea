@@ -15,22 +15,21 @@ type UiFrameTiming =
         OutputCharacters: int
     }
 
-[<NoComparison>]
-type internal PreparedTerminalFrame<'Layout> =
+[<NoEquality; NoComparison>]
+type private SubmittedFrame<'Layout> =
     {
         Frame: Frame
         Layout: 'Layout
         Generation: int64
         EffectiveCursorColor: Color
-        BaselineVersion: int64
-        Output: TerminalOutput
+        OutputCharacters: int
         StartedAt: int64
         ComposedAt: int64
     }
 
 [<NoEquality; NoComparison>]
 type private PresentationOutput<'Layout> =
-    | Frame of PreparedTerminalFrame<'Layout>
+    | Frame of SubmittedFrame<'Layout>
     | Control
     | Clipboard of settle: (Result<unit, string> -> unit) * recover: (unit -> unit)
 
@@ -46,7 +45,6 @@ type internal TerminalPresentation<'Layout>() =
     let mutable generation = 0L
     let mutable cursorColor = Default
     let mutable restoreCursor = false
-    let mutable baselineVersion = 0L
 
     [<VolatileField>]
     let mutable displayed: (int64 * Frame * 'Layout) option = None
@@ -65,14 +63,13 @@ type internal TerminalPresentation<'Layout>() =
 
     let commit frame writtenAt =
         cursorWritten frame.EffectiveCursorColor
-        baselineVersion <- baselineVersion + 1L
         displayed <- Some(frame.Generation, frame.Frame, frame.Layout)
 
         {
             StartedAt = frame.StartedAt
             ComposedAt = frame.ComposedAt
             WrittenAt = writtenAt
-            OutputCharacters = frame.Output.Length
+            OutputCharacters = frame.OutputCharacters
         }
 
     let submit (writer: TerminalWriter) bytes output cancellation notify =
@@ -134,7 +131,7 @@ type internal TerminalPresentation<'Layout>() =
         buffer.Reset(width, height)
         buffer
 
-    member _.Prepare(options, frame, layout, startedAt) =
+    member _.SubmitFrame(writer, options, frame, layout, startedAt, cancellation, notify) =
         requireIdle ()
 
         let baseline, staleGraphics =
@@ -145,36 +142,30 @@ type internal TerminalPresentation<'Layout>() =
 
         let output = FrameOutput.renderFrom options baseline cursorColor staleGraphics frame
 
-        {
-            Frame = frame
-            Layout = layout
-            Generation = generation
-            EffectiveCursorColor =
-                match options.ColorDepth, frame.CursorColor with
-                | Palette16, _
-                | _, Indexed _ -> cursorColor
-                | _, color -> color
-            BaselineVersion = baselineVersion
-            Output = output
-            StartedAt = startedAt
-            ComposedAt = Stopwatch.GetTimestamp()
-        }
+        let submitted =
+            {
+                Frame = frame
+                Layout = layout
+                Generation = generation
+                EffectiveCursorColor =
+                    match options.ColorDepth, frame.CursorColor with
+                    | Palette16, _
+                    | _, Indexed _ -> cursorColor
+                    | _, color -> color
+                OutputCharacters = output.Length
+                StartedAt = startedAt
+                ComposedAt = Stopwatch.GetTimestamp()
+            }
 
-    member _.SubmitFrame(writer, frame, cancellation, notify) =
-        requireIdle ()
-
-        if frame.BaselineVersion <> baselineVersion then
-            invalidOp "Prepared terminal frame has a stale diff baseline."
-
-        if frame.Output.Length = 0 then
-            Some(commit frame (Stopwatch.GetTimestamp()))
+        if output.Length = 0 then
+            Some(commit submitted (Stopwatch.GetTimestamp()))
         else
             // A partial set may reach the terminal. A reset releases ownership only after its write succeeds.
-            match frame.EffectiveCursorColor with
+            match submitted.EffectiveCursorColor with
             | Rgb _ -> restoreCursor <- true
             | _ -> ()
 
-            submit writer frame.Output (Frame frame) cancellation notify
+            submit writer output (Frame submitted) cancellation notify
             None
 
     member _.SubmitControl(writer, text, cancellation, notify) =

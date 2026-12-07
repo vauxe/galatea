@@ -39,7 +39,7 @@ provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
-agent/galatea.sqlite         # unified SQLite WAL v2 store (Sessions, messages, tasks, worktrees, Groups)
+agent/galatea.sqlite         # unified SQLite WAL v3 store (Sessions, messages, tasks, worktrees, Groups)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
@@ -95,7 +95,7 @@ Group presets save reusable multi-agent teams as plain JSON under `<GALATEA_HOME
 
 Galatea exposes an optional `<GALATEA_HOME>/memory/<workspace>/MEMORY.md` path in the instruction prefix. The `<workspace>` directory name combines a slug of up to 32 ASCII characters (`A-Z`, `a-z`, `0-9`, `_`, `-`) with the first 12 lowercase hex digits of the canonical working directory's SHA-256 hash, so symlinked aliases share notes while distinct directories stay separate.
 
-Galatea loads up to 200 lines and 16 KiB of UTF-8 from a regular file (skipping symlinks and directories) and notes truncation. Default permissions allow reading this directory and ask before edits or writes.
+Galatea loads up to 200 lines and 16 KiB of UTF-8 from a regular file (skipping symlinks and directories) and notes truncation. Edit this file from the host. The `read` tool can inspect it under the default permissions, and the shell sandbox masks the data directory.
 
 ## Commands
 
@@ -124,7 +124,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 `galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit. `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection. The first page measures regular files under `agent/sessions`, skipping symlinks. When the scan exceeds 1,000,000 entries or reaches 64 levels, Session directory usage is unavailable.
 
-`galatea delete` removes Session directories (attachments and task outputs) before committing removal of stored messages and tasks while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions. If directory cleanup fails (for example, due to a permission error), closed database records stay addressable so retrying `galatea delete` completes cleanup.
+`galatea delete` commits removal of the Session subtree's database records together with directory cleanup intent, leaving workspace files and other Session trees untouched, and prints the count of deleted Sessions. Session directory removal runs after commit and retries on host restart or later deletions; see [Store](agent.md#store).
 
 ### One-shot execution
 
@@ -202,7 +202,7 @@ With a companion preview, tall and narrow terminals with at least 26 rows show t
 
 Use `Esc` to clear an active Step 4 filter when catalog models exist, go back one step, or skip setup at the first available step. On a companion download confirmation, `Esc` returns to the roster. `Alt+Left` goes back from lists, buttons, and an empty Step 4 filter. Inside a non-empty text field it moves the cursor one word left. `Ctrl+C` exits directly from any editable step. During downloads, either `Esc` or `Ctrl+C` cancels the active transfers and waits for cleanup. During ChatGPT sign-in, press `Esc` or choose **Cancel sign-in** to return to the credential step. If the exchange has already succeeded, setup continues with the signed-in account.
 
-Host credential indicators perform local checks without contacting remote endpoints. For API-key providers, `provider_readiness` reports whether `key_env` is nonblank in the host or whether `key_file` is a valid owner-only (`0600`/`0400`) regular file without links. For ChatGPT providers, `provider_readiness` and `default_chatgpt` perform a bounded read-only check of the registration file (without following symlinks or exposing tokens) to distinguish missing, signed-out, missing-consent, refreshable, expired, refresh-in-progress-or-interrupted, invalid, and locally ready registrations (with an optional sanitized account email and next-step `galatea auth` command). `preset_env_present` lists the standard credential variables present in the host environment. Export missing `key_env` variables before restarting the host with `/stop-host` and relaunching; `key_file` updates take effect immediately on the next request without restarting the host.
+Host credential indicators perform local checks without contacting remote endpoints. For API-key providers, `provider_readiness` reports whether `key_env` is nonblank in the host or whether `key_file` is a valid owner-only (`0600`/`0400`) regular file without links. For ChatGPT providers, `provider_readiness` and `default_chatgpt` perform a bounded read-only check of the registration file (without following symlinks or exposing tokens) to distinguish missing, signed-out, missing-consent, refreshable, expired, refresh-in-progress-or-interrupted, invalid, and locally ready registrations (with an optional sanitized account email and next-step `galatea auth` command). Export missing `key_env` variables before restarting the host with `/stop-host` and relaunching; `key_file` updates take effect immediately on the next request without restarting the host.
 
 Config organizes settings into one scrollable grouped list: **Session**, **Setup** (shown whenever host settings are usable), **Providers & extensions**, and **Client**. In **Providers**, opening a saved ChatGPT provider offers **Manage ChatGPT sign-in**, and creating or editing a ChatGPT provider offers **Save and sign in** to run the guided browser OAuth flow without overwriting the active Session or default model. [Terminal client](terminal-client.md#panels-and-drawers) owns list filtering, `ChoicePicker` docks, covered collection views and forms, and unified model and permission pickers.
 
@@ -250,7 +250,7 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
     "mode": "auto",
     "allow": ["shell(git status)", "shell(dotnet build*)"],
     "ask": ["shell(git push*)"],
-    "deny": ["read(~/.ssh/**)", "edit(//etc/**)"]
+    "deny": ["read(~/.ssh/**)", "shell(curl *)"]
   }
 }
 ```
@@ -295,12 +295,12 @@ Declare hooks in user `config.json` under `pre_tool_use`, `post_tool_use`, or `s
 ```json
 {
   "hooks": {
-    "pre_tool_use": [{"matcher": "edit|write", "command": "/absolute/path/to/check-write", "timeout_ms": 5000}]
+    "pre_tool_use": [{"matcher": "shell", "command": "/absolute/path/to/check-command", "timeout_ms": 5000}]
   }
 }
 ```
 
-Each entry requires a nonblank `command` (no NUL bytes) and optional `timeout_ms` (default `15000`, range `1`–`300000`). Tool hooks (`pre_tool_use`, `post_tool_use`) also accept an optional `matcher` of `|`-separated tool names or globs such as `edit|write` or `mcp_*`. See [Execution](execution.md#lifecycle-hooks) for payloads and exit codes.
+Each entry requires a nonblank `command` (no NUL bytes) and optional `timeout_ms` (default `15000`, range `1`–`300000`). Tool hooks (`pre_tool_use`, `post_tool_use`) also accept an optional `matcher` of `|`-separated tool names or globs such as `read|shell` or `mcp_*`. See [Execution](execution.md#lifecycle-hooks) for payloads and exit codes.
 
 ## Project configuration
 
@@ -346,7 +346,7 @@ Pass an absolute registration path to manage another account. Without a path, th
 
 ## Store and backup
 
-Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 2; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
+Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 3; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Backup and restore omit Session directories queued for deletion and copy only regular files and directories. A symbolic link or special file aborts the copy. Restore validates the staged database with the store’s compatibility and integrity checks before creating the target configuration and publishing the store.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.

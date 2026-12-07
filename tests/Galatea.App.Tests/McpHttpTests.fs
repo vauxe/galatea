@@ -52,7 +52,9 @@ let private context: ToolContext =
     }
 
 let private noImages _ = failtest "This fixture returns text."
-let private bearer value = Some(McpAuth.Environment value)
+
+let private bearer value =
+    Some(CredentialSource.Environment value)
 
 let private credentials =
     testCase "MCP bearer credentials require a nonempty visible ASCII token"
@@ -73,7 +75,7 @@ let private credentials =
                 Expect.isError (current ()) "invalid environment credential"
 
             let fromFile () =
-                McpToolAdapters.credential (Some(McpAuth.File file))
+                McpToolAdapters.credential (Some(CredentialSource.File file))
 
             let limit = String('x', 16_384)
             File.WriteAllText(file, limit + "\r\n")

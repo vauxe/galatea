@@ -49,7 +49,7 @@ let private roundTrips =
     let snapshot = QueryResponseFixtures.snapshot "s"
 
     [
-        ServerFrame.Reply(HostReply.Quitting "quit")
+        ServerFrame.Reply("quit", HostReply.Quitting)
         ServerFrame.Event(
             HostEvent.Host
                 {
@@ -57,7 +57,7 @@ let private roundTrips =
 
                 }
         )
-        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "send", "s", "input", 4L))
+        ServerFrame.Reply("send", HostReply.Accepted(AdmissionKind.Message, "s", "input", 4L))
         ServerFrame.Event(HostEvent.Session { snapshot with stepping = true })
         ServerFrame.Event(HostEvent.StartupNotice("host", 1, "Plugin skipped."))
         ServerFrame.Problem
@@ -68,13 +68,13 @@ let private roundTrips =
             }
         ServerFrame.Event(HostEvent.Delta("s", Some "previous", true, "thinking"))
         ServerFrame.Event(HostEvent.Delta("s", None, false, "answer"))
-        ServerFrame.Reply(HostReply.Settings("settings", SettingsFixtures.defaults))
-        ServerFrame.Reply(HostReply.Capabilities("tools", QueryResponseFixtures.capabilities "s"))
+        ServerFrame.Reply("settings", HostReply.Settings(SettingsFixtures.defaults))
+        ServerFrame.Reply("tools", HostReply.Capabilities(QueryResponseFixtures.capabilities "s"))
         ServerFrame.Event HostEvent.Stopping
         ServerFrame.Event(HostEvent.ToolCatalogChanged)
         ServerFrame.Reply(
+            "list",
             HostReply.Sessions(
-                "list",
                 SessionPage.create
                     [
                         {
@@ -87,8 +87,8 @@ let private roundTrips =
                     (Some "next")
             )
         )
-        ServerFrame.Reply(HostReply.SessionDetail("continue", snapshot))
-        ServerFrame.Reply(HostReply.Renamed("rename", "s"))
+        ServerFrame.Reply("continue", HostReply.SessionDetail(snapshot))
+        ServerFrame.Reply("rename", HostReply.Renamed("s"))
         for source in
             [
                 InputSource.User
@@ -110,11 +110,11 @@ let private roundTrips =
                 TaskRunState.Done outcome
             ] do
             ServerFrame.Event(HostEvent.Task(HistoryResponseFixtures.task "s" "t" "c" "shell" state))
-        ServerFrame.Reply(HostReply.History("draft", "s", HistoryReply.InputDraft { input = "m"; text = "draft" }))
-        ServerFrame.Reply(HostReply.History("page", "s", HistoryResponseFixtures.page [] [] None))
+        ServerFrame.Reply("draft", HostReply.History("s", HistoryReply.InputDraft { input = "m"; text = "draft" }))
+        ServerFrame.Reply("page", HostReply.History("s", HistoryResponseFixtures.page [] [] None))
         ServerFrame.Reply(
+            "read",
             HostReply.History(
-                "read",
                 "s",
                 HistoryReply.RecordText
                     {
@@ -145,7 +145,7 @@ let private existingTests =
                 <| fun () ->
                     let draft = CapabilityPage.Draft([], None, Some [])
 
-                    let reply = ServerFrame.Reply(HostReply.Capabilities("draft-tools", draft))
+                    let reply = ServerFrame.Reply("draft-tools", HostReply.Capabilities(draft))
                     let wire = Protocol.encode reply
                     Expect.isFalse (wire.Contains "session_id") "draft reply omits the ID"
                     use document = JsonDocument.Parse wire
@@ -226,7 +226,7 @@ let private existingTests =
 
                 testCase "absent optional members are omitted and explicit null is refused"
                 <| fun () ->
-                    let reply = ServerFrame.Reply(HostReply.Settings("s", SettingsFixtures.defaults))
+                    let reply = ServerFrame.Reply("s", HostReply.Settings(SettingsFixtures.defaults))
                     let wire = Protocol.encode reply
                     Expect.isFalse (wire.Contains "auth_file") "an absent setting is omitted"
 
@@ -267,7 +267,8 @@ let private existingTests =
                     let reply =
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.History("h", "s", HistoryReply.InputDraft { input = "m"; text = "text" })
+                                "h",
+                                HostReply.History("s", HistoryReply.InputDraft { input = "m"; text = "text" })
                             )
                         )
 
@@ -298,7 +299,7 @@ let private existingTests =
                         "invalid property text is rejected with the reply id"
 
                     Expect.isError
-                        (ClientProtocol.readFrame 10 (Protocol.encode (ServerFrame.Reply(HostReply.Quitting "q"))))
+                        (ClientProtocol.readFrame 10 (Protocol.encode (ServerFrame.Reply("q", HostReply.Quitting))))
                         "line limit"
             ]
     ]
@@ -334,24 +335,24 @@ module private Readiness =
                                             status = "presence only"
                                         }
                                     ]
-                            preset_env_present = [ "OPENAI_API_KEY" ]
                         }
 
                     let encoded =
-                        Protocol.encode (ServerFrame.Reply(HostReply.Settings("ready", snapshot)))
+                        Protocol.encode (ServerFrame.Reply("ready", HostReply.Settings(snapshot)))
 
                     Expect.equal
                         (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes encoded)
-                        (Ok(ServerFrame.Reply(HostReply.Settings("ready", snapshot))))
+                        (Ok(ServerFrame.Reply("ready", HostReply.Settings(snapshot))))
                         "wire round-trip"
 
-                    for field in [ "provider_readiness"; "preset_env_present" ] do
-                        let root = JsonNode.Parse encoded |> nonNull
-                        (nonNull ((nonNull root["result"]).["items"])).AsObject().Remove field |> ignore
+                    let absent = JsonNode.Parse encoded |> nonNull
 
-                        match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                        | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "required metadata"
-                        | other -> failtestf "Expected strict rejection: %O" other
+                    (nonNull ((nonNull absent["result"]).["items"])).AsObject().Remove "provider_readiness"
+                    |> ignore
+
+                    match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (absent.ToJsonString()) with
+                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "required metadata"
+                    | other -> failtestf "Expected strict rejection: %O" other
 
                     let root = JsonNode.Parse encoded |> nonNull
 

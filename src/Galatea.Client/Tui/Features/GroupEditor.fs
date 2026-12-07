@@ -212,7 +212,7 @@ module internal GroupEditor =
                     yield PanelWidgets.attentionNote frame.palette "Reconnect to load sessions."
                 elif editor.candidates.Entries.IsEmpty then
                     let label =
-                        if frame.panel.request.IsSome then
+                        if frame.request.IsSome then
                             "Loading open sessions…"
                         else
                             "No open root sessions on this page."
@@ -280,7 +280,7 @@ module internal GroupEditor =
                                     GroupAction.DeletePreset
                             ]
 
-            if frame.panel.request.IsNone then
+            if frame.request.IsNone then
                 let save = if baseline.IsSome then "Save" else "Create group"
 
                 yield
@@ -298,16 +298,14 @@ module internal GroupEditor =
     let view frame =
         function
         | GroupDetail.Edit _ when
-            frame.panel.request
-            |> Option.bind frame.state.pending.TryFind
-            |> Option.exists (fun pending ->
-                match pending.request with
+            frame.request
+            |> Option.exists (function
                 | Request.Group(_, (GroupRequest.Create _ | GroupRequest.CreateFromPreset _ | GroupRequest.Edit _)) ->
                     true
                 | _ -> false)
             ->
             PanelContent.build { yield mutedNote frame "Saving group…" }
-        | GroupDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
+        | GroupDetail.ConfirmDelete _ when frame.request.IsSome ->
             PanelContent.build { yield mutedNote frame "Deleting group…" }
         | GroupDetail.Edit editor -> editorView frame editor
         | GroupDetail.Loading _ ->

@@ -100,18 +100,19 @@ module internal BackupFiles =
             File.SetLastWriteTimeUtc(output.SafeFileHandle, File.GetLastWriteTimeUtc input.SafeFileHandle)
 
     let private copy fd snapshot =
-        let rec copyDirectory parent relative destination =
+        let rec copyDirectory (deleted: Set<string>) parent relative destination =
             createPrivateDirectory destination
 
             eachName parent relative (fun name ->
-                let child = Path.Combine(relative, name)
-                use handle = openRequired parent name child
-                let path = Path.Combine(destination, name)
+                if relative <> "sessions" || not (deleted.Contains name) then
+                    let child = Path.Combine(relative, name)
+                    use handle = openRequired parent name child
+                    let path = Path.Combine(destination, name)
 
-                match handleType handle with
-                | 0x8000 -> writeFile handle path true
-                | 0x4000 -> withDescriptor handle (fun next -> copyDirectory next child path)
-                | _ -> raise (unsupported child))
+                    match handleType handle with
+                    | 0x8000 -> writeFile handle path true
+                    | 0x4000 -> withDescriptor handle (fun next -> copyDirectory Set.empty next child path)
+                    | _ -> raise (unsupported child))
 
         for name in [ "galatea.sqlite"; "galatea.sqlite-wal"; "galatea.sqlite-journal" ] do
             let opened =
@@ -130,6 +131,8 @@ module internal BackupFiles =
                 writeFile file (Path.Combine(snapshot, name)) false
             | None -> ()
 
+        let deleted = Store.DeletedSessionDirectories snapshot
+
         match tryOpenAt fd "sessions" "sessions" with
         | Some handle ->
             use directory = handle
@@ -138,7 +141,7 @@ module internal BackupFiles =
                 raise (unsupported "sessions")
 
             withDescriptor directory (fun sessions ->
-                copyDirectory sessions "sessions" (Path.Combine(snapshot, "sessions")))
+                copyDirectory deleted sessions "sessions" (Path.Combine(snapshot, "sessions")))
         | None -> ()
 
     let withLockedSource source action =

@@ -73,11 +73,12 @@ module ClientTransition =
         | None ->
             change
                 state.selected
-                (fun view ->
-                    view
-                    |> ConversationState.providerChoice (BindingChoice.Explicit provider)
-                    |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                    |> ConversationState.effortChoice (BindingChoice.effort effort))
+                (ConversationState.editDraft (fun draft ->
+                    { draft with
+                        provider = Some provider
+                        model = Some model
+                        effort = Change.replace effort
+                    }))
                 state,
             []
         | Some session ->
@@ -133,7 +134,11 @@ module ClientTransition =
                 PanelRouter.openPanel (PanelPage.ModelPicker picker) cleared
 
         let next, effects =
-            querySettings RequestContext.CredentialSettingsRead (credentialSettingsRequest next) next
+            querySettings
+                (next.panel |> Option.map _.scope)
+                RequestContext.CredentialSettingsRead
+                (credentialSettingsRequest next)
+                next
 
         let warnings =
             [
@@ -167,16 +172,7 @@ module ClientTransition =
             let next =
                 match data.settings with
                 | Some settings when not (obj.ReferenceEquals(state.conversationDefaults, data.settings)) ->
-                    let settings =
-                        { settings with
-                            project =
-                                settings.project
-                                |> Option.orElseWith (fun () -> state.conversationDefaults |> Option.bind _.project)
-                        }
-
-                    { invalidateModelCapabilities settings state with
-                        conversationDefaults = Some settings
-                    }
+                    applySettings settings state
                 | _ -> state
 
             let next =
@@ -228,13 +224,12 @@ module ClientTransition =
         let changed, effects = ClientActions.finish state changed effects
 
         let changed, setupEffects =
-            if changed.setupAutoOpen && changed.conversationDefaults.IsSome then
+            if changed.setupAutoOpen && configurationReadyForSetup changed then
                 let checkedSetup = { changed with setupAutoOpen = false }
 
-                if modelUnconfigured changed then
-                    openSetup checkedSetup
-                else
-                    checkedSetup, []
+                match changed.active with
+                | ActiveSurface.Session _ when modelUnconfigured changed -> openSetup checkedSetup
+                | _ -> checkedSetup, []
             else
                 changed, []
 
@@ -568,7 +563,7 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.ReloadSettings ->
             finish (fun state ->
                 let next, effects =
-                    querySettings RequestContext.Default SettingsRequest.Reload state
+                    querySettings None RequestContext.Default SettingsRequest.Reload state
 
                 next, ClientEffect.ReloadThemes :: effects)
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
@@ -596,7 +591,6 @@ module ClientTransition =
             finish (ClientGroups.post true)
         | ClientEvent.Act ClientAction.PostGroupNote -> state, []
         | ClientEvent.Act(ClientAction.RetryGroupHistory cid) -> finish (ClientGroups.catchUp cid)
-        | ClientEvent.Act ClientAction.ToggleGroupOrder -> finish ClientGroups.toggleOrder
         | ClientEvent.Act ClientAction.ToggleGroupNote -> finish ClientGroups.toggleNote
         | ClientEvent.Act ClientAction.GroupContinue -> finish ClientGroups.continueGroup
         | ClientEvent.Act(ClientAction.OpenGroupQuestion sid) -> finish (QuestionActions.openQuestion sid)
@@ -672,7 +666,21 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.FocusRegion _) -> finish (fun state -> state, [])
         | ClientEvent.Act ClientAction.Quit -> finish actQuit
         | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent false ])
-        | ClientEvent.LoadConfiguration -> finish queryConfiguration
+        | ClientEvent.LoadConfiguration ->
+            finish (fun state ->
+                let view = conversation state
+                let workdir = view.Workdir(state.sessions)
+
+                if
+                    view.session.IsNone
+                    && state.pending
+                       |> Map.exists (fun _ pending ->
+                           pending.context = RequestContext.Configuration
+                           && projectDefaultsRead pending state = Some workdir)
+                then
+                    state, []
+                else
+                    queryConfiguration true state)
         | ClientEvent.LoadInitialSession ->
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.TerminalFocusChanged focused ->
@@ -684,8 +692,7 @@ module ClientTransition =
                 },
                 [])
         | ClientEvent.ReadersPrepared _
-        | ClientEvent.StageFeedbackChanged _
-        | ClientEvent.SubscriptionRegistered _ -> invalidOp "Owner feedback is handled before navigation."
+        | ClientEvent.StageFeedbackChanged _ -> invalidOp "Owner feedback is handled before navigation."
         | ClientEvent.Tick -> invalidOp "Ticks only advance the clock."
         | ClientEvent.InvalidReply(id, reason) -> finish (ClientNotifications.invalidReply id reason)
         | ClientEvent.Received notification -> finish (updateNotification notification)
@@ -866,7 +873,6 @@ module ClientTransition =
             },
             []
         | ClientEvent.StageFeedbackChanged feedback -> { state with feedback = feedback }, []
-        | ClientEvent.SubscriptionRegistered request -> ClientRequests.registerSubscription request state, []
         | _ ->
             let state =
                 { state with

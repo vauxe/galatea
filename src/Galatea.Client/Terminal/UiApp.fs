@@ -317,7 +317,7 @@ type UiApp
             onCopyFrameText
         )
 
-    let render options =
+    let render () =
         let startedAt = Stopwatch.GetTimestamp()
 
         if beforeFrame |> Option.exists (fun update -> update ()) then
@@ -367,7 +367,7 @@ type UiApp
                 View = state.View
             }
 
-        presentation.Prepare(options, frame, layout, startedAt)
+        frame, layout, startedAt
 
     let keyEvent (press: KeyPress) =
         chain ()

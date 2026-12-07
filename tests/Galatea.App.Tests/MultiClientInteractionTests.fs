@@ -26,7 +26,7 @@ let private query writer kind id (json: string) cancellation =
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
+                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
@@ -191,9 +191,9 @@ let tests =
                                         send
                                             firstWriter
                                             (ServerFrame.Reply(
+                                                firstMessage.id,
                                                 HostReply.Accepted(
                                                     AdmissionKind.Message,
-                                                    firstMessage.id,
                                                     (SessionTarget.ofSelector "shared"),
                                                     "first-input",
                                                     1L
@@ -323,9 +323,9 @@ let tests =
                                         send
                                             secondWriter
                                             (ServerFrame.Reply(
+                                                secondMessage.id,
                                                 HostReply.Accepted(
                                                     AdmissionKind.Message,
-                                                    secondMessage.id,
                                                     (SessionTarget.ofSelector "shared"),
                                                     "second-input",
                                                     3L

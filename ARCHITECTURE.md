@@ -43,7 +43,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |                  |                   |                   |                  |
 |  +---------------v---------------+   |   +---------------v---------------+  |
 |  | App.Providers (ModelAdapter)  |   |   | App.Tools & Hook Decorators   |  |
-|  |  anthropic / openai /         |   |   |  read, edit, write, web_fetch |  |
+|  |  anthropic / openai /         |   |   |  read, web_fetch              |  |
 |  |  openai-compat / chatgpt      |   |   |  shell (Sandbox), MCP, Skills |  |
 |  +---------------+---------------+   |   +---------------+---------------+  |
 +==================|===================|===================|==================+
@@ -56,7 +56,7 @@ Product features that build on these facts—the terminal client, avatar, shared
                                        v
 +=============================================================================+
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
-|   - agent/galatea.sqlite (WAL, split R/W conns, schema v2):                 |
+|   - agent/galatea.sqlite (WAL, split R/W conns, schema v3):                 |
 |       sessions, messages, messages_fts, tasks (with structured facts),      |
 |       worktrees, groups, group_members, group_messages, group_wakes,        |
 |       group_positions                                                       |
@@ -98,9 +98,9 @@ A **task** represents one finite tool invocation, recording its call, permission
 
 A **profile** is a reusable single-Session role template, and a **Group preset** saves a multi-member team template as JSON under `<GALATEA_HOME>/groups/`. Each Session owns its own frozen model binding, instructions, `Workspace` (`None`, `Dir` read-only or read-write, or host-managed `Worktree` owned read-write or borrowed read-only), tool set, and (for `Root` Sessions) single-level private children. Private hub-and-spoke coding delegation runs directly from any `Root` Session (including Group members) through child agents (`agent_spawn`, `agent_send`, and `agent_manage`), supporting fresh or forked context, heterogeneous model/profile bindings, and host-managed Git worktrees that stay `Active` while the child Session is open and transition to `Sealed` (or auto-reclaim to `Reclaimed` when completely clean with no open borrowers) upon close. A **Group** is a human-managed shared append-only timeline spanning one or more `Root` Sessions—either idle standalone root Sessions (including across separate repositories) or inline root agents created with the Group. Child Sessions can never join a Group, each `Root` Session belongs to at most one Group, and direct private human chat (including `/btw`) is refused while a Session belongs to a Group so users inspect and approve inside the member Session while posting through the Group.
 
-Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v2), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
+Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v3), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
 
-Message visibility is separate from wakes, with minimal default limits (no artificial member count or Group count caps; `maxTasks` queueing, `maxActiveWorktrees` default 16, `maxGroupAutoHops` default 24 consecutive automatic agent relays before pausing for human input or `Continue`, and wire pagination bound runtime resources). Groups have no separate `Mention` or `Turn` mode: parallel wakes (coalesced by target sequence) and serial chains (explicitly ordered by `step_no` within `chain_id`) coexist per post and per wake in the same Group, using one neutral timeline format for every member. A Group may optionally designate one **Coordinator** (`is_coordinator` on `group_members`) as the user's default recipient for unmentioned posts. Without a Coordinator, unmentioned user posts default to `@all`; explicit `NoteOnly` records without waking, and `Continue` advances the next eligible speaker in any Group. Prose `@mentions` from agents never implicitly trigger wakes. Committed `group_post(wait = true)` calls yield terminally in the same transaction as tool settlement, and startup recovery settles interrupted attached wakes idempotently without replaying external side effects. See [Groups](docs/client.md#groups) for wire operations and isolation rules.
+Message visibility is separate from wakes, with minimal default limits (no artificial member count or Group count caps; `maxTasks` queueing, `maxActiveWorktrees` default 16, `maxGroupAutoHops` default 24 consecutive automatic agent relays before pausing for human input or `Continue`, and wire pagination bound runtime resources). A post wakes each selected member independently, coalescing its pending wakes by delivered sequence. A Group may optionally designate one **Coordinator** (`is_coordinator` on `group_members`) as the user's default recipient for unmentioned posts. Without a Coordinator, unmentioned user posts default to `@all`; explicit `NoteOnly` records without waking, and `Continue` advances the next eligible speaker in any Group. Prose `@mentions` from agents never implicitly trigger wakes. Committed `group_post(wait = true)` calls yield terminally in the same transaction as tool settlement, and startup recovery settles interrupted attached wakes idempotently without replaying external side effects. See [Groups](docs/client.md#groups) for wire operations and isolation rules.
 
 ## Loop
 
@@ -157,7 +157,7 @@ An interactive launch attaches to the background host for the data directory ove
 
 ## Persistence and recovery
 
-SQLite in WAL mode stores Sessions, messages (plus a trigram search index), and tasks; large files live under each Session's directory. User messages commit before confirmation, with client message IDs making redelivery idempotent. Nothing is deleted automatically until explicit deletion. Backup and restore require no host to have the store open.
+SQLite in WAL mode stores Sessions, messages (plus a trigram search index), and tasks; large files live under each Session's directory. User messages commit before confirmation, with client message IDs making redelivery idempotent. Explicit Session deletion commits the row removal and directory cleanup intent together. Cleanup can retry after restart. Backup and restore require no host to have the store open.
 
 Every task is recorded before execution and settled on completion. A crash between those writes leaves an `Unknown` outcome that recovery reports to the model instead of replaying, and late results cannot overwrite a settled outcome.
 

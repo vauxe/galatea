@@ -578,39 +578,25 @@ module ClientPresentation =
 
         readers
 
-    let private projectGroupReader prior view (reader: TranscriptState) =
-        let lookup = ClientGroups.tryEntry view true
-        let summaryLookup = ClientGroups.tryEntry view false
+    let private projectGroupReader view (reader: TranscriptState) =
+        let lookup = ClientGroups.tryEntry view
 
         let validCursor (position: TranscriptPosition) =
             match position with
             | TranscriptPosition.Text source ->
-                let length =
-                    match ClientGroups.tryStream view source.entryId with
-                    | Some stream -> Some(ClientText.length stream.text)
-                    | None -> lookup source.entryId |> Option.map (fun entry -> entry.text.Length)
-
-                length
-                |> Option.exists (fun size -> source.offset >= 0 && source.offset <= size)
+                lookup source.entryId
+                |> Option.exists (fun entry -> source.offset >= 0 && source.offset <= entry.text.Length)
             | TranscriptPosition.Summary source ->
-                summaryLookup source.entryId
+                lookup source.entryId
                 |> Option.exists (fun entry ->
                     let summary = TranscriptSummaryLayout.summarySource entry
                     summary <> "" && source.offset >= 0 && source.offset <= summary.Length)
 
-        let tryAppend id source =
-            match prior |> Option.bind (fun old -> ClientGroups.tryStream old id), ClientGroups.tryStream view id with
-            | Some old, Some next when ClientText.sameSource source old.text ->
-                ClientText.tryAppended old.text next.text
-                |> Option.map (fun suffix -> next.text, suffix)
-            | _ -> None
-
         reader.SetEntriesDeferred(
             lazy (ClientGroups.entries view),
             lookup = lookup,
-            summaryLookup = summaryLookup,
-            validCursor = validCursor,
-            tryAppend = tryAppend
+            summaryLookup = lookup,
+            validCursor = validCursor
         )
 
     /// Consume the targets reported by conversation owners in this transition.
@@ -624,7 +610,7 @@ module ClientPresentation =
                 | None -> readers, conversations
                 | Some original ->
                     let reveal =
-                        if original.historyRequest.IsNone then
+                        if (ClientRequests.historyRead target state).IsNone then
                             revealEntry original
                         else
                             None
@@ -672,12 +658,10 @@ module ClientPresentation =
                     (previous |> Option.forall (fun earlier -> earlier.active <> state.active))
                     || not (readers.ContainsKey key)
                     || (old
-                        |> Option.forall (fun prior ->
-                            not (obj.ReferenceEquals(prior.messages, view.messages))
-                            || not (obj.ReferenceEquals(prior.streams, view.streams))))
+                        |> Option.forall (fun prior -> not (obj.ReferenceEquals(prior.messages, view.messages))))
 
                 if changed then
-                    readers.Add(key, projectGroupReader old view (state.interaction.reader key))
+                    readers.Add(key, projectGroupReader view (state.interaction.reader key))
                 else
                     readers
             | None -> readers

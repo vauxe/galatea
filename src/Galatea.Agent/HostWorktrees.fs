@@ -8,14 +8,12 @@ open System.Threading.Tasks
 [<NoComparison>]
 type private WorktreeOperation =
     | Seal of Task<Result<WorktreeRecord, string>>
-    | Reclaim of Task<Result<WorktreeRecord, string>>
-    | Apply of Task<Result<WorktreeRecord * string, string>>
+    | Exclusive of Task
 
     member this.Pending =
         match this with
-        | Seal task
-        | Reclaim task -> task :> Task
-        | Apply task -> task :> Task
+        | Seal task -> task :> Task
+        | Exclusive task -> task
 
 /// Per-worktree admission covers the durable transition and the physical hook together.
 type internal HostWorktrees(store: Store, config: HostConfig, coordinator: SessionCoordinator) =
@@ -107,7 +105,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
                 if active.ContainsKey id then
                     None
                 else
-                    Some(start id Reclaim run))
+                    Some(start id (fun task -> Exclusive task) run))
 
         match admitted with
         | Some work -> work
@@ -225,7 +223,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
             if active.ContainsKey id then
                 Task.FromResult(Error busy)
             else
-                start id Apply run)
+                start id (fun task -> Exclusive task) run)
 
     member _.Reclaim(id, ct, ?verify, ?onRefused, ?onCompleted) =
         reclaim

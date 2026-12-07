@@ -76,7 +76,7 @@ let private historyPage entries continuation state =
         then
             fst (sentHistory effects)
         else
-            loading.conversations["main"].historyRequest |> Option.map fst |> Option.get
+            ClientRequests.historyRead "main" loading |> Option.map fst |> Option.get
 
     let fields =
         [ "entries", TestJson.element entries ]
@@ -127,8 +127,8 @@ let private sliced (id, record, field, range: HistoryRange) (text: string) total
 
     packet (
         ServerFrame.Reply(
+            id,
             HostReply.History(
-                id,
                 "session",
                 HistoryReply.RecordText
                     {
@@ -548,8 +548,8 @@ let tests =
 
                         let page =
                             ServerFrame.Reply(
+                                id,
                                 HostReply.History(
-                                    id,
                                     "session",
                                     HistoryReply.Conversation
                                         {
@@ -652,14 +652,14 @@ let tests =
                         let searched, _ = answer searchId pending
 
                         Expect.equal
-                            searched.conversations["main"].historyRequest
-                            loading.conversations["main"].historyRequest
+                            (ClientRequests.historyRead "main" searched)
+                            (ClientRequests.historyRead "main" loading)
                             "search does not complete synchronization"
 
                         let completed, _ = answer historyId searched
 
                         Expect.isNone
-                            completed.conversations["main"].historyRequest
+                            (ClientRequests.historyRead "main" completed)
                             "the matching history reply completes synchronization"
 
                         Expect.isTrue completed.conversations["main"].historyLoaded "transcript data is accepted"
@@ -696,9 +696,101 @@ let tests =
                             "target awaits reveal"
 
                         Expect.equal
-                            following.conversations["main"].historyRequest
+                            (ClientRequests.historyRead "main" following)
                             (Some(second, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
                             "jump is active"
+
+                    testCase "a search reveal resumes the remaining history repair"
+                    <| fun () ->
+                        let repair = { after = 12L; cursor = None }
+
+                        let initial =
+                            seeded "main" "session"
+                            |> ClientConversations.change "main" (fun view ->
+                                { view with
+                                    historyLoaded = true
+                                    historyRepair = Some repair
+                                })
+
+                        let repairing, effects = apply (ClientAction.LoadHistory(None, None)) initial
+                        let initialId, _ = sentHistory effects
+                        let jump = HistoryTarget.recordOnly (RecordId.create "record")
+                        let queued, effects = apply (ClientAction.RevealSearchResult jump) repairing
+                        Expect.isEmpty effects "reveal waits for the current repair page"
+
+                        let cursor = Some "repair-page"
+
+                        let revealing, effects =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        initialId,
+                                        HostReply.History("session", HistoryResponseFixtures.page [] [] cursor)
+                                    )
+                                ))
+                                queued
+
+                        let id, around = sentHistory effects
+                        Expect.equal around "record" "the search result owns the next read"
+                        let resumed, effects = answer id revealing
+                        let id, around = sentHistory effects
+                        Expect.equal around "" "repair resumes without a reveal target"
+
+                        match resumed.pending[id].request with
+                        | Request.ReadHistory(_,
+                                              {
+                                                  view = HistoryReadView.Conversation query
+                                              }) ->
+                            Expect.equal query.after (Some repair.after) "resumes from the repair baseline"
+                            Expect.equal query.cursor cursor "resumes at the remaining page"
+                        | _ -> failtest "Expected the remaining conversation page"
+
+                        let completed, effects = answer id resumed
+                        Expect.isNone completed.conversations["main"].historyRepair "the final page settles the repair"
+                        Expect.isEmpty effects "no duplicate history read"
+
+                    testCase "a head received during a search reveal starts history catch-up when the reveal finishes"
+                    <| fun () ->
+                        let snapshot =
+                            { QueryResponseFixtures.snapshot "session" with
+                                selector = "main"
+                            }
+
+                        let loaded =
+                            seeded "main" "session"
+                            |> receive (ServerFrame.Event(HostEvent.Session snapshot))
+                            |> ClientConversations.change "main" (fun view ->
+                                { view with
+                                    historyLoaded = true
+                                    historyThrough = Some 12L
+                                })
+
+                        let jump = HistoryTarget.recordOnly (RecordId.create "old-message")
+                        let revealing, effects = apply (ClientAction.RevealSearchResult jump) loaded
+                        let revealId, _ = sentHistory effects
+
+                        let newer =
+                            { snapshot with
+                                head = Some "new-message"
+                                revision = 1L
+                            }
+
+                        let waiting, effects = packet (ServerFrame.Event(HostEvent.Session newer)) revealing
+                        Expect.isEmpty effects "the active reveal owns the history slot"
+                        Expect.isNone waiting.conversations["main"].historyRepair "no repair existed before the reveal"
+
+                        let catchingUp, effects = answer revealId waiting
+                        let id, around = sentHistory effects
+                        Expect.equal around "" "catch up without a reveal target"
+
+                        match catchingUp.pending[id].request with
+                        | Request.ReadHistory(_,
+                                              {
+                                                  view = HistoryReadView.Conversation query
+                                              }) ->
+                            Expect.equal query.after (Some 12L) "catch up from the last synchronized position"
+                        | _ -> failtest "Expected a history catch-up request"
 
                     testCase "latest jump wins and an already active target cancels an older queued jump"
                     <| fun _ ->
@@ -806,7 +898,7 @@ let tests =
                                 following
 
                         Expect.isEmpty effects "failed jump is not retried"
-                        Expect.isNone failed.conversations["main"].historyRequest "failure releases the request"
+                        Expect.isNone (ClientRequests.historyRead "main" failed) "failure releases the request"
                         Expect.isNone failed.conversations["main"].reveal "failed target is cleared"
 
                     testCase "clearing a queued reveal cancels its pending jump"
@@ -858,7 +950,7 @@ let tests =
 
                         let afterSecond, effects = answer second afterFirst
                         Expect.isEmpty effects "second Session has no queued jump"
-                        Expect.isNone afterSecond.conversations["session-second"].historyRequest "second page completes"
+                        Expect.isNone (ClientRequests.historyRead "session-second" afterSecond) "second page completes"
                         let _, effects = answer jump afterSecond
                         Expect.isEmpty effects "first Session's jump completes once"
 
@@ -880,7 +972,7 @@ let tests =
                             (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") queued
 
                         Expect.isNone
-                            disconnected.conversations["main"].historyRequest
+                            (ClientRequests.historyRead "main" disconnected)
                             "disconnect clears active request"
 
                         Expect.isNone disconnected.conversations["main"].desiredHistoryTarget "disconnect clears jump"
@@ -1114,7 +1206,8 @@ let tests =
                         let accepted =
                             receive
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Message, "request", "session", "new", 20L)
+                                    "request",
+                                    HostReply.Accepted(AdmissionKind.Message, "session", "new", 20L)
                                 ))
                                 withLater
 
@@ -1161,7 +1254,8 @@ let tests =
                             let accepted =
                                 receive
                                     (ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, "request", "session", "new", 20L)
+                                        "request",
+                                        HostReply.Accepted(AdmissionKind.Message, "session", "new", 20L)
                                     ))
                                     loaded
 

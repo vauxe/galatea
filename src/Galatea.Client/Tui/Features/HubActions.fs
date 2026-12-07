@@ -11,7 +11,7 @@ module internal HubActions =
     let private send make (state: ClientSnapshot) =
         if state.connected then
             let id, next = ClientRequests.requestId state
-            sendRequest RequestContext.Default (make id) next
+            sendPanelRequest RequestContext.Default (make id) next
         else
             notice "Reconnect to send." state
 
@@ -51,7 +51,7 @@ module internal HubActions =
 
     let private workspace action browser (panel: ClientPanel) (state: ClientSnapshot) =
         match action with
-        | DetailAction.CancelHubConfirmation when panel.request.IsNone ->
+        | DetailAction.CancelHubConfirmation when (PanelRouter.activeRequest state panel).IsNone ->
             PanelRouter.applyFocus
                 (PanelOutcome.Focus
                     {
@@ -60,7 +60,7 @@ module internal HubActions =
                     })
                 (setConfirmation None state),
             []
-        | _ when panel.request.IsSome -> state, []
+        | _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | DetailAction.ConfirmSessionClose id
         | DetailAction.ConfirmWorktreeApply id
         | DetailAction.ConfirmSessionDelete id
@@ -127,7 +127,6 @@ module internal HubActions =
         | PanelPage.Hub hub ->
             { panel with
                 state = PanelPage.Hub { hub with confirmation = None }
-                request = None
                 notice = Some(PanelNotice.Info message)
             },
             PanelOutcome.Focus
@@ -163,14 +162,15 @@ module internal HubActions =
 
     let private querySessions query (state: ClientSnapshot) =
         let id, next = ClientRequests.requestId state
-        sendRequest RequestContext.Default (Request.Sessions(id, query)) next
+        sendPanelRequest RequestContext.Default (Request.Sessions(id, query)) next
 
     let search cursor (state: ClientSnapshot) =
         match state.panel with
         | Some({ state = PanelPage.Hub browser } as panel) when
             browser.confirmation.IsNone
             && (cursor
-                |> Option.forall (fun value -> HubModel.cursor panel.request.IsSome browser = Some value))
+                |> Option.forall (fun value ->
+                    HubModel.cursor (PanelRouter.activeRequest state panel).IsSome browser = Some value))
             ->
             let query =
                 { HubModel.query browser with

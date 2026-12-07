@@ -350,7 +350,7 @@ module GpuRaster =
         GlyphCatalog.validate ()
 
         let assets =
-            AvatarAssets.gpuNames
+            AvatarAssets.gpuNames ()
             |> List.map (fun name -> name, AvatarAssets.read ("avatar/shaders/" + name))
             |> List.toArray
 

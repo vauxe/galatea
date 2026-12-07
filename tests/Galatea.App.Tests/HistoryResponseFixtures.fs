@@ -260,8 +260,8 @@ let notification session (id, data: JsonElement) =
         let snapshot = int64Member data "snapshot"
 
         ServerFrame.Reply(
+            id,
             HostReply.History(
-                id,
                 session,
                 HistoryReply.Conversation
                     {
@@ -282,7 +282,7 @@ let notification session (id, data: JsonElement) =
                 |> Result.map HistoryReply.Conversation
 
         match reply with
-        | Ok reply -> ServerFrame.Reply(HostReply.History(id, session, reply))
+        | Ok reply -> ServerFrame.Reply(id, HostReply.History(session, reply))
         | Error error ->
             ServerFrame.Problem
                 {

@@ -22,7 +22,7 @@ module internal AgentRequests =
     let private text = BackendProjection.sessionText
 
     let private accepted kind id (session: SessionId) input sequence =
-        ServerFrame.Reply(HostReply.Accepted(kind, id, text session, input, sequence))
+        ServerFrame.Reply(id, HostReply.Accepted(kind, text session, input, sequence))
 
     let private acknowledge (service: AgentService) id (session: Session) =
         service.PublishSession session.id
@@ -477,35 +477,33 @@ module internal AgentRequests =
                 }
             | _ -> request
 
-        let digest = requestDigest request
+        let client =
+            {
+                id = request.id
+                digest = requestDigest request
+            }
 
         let target = namedSession request
 
         let replay () =
-            match
-                service.Store.Received(target, request.id)
-                |> Option.map (fun found -> target, found)
-            with
-            | Some(id, (stored, recorded)) when recorded = Some digest ->
+            match service.Store.ReplayReceipt(target, client) with
+            | Ok(Some stored) ->
                 Some(
                     Ok(
                         accepted
                             AdmissionKind.Message
                             request.id
-                            id
+                            target
                             (BackendProjection.messageText stored.message.id)
                             stored.sequence
                     )
                 )
-            | Some _ -> Some(Error "This request ID was already used for different content.")
-            | None -> None
-
+            | Error reason -> Some(Error reason)
+            | Ok None -> None
 
         service.ChangeSessions(
             [ target ],
-            (fun () ->
-                replay ()
-                |> Option.defaultWith (fun () -> admit service request { id = request.id; digest = digest })),
+            (fun () -> replay () |> Option.defaultWith (fun () -> admit service request client)),
             cancellation = cancellation,
             duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal))
         )
@@ -550,54 +548,78 @@ module internal AgentRequests =
             return created
         }
 
-    let private control (service: AgentService) id named action =
-        let prepared =
-            result {
-                let! session = service.Resolve named
-                let agent = service.Host
+    let private control (service: AgentService) id request cancellation =
+        let change source additional interrupt (apply: Session -> Task<Result<Session, string>>) =
+            let run () =
+                task {
+                    match service.Resolve source with
+                    | Error reason -> return Error reason
+                    | Ok session ->
+                        let! changed = apply session
+                        return Result.map (acknowledge service id) changed
+                }
 
-                let acknowledge session =
-                    acknowledge service id session |> Ok |> Task.FromResult
+            service.ChangeSessionsAsync(
+                SessionId source :: additional,
+                run,
+                ?duringCheckout = (if interrupt then Some(fun _ -> run ()) else None),
+                cancellation = cancellation
+            )
 
-                match action with
-                | ControlAction.Stop input ->
-                    service.CancelSession(session.id, input)
-                    return acknowledge session
-                | ControlAction.Close ->
-                    service.CloseSession session.id
-                    return acknowledge session
-                | ControlAction.Compact focus ->
-                    do! service.Compact(session.id, focus)
-                    return acknowledge session
-                | ControlAction.Rewind before ->
-                    let! view = service.Observe session.id
-                    let! head = Controls.rewindTarget view before
+        let update source apply =
+            change source [] false (fun session -> apply session |> Result.map (fun () -> session) |> Task.FromResult)
 
-                    return
-                        task {
-                            match! agent.Rewind(session.id, head, expectedHead = view.session.head) with
-                            | Error reason -> return Error reason
-                            | Ok() -> return! acknowledge session
-                        }
-                | ControlAction.Fork(selector, before) ->
+        match request with
+        | ControlRequest.Cancel(source, input) ->
+            change source [] true (fun session ->
+                service.CancelSession(session.id, Option.map MessageId input)
+                Task.FromResult(Ok session))
+        | ControlRequest.Close source ->
+            update source (fun session ->
+                service.CloseSession session.id
+                Ok())
+        | ControlRequest.Compact(source, focus) -> update source (fun session -> service.Compact(session.id, focus))
+        | ControlRequest.Rewind(source, before) ->
+            change source [] false (fun session ->
+                task {
+                    match
+                        service.Observe session.id
+                        |> Result.bind (fun view ->
+                            Controls.rewindTarget view before
+                            |> Result.map (fun head -> head, view.session.head))
+                    with
+                    | Error reason -> return Error reason
+                    | Ok(head, expected) ->
+                        let! rewound = service.Host.Rewind(session.id, head, expectedHead = expected)
+                        return Result.map (fun () -> session) rewound
+                })
+        | ControlRequest.Fork(source, selector, before) ->
+            change source [ Selectors.session selector ] false (fun session ->
+                result {
                     let! view = service.Observe session.id
                     let! kept = Controls.forkMessages view before
-                    let! created = fork service view.session selector kept
-                    return acknowledge created
-                | ControlAction.Budget budget ->
-                    agent.SetBudget(session.id, budget)
-                    return acknowledge session
-                | ControlAction.Bind change ->
-                    do! usable session
-                    let! _, apply = prepareBinding service session change
-                    do! agent.Bind(session.id, apply)
-
-                    return acknowledge session
-            }
-
-        match prepared with
-        | Ok pending -> pending
-        | Error reason -> Task.FromResult(Error reason)
+                    return! fork service view.session selector kept
+                }
+                |> Task.FromResult)
+        | ControlRequest.Budget(_, tokens) when tokens < 0L -> Task.FromResult(Error "The budget must not be negative.")
+        | ControlRequest.Budget(source, tokens) ->
+            update source (fun session ->
+                service.Host.SetBudget(session.id, if tokens = 0L then None else Some tokens)
+                Ok())
+        | ControlRequest.Bind(_, binding) when binding = BindingRequest.empty ->
+            Task.FromResult(Error "bind requires an execution setting to change.")
+        | ControlRequest.Bind(source, binding) ->
+            match
+                RequestChecks.modelOptions binding.provider binding.model (Change.apply None binding.reasoning_effort)
+            with
+            | Error reason -> Task.FromResult(Error reason)
+            | Ok() ->
+                update source (fun session ->
+                    result {
+                        do! usable session
+                        let! _, apply = prepareBinding service session binding
+                        return! service.Host.Bind(session.id, apply)
+                    })
 
     let private answer (service: AgentService) id selected question reply =
         result {
@@ -625,12 +647,12 @@ module internal AgentRequests =
             do! check (service.Store.SetTitle(session.id, title)) "The Session is unavailable."
 
             service.PublishSession session.id
-            return ServerFrame.Reply(HostReply.Renamed(id, text session.id))
+            return ServerFrame.Reply(id, HostReply.Renamed(text session.id))
         }
 
     let private sessions (service: AgentService) id (query: SessionsQuery) =
         match service.SessionPage query with
-        | Ok page -> ServerFrame.Reply(HostReply.Sessions(id, page))
+        | Ok page -> ServerFrame.Reply(id, HostReply.Sessions(page))
         | Error reason ->
             ServerFrame.Problem
                 {
@@ -644,7 +666,7 @@ module internal AgentRequests =
             let! session = service.Resolve request.session
 
             let reply value =
-                ServerFrame.Reply(HostReply.History(id, text session.id, value))
+                ServerFrame.Reply(id, HostReply.History(text session.id, value))
 
             match request.view with
             | HistoryReadView.RequestPreview offset ->
@@ -753,7 +775,7 @@ module internal AgentRequests =
             (cancellation: CancellationToken).ThrowIfCancellationRequested()
 
             match! service.DeleteSession(target, force, cancellation) with
-            | Ok(session, count) -> return Ok(ServerFrame.Reply(HostReply.Deleted(id, text session, count)))
+            | Ok(session, count) -> return Ok(ServerFrame.Reply(id, HostReply.Deleted(text session, count)))
             | Error refusal ->
                 let code, detail =
                     match refusal with
@@ -799,36 +821,13 @@ module internal AgentRequests =
 
                     return
                         outcome
-                        |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output)))
+                        |> Result.map (fun output -> ServerFrame.Reply(id, HostReply.Settings(output)))
                 })
 
         match request with
         | Request.Message request -> runAsync (fun () -> message service request cancellation)
         | Request.Answer(id, session, question, reply) -> runSync (fun () -> answer service id session question reply)
-        | Request.Control(id, request) ->
-            runAsync (fun () ->
-                match Controls.decide request with
-                | Error reason -> Task.FromResult(Error reason)
-                | Ok(source, action) ->
-                    let keys =
-                        [
-                            yield SessionId source
-                            match action with
-                            | ControlAction.Fork(selector, _) -> yield Selectors.session selector
-                            | _ -> ()
-                        ]
-
-                    let run () = control service id source action
-
-                    match action with
-                    | ControlAction.Stop _ ->
-                        service.ChangeSessionsAsync(
-                            keys,
-                            run,
-                            cancellation = cancellation,
-                            duringCheckout = fun _ -> run ()
-                        )
-                    | _ -> service.ChangeSessionsAsync(keys, run, cancellation = cancellation))
+        | Request.Control(id, request) -> runAsync (fun () -> control service id request cancellation)
         | Request.Rename(id, request) ->
             runAsync (fun () ->
                 service.ChangeSessions(
@@ -839,7 +838,7 @@ module internal AgentRequests =
         | Request.GetSession(id, target) ->
             runSync (fun () ->
                 match service.ReadDetail(SessionId target) with
-                | Some detail -> Ok(ServerFrame.Reply(HostReply.SessionDetail(id, detail)))
+                | Some detail -> Ok(ServerFrame.Reply(id, HostReply.SessionDetail(detail)))
                 | None ->
                     Ok(
                         ServerFrame.Problem
@@ -853,28 +852,28 @@ module internal AgentRequests =
             runSync (fun () ->
                 existingDirectory workdir
                 |> Result.bind (fun directory -> service.ContinueDetail(directory, cancellation))
-                |> Result.map (fun detail -> ServerFrame.Reply(HostReply.SessionDetail(id, detail))))
+                |> Result.map (fun detail -> ServerFrame.Reply(id, HostReply.SessionDetail(detail))))
         | Request.Sessions(id, query) -> runSync (fun () -> Ok(sessions service id query))
         | Request.SubscribeSession(id, session) ->
-            runSync (fun () -> Ok(ServerFrame.Reply(HostReply.Subscribed(id, Some session))))
+            runSync (fun () -> Ok(ServerFrame.Reply(id, HostReply.Subscribed(Some session))))
         | Request.Subscribe(id, target) ->
             runSync (fun () ->
                 let resolved = target |> Option.map service.SubscriptionTarget
-                Ok(ServerFrame.Reply(HostReply.Subscribed(id, resolved |> Option.map text))))
+                Ok(ServerFrame.Reply(id, HostReply.Subscribed(resolved |> Option.map text))))
         | Request.Worktree(id, request) ->
             runAsync (fun () ->
                 task {
                     let! reply = service.WorktreeRequest(request, cancellation)
-                    return Result.map (fun value -> ServerFrame.Reply(HostReply.Worktree(id, value))) reply
+                    return Result.map (fun value -> ServerFrame.Reply(id, HostReply.Worktree(value))) reply
                 })
         | Request.GroupPreset(id, request) ->
             runSync (fun () ->
                 service.GroupPresetRequest request
-                |> Result.map (fun reply -> ServerFrame.Reply(HostReply.GroupPreset(id, reply))))
+                |> Result.map (fun reply -> ServerFrame.Reply(id, HostReply.GroupPreset(reply))))
         | Request.Profile(id, request) ->
             runSync (fun () ->
                 service.ProfileRequest request
-                |> Result.map (fun reply -> ServerFrame.Reply(HostReply.Profile(id, reply))))
+                |> Result.map (fun reply -> ServerFrame.Reply(id, HostReply.Profile(reply))))
         | Request.Group(id, request) ->
             runAsync (fun () ->
                 task {
@@ -882,12 +881,12 @@ module internal AgentRequests =
 
                     return
                         reply
-                        |> Result.map (fun result -> ServerFrame.Reply(HostReply.Group(id, result)))
+                        |> Result.map (fun result -> ServerFrame.Reply(id, HostReply.Group(result)))
                 })
         | Request.HostStatus(id, cursor, size) ->
             runSync (fun () ->
                 service.HostStatus(cursor, size, cancellation)
-                |> Result.map (fun status -> ServerFrame.Reply(HostReply.HostStatus(id, status))))
+                |> Result.map (fun status -> ServerFrame.Reply(id, HostReply.HostStatus(status))))
         | Request.ReadHistory(id, request) -> runSync (fun () -> history service id request)
         | Request.Settings(id, SettingsRequest.Capabilities query) ->
             runSync (fun () ->
@@ -900,16 +899,16 @@ module internal AgentRequests =
                 | None ->
                     service.DraftToolCatalog query.profile
                     |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
-                |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page))))
+                |> Result.map (fun page -> ServerFrame.Reply(id, HostReply.Capabilities(page))))
         | Request.Settings(id, SettingsRequest.Get workdir) ->
             runSync (fun () ->
                 service.GetSettings workdir
-                |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output))))
+                |> Result.map (fun output -> ServerFrame.Reply(id, HostReply.Settings(output))))
         | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
             runAsync (fun () ->
                 task {
                     match! service.UpdateSettings(expected, edits, cancellation) with
-                    | Ok output -> return Ok(ServerFrame.Reply(HostReply.Settings(id, output)))
+                    | Ok output -> return Ok(ServerFrame.Reply(id, HostReply.Settings(output)))
                     | Error SettingsWriteError.Conflict ->
                         return
                             Ok(
@@ -933,7 +932,7 @@ module internal AgentRequests =
                     return
                         models
                         |> Result.map (fun models ->
-                            ServerFrame.Reply(HostReply.AvailableModels(id, { provider = provider; models = models })))
+                            ServerFrame.Reply(id, HostReply.AvailableModels({ provider = provider; models = models })))
                 })
         | Request.Btw(id, session, question) ->
             let completion = service.SideQuestion(session, question, cancellation)
@@ -943,13 +942,13 @@ module internal AgentRequests =
 
                 return
                     answer
-                    |> Result.map (fun text -> ServerFrame.Reply(HostReply.Btw(id, session, text)))
+                    |> Result.map (fun text -> ServerFrame.Reply(id, HostReply.Btw(session, text)))
             }
         | Request.DeleteSession(id, target, force) ->
             runAsync (fun () -> deleteSession service id target force cancellation)
         | Request.QuitAgent id ->
             cancellation.ThrowIfCancellationRequested()
-            Task.FromResult(Ok(ServerFrame.Reply(HostReply.Quitting id)))
+            Task.FromResult(Ok(ServerFrame.Reply(id, HostReply.Quitting)))
 
     let handle (service: AgentService) request cancellation =
         service.UseRequest(cancellation, dispatch service request)

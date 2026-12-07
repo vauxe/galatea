@@ -20,7 +20,7 @@ let private sentId effects =
 let private reply kind id data state =
     let notification =
         if kind = "settings" then
-            ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot data))
+            ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot data))
         else
             (if kind = "history" then
                  HistoryResponseFixtures.notification "s" (id, data)
@@ -134,7 +134,6 @@ let tests =
                         let catalog =
                             { SettingsFixtures.defaults with
                                 provider_models = Map.ofList [ "openai", [ for i in 1..30 -> sprintf "model-%d" i ] ]
-                                model_choices = [ for i in 1..30 -> sprintf "model-%d" i ]
                             }
 
                         let picker =
@@ -519,6 +518,7 @@ let tests =
 
                         let apply state =
                             ClientState.querySettings
+                                None
                                 RequestContext.Default
                                 (SettingsFixtures.update
                                     { SettingsFixtures.defaults with
@@ -537,7 +537,10 @@ let tests =
                         let applying, applyEffects = apply loaded
                         let applyId = sentId applyEffects
                         Expect.isTrue (applying.pending.ContainsKey applyId) "the pending operation owns the save"
-                        Expect.isNone applying.panel.Value.request "saving does not replace the settings read"
+
+                        Expect.isNone
+                            (PanelRouter.activeRequest applying applying.panel.Value)
+                            "saving does not replace the settings read"
 
                         let saved =
                             reply "settings" applyId (json (TestJson.objectValue [ "version", box ("new") ])) applying
@@ -564,7 +567,10 @@ let tests =
                                 ))
                                 retrying
 
-                        Expect.isNone failed.panel.Value.request "failure clears pending marker"
+                        Expect.isNone
+                            (PanelRouter.activeRequest failed failed.panel.Value)
+                            "failure clears pending marker"
+
                         Expect.isFalse (failed.pending.ContainsKey(sentId retryEffects)) "failure finishes the write"
                         Expect.equal failed.notice (Some "conflict") "the write failure stays visible"
 

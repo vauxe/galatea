@@ -43,8 +43,8 @@ module internal StatusPanel =
                 settings.config.model |> Option.filter (fun model -> model.provider = name)
 
             let window =
-                settings.project
-                |> Option.filter (fun model -> model.workdir = workdir && model.provider = name && model.model = slug)
+                ClientState.projectDefaults state workdir
+                |> Option.filter (fun model -> model.provider = name && model.model = slug)
                 |> Option.bind _.context_window
                 |> Option.orElseWith (fun () ->
                     settings.saved
@@ -72,19 +72,15 @@ module internal StatusPanel =
         let settings = state.conversationDefaults
         let defaults = settings |> Option.bind _.saved
 
-        let draftProvider, draftModel, _ =
-            ClientState.draftDefaults state (conversation.Workdir(state.sessions))
+        let provider, model, effort = ClientState.conversationBinding state conversation
 
-        let selectedProvider =
-            session
-            |> Option.bind _.binding.provider
-            |> Option.orElse (conversation.Provider(state.sessions))
-
-        let provider =
-            if session.IsNone then
-                selectedProvider |> Option.orElse draftProvider
-            else
-                selectedProvider
+        let provider, model, effort =
+            match session with
+            | Some snapshot ->
+                snapshot.binding.provider |> Option.orElse provider,
+                Some snapshot.binding.model,
+                snapshot.binding.reasoning_effort
+            | None -> provider, model, effort
 
         let sessionRows =
             [
@@ -150,19 +146,14 @@ module internal StatusPanel =
                     "Alerts", attention (string<int> state.attention.Count)
             ]
 
-        let model, effort, context =
+        let context =
             match session with
-            | Some snapshot -> Some snapshot.binding.model, snapshot.binding.reasoning_effort, Some snapshot.context
+            | Some snapshot -> Some snapshot.context
             | None ->
-                let model = (conversation.Model(state.sessions)) |> Option.orElse draftModel
-
-                let context =
-                    match settings, provider, model with
-                    | Some settings, Some name, Some slug when conversation.session.IsNone ->
-                        draftContext settings (conversation.Workdir(state.sessions)) name slug state
-                    | _ -> None
-
-                model, (conversation.Effort(state.sessions)), context
+                match settings, provider, model with
+                | Some settings, Some name, Some slug when conversation.session.IsNone ->
+                    draftContext settings (conversation.Workdir(state.sessions)) name slug state
+                | _ -> None
 
         let effortValue tier label =
             panelValue (PanelTone.Styled(TerminalTheme.reasoningEffortStyle palette tier)) label
@@ -191,13 +182,8 @@ module internal StatusPanel =
                 for name in Option.toList provider do
                     "Provider", plain name
 
-                for settings in
-                    (defaults
-                     |> Option.filter (fun saved ->
-                         selectedProvider.IsNone && (provider.IsNone || provider = Some saved.provider))
-                     |> Option.toList) do
-                    if provider.IsNone then
-                        (if session.IsSome then "Default provider" else "Provider"), plain settings.provider
+                for settings in defaults |> Option.filter (fun _ -> provider.IsNone) |> Option.toList do
+                    (if session.IsSome then "Default provider" else "Provider"), plain settings.provider
 
                     for key in Option.toList settings.key_env do
                         "API key env", plain key
@@ -394,6 +380,7 @@ module internal StatusPanel =
 
         let conversation = ClientState.conversation state
         let selectedSession = ClientState.selectedSession state
+        let _, model, _ = ClientState.conversationBinding state conversation
 
         let copy key label value = button key label (StatusMsg.Copy value)
 
@@ -410,7 +397,7 @@ module internal StatusPanel =
                 for id in
                     selectedSession
                     |> Option.map _.binding.model
-                    |> Option.orElse (conversation.Model(state.sessions))
+                    |> Option.orElse model
                     |> Option.toList do
                     yield copy "copy-model-id" "Copy model ID" id
             ]

@@ -16,10 +16,15 @@ module internal PanelView =
 
         let discoveryActivity = ModelPicker.discoveryActivity panel state
 
+        let request =
+            PanelRouter.activeRequest state panel
+            |> Option.bind state.pending.TryFind
+            |> Option.map _.request
+
         let activities =
             [
-                for id in Option.toList panel.request do
-                    let activity = PanelWidgets.requestActivity state id
+                for pending in Option.toList request do
+                    let activity = PanelWidgets.requestActivity pending
 
                     if activity <> "Loading…" || discoveryActivity.IsNone then
                         yield activity
@@ -123,6 +128,7 @@ module internal PanelView =
             {
                 state = state
                 panel = panel
+                request = request
                 terminalLink = terminalLink
                 width = bodyWidth
                 height = bodyHeight
@@ -151,9 +157,7 @@ module internal PanelView =
                 picker
             |> render
         | PanelPage.Tools local -> ToolsView.presentation frame width local |> render
-        | PanelPage.Status local ->
-            StatusPanel.view (context PanelMsg.Status) state panel.request.IsSome local
-            |> render
+        | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state request.IsSome local |> render
         | PanelPage.Rename local ->
             let session =
                 ClientState.selectedSession state
@@ -166,7 +170,7 @@ module internal PanelView =
             |> render
         | PanelPage.Leave -> Dialogs.Leave.view (context PanelMsg.Leave) |> render
         | PanelPage.Context local ->
-            ContextPanel.view (context PanelMsg.Context) state panel.request.IsSome local
+            ContextPanel.view (context PanelMsg.Context) state request.IsSome local
             |> render
         | PanelPage.Call local ->
             CallPanel.view palette bodyWidth bodyHeight state panel dismiss read local
@@ -175,7 +179,7 @@ module internal PanelView =
         | PanelPage.Alerts -> AlertsPanel.view (context PanelMsg.Alerts) state panel dismiss read |> render
         | PanelPage.Rewind local -> Rewind.view (context PanelMsg.Rewind) state local |> render
         | PanelPage.Search local ->
-            Search.view (context PanelMsg.Search) panel.request.IsSome dismiss (ClientAction.Copy >> scoped) local
+            Search.view (context PanelMsg.Search) request.IsSome dismiss (ClientAction.Copy >> scoped) local
             |> render
         | PanelPage.Btw local -> Dialogs.Btw.view local |> render
 

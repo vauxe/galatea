@@ -61,12 +61,7 @@ let private state () =
                     "abcd-two", session "abcd-two" "Fix login"
                 ]
         conversations =
-            initial.conversations.Add(
-                "main",
-                ((initial.conversations["main"])
-                 |> ConversationState.bind ("abcd-one")
-                 |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
-            )
+            initial.conversations.Add("main", ConversationState.bind "abcd-one" initial.conversations["main"])
     }
 
 let private spanText (spans: Span list) =
@@ -875,12 +870,16 @@ let private existingTests =
                             }
 
                         let state =
-                            { initial with
-                                conversationDefaults = Some settings
-                            }
+                            initial
+                            |> ClientState.applySettings settings
                             |> ClientState.cacheModels (Some settings) "router" [ stale ]
 
-                        let draft = ClientState.draft state "/project"
+                        let state =
+                            { state with
+                                projectDefaults = Some("/project", Ok overrideModel)
+                            }
+
+                        let draft = ClientConversations.fresh "/project"
 
                         Expect.stringContains
                             (statusText
@@ -915,11 +914,11 @@ let private existingTests =
                         }
 
                     let current =
-                        { initial with
-                            conversationDefaults = Some settings
+                        { ClientState.applySettings settings initial with
+                            projectDefaults = Some("/project", Ok settings.project)
                         }
 
-                    let project = ClientState.draft current "/project"
+                    let project = ClientConversations.fresh "/project"
 
                     let render draft =
                         statusText
@@ -931,7 +930,10 @@ let private existingTests =
 
                     let changed =
                         project
-                        |> ConversationState.modelChoice (BindingChoice.Explicit "deepseek-reasoner")
+                        |> ConversationState.editDraft (fun draft ->
+                            { draft with
+                                model = Some "deepseek-reasoner"
+                            })
 
                     Expect.stringContains
                         (render changed)
@@ -939,7 +941,8 @@ let private existingTests =
                         "picker resolves a smaller model"
 
                     let saved =
-                        changed |> ConversationState.providerChoice (BindingChoice.Explicit "openai")
+                        changed
+                        |> ConversationState.editDraft (fun draft -> { draft with provider = Some "openai" })
 
                     Expect.stringContains
                         (render saved)

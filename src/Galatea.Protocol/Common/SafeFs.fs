@@ -23,10 +23,6 @@ module internal SafeFs =
         extern int close(int fd)
 
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
-    extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
-
-
-    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int private renameat(
         int parent,
         [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
@@ -72,7 +68,7 @@ module internal SafeFs =
         |> checkDescriptor
         |> regularStream
 
-    let withParent directoryPath (parts: string array) create action =
+    let withParent directoryPath (parts: string array) action =
         let flags = Galatea.UnixFileStatus.openFlags ()
         // Ancestors only need search permission. Linux O_PATH and Darwin O_SEARCH supply a dirfd for openat.
         let parentFlags = flags.search ||| flags.openDirectory
@@ -84,16 +80,8 @@ module internal SafeFs =
             for index in 0 .. parts.Length - 2 do
                 let segment = parts[index]
 
-                let openSegment () =
+                let next =
                     Galatea.UnixFileStatus.openat (parent, segment, parentFlags ||| flags.noFollow)
-
-                let mutable next = openSegment ()
-
-                if next < 0 && Marshal.GetLastPInvokeError() = 2 && create then
-                    if mkdirat (parent, segment, 0o777u) <> 0 && Marshal.GetLastPInvokeError() <> 17 then
-                        fail "create directory" (Marshal.GetLastPInvokeError())
-
-                    next <- openSegment ()
 
                 if next < 0 then
                     let code = Marshal.GetLastPInvokeError()
@@ -112,7 +100,7 @@ module internal SafeFs =
         finally
             NativeFile.close parent |> ignore
 
-    let withFileParent (path: string) create action =
+    let withFileParent (path: string) action =
         if
             not (Path.IsPathFullyQualified path)
             || Path.GetFullPath path <> path
@@ -121,7 +109,7 @@ module internal SafeFs =
         then
             invalidArg (nameof path) "Expected a normalized absolute file path."
 
-        withParent "/" (path.Substring(1).Split('/')) create action
+        withParent "/" (path.Substring(1).Split('/')) action
 
     let private sync = Galatea.UnixFileStatus.sync
 
@@ -155,7 +143,7 @@ module internal SafeFs =
 
                 reraise ()
 
-    let private withTemporary parent createMode action =
+    let private replace parent name (bytes: byte[]) mode commit =
         let temporary = Guid.NewGuid().ToString("N") + ".galatea.tmp"
         let flags = Galatea.UnixFileStatus.openFlags ()
 
@@ -168,7 +156,7 @@ module internal SafeFs =
                  ||| flags.create
                  ||| flags.exclusive
                  ||| flags.noFollow)
-                createMode
+                0o600
 
         if fd < 0 then
             fail "create temporary file" (Marshal.GetLastPInvokeError())
@@ -186,7 +174,7 @@ module internal SafeFs =
 
         let mutable published = false
 
-        let publish name =
+        let publish () =
             if not (stillOwned ()) then
                 raise (IOException "Prepared temporary file changed before publication.")
 
@@ -201,7 +189,10 @@ module internal SafeFs =
             published <- true
 
         try
-            let result = action output created publish
+            output.Write bytes
+            output.Flush true
+            File.SetUnixFileMode(output.SafeFileHandle, mode)
+            let result = commit publish
             result, published
         finally
             if
@@ -211,38 +202,6 @@ module internal SafeFs =
                 && Marshal.GetLastPInvokeError() <> 2
             then
                 fail "remove temporary file" (Marshal.GetLastPInvokeError())
-
-    let private replace parent name (bytes: byte[]) mode commit =
-        withTemporary parent 0o600 (fun output _ publish ->
-            output.Write bytes
-            output.Flush true
-            File.SetUnixFileMode(output.SafeFileHandle, mode)
-            commit (fun () -> publish name))
-
-    let syncWorkspaceParent parent =
-        let fd =
-            Galatea.UnixFileStatus.openat (parent, ".", (Galatea.UnixFileStatus.openFlags ()).openDirectory)
-
-        // Search and write permission suffice for publication in a workspace.
-        if fd >= 0 then
-            try
-                sync fd
-            finally
-                NativeFile.close fd |> ignore
-        elif Marshal.GetLastPInvokeError() <> 13 then
-            fail "open directory for sync" (Marshal.GetLastPInvokeError())
-
-    /// The caller syncs the pinned parent after leaving its commit gate.
-    let replaceAt parent name bytes mode commit =
-        // An empty mode probe lets the kernel apply the current umask and directory defaults.
-        // Never change the host's process-wide umask or write content into the probe.
-        let finalMode =
-            mode
-            |> Option.defaultWith (fun () ->
-                withTemporary parent 0o666 (fun _ created _ -> enum<UnixFileMode>(int created.mode &&& 0o666))
-                |> fst)
-
-        replace parent name bytes finalMode commit |> fst
 
     let replaceFile (path: string) bytes mode commit =
         withSyncDirectory (parentDirectory path) (fun parent ->

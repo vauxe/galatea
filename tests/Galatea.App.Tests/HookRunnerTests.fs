@@ -12,12 +12,8 @@ open Galatea.App.Tools
 
 let private session = SessionId "session"
 
-let private call =
-    {
-        id = "call"
-        name = "edit"
-        arguments = """{"path":"file.txt"}"""
-    }
+let private toolName = "edit"
+let private arguments = """{"path":"file.txt"}"""
 
 let private write command timeout =
     {
@@ -62,16 +58,19 @@ let tests =
                             Expect.equal (value "workdir") "/work" "directory"
                             action root
 
-                        inspect (HookEvent.PreToolUse(session, Some "/work", call)) "pre_tool_use" (fun root ->
-                            Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
+                        inspect
+                            (HookEvent.PreToolUse(session, Some "/work", toolName, arguments))
+                            "pre_tool_use"
+                            (fun root ->
+                                Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
 
-                            Expect.equal
-                                (root.GetProperty("tool_input").GetProperty("path").GetString())
-                                "file.txt"
-                                "JSON input carries its type")
+                                Expect.equal
+                                    (root.GetProperty("tool_input").GetProperty("path").GetString())
+                                    "file.txt"
+                                    "JSON input carries its type")
 
                         inspect
-                            (HookEvent.PostToolUse(session, Some "/work", call, Outcome.Failed "error"))
+                            (HookEvent.PostToolUse(session, Some "/work", toolName, arguments, Outcome.Failed "error"))
                             "post_tool_use"
                             (fun root ->
                                 let outcome = root.GetProperty("outcome")
@@ -134,7 +133,9 @@ let tests =
                                     }
 
                             let! outcome =
-                                runner (HookEvent.PreToolUse(session, Some directory, call)) CancellationToken.None
+                                runner
+                                    (HookEvent.PreToolUse(session, Some directory, toolName, arguments))
+                                    CancellationToken.None
 
                             match outcome with
                             | HookOutcome.Block reason -> Expect.stringContains reason "setsid" "operator diagnostic"
@@ -219,7 +220,7 @@ let tests =
                                             preToolUse = scripts
                                         }
 
-                                let event = HookEvent.PreToolUse(session, Some directory, call)
+                                let event = HookEvent.PreToolUse(session, Some directory, toolName, arguments)
                                 let! result = runner event CancellationToken.None
 
                                 Expect.equal
@@ -297,7 +298,7 @@ let tests =
                                     {
                                         spec =
                                             {
-                                                name = call.name
+                                                name = toolName
                                                 description = ""
                                                 schema = "{}"
                                             }
@@ -321,16 +322,18 @@ let tests =
                                     }
 
                                 let! blocked =
-                                    (HookRunner.decorate config adapter).run
-                                        context
-                                        call.arguments
-                                        CancellationToken.None
+                                    HookRunner.runTool config adapter context arguments CancellationToken.None
 
                                 Expect.equal blocked.outcome (Outcome.Denied "blocked") "pre-tool denial"
                                 Expect.equal executions 0 "the underlying tool did not run"
 
-                                let allowed = HookRunner.decorate { config with preToolUse = [] } adapter
-                                let! finished = allowed.run context call.arguments CancellationToken.None
+                                let! finished =
+                                    HookRunner.runTool
+                                        { config with preToolUse = [] }
+                                        adapter
+                                        context
+                                        arguments
+                                        CancellationToken.None
 
                                 Expect.equal
                                     finished.outcome

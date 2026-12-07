@@ -29,20 +29,6 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
         |> List.map (fun t -> t.spec.name, t)
         |> Map.ofList
 
-    static member Find(adapters: Map<string, ToolAdapter>, name) =
-        match name with
-        | BuiltInTool.AgentManage
-        | BuiltInTool.AgentSpawn
-        | BuiltInTool.AgentSend -> Some(ToolKind.Agent, None)
-        | BuiltInTool.GroupRead
-        | BuiltInTool.GroupPost
-        | BuiltInTool.TaskStop
-        | BuiltInTool.ToolSearch
-        | BuiltInTool.SessionQuery
-        | BuiltInTool.Todo
-        | BuiltInTool.AskUser -> Some(ToolKind.Harness, None)
-        | _ -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
-
     member _.WorktreeWritable wt =
         defaultArg activeWorktree (fun _ -> true) wt
 
@@ -78,8 +64,9 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
         this.Select(session.settings, session.parent.IsSome)
 
 module internal HostTools =
-    let builtins =
+    let private builtInCatalog =
         [
+            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentSpawn
                 description =
@@ -87,12 +74,14 @@ module internal HostTools =
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}"""
             }
+            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentSend
                 description = "Send a follow-up to an open private child. Set wait to yield for the reply."
                 schema =
                     """{"type":"object","properties":{"wait":{"type":"boolean"},"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"]}"""
             }
+            ToolKind.Agent,
             {
                 name = BuiltInTool.AgentManage
                 description =
@@ -100,11 +89,13 @@ module internal HostTools =
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":["string","null"]}},"required":["action","session"]}"""
             }
+            ToolKind.Harness,
             {
                 name = BuiltInTool.TaskStop
                 description = "Stop a background task."
                 schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"""
             }
+            ToolKind.Harness,
             {
                 name = BuiltInTool.AskUser
                 description =
@@ -112,28 +103,44 @@ module internal HostTools =
                 schema =
                     """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}"""
             }
+            ToolKind.Harness,
             {
                 name = BuiltInTool.Todo
                 description = "Replace the Session checklist."
                 schema =
                     """{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Replace the whole checklist in order. Supply 0 to 12 items. Use [] to clear it.","items":{"type":"object","additionalProperties":false,"required":["title","status"],"properties":{"title":{"type":"string","description":"A nonblank single-line title of at most 200 UTF-8 bytes."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"]}}}}}}"""
             }
+            ToolKind.Harness,
             {
                 name = BuiltInTool.GroupPost
                 description =
-                    "Post a timeline message and optionally wake members in the requested order. Set wait to yield after the batch, including when posting a note."
+                    "Post a timeline message and optionally wake the named members. Set wait to yield after the batch, including when posting a note."
                 schema =
-                    """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"order":{"enum":["parallel","serial"]},"wait":{"type":"boolean"}},"required":["message"]}"""
+                    """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"wait":{"type":"boolean"}},"required":["message"]}"""
             }
+            ToolKind.Harness,
             {
                 name = BuiltInTool.GroupRead
                 description = "Read Group history without moving your unread cursor."
                 schema =
                     """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"seqs":{"type":"array","items":{"type":"integer","minimum":0}}},"required":[]}"""
             }
-            ToolSearch.spec
-            SessionQuery.spec
+            ToolKind.Harness, ToolSearch.spec
+            ToolKind.Harness, SessionQuery.spec
         ]
+
+    let builtins = builtInCatalog |> List.map snd
+
+    let private builtInKinds =
+        builtInCatalog |> List.map (fun (kind, spec) -> spec.name, kind) |> Map.ofList
+
+    let builtInNames = builtInKinds |> Map.keys |> Set.ofSeq
+    let usesLeafSlot name = not (builtInKinds.ContainsKey name)
+
+    let find (adapters: Map<string, ToolAdapter>) name =
+        match builtInKinds.TryFind name with
+        | Some kind -> Some(kind, None)
+        | None -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
 
     let isGroupMutation name = name = BuiltInTool.GroupPost
 
@@ -169,9 +176,6 @@ module internal HostTools =
                     None)
 
         Loop.offered isChild builtins tools settings
-
-    let builtInNames = builtins |> List.map _.name |> Set.ofList
-    let usesLeafSlot (name: string) = not (builtInNames.Contains name)
 
     let reasoningEffort tool (root: JsonElement) =
         match root.TryGetProperty "reasoning_effort" with
@@ -425,19 +429,19 @@ module internal HostTools =
                         })
 
             match subject with
-            | Error message -> return Decision.Deny message, None, Target.Nothing
+            | Error message -> return Decision.Deny message, Target.Nothing
             | Ok _ when current.parent.IsSome && BuiltInTool.delegation.Contains call.name ->
-                return Decision.Deny "Only a Root Session can delegate to children.", None, Target.Nothing
+                return Decision.Deny "Only a Root Session can delegate to children.", Target.Nothing
             | Ok _ when
                 BuiltInTool.isGroup call.name
                 && not (available (store.GroupMember current.id) call.name)
                 ->
-                return Decision.Deny "This Group tool is unavailable to the Session.", None, Target.Nothing
+                return Decision.Deny "This Group tool is unavailable to the Session.", Target.Nothing
             | Ok _ when
                 call.name = BuiltInTool.ToolSearch
                 && (ToolSearch.deferred config.deferredMcpThreshold adapters current.settings).IsNone
                 ->
-                return Decision.Deny ToolSearch.unavailable, None, Target.Nothing
+                return Decision.Deny ToolSearch.unavailable, Target.Nothing
             | Ok _ when
                 not (
                     call.name = BuiltInTool.ToolSearch
@@ -445,24 +449,24 @@ module internal HostTools =
                     || current.settings.tools.Contains call.name
                 )
                 ->
-                return Decision.Deny "This tool is not selected for the Session.", None, Target.Nothing
+                return Decision.Deny "This tool is not selected for the Session.", Target.Nothing
             | Ok {
                      target = Target.Command(CommandScope.Unsandboxed, _)
                  } when current.parent.IsSome ->
-                return Decision.Deny "Child sessions cannot use unsandboxed shell.", None, Target.Nothing
+                return Decision.Deny "Child sessions cannot use unsandboxed shell.", Target.Nothing
             | Ok {
                      target = Target.Command(CommandScope.NetworkSandbox, _)
                  } when current.parent.IsSome ->
-                return Decision.Deny "Child sessions cannot use network-enabled shell.", None, Target.Nothing
+                return Decision.Deny "Child sessions cannot use network-enabled shell.", Target.Nothing
             | Ok {
                      target = Target.Path _ | Target.Command _
                  } when current.settings.workspace = Workspace.None ->
-                return Decision.Deny "This Session has no workspace.", None, Target.Nothing
+                return Decision.Deny "This Session has no workspace.", Target.Nothing
             | Ok subject when hostScopeDisabled config subject.target ->
-                return Decision.Deny hostScopeDisabledReason, None, subject.target
+                return Decision.Deny hostScopeDisabledReason, subject.target
             | Ok subject ->
 
-                let! decision, usage =
+                let! decision =
                     task {
                         let! scope =
                             permissionScope config current (store.SessionDirectory current.id) cancellation
@@ -510,7 +514,7 @@ module internal HostTools =
                                 | _ -> Ok(Permissions.decide current.settings.mode (config.rules ()) scope subject)),
                             classifier
                         with
-                        | Ok Decision.Classify, None -> return Decision.Ask, None
+                        | Ok Decision.Classify, None -> return Decision.Ask
                         | Ok Decision.Classify, Some classify ->
                             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             timeout.CancelAfter config.classifierTimeout
@@ -567,12 +571,16 @@ module internal HostTools =
                                         return Error "The classifier was cancelled or timed out."
                                 }
 
-                            return Loop.classified verdict
-                        | Ok decision, _ -> return decision, None
-                        | Error reason, _ -> return Decision.Deny reason, None
+                            return
+                                match verdict with
+                                | Ok(Verdict.Allow, _) -> Decision.Allow
+                                | Ok(Verdict.Block, _)
+                                | Error _ -> Decision.Ask
+                        | Ok decision, _ -> return decision
+                        | Error reason, _ -> return Decision.Deny reason
                     }
 
-                return decision, usage, subject.target
+                return decision, subject.target
         }
 
     /// Waits for completion, the inline deadline, or an interrupt, then answers the call exactly once.
@@ -588,10 +596,8 @@ module internal HostTools =
 
             return
                 match waitEnded record.id with
-                | Report.Inline outcome -> TaskReply.Finished outcome
-                | Report.Background
-                | Report.Notify _
-                | Report.None -> TaskReply.Started(record.id, record.output)
+                | Some outcome -> TaskReply.Finished outcome
+                | None -> TaskReply.Started(record.id, record.output)
         }
 
     let recentPaths (adapters: Map<string, ToolAdapter>) directory sessionDirectory path =

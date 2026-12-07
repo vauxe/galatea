@@ -57,10 +57,7 @@ let defaults: SettingsSnapshot =
         provider_models = Map.empty
         provider_readiness = Map.empty
         default_chatgpt = None
-        preset_env_present = []
         project = None
-        model_choices = []
-        reasoning_choices = []
         restart_required = false
         notices = None
     }
@@ -107,10 +104,6 @@ let snapshot (overrides: JsonElement) =
 
     { snapshot with
         config = { snapshot.config with model = model }
-        provider_models =
-            match model with
-            | Some model -> Map.ofList [ model.provider, snapshot.model_choices ]
-            | None -> Map.empty
     }
 
 let json (overrides: string) =

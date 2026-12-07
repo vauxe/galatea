@@ -236,8 +236,7 @@ module internal TranscriptPane =
 
         match state.activeGroup with
         | _ when not state.connected || not reader.Follow -> None
-        | Some group when ClientState.runningGroupMembers group > 0 && group.streams.IsEmpty ->
-            Some(struct ("Working…", Spinning))
+        | Some group when ClientState.runningGroupMembers group > 0 -> Some(struct ("Working…", Spinning))
         | Some _ -> None
         | None when ClientState.hasPendingCancel state.selected state -> Some(struct ("Stopping…", Spinning))
         | None when view.shellMode -> None
@@ -405,10 +404,12 @@ module internal TranscriptPane =
     let private landingHero (palette: TerminalPalette) (snapshot: ClientSnapshot) focusable =
         let view = ClientState.conversation snapshot
 
+        let _, model, effort = ClientState.conversationBinding snapshot view
+
         let model, effort =
             match ClientState.selectedSession snapshot with
             | Some session -> Some session.binding.model, session.binding.reasoning_effort
-            | None -> (view.Model(snapshot.sessions)), (view.Effort(snapshot.sessions))
+            | None -> model, effort
 
         let span color text =
             Ui.span text (TerminalTheme.foreground color)
@@ -604,7 +605,7 @@ module internal TranscriptPane =
                 | Some group ->
                     let cid = group.snapshot.group_id
 
-                    if group.historyRequest.IsSome then
+                    if ClientGroups.historyPending cid snapshot then
                         yield Ui.text "Loading group messages…"
                     else
                         match ClientGroups.historyFailure cid snapshot with

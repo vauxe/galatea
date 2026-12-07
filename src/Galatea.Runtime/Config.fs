@@ -351,12 +351,12 @@ module Config =
     let secretEnvironment (config: HostConfiguration) =
         [
             for KeyValue(_, definition) in config.providers do
-                match definition.auth with
-                | ProviderAuth.ApiKeyEnv name -> name
+                match definition with
+                | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) -> name
                 | _ -> ()
             for mount in config.mcp do
                 match mount.transport with
-                | McpMountTransport.Http(_, _, Some(McpAuth.Environment name)) -> name
+                | McpMountTransport.Http(_, _, Some(CredentialSource.Environment name)) -> name
                 | _ -> ()
         ]
         |> List.map (fun name -> name.ToUpperInvariant())
@@ -414,10 +414,8 @@ module Config =
                         let! auth =
                             auth
                             |> traverseOption (function
-                                | CredentialSource.Environment name when environmentName name ->
-                                    Ok(McpAuth.Environment name)
-                                | CredentialSource.File file when Path.IsPathFullyQualified file ->
-                                    Ok(McpAuth.File file)
+                                | CredentialSource.Environment name as source when environmentName name -> Ok source
+                                | CredentialSource.File file as source when Path.IsPathFullyQualified file -> Ok source
                                 | _ -> fail (path + ".auth") "needs one environment name or absolute token-file path.")
 
                         return McpMountTransport.Http(HostLimits.mcpMessageBytes, url, auth)

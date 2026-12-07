@@ -18,7 +18,7 @@ let tests =
     testList
         "protocol schema/unit"
         [
-            testCase "resolved ProviderSettings round-trip with the v4 wire fields"
+            testCase "resolved ProviderSettings round-trip with the wire fields"
             <| fun () ->
                 let settings = SettingsFixtures.defaults.saved.Value
                 let codec = ProtocolCodecs.providerSettings
@@ -116,11 +116,11 @@ let tests =
                     reject (ServerFrame.Event(HostEvent.Message message))
 
                     reject (
-                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "q", "s", "record-placeholder", 1L))
+                        ServerFrame.Reply("q", HostReply.Accepted(AdmissionKind.Message, "s", "record-placeholder", 1L))
                     )
 
                     reject (
-                        ServerFrame.Reply(HostReply.History("q", "s", HistoryResponseFixtures.page [ message ] [] None))
+                        ServerFrame.Reply("q", HostReply.History("s", HistoryResponseFixtures.page [ message ] [] None))
                     )
 
             testCase "request, session and host errors round-trip their one owner"
@@ -359,7 +359,7 @@ let tests =
                     let raw = page [ for i in 1..count -> TestJson.text (string<int> i) ]
 
                     match receive raw with
-                    | Ok(ServerFrame.Reply(HostReply.Capabilities _)) ->
+                    | Ok(ServerFrame.Reply(_, HostReply.Capabilities _)) ->
                         Expect.isTrue expected "within schema and wire limit"
                     | Error(ClientReadError.InvalidReply(id, _)) ->
                         Expect.equal (expected, id) (false, "q") "correlated refusal"
@@ -416,7 +416,7 @@ let tests =
                         }
 
                     Expect.equal
-                        (Response.matches req (ServerFrame.Reply(HostReply.Group("q", GroupReply.History page))))
+                        (Response.matches req (ServerFrame.Reply("q", HostReply.Group(GroupReply.History page))))
                         expected
                         "only monotone pages settle the read"
 
@@ -429,7 +429,7 @@ let tests =
                 checkPage 2L [] None true
 
                 let history messages tasks =
-                    ServerFrame.Reply(HostReply.History("q", "A", HistoryResponseFixtures.page messages tasks None))
+                    ServerFrame.Reply("q", HostReply.History("A", HistoryResponseFixtures.page messages tasks None))
 
                 for request, frame in
                     [
@@ -437,8 +437,8 @@ let tests =
                         read, history [] [ task ]
                         Request.Group("q", GroupRequest.History("A", None)),
                         ServerFrame.Reply(
+                            "q",
                             HostReply.Group(
-                                "q",
                                 GroupReply.History
                                     {
                                         group_id = "A"
@@ -474,12 +474,17 @@ let tests =
                     | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "q" "reject entire reply"
                     | other -> failtestf "foreign row accepted %O" other
 
-                for group, session, handle in [ "A", None, "user"; "B", Some "other", "user"; "B", None, "wrong" ] do
-                    let frame =
-                        ServerFrame.Event(HostEvent.GroupMessage(group, session, handle, groupMessage))
+                let frame = ServerFrame.Event(HostEvent.GroupMessage groupMessage)
+                let encoded = Protocol.encode frame
+                Expect.equal (receive encoded) (Ok frame) "matching Group message round-trips"
 
-                    Expect.isFalse (Response.consistent frame) "foreign live row"
-                    Expect.isError (receive (Protocol.encode frame)) "reject entire event"
+                use document = JsonDocument.Parse encoded
+                let data = document.RootElement.GetProperty "data"
+
+                Expect.equal
+                    (data.GetRawText())
+                    (JsonCodec.encodeToString ProtocolCodecs.groupMessage groupMessage)
+                    "the event data is the message itself"
 
                 Expect.throwsT<ArgumentException>
                     (fun () -> Protocol.encode (ServerFrame.Event(HostEvent.TurnFinished("A", ""))) |> ignore)
@@ -487,10 +492,10 @@ let tests =
 
             testCase "a matching request ID cannot acknowledge a different target"
             <| fun () ->
-                let reply = ServerFrame.Reply(HostReply.Subscribed("i", Some "other"))
+                let reply = ServerFrame.Reply("i", HostReply.Subscribed(Some "other"))
                 Expect.isFalse (Response.matches (Request.Subscribe("i", Some "session")) reply) "wrong subscription"
                 Expect.isTrue (Response.matches (Request.Subscribe("i", Some "other")) reply) "matching subscription"
-                let deleted = ServerFrame.Reply(HostReply.Deleted("i", "other", 1))
+                let deleted = ServerFrame.Reply("i", HostReply.Deleted("other", 1))
                 Expect.isFalse (Response.matches (Request.DeleteSession("i", "session", true)) deleted) "wrong deletion"
 
                 let list =
@@ -510,7 +515,7 @@ let tests =
                     }
 
                 let page entries =
-                    ServerFrame.Reply(HostReply.Sessions("i", SessionPage.create entries None))
+                    ServerFrame.Reply("i", HostReply.Sessions(SessionPage.create entries None))
 
                 Expect.isTrue (Response.matches list (page [])) "target absent"
                 Expect.isTrue (Response.matches list (page [ entry "session" ])) "exact row"

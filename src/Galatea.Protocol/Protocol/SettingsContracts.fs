@@ -349,10 +349,7 @@ type SettingsSnapshot =
         provider_models: Map<string, string list>
         provider_readiness: Map<string, ProviderReadiness>
         default_chatgpt: ChatGptReadiness option
-        preset_env_present: string list
         project: ProjectSettings option
-        model_choices: string list
-        reasoning_choices: string list
         restart_required: bool
         notices: string list option
     }

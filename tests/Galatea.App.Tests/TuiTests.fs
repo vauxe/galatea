@@ -39,11 +39,11 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
                         | Some(Ok notification) ->
                             let id =
                                 match notification with
-                                | ServerFrame.Reply(HostReply.Accepted(_, id, _, _, _))
-                                | ServerFrame.Reply(HostReply.Sessions(id, _))
-                                | ServerFrame.Reply(HostReply.Capabilities(id, _))
-                                | ServerFrame.Reply(HostReply.Renamed(id, _))
-                                | ServerFrame.Reply(HostReply.History(id, _, _)) -> Some id
+                                | ServerFrame.Reply(id, HostReply.Accepted(_, _, _, _))
+                                | ServerFrame.Reply(id, HostReply.Sessions(_))
+                                | ServerFrame.Reply(id, HostReply.Capabilities(_))
+                                | ServerFrame.Reply(id, HostReply.Renamed(_))
+                                | ServerFrame.Reply(id, HostReply.History(_, _)) -> Some id
                                 | ServerFrame.Problem problem -> problem.id
                                 | _ -> None
 
@@ -248,7 +248,7 @@ let tests =
 
                         let confirmed, receiptEffects =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Renamed(id, "s"))))
+                                (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Renamed("s"))))
                                 pending
 
                         Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
@@ -379,9 +379,9 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        "one",
                                         HostReply.Accepted(
                                             AdmissionKind.Message,
-                                            "one",
                                             (SessionTarget.ofSelector "main"),
                                             "input",
                                             1L
@@ -459,7 +459,7 @@ let tests =
                         let _, late =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "one", "s", "i", 1L))
+                                    ServerFrame.Reply("one", HostReply.Accepted(AdmissionKind.Message, "s", "i", 1L))
                                 ))
                                 refused
 
@@ -529,13 +529,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(
-                                            AdmissionKind.Message,
-                                            "while-running",
-                                            "s",
-                                            "next-input",
-                                            2L
-                                        )
+                                        "while-running",
+                                        HostReply.Accepted(AdmissionKind.Message, "s", "next-input", 2L)
                                     )
                                 ))
                                 pending
@@ -700,10 +695,7 @@ let tests =
                         let chosen, _ = act (ClientAction.SetBinding(None, None, Some "high")) initial
                         let changed, _ = act (ClientAction.SetBinding(Some "/project", None, None)) chosen
 
-                        Expect.equal
-                            ((ClientState.conversation changed).Effort(changed.sessions))
-                            (Some "high")
-                            "local choice remains"
+                        Expect.equal (QueryResponseFixtures.effort changed) (Some "high") "local choice remains"
 
                         let bound, _ =
                             (ClientTransition.update 0L)
@@ -913,7 +905,8 @@ let tests =
                             observed
                             |> receive (
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, session.session, "control-" + id, 0L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, session.session, "control-" + id, 0L)
                                 )
                             )
 
@@ -976,7 +969,7 @@ let tests =
                                     "wire encoding preserves the typed control"
                             | _ -> failtest "Expected a typed binding control."
 
-                    testCase "accepted panel control clears loading while keeping later state authoritative"
+                    testCase "accepted panel control settles independently of the shared settings read"
                     <| fun _ ->
                         let bound, _ =
                             (ClientTransition.update 0L)
@@ -984,16 +977,17 @@ let tests =
                                 (ClientState.create "/tmp" "main")
 
                         let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) bound
+                        let readId = (PanelRouter.activeRequest opened opened.panel.Value).Value
 
                         let requesting, effects =
-                            ClientState.sendControl
-                                (fun session ->
-                                    ControlRequest.Bind(
-                                        session,
-                                        { BindingRequest.empty with
-                                            tools = Some [ "open" ]
-                                        }
-                                    ))
+                            ClientState.sendControlRequest
+                                (Some opened.panel.Value.scope)
+                                (ControlRequest.Bind(
+                                    "s",
+                                    { BindingRequest.empty with
+                                        tools = Some [ "open" ]
+                                    }
+                                ))
                                 opened
 
                         let id =
@@ -1002,36 +996,52 @@ let tests =
                                 | ClientEffect.Send request -> Some(Request.id request)
                                 | _ -> None)
 
-                        Expect.equal requesting.panel.Value.request (Some id) "settings shows pending admission"
+                        Expect.equal
+                            (PanelRouter.activeRequest requesting requesting.panel.Value)
+                            (Some id)
+                            "settings shows pending admission"
 
                         let accepted, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Control, id, "s", "control-input", 9L)
+                                        id,
+                                        HostReply.Accepted(AdmissionKind.Control, "s", "control-input", 9L)
                                     )
                                 ))
                                 requesting
 
-                        Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
+                        Expect.isFalse (accepted.pending.ContainsKey id) "admission retires the panel control"
+
+                        Expect.equal
+                            (PanelRouter.activeRequest accepted accepted.panel.Value)
+                            (Some readId)
+                            "the shared settings read remains in flight"
 
                         Expect.equal
                             (accepted.sessions.detail "s").Value.binding
                             session.binding
                             "receipt does not invent a resulting binding"
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(readId, HostReply.Settings(SettingsFixtures.defaults))
+                                ))
+                                accepted
+
+                        Expect.isNone (PanelRouter.activeRequest loaded loaded.panel.Value) "the shared read settles"
                     testCase "saved settings seed only unbound choices"
                     <| fun _ ->
                         let state = ClientState.create "/tmp" "main"
-                        let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
+
+                        let loading, reads = ClientTransition.update 0L ClientEvent.LoadConfiguration state
 
                         let awaiting, effects =
-                            ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
+                            act (ClientAction.SetBinding(None, Some "personal", None)) loading
 
-                        let id =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
-                                | _ -> None)
+                        Expect.isEmpty effects "changing the draft model does not read configuration"
+                        let id, _ = sentSettings reads
 
                         use response =
                             JsonDocument.Parse "{\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
@@ -1040,30 +1050,25 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                        id,
+                                        HostReply.Settings(SettingsFixtures.snapshot response.RootElement)
                                     )
                                 ))
                                 awaiting
 
-                        Expect.equal
-                            ((ClientState.conversation learned).Model(learned.sessions))
-                            (Some "personal")
-                            "user choice remains"
+                        Expect.equal (QueryResponseFixtures.model learned) (Some "personal") "user choice remains"
 
                         Expect.equal
-                            ((ClientState.conversation learned).Effort(learned.sessions))
+                            (QueryResponseFixtures.effort learned)
                             (Some "medium")
                             "missing choice uses saved defaults"
 
                         let fresh, _ = act (ClientAction.NewSession "another") learned
 
-                        Expect.equal
-                            ((ClientState.conversation fresh).Model(fresh.sessions))
-                            (Some "later")
-                            "new draft uses the saved model"
+                        Expect.equal (QueryResponseFixtures.model fresh) (Some "later") "new draft uses the saved model"
 
                         Expect.equal
-                            ((ClientState.conversation fresh).Effort(fresh.sessions))
+                            (QueryResponseFixtures.effort fresh)
                             (Some "medium")
                             "new effort uses the saved default"
                     testCase "project defaults are displayed without becoming explicit first-message overrides"
@@ -1092,8 +1097,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             SettingsFixtures.snapshot (
                                                 projectDefaults "/project" "project-model" "high"
                                             )
@@ -1103,14 +1108,11 @@ let tests =
                                 loading
 
                         Expect.equal
-                            ((ClientState.conversation loaded).Model(loaded.sessions))
+                            (QueryResponseFixtures.model loaded)
                             (Some "project-model")
                             "project model is shown"
 
-                        Expect.equal
-                            ((ClientState.conversation loaded).Effort(loaded.sessions))
-                            (Some "high")
-                            "project effort is shown"
+                        Expect.equal (QueryResponseFixtures.effort loaded) (Some "high") "project effort is shown"
 
                         Expect.equal
                             loaded.conversationDefaults.Value.saved.Value.model
@@ -1144,8 +1146,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
                                         )
                                     )
@@ -1166,20 +1168,20 @@ let tests =
                             "new directory receives its own query"
 
                         Expect.equal
-                            ((ClientState.conversation moved).Model(moved.sessions))
+                            (QueryResponseFixtures.model moved)
                             (Some "personal-model")
                             "explicit model survives directory change"
 
                         Expect.isNone
-                            ((ClientState.conversation moved).Effort(moved.sessions))
+                            (QueryResponseFixtures.effort moved)
                             "old automatic effort is cleared while loading"
 
                         let refreshed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
                                         )
                                     )
@@ -1187,12 +1189,12 @@ let tests =
                                 moved
 
                         Expect.equal
-                            ((ClientState.conversation refreshed).Model(refreshed.sessions))
+                            (QueryResponseFixtures.model refreshed)
                             (Some "personal-model")
                             "query preserves explicit model"
 
                         Expect.equal
-                            ((ClientState.conversation refreshed).Effort(refreshed.sessions))
+                            (QueryResponseFixtures.effort refreshed)
                             (Some "high")
                             "query refreshes automatic effort"
 
@@ -1228,9 +1230,7 @@ let tests =
                                 (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")))
                                 picker
 
-                        Expect.isNone
-                            ((ClientState.conversation cleared).Effort(cleared.sessions))
-                            "non-reasoning model clears project effort"
+                        Expect.isNone (QueryResponseFixtures.effort cleared) "non-reasoning model clears project effort"
 
                         let _, effects =
                             ClientDrafts.beginMessage cleared.selected "reset" "hello" MessageOrigin.Composer cleared
@@ -1242,76 +1242,91 @@ let tests =
                                 (Galatea.Protocol.Change.Clear)
                                 "explicit null suppresses inheritance at admission"
                         | _ -> failtest "Expected draft selector"
-                    testCase "late defaults stay with their originating draft and latest directory query"
+                    testCase "the active draft keeps its defaults across late directory replies"
                     <| fun _ ->
-                        let initial = ClientState.create "/first" "main"
+                        let load state =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration state
 
-                        let loading, effects =
-                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+                        let receive frame state =
+                            ClientTransition.update 0L (ClientEvent.Received frame) state |> fst
 
+                        let configure id workdir model state =
+                            let snapshot = SettingsFixtures.snapshot (projectDefaults workdir model "high")
+                            receive (ServerFrame.Reply(id, HostReply.Settings(snapshot))) state
+
+                        let loading, effects = ClientState.create "/first" "main" |> load
                         let firstId, _ = sentSettings effects
                         let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
                         let back, effects = act (ClientAction.SetBinding(Some "/first", None, None)) second
                         let latestId, _ = sentSettings effects
-
-                        let latest, _ =
-                            (ClientTransition.update 0L)
-                                (ClientEvent.Received(
-                                    ServerFrame.Reply(
-                                        HostReply.Settings(
-                                            latestId,
-                                            SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
-                                        )
-                                    )
-                                ))
-                                back
-
-                        let stale, _ =
-                            (ClientTransition.update 0L)
-                                (ClientEvent.Received(
-                                    ServerFrame.Reply(
-                                        HostReply.Settings(
-                                            firstId,
-                                            SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
-                                        )
-                                    )
-                                ))
-                                latest
+                        let latest = configure latestId "/first" "latest-model" back
+                        let stale = configure firstId "/first" "old-model" latest
 
                         Expect.equal
-                            ((ClientState.conversation stale).Model(stale.sessions))
+                            (QueryResponseFixtures.model stale)
                             (Some "latest-model")
-                            "old response from the same directory cannot replace a newer query"
+                            "newest same-directory reply wins"
 
-                        let loading, effects =
-                            ClientTransition.update 0L ClientEvent.LoadConfiguration stale
-
-                        let id, _ = sentSettings effects
+                        let loading, effects = load stale
+                        let mainId, _ = sentSettings effects
                         let other, _ = act (ClientAction.NewSession "other") loading
-                        let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
+                        let other, effects = act (ClientAction.SetBinding(Some "/third", None, None)) other
+                        let otherId, _ = sentSettings effects
 
-                        let received, _ =
-                            (ClientTransition.update 0L)
-                                (ClientEvent.Received(
-                                    ServerFrame.Reply(
-                                        HostReply.Settings(
-                                            id,
-                                            SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
-                                        )
-                                    )
-                                ))
-                                other
-
-                        Expect.equal received.selected "other" "reply does not change selected draft"
-
-                        Expect.equal
-                            (received.conversations["main"].Model(received.sessions))
-                            (Some "main-model")
-                            "reply updates its source draft"
+                        let receivingOther = configure mainId "/first" "background-main" other
+                        Expect.equal receivingOther.selected "other" "reply leaves the other draft selected"
 
                         Expect.isNone
-                            (received.conversations["other"].Model(received.sessions))
-                            "reply does not seed another directory"
+                            (QueryResponseFixtures.model receivingOther)
+                            "the other draft waits for its directory"
+
+                        let main, _ = act (ClientAction.SelectSession "main") receivingOther
+                        let background = configure otherId "/third" "third-model" main
+
+                        Expect.equal
+                            (QueryResponseFixtures.model background)
+                            (Some "latest-model")
+                            "late reply keeps the active preview"
+
+                        Expect.isFalse (background.pending.ContainsKey otherId) "the background request retires"
+
+                        let refused =
+                            receive
+                                (ServerFrame.Problem
+                                    {
+                                        owner = ProblemOwner.Request otherId
+                                        code = ProblemCode.Refused
+                                        text = "Invalid project configuration."
+                                    })
+                                main
+
+                        Expect.equal
+                            (QueryResponseFixtures.model refused)
+                            (Some "latest-model")
+                            "late refusal keeps the active preview"
+
+                        let returningOther, effects = act (ClientAction.SelectSession "other") background
+                        let newOtherId, request = sentSettings effects
+                        Expect.equal (ClientJson.text "workdir" request) "/third" "returning reads its directory again"
+
+                        let otherLoaded = configure newOtherId "/third" "third-model" returningOther
+
+                        Expect.equal
+                            (QueryResponseFixtures.model otherLoaded)
+                            (Some "third-model")
+                            "the foreground reply is used"
+
+                        let returningMain, effects = act (ClientAction.SelectSession "main") otherLoaded
+                        let _, request = sentSettings effects
+
+                        Expect.equal
+                            (ClientJson.text "workdir" request)
+                            "/first"
+                            "returning reads the displaced preview"
+
+                        Expect.isNone
+                            (QueryResponseFixtures.model returningMain)
+                            "a different directory's model stays hidden"
                     testCase "defaults replies cannot rebind an admitted Session"
                     <| fun _ ->
                         let initial = ClientState.create "/tmp" "main"
@@ -1330,8 +1345,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
                                         )
                                     )
@@ -1339,12 +1354,12 @@ let tests =
                                 bound
 
                         Expect.equal
-                            ((ClientState.conversation after).Model(after.sessions))
+                            (QueryResponseFixtures.model after)
                             (Some session.binding.model)
                             "saved binding remains authoritative"
 
                         Expect.equal
-                            ((ClientState.conversation after).Effort(after.sessions))
+                            (QueryResponseFixtures.effort after)
                             session.binding.reasoning_effort
                             "saved effort remains authoritative"
                     testCase "failed project defaults clear automatic display values and keep explicit choices"
@@ -1360,8 +1375,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             SettingsFixtures.snapshot (
                                                 projectDefaults "/project" "project-model" "high"
                                             )
@@ -1391,13 +1406,11 @@ let tests =
                                 loading
 
                         Expect.equal
-                            ((ClientState.conversation failed).Model(failed.sessions))
+                            (QueryResponseFixtures.model failed)
                             (Some "personal-model")
                             "explicit model remains available"
 
-                        Expect.isNone
-                            ((ClientState.conversation failed).Effort(failed.sessions))
-                            "failed automatic effort is unavailable"
+                        Expect.isNone (QueryResponseFixtures.effort failed) "failed automatic effort is unavailable"
 
                         Expect.equal
                             failed.notice
@@ -1427,7 +1440,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                        id,
+                                        HostReply.Settings(SettingsFixtures.snapshot response.RootElement)
                                     )
                                 ))
                                 loading
@@ -1438,7 +1452,7 @@ let tests =
                         Expect.equal configuration.saved.Value.model "global" "global model is available"
 
                         Expect.equal
-                            ((ClientState.conversation loaded).Model(loaded.sessions))
+                            (QueryResponseFixtures.model loaded)
                             (Some session.binding.model)
                             "existing binding is preserved"
                     testCase "history around target remains until revealed"
@@ -1581,7 +1595,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, renamed.id, "s", "input-id", 2L)
+                                        renamed.id,
+                                        HostReply.Accepted(AdmissionKind.Message, "s", "input-id", 2L)
                                     )
                                 ))
                                 sharing
@@ -2174,7 +2189,7 @@ let tests =
                                     let stillConnected = awaited8 |> ok |> ClientProtocol.readFrame 1_048_576 |> ok
 
                                     match stillConnected with
-                                    | ServerFrame.Reply(HostReply.Sessions("still-connected", _)) -> ()
+                                    | ServerFrame.Reply("still-connected", HostReply.Sessions(_)) -> ()
                                     | other -> failtestf "Remaining client lost the shared host: %O" other
 
                                     do! otherClient.Close().WaitAsync(timeout.Token)
@@ -2323,7 +2338,7 @@ let tests =
                                                             let response = awaited16 |> ok
 
                                                             match ClientProtocol.readFrame 1048576 response |> ok with
-                                                            | ServerFrame.Reply(HostReply.Sessions("mine", _)) ->
+                                                            | ServerFrame.Reply("mine", HostReply.Sessions(_)) ->
                                                                 return ()
                                                             | value ->
                                                                 return

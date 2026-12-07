@@ -27,8 +27,7 @@ let initial () =
 
 let openPanel kind = apply (ClientAction.OpenPanel kind)
 
-let ready state =
-    PanelRouter.update (fun panel -> { panel with request = None }) state
+let ready = ClientConfigTestFixture.settlePanelRequests
 
 let main (kind: PanelKind) = kind.key + ":list"
 
@@ -38,13 +37,7 @@ let panelMessage message (state: ClientSnapshot) =
     ClientAction.PanelMessage(state.panel.Value.scope, message)
 
 let panelState value state =
-    PanelRouter.update
-        (fun panel ->
-            { panel with
-                state = value
-                request = None
-            })
-        state
+    state |> ready |> PanelRouter.update (fun panel -> { panel with state = value })
 
 let renderWithPalette palette width height dispatch (state: ClientSnapshot) =
     ClientViewTestFixture.renderClient palette width height dispatch state.interaction.avatar.IsSome state
@@ -354,7 +347,7 @@ let groupsWith snapshots =
     ClientTransition.update
         0L
         (ClientEvent.Received(
-            ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None)))
+            ServerFrame.Reply(id, HostReply.Group(GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None)))
         ))
         state
     |> fst
@@ -367,7 +360,7 @@ let manage () =
     |> ClientRequests.registerSubscription (Request.Group("runtime", GroupRequest.Subscribe(Some "group")))
     |> ClientTransition.update
         0L
-        (ClientEvent.Received(ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some group)))))
+        (ClientEvent.Received(ServerFrame.Reply("runtime", HostReply.Group(GroupReply.Subscribed(Some group)))))
     |> fst
     |> ready
     |> apply (ClientAction.Group(GroupAction.Manage "group"))

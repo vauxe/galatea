@@ -240,7 +240,7 @@ let rec private checkStatusPage (raw: Client) cursor count =
             "actual reply envelope"
 
         match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes wire with
-        | Ok(ServerFrame.Reply(HostReply.HostStatus(_, page))) ->
+        | Ok(ServerFrame.Reply(_, HostReply.HostStatus(page))) ->
             Expect.isLessThanOrEqual
                 (Encoding.UTF8.GetByteCount(Protocol.encodeStatus page))
                 ClientLimits.maxReplyUtf8Bytes
@@ -701,7 +701,7 @@ let private printAdmissionTests =
                             | Request.Subscribe(id, target) ->
                                 canonical <- SessionTarget.ofSelector target.Value
 
-                                incoming.Writer.TryWrite(ServerFrame.Reply(HostReply.Subscribed(id, Some canonical)))
+                                incoming.Writer.TryWrite(ServerFrame.Reply(id, HostReply.Subscribed(Some canonical)))
                                 |> ignore
 
                                 Task.FromResult(Ok())
@@ -728,7 +728,8 @@ let private printAdmissionTests =
 
                                 [
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, message.id, canonical, "input", 1L)
+                                        message.id,
+                                        HostReply.Accepted(AdmissionKind.Message, canonical, "input", 1L)
                                     )
                                     ServerFrame.Event(
                                         HostEvent.Message(HistoryResponseFixtures.user canonical "input" None 1L "ok")
@@ -753,7 +754,7 @@ let private printAdmissionTests =
                                 Task.FromResult(Ok())
                             | Request.Control(id, ControlRequest.Cancel _) ->
                                 incoming.Writer.TryWrite(
-                                    ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, "session", "", 0L))
+                                    ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Control, "session", "", 0L))
                                 )
                                 |> ignore
 
@@ -841,11 +842,11 @@ let private scriptedPrintFor (snapshot: SessionDetail) observe handle =
 
                 match request with
                 | Request.SessionSubscription(id, _) ->
-                    emit (ServerFrame.Reply(HostReply.Subscribed(id, Some "session")))
-                | Request.GetSession(id, _) -> emit (ServerFrame.Reply(HostReply.SessionDetail(id, snapshot)))
-                | Request.ContinueSession(id, _) -> emit (ServerFrame.Reply(HostReply.SessionDetail(id, snapshot)))
+                    emit (ServerFrame.Reply(id, HostReply.Subscribed(Some "session")))
+                | Request.GetSession(id, _) -> emit (ServerFrame.Reply(id, HostReply.SessionDetail(snapshot)))
+                | Request.ContinueSession(id, _) -> emit (ServerFrame.Reply(id, HostReply.SessionDetail(snapshot)))
                 | Request.Control(id, ControlRequest.Cancel _) ->
-                    emit (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, "session", "", 0L)))
+                    emit (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Control, "session", "", 0L)))
                 | _ -> handle emit request
 
                 Task.FromResult(Ok())
@@ -878,7 +879,7 @@ let private printOutputTests =
             testCaseTask "same-ID wrong operation ends a CLI wait immediately" (fun () ->
                 task {
                     let connection, _ =
-                        scriptedPrint ignore (fun emit _ -> emit (ServerFrame.Reply(HostReply.Quitting "q")))
+                        scriptedPrint ignore (fun emit _ -> emit (ServerFrame.Reply("q", HostReply.Quitting)))
 
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
 
@@ -1033,7 +1034,8 @@ let private printOutputTests =
                             | Request.Message message ->
                                 [
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                        message.id,
+                                        HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                     )
                                     input
                                     delta "this is corrupted and partial"
@@ -1069,8 +1071,8 @@ let private printOutputTests =
 
                                 emit (
                                     ServerFrame.Reply(
+                                        id,
                                         HostReply.History(
-                                            id,
                                             "session",
                                             HistoryReply.RecordText
                                                 {
@@ -1140,7 +1142,8 @@ let private printOutputTests =
                             | Request.Message message ->
                                 [
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                        message.id,
+                                        HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                     )
                                     input
                                     delta prefix
@@ -1207,7 +1210,8 @@ let private printOutputTests =
 
                             emit (
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                    message.id,
+                                    HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                 )
                             )
                         | _ -> failtest "unexpected request"
@@ -1290,13 +1294,8 @@ let private printCancelGatingTests =
                                 if stage <> "admission timeout" then
                                     emit (
                                         ServerFrame.Reply(
-                                            HostReply.Accepted(
-                                                AdmissionKind.Message,
-                                                message.id,
-                                                "session",
-                                                "input",
-                                                1L
-                                            )
+                                            message.id,
+                                            HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                         )
                                     )
 
@@ -1813,12 +1812,7 @@ let private printProcessTests =
                         for name, args, blocked in
                             [
                                 "ask_user", """{"question":"Continue processing?"}""", "Continue processing?"
-                                "write",
-                                TestJson.text (
-                                    TestJson.objectValue
-                                        [ "path", box (Path.Combine(root, "outside")); "content", box ("blocked") ]
-                                ),
-                                "Authorize write"
+                                "shell", """{"command":"printf blocked > outside","network":true}""", "Authorize shell"
                             ] do
                             let data = Path.Combine(root, name)
                             let work = Directory.CreateDirectory(Path.Combine(root, "work-" + name)).FullName
@@ -1898,7 +1892,7 @@ let private printProcessTests =
                                                 "interruption never resumes model execution"
 
                                             Expect.isFalse
-                                                (File.Exists(Path.Combine(root, "outside")))
+                                                (File.Exists(Path.Combine(work, "outside")))
                                                 "approval did not run"
                                         })
                                     (fun () -> stopHost host)
@@ -1956,8 +1950,8 @@ let private printProcessTests =
                                                                     ClientLimits.maxObjectUtf8Bytes
                                                                     (nonNull line)
                                                             with
-                                                            | Ok(ServerFrame.Reply(HostReply.Accepted(_,
-                                                                                                      _,
+                                                            | Ok(ServerFrame.Reply(_,
+                                                                                   HostReply.Accepted(_,
                                                                                                       session,
                                                                                                       _,
                                                                                                       _))) -> session
@@ -2142,7 +2136,6 @@ let private forcedRetirementTest =
                             >> Option.flatten
                             >> Option.map _.provider
                         profileNames = fun () -> Ok []
-                        skillDirectories = []
                     }
 
                 let! created = ToolSet.create options CancellationToken.None

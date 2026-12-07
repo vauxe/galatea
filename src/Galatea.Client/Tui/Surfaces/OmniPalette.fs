@@ -275,7 +275,7 @@ module internal OmniPalette =
             |> List.map (suggestion None)
 
         let modelBindActions () =
-            let provider = ClientState.bindingProvider snapshot.conversationDefaults snapshot
+            let provider, _ = ClientState.modelNavigationHint snapshot
 
             let discovered =
                 snapshot.availableModels.TryFind provider
@@ -283,7 +283,7 @@ module internal OmniPalette =
                 |> Option.defaultValue []
                 |> List.map _.slug
 
-            let active = conversation.Model(snapshot.sessions)
+            let _, active, _ = ClientState.conversationBinding snapshot conversation
 
             SettingFields.modelChoicesFor provider snapshot.conversationDefaults
             @ discovered

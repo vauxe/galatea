@@ -288,7 +288,7 @@ let observationTests =
                     |> ignore
 
                     f.store.AttachQueued child.id |> ignore
-                    let fullSummary = (f.store.ObserveActive child.id).Value |> fst
+                    let fullSummary = listedSession f.store child.id
 
                     Expect.equal
                         (f.host.ObserveSession(child.id).Value.summary)

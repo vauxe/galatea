@@ -686,7 +686,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.History(request, "session", HistoryResponseFixtures.page [] [] None)
+                                    request,
+                                    HostReply.History("session", HistoryResponseFixtures.page [] [] None)
                                 )
                             ))
                             loading
@@ -765,7 +766,8 @@ let private existingTests =
                             step
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.History(request, "session", HistoryResponseFixtures.page [] [] None)
+                                        request,
+                                        HostReply.History("session", HistoryResponseFixtures.page [] [] None)
                                     )
                                 ))
                                 loading
@@ -1094,8 +1096,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.History(
-                                        id,
                                         "session",
                                         HistoryReply.RecordText
                                             {
@@ -1232,8 +1234,8 @@ let private existingTests =
                         update
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.History(
-                                        id,
                                         "session",
                                         HistoryReply.RecordText
                                             {
@@ -1312,8 +1314,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.History(
-                                        id,
                                         "session",
                                         HistoryReply.RecordText
                                             {
@@ -2507,7 +2509,7 @@ module private Rewind =
             ]
 
         created
-        |> note (ServerFrame.Reply(HostReply.History(id, "s", HistoryResponseFixtures.page messages [] (Some "older"))))
+        |> note (ServerFrame.Reply(id, HostReply.History("s", HistoryResponseFixtures.page messages [] (Some "older"))))
 
     let private frame width height state =
         let _, arranged = render width height false state
@@ -2629,11 +2631,8 @@ module private Rewind =
                         loading
                         |> note (
                             ServerFrame.Reply(
-                                HostReply.History(
-                                    historyId effects,
-                                    "s",
-                                    HistoryResponseFixtures.page [ older ] [] None
-                                )
+                                historyId effects,
+                                HostReply.History("s", HistoryResponseFixtures.page [ older ] [] None)
                             )
                         )
 
@@ -2693,7 +2692,8 @@ module private Rewind =
                                     departing
                                     |> note (
                                         ServerFrame.Reply(
-                                            HostReply.Accepted(AdmissionKind.Control, id, forkId, "fork-record", 20L)
+                                            id,
+                                            HostReply.Accepted(AdmissionKind.Control, forkId, "fork-record", 20L)
                                         )
                                     )
                                 | None -> departing |> act (ClientAction.SelectSession "other")
@@ -2749,7 +2749,7 @@ module private Rewind =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                    ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
                                 ))
                                 preparing
 
@@ -2770,7 +2770,8 @@ module private Rewind =
                             waiting
                             |> note (
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, control, "s", "rewind-record", 20L)
+                                    control,
+                                    HostReply.Accepted(AdmissionKind.Control, "s", "rewind-record", 20L)
                                 )
                             )
 

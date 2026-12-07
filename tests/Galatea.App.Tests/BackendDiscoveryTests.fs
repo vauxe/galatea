@@ -20,19 +20,31 @@ let tests =
                 "unit"
                 [
                     testCase "socket paths must be absolute, non-root, and fit the Unix byte limit" (fun () ->
-                        Expect.isError (BackendDiscovery.socketPath "relative") "refuses a relative directory"
-                        Expect.isError (BackendDiscovery.socketPath "/") "refuses the filesystem root"
+                        Expect.isError (BackendDiscovery.attachmentPath "relative") "refuses a relative directory"
+                        Expect.isError (BackendDiscovery.attachmentPath "/") "refuses the filesystem root"
 
                         withDirectorySync "discovery-" (fun root ->
                             let prefix = root + "/"
                             let remaining = 104 - Encoding.UTF8.GetByteCount(prefix + "/host.sock")
                             let path = prefix + String.replicate remaining "x"
-                            Expect.isOk (BackendDiscovery.socketPath path) "accepts a 104-byte socket path"
-                            Expect.isError (BackendDiscovery.socketPath (path + "x")) "refuses a 105-byte socket path"
+                            Expect.isOk (BackendDiscovery.attachmentPath path) "accepts a 104-byte socket path"
 
                             Expect.isError
-                                (BackendDiscovery.socketPath (path[.. path.Length - 2] + "界"))
+                                (BackendDiscovery.attachmentPath (path + "x"))
+                                "refuses a 105-byte socket path"
+
+                            Expect.isError
+                                (BackendDiscovery.attachmentPath (path[.. path.Length - 2] + "界"))
                                 "counts UTF-8 bytes"))
+                    testCaseTask "a cancelled launch still reports an invalid socket path" (fun () ->
+                        task {
+                            let! outcome = SocketClientConnection.Connect("relative", CancellationToken(true))
+
+                            Expect.equal
+                                (Result.map ignore outcome)
+                                (Error "The application directory must be absolute.")
+                                "path errors precede cancellation"
+                        })
                     testCase "one supervisor holds a private lock even without a listening socket" (fun () ->
                         withDirectorySync "discovery-" (fun directory ->
                             do
@@ -62,7 +74,7 @@ let tests =
                         withDirectorySync "discovery-" (fun directory ->
                             let link = Path.Combine(directory, "link")
                             Directory.CreateSymbolicLink(link, directory) |> ignore
-                            Expect.isError (BackendDiscovery.socketPath link) "refuses linked directories"
+                            Expect.isError (BackendDiscovery.attachmentPath link) "refuses linked directories"
                             use _claim = BackendDiscovery.claimSupervisor directory |> ok
                             let path = sharedSocketPath directory
                             File.CreateSymbolicLink(path, Path.Combine(directory, "missing")) |> ignore

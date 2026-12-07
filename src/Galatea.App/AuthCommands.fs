@@ -74,8 +74,8 @@ module internal AuthCommands =
             config.providers
             |> Map.toSeq
             |> Seq.tryPick (fun (name, provider) ->
-                match provider.auth with
-                | ProviderAuth.ChatGptAuthFile file when ChatGptCredentials.canonicalPath file = Ok path -> Some name
+                match provider with
+                | ProviderDefinition.ChatGpt(_, file) when ChatGptCredentials.canonicalPath file = Ok path -> Some name
                 | _ -> None)
 
         let name = reusable |> Option.defaultWith (fun () -> unused 1)

@@ -18,9 +18,9 @@ module internal GroupStore =
         wakes tx "input_id=@input AND attached_seq IS NOT NULL" [ input receipt ]
         |> List.tryHead
 
-    let private completeTurn tx (wake: GroupWake) (posted: int64 option) mid text now =
+    let private completeTurn tx (wake: GroupWake) posted mid text now =
         let post =
-            if posted.IsNone && not (String.IsNullOrWhiteSpace text) then
+            if not posted && not (String.IsNullOrWhiteSpace text) then
                 let m = members tx wake.groupId |> List.find (fun m -> m.sessionId = wake.sessionId)
                 let (MessageId inputId) = wake.inputId
 
@@ -42,19 +42,13 @@ module internal GroupStore =
             else
                 None
 
-        let seq =
-            post
-            |> Option.map _.seq
-            |> Option.orElse posted
-            |> Option.defaultValue wake.triggerSeq
-
-        completeWake tx wake seq
+        completeWake tx wake.inputId
         post
 
-    let private editMember tx id now (notices: ResizeArray<GroupMessageRecord>) edit =
+    let private editMember tx id now edit =
         let change sid sql args cancel =
             if cancel then
-                notices.AddRange(cancelSession tx sid now)
+                cancelWhere tx "session_id=@session" [ session sid ]
 
             if
                 execute tx (sql + " WHERE group_id=@group AND session_id=@session") ([ group id; session sid ] @ args) =
@@ -103,22 +97,29 @@ module internal GroupStore =
 
             change sid "UPDATE group_members SET is_coordinator=1" [] false
 
-    let private apply tx id now notices edits =
-        List.fold (fun state edit -> state |> Result.bind (fun () -> editMember tx id now notices edit)) (Ok()) edits
+    let private apply tx id now edits =
+        List.fold (fun state edit -> state |> Result.bind (fun () -> editMember tx id now edit)) (Ok()) edits
 
-    let private openGroup tx id =
-        match get tx id with
-        | Some row when not row.archived -> Ok row
-        | _ -> Error "The Group is unavailable or archived."
+    let private openGroupLatestSeq tx id =
+        query
+            tx
+            """SELECT (SELECT coalesce(max(seq),0) FROM group_messages WHERE group_id=@group)
+               FROM groups WHERE id=@group AND archived=0"""
+            [ group id ]
+            (fun r -> r.GetInt64 0)
+        |> List.tryHead
+        |> function
+            | Some seq -> Ok seq
+            | None -> Error "The Group is unavailable or archived."
 
-    let private available tx (row: GroupRecord) =
+    let private available tx id =
         query
             tx
             ("SELECT "
              + memberColumns
              + eligibleMembers
              + " AND m.group_id=@group ORDER BY m.position")
-            [ group row.id ]
+            [ group id ]
             memberRow
 
     let private normalize (s: string) =
@@ -129,24 +130,24 @@ module internal GroupStore =
 
     let private resolve (members: GroupMemberRecord list) dispatch =
         match dispatch with
-        | GroupDispatch.NoteOnly -> Ok([], GroupOrder.Parallel)
-        | GroupDispatch.All order ->
+        | GroupDispatch.NoteOnly -> Ok []
+        | GroupDispatch.All ->
             if members.IsEmpty then
                 Error "No eligible group members to wake."
             else
-                Ok(members, order)
+                Ok members
         | GroupDispatch.Coordinator ->
             match List.tryFind (fun (m: GroupMemberRecord) -> m.isCoordinator) members with
             | None -> Error "The Group coordinator is unavailable."
-            | Some m -> Ok([ m ], GroupOrder.Parallel)
-        | GroupDispatch.Handles(handles, order) ->
+            | Some m -> Ok [ m ]
+        | GroupDispatch.Handles handles ->
             let byName = members |> List.map (fun m -> normalize m.handle, m) |> Map.ofList
             let found = handles |> List.choose (fun name -> Map.tryFind name byName)
 
             if found.Length <> handles.Length then
                 Error "A named Group member is unavailable."
             else
-                Ok(found, order)
+                Ok found
 
     let private resetHops tx id =
         execute tx "UPDATE groups SET agent_hops=0 WHERE id=@group" [ group id ]
@@ -265,15 +266,12 @@ module internal GroupStore =
                 if inserted = 0 then
                     Error "A Group with that ID already exists."
                 else
-                    apply tx id now (ResizeArray()) entries
-                    |> Result.map (fun () -> (get tx id).Value))
+                    apply tx id now entries |> Result.map (fun () -> (get tx id).Value))
 
         member store.EditGroup(id, edit: GroupEdit, now) =
             store.WriteTransaction(fun tx ->
-                let notices = ResizeArray()
-
                 if edit.archived = Some true then
-                    notices.AddRange(cancelWhere tx "group_id=@group" [ group id ] now)
+                    cancelWhere tx "group_id=@group" [ group id ]
 
                 if edit.clearCoordinator then
                     execute tx "UPDATE group_members SET is_coordinator=0 WHERE group_id=@group" [ group id ]
@@ -294,13 +292,10 @@ module internal GroupStore =
                 then
                     Error "The Group is unavailable."
                 else
-                    apply tx id now notices edit.members
-                    |> Result.map (fun () -> (get tx id).Value, List.ofSeq notices))
+                    apply tx id now edit.members |> Result.map (fun () -> (get tx id).Value))
 
-        member store.DeleteGroup(id, now) =
+        member store.DeleteGroup(id) =
             store.WriteTransaction(fun tx ->
-                cancelWhere tx "group_id=@group" [ group id ] now |> ignore
-
                 if execute tx "DELETE FROM groups WHERE id=@group" [ group id ] = 1 then
                     Ok()
                 else
@@ -312,8 +307,8 @@ module internal GroupStore =
             store.WriteTransaction(fun tx ->
                 let dispatch =
                     match dispatch with
-                    | GroupDispatch.Handles(names, order) ->
-                        GroupDispatch.Handles(names |> List.map normalize |> List.distinct, order)
+                    | GroupDispatch.Handles names ->
+                        GroupDispatch.Handles(names |> List.map normalize |> List.distinct |> List.sort)
                     | other -> other
 
                 let client =
@@ -349,9 +344,9 @@ module internal GroupStore =
                     ->
                     Error "Group messages require 1 to 16384 bytes of text."
                 | None ->
-                    openGroup tx id
-                    |> Result.bind (fun row ->
-                        let members = available tx row
+                    openGroupLatestSeq tx id
+                    |> Result.bind (fun _ ->
+                        let members = available tx id
 
                         let actor =
                             match sender with
@@ -367,7 +362,7 @@ module internal GroupStore =
                         actor
                         |> Result.bind (fun (kind, handle) ->
                             resolve members dispatch
-                            |> Result.map (fun (targets, order) ->
+                            |> Result.map (fun targets ->
                                 let post = append tx id kind sender handle content client now
 
                                 let paused =
@@ -391,28 +386,16 @@ module internal GroupStore =
                                     post,
                                     GroupPostChange.RelayPaused(append tx id "system" None "System" text None now)
                                 else
-                                    let chain = newId ()
-
-                                    targets
-                                    |> List.iteri (fun i target ->
-                                        enqueue
-                                            tx
-                                            id
-                                            post.seq
-                                            now
-                                            target
-                                            (if order = GroupOrder.Serial then
-                                                 GroupWakeKind.Serial(chain, int64 i + 1L)
-                                             else
-                                                 GroupWakeKind.Parallel))
+                                    for target in targets do
+                                        enqueue tx id post.seq now target GroupWakeKind.Parallel
 
                                     post, GroupPostChange.Posted))))
 
         member store.ContinueGroup(id, now) =
             store.WriteTransaction(fun tx ->
-                openGroup tx id
-                |> Result.bind (fun row ->
-                    let candidates = available tx row
+                openGroupLatestSeq tx id
+                |> Result.bind (fun trigger ->
+                    let candidates = available tx id
 
                     let last =
                         query
@@ -432,14 +415,6 @@ module internal GroupStore =
                     | None -> Error "No eligible group members to wake."
                     | Some target ->
                         resetHops tx id
-
-                        let trigger =
-                            query
-                                tx
-                                "SELECT coalesce(max(seq),0) FROM group_messages WHERE group_id=@group"
-                                [ group id ]
-                                (fun r -> r.GetInt64 0)
-                            |> List.exactlyOne
 
                         enqueue tx id trigger now target GroupWakeKind.Continue
                         Ok target.sessionId))
@@ -515,7 +490,7 @@ module internal GroupStore =
                     ->
                     let wake = actual.wake
                     let current = actual.reader
-                    let row = (get tx wake.groupId).Value
+                    let row = (getWithMembers (fun _ _ -> actual.members) tx wake.groupId).Value
                     let recipient = row.members |> List.find (fun m -> m.sessionId = sid)
 
                     let trees =
@@ -577,16 +552,6 @@ module internal GroupStore =
                     Some({ wake with attachedSeq = Some through }, stored)
                 | _ -> None)
 
-        member internal store.GroupWakeHandle(receipt) =
-            store.ReadTransaction(fun tx ->
-                query
-                    tx
-                    """SELECT m.handle FROM group_wakes w JOIN group_members m ON m.session_id=w.session_id
-                            WHERE w.input_id=@input AND w.attached_seq IS NOT NULL"""
-                    [ input receipt ]
-                    (fun r -> r.GetString 0)
-                |> List.tryHead)
-
         member internal store.OwnsGroupWake(receipt) =
             store.ReadTransaction(fun tx ->
                 query
@@ -613,18 +578,33 @@ module internal GroupStore =
 
                 assistant, post)
 
-        member internal store.CancelGroupWake(receipt, now) =
-            store.Write(fun tx -> attachedWake tx receipt |> Option.bind (fun wake -> cancel tx wake false now))
+        member internal store.CancelGroupWake(receipt) =
+            store.Write(fun tx -> completeWake tx receipt)
 
         member internal store.RecoverGroupWakes(now) =
             store.Write(fun tx ->
                 for w in wakes tx "attached_seq IS NOT NULL" [] do
-                    cancel tx w true now |> ignore
+                    completeWake tx w.inputId
+                    let (MessageId receipt) = w.inputId
+                    let notice = "An agent turn may have been interrupted before the host restarted."
+
+                    append
+                        tx
+                        w.groupId
+                        "system"
+                        None
+                        "System"
+                        notice
+                        (Some
+                            {
+                                id = "recover:" + receipt
+                                digest = notice
+                            })
+                        now
+                    |> ignore
 
                 cancelWhere
                     tx
                     """NOT EXISTS(SELECT 1 FROM group_members m JOIN groups g ON g.id=m.group_id JOIN sessions s ON s.id=m.session_id
                                   WHERE m.session_id=w.session_id AND m.group_id=w.group_id AND m.muted=0 AND g.archived=0 AND s.closed=0)"""
-                    []
-                    now
-                |> ignore)
+                    [])

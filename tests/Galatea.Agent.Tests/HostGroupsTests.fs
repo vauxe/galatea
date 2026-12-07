@@ -48,11 +48,7 @@ let groupTests =
     let gate () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let serial names =
-        GroupDispatch.Handles(names, GroupOrder.Serial)
-
-    let one name =
-        GroupDispatch.Handles([ name ], GroupOrder.Parallel)
+    let one name = GroupDispatch.Handles [ name ]
 
     [
         testCaseTask "archiving or deleting a Group revokes its attached turn through the same transition"
@@ -211,51 +207,190 @@ let groupTests =
                     Expect.equal f.model.Requests.Length (round * 2) "one hop until next human intervention"
             }
 
-        testCaseTask "a serial Group turn refuses both private waits and delivers the remaining chain"
+        for name in [ "agent_spawn"; "agent_send" ] do
+            testCaseTask $"%s{name} can yield a Group wake to a private helper"
+            <| fun () ->
+                task {
+                    use f = fixture (fun c -> c)
+                    create f [ "lead", true ] |> ignore
+                    let lead = (f.store.Session(sid "lead")).Value
+
+                    let request =
+                        if name = "agent_spawn" then
+                            """{"prompt":"private","workspace":"none","wait":true}"""
+                        else
+                            let child = childOf f lead
+
+                            J.objectText
+                                [
+                                    "message", J.text "private"
+                                    "session", J.text (sessionText child.id)
+                                    "wait", J.boolean true
+                                ]
+
+                    f.model.Reply(fun _ -> turn "" [ call "delegate" name request ])
+                    f.model.Reply(fun _ -> turn "child report" [])
+                    f.model.Reply(fun _ -> turn "private follow-up" [])
+                    post f "start" (one "lead") |> ignore
+                    do! settle f
+
+                    match outcomeOf f lead "delegate" with
+                    | Outcome.Returned _ -> ()
+                    | outcome -> failtestf "Expected accepted private delegation, got %O" outcome
+
+                    Expect.equal (history f |> List.map _.content) [ "start" ] "private work never posts a Group reply"
+                    Expect.isEmpty (f.host.GroupPendingWakes id) "yield settles the wake"
+                    Expect.hasLength f.model.Requests 3 "parent, child and private continuation all run"
+                }
+
+        testCaseTask "agent_send with a failed sibling call leaves the Group wake attached"
         <| fun () ->
             task {
                 use f = fixture (fun c -> c)
-                create f [ "lead", true; "peer", false ] |> ignore
+                create f [ "lead", true ] |> ignore
                 let lead = (f.store.Session(sid "lead")).Value
                 let child = childOf f lead
 
+                let request =
+                    J.objectText
+                        [
+                            "message", J.text "private"
+                            "session", J.text (sessionText child.id)
+                            "wait", J.boolean true
+                        ]
+
+                let continued, finishGroup, finishChild = gate (), gate (), gate ()
+
+                let respond (request: ModelRequest) (token: CancellationToken) =
+                    task {
+                        if (List.last request.messages).session = lead.id then
+                            continued.SetResult()
+                            do! finishGroup.Task.WaitAsync token
+                            return turn "Group reply" []
+                        else
+                            do! finishChild.Task.WaitAsync token
+                            return turn "child report" []
+                    }
+
                 f.model.Reply(fun _ ->
+                    turn "" [ call "send" "agent_send" request; call "bad" "group_read" """{"limit":0}""" ])
+
+                f.model.ReplyAsync respond
+                f.model.ReplyAsync respond
+                f.model.Reply(fun _ -> turn "private follow-up" [])
+                post f "start" (one "lead") |> ignore
+
+                try
+                    do! continued.Task.WaitAsync within
+                    Expect.isTrue (f.host.IsGroupTurnActive lead.id) "the Group turn still owns its wake"
+                    Expect.hasLength (f.host.GroupPendingWakes id) 1 "the failed batch did not settle the wake"
+
+                    match outcomeOf f lead "send" with
+                    | Outcome.Returned _ -> ()
+                    | outcome -> failtestf "Expected successful send, got %O" outcome
+
+                    match outcomeOf f lead "bad" with
+                    | Outcome.Failed _ -> ()
+                    | outcome -> failtestf "Expected failed Group read, got %O" outcome
+                finally
+                    finishGroup.TrySetResult() |> ignore
+                    finishChild.TrySetResult() |> ignore
+
+                do! settle f
+
+                Expect.equal
+                    (history f |> List.map _.content)
+                    [ "start"; "Group reply" ]
+                    "natural Group reply settles the wake"
+
+                Expect.isEmpty (f.host.GroupPendingWakes id) "no pending wake after the natural reply"
+            }
+
+        testCaseTask "group_post yields a member's private turn despite a failed call and a background leaf"
+        <| fun () ->
+            task {
+                let run, release = gate (), gate ()
+                let entered, finishWake = gate (), gate ()
+
+                let probe =
+                    { tool "probe" ToolKind.Read TimeSpan.Zero (fun _ token ->
+                          task {
+                              run.SetResult()
+                              do! release.Task.WaitAsync token
+                              return Outcome.Returned []
+                          }) with
+                        inlineWait = fun _ -> ToolInlineWait.Background
+                    }
+
+                use f =
+                    fixture (fun config ->
+                        { config with
+                            toolSnapshot = fun () -> ToolSnapshot.defaults [ probe ]
+                        })
+
+                let member_ =
+                    { memberSettings with
+                        tools = memberSettings.tools.Add "probe"
+                    }
+
+                let lead = sid "lead"
+
+                f.host.CreateGroup(
+                    id,
+                    "Team",
+                    [ GroupMemberEdit.Add(GroupMemberSession.Create(lead, member_), "lead", true) ]
+                )
+                |> Result.defaultWith failtest
+                |> ignore
+
+                let privateInput =
+                    MessageBody.Input(Source.Task(TaskId "prior"), [ Part.Text "private input" ])
+
+                f.model.ReplyAsync(fun _ token ->
+                    task {
+                        entered.SetResult()
+                        do! finishWake.Task.WaitAsync token
+                        return turn "Group reply" []
+                    })
+
+                f.model.Reply(fun request ->
+                    Expect.isFalse (f.host.IsGroupTurnActive lead) "the member is processing a private input"
+                    Expect.equal (List.last request.messages).body privateInput "the private input was attached"
+
                     turn
                         ""
                         [
-                            call "spawn" "agent_spawn" """{"prompt":"private","wait":true}"""
-                            call
-                                "send"
-                                "agent_send"
-                                (J.objectText
-                                    [
-                                        "message", J.text "private"
-                                        "session", J.text (sessionText child.id)
-                                        "wait", J.boolean true
-                                    ])
+                            call "handoff" "group_post" """{"message":"handoff","wait":true}"""
+                            call "bad" "group_read" """{"limit":0}"""
+                            call "work" "probe" "{}"
                         ])
 
-                f.model.Reply(fun _ -> turn "lead finished" [])
-                f.model.Reply(fun _ -> turn "peer finished" [])
-                post f "start" (serial [ "lead"; "peer" ]) |> ignore
-                do! settle f
+                post f "start" (one "lead") |> ignore
 
-                for callId in [ "spawn"; "send" ] do
+                try
+                    do! entered.Task.WaitAsync within
+
+                    f.store.Queue(lead, privateInput, f.config.clock ())
+                    |> Result.defaultWith failtest
+                    |> ignore
+
+                    finishWake.SetResult()
+                    do! run.Task.WaitAsync within
+                    let! idle = f.host.WhenStepsIdle within
+                    Expect.isTrue idle "the private turn yields while the leaf is still running"
+
                     Expect.equal
-                        (outcomeOf f lead callId)
-                        (Outcome.Failed
-                            "wait=true on agent_spawn or agent_send is unavailable during a Group turn; finish the Group turn or call group_post(wait=true).")
-                        "clear refusal"
+                        (history f |> List.map _.content)
+                        [ "start"; "Group reply"; "handoff" ]
+                        "one Group reply and one private post"
 
-                Expect.equal (f.store.DirectChildren lead.id |> List.map _.id) [ child.id ] "no extra spawn"
-                Expect.isEmpty (f.store.Log child.id) "no private send"
+                    Expect.hasLength f.model.Requests 2 "the private turn did not continue after the batch"
+                    f.model.Reply(fun _ -> turn "background follow-up" [])
+                finally
+                    finishWake.TrySetResult() |> ignore
+                    release.TrySetResult() |> ignore
 
-                Expect.equal
-                    (history f
-                     |> List.filter (fun m -> m.senderKind = GroupActorKind.Agent)
-                     |> List.map _.content)
-                    [ "lead finished"; "peer finished" ]
-                    "serial successor answered"
+                do! settle f
             }
 
         testCase "Group roster management has no built-in tool"
@@ -503,7 +638,10 @@ let groupTests =
                 |> ignore
 
                 Expect.isError (f.host.PostGroupMessage(id, "@lead", GroupDispatch.Coordinator)) "muted coordinator"
-                Expect.isError (f.host.PostGroupMessage(id, "named", serial [ "c"; "A" ])) "muted named member"
+
+                Expect.isError
+                    (f.host.PostGroupMessage(id, "named", GroupDispatch.Handles [ "c"; "A" ]))
+                    "muted named member"
 
                 f.host.EditGroup(id, edit [ GroupMemberEdit.SetMuted(sid "a", false) ])
                 |> Result.defaultWith failtest
@@ -522,19 +660,23 @@ let groupTests =
                 f.model.Reply(fun _ -> turn "b" [])
 
                 let dispatch names =
-                    f.host.PostGroupMessage(id, "ordered", serial names, client)
+                    f.host.PostGroupMessage(id, "targeted", GroupDispatch.Handles names, client)
 
                 let first = dispatch [ "@C"; "b"; "c" ]
                 Expect.isOk first "handles"
                 Expect.equal (dispatch [ "c"; "@B" ]) first "normalized replay"
-                Expect.isError (dispatch [ "b"; "c" ]) "serial order changes the digest"
+                Expect.equal (dispatch [ "b"; "c" ]) first "recipient order is immaterial"
                 do! settle f
-                Expect.equal (history f |> List.skip 4 |> List.map _.handle) [ "You"; "c"; "b" ] "serial order"
+
+                Expect.equal
+                    (history f |> List.skip 5 |> List.map _.handle |> Set.ofList)
+                    (set [ "b"; "c" ])
+                    "distinct recipients answered"
 
                 for _ in 1..2 do
                     f.model.Reply(fun _ -> turn "parallel" [])
 
-                post f "all" (GroupDispatch.All GroupOrder.Parallel) |> ignore
+                post f "all" (GroupDispatch.All) |> ignore
                 do! settle f
 
                 Expect.equal
@@ -564,40 +706,39 @@ let groupTests =
                         f.config.clock ()
                     ))
                     "store rejects invalid handle"
-        for order in [ GroupOrder.Parallel; GroupOrder.Serial ] do
-            testCaseTask $"target #65 reaches the model after 64 silent notes ({order})"
-            <| fun () ->
-                task {
-                    use f = fixture (fun c -> c)
-                    create f [ "reader", false ] |> ignore
+        testCaseTask "target #65 reaches the model after 64 silent notes"
+        <| fun () ->
+            task {
+                use f = fixture (fun c -> c)
+                create f [ "reader", false ] |> ignore
 
-                    for i in 1..64 do
-                        post f (string i) GroupDispatch.NoteOnly |> ignore
+                for i in 1..64 do
+                    post f (string i) GroupDispatch.NoteOnly |> ignore
 
-                    f.model.Reply(fun _ -> turn "seen" [])
-                    post f "targeted" (GroupDispatch.Handles([ "reader" ], order)) |> ignore
-                    do! settle f
-                    let request = List.exactlyOne f.model.Requests
+                f.model.Reply(fun _ -> turn "seen" [])
+                post f "targeted" (GroupDispatch.Handles [ "reader" ]) |> ignore
+                do! settle f
+                let request = List.exactlyOne f.model.Requests
 
-                    match (List.last request.messages).body with
-                    | MessageBody.Input(_, [ Part.Text text ]) ->
-                        Expect.stringContains text "[#65] @You: targeted" "the model saw its triggering post"
+                match (List.last request.messages).body with
+                | MessageBody.Input(_, [ Part.Text text ]) ->
+                    Expect.stringContains text "[#65] @You: targeted" "the model saw its triggering post"
 
-                        Expect.stringContains
-                            text
-                            "[Unread messages #1..#1 omitted; use group_read(after=0) to inspect.]"
-                            "omission cursor"
-                    | other -> failtestf "Unexpected input %O" other
+                    Expect.stringContains
+                        text
+                        "[Unread messages #1..#1 omitted; use group_read(after=0) to inspect.]"
+                        "omission cursor"
+                | other -> failtestf "Unexpected input %O" other
 
-                    Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
-                }
+                Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
+                Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
+            }
         for terminalYield in [ true; false ] do
             let name =
                 if terminalYield then
                     "a note-only terminal yield survives restart at tool-result commit"
                 else
-                    "a natural Group reply and successor survive restart at assistant commit"
+                    "a natural Group reply settles its wake at assistant commit"
 
             testCaseTask name
             <| fun () ->
@@ -649,45 +790,44 @@ let groupTests =
                                             source.BackupDatabase target
                             })
 
-                    create f [ "first", false; "next", false ] |> ignore
+                    create f [ "first", false ] |> ignore
 
                     f.model.Reply(fun _ ->
                         if terminalYield then
-                            turn "" [ call "yield" "group_post" """{"message":"handoff","wait":true}""" ]
+                            turn
+                                ""
+                                [
+                                    call "yield" "group_post" """{"message":"handoff","wait":true}"""
+                                    call "bad" "group_read" """{"limit":0}"""
+                                ]
                         else
                             turn "handoff" [])
 
-                    f.model.Reply(fun _ -> turn "next reply" [])
-                    post f "start" (serial [ "first"; "next" ]) |> ignore
+                    post f "start" (one "first") |> ignore
                     do! settle f
-                    Expect.hasLength f.model.Requests 2 "first turn advances the serial successor"
+                    Expect.hasLength f.model.Requests 1 "only the explicit recipient runs"
                     use store = Store.Open(restartDir f.directory)
-                    let pending = store.GroupPendingWakes id |> List.exactlyOne
-
-                    Expect.equal
-                        (pending.sessionId, pending.triggerSeq, pending.attachedSeq)
-                        (sid "next", 2L, None)
-                        "atomic handoff"
+                    Expect.isEmpty (store.GroupPendingWakes id) "wake settled atomically"
 
                     let model = FakeModel()
-                    model.Reply(fun _ -> turn "recovered reply" [])
 
                     use restarted =
                         Host.Start(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
 
                     let! idle = restarted.WhenIdle within
-                    Expect.isTrue idle "successor finished"
+                    Expect.isTrue idle "committed work stays settled"
+                    Expect.isEmpty model.Requests "no replay"
 
                     Expect.equal
                         (store.GroupHistory(id, 0L, 10) |> List.map _.content)
-                        [ "start"; "handoff"; "recovered reply" ]
-                        "no replay or recovery cancellation"
+                        [ "start"; "handoff" ]
+                        "no recovery cancellation"
                 }
-        testCaseTask "queued task work alternates with group wakes and cannot publish or settle a serial turn"
+        testCaseTask "queued task work alternates with group wakes and cannot publish or settle a Group turn"
         <| fun () ->
             task {
                 use f = fixture (fun c -> c)
-                create f [ "a", false; "b", false ] |> ignore
+                create f [ "a", false ] |> ignore
                 let entered, release = gate (), gate ()
 
                 f.model.ReplyAsync(fun _ _ ->
@@ -713,7 +853,7 @@ let groupTests =
                     Expect.equal (f.host.IsGroupTurnActive(sid "a")) (not privateTurn) "destination"
 
                     if privateTurn then
-                        Expect.equal live.Length 2 "private turn leaves serial rows pending"
+                        Expect.hasLength live 1 "private turn leaves the wake pending"
 
                         Expect.equal
                             (List.last req.messages).body
@@ -726,10 +866,9 @@ let groupTests =
 
                 f.model.Reply(fun req ->
                     inspect false req
-                    turn "serial a" [])
+                    turn "second" [])
 
-                f.model.Reply(fun _ -> turn "serial b" [])
-                post f "later" (serial [ "a"; "b" ]) |> ignore
+                post f "later" (one "a") |> ignore
                 release.SetResult()
                 do! settle f
 
@@ -737,13 +876,13 @@ let groupTests =
                     (history f
                      |> List.filter (fun m -> m.senderKind = GroupActorKind.Agent)
                      |> List.map _.content)
-                    [ "first"; "serial a"; "serial b" ]
+                    [ "first"; "second" ]
                     "only wake owners publish"
 
-                Expect.hasLength f.model.Requests 4 "new wake arriving during the first turn survived"
+                Expect.hasLength f.model.Requests 3 "new wake arriving during the first turn survived"
             }
         testCaseTask
-            "a failed post leaves natural auto-post enabled and a successful post suppresses later deltas and final"
+            "a failed post leaves natural auto-post enabled and a successful post suppresses the automatic final post"
         <| fun () ->
             task {
                 use f = fixture (fun c -> c)
@@ -761,22 +900,13 @@ let groupTests =
                     (history f |> List.map _.content)
                     [ "one"; "fallback"; "two"; "explicit" ]
                     "only successful explicit posts suppress final"
-
-                Expect.equal
-                    (f.events
-                     |> Seq.filter (function
-                         | Event.GroupDelta _ -> true
-                         | _ -> false)
-                     |> Seq.length)
-                    3
-                    "deltas stop after success"
             }
         for reason in [ "incomplete"; "interrupt"; "mute"; "remove"; "close"; "budget"; "failure" ] do
-            testCaseTask $"%s{reason} cancels serial suffix while an independent parallel wake still runs"
+            testCaseTask $"%s{reason} settles the affected wake independently"
             <| fun () ->
                 task {
                     use f = fixture (fun c -> c)
-                    create f [ "a", true; "b", false; "c", false ] |> ignore
+                    create f [ "a", true; "c", false ] |> ignore
                     let entered, release = gate (), gate ()
 
                     if reason = "budget" then
@@ -801,7 +931,7 @@ let groupTests =
                                     }
                             })
 
-                    post f "serial" (serial [ "a"; "b" ]) |> ignore
+                    post f "request" (one "a") |> ignore
 
                     if reason <> "budget" && reason <> "failure" then
                         do! entered.Task.WaitAsync within
@@ -830,26 +960,24 @@ let groupTests =
                         release.SetResult()
 
                     do! settle f
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "entire chain cancelled"
-                    Expect.isEmpty (f.store.Log(sid "b")) "second step never started"
+                    Expect.isEmpty (f.host.GroupPendingWakes id) "settled wakes drain"
 
-                    Expect.hasLength
-                        (history f |> List.filter (fun row -> row.senderKind = GroupActorKind.System))
-                        1
-                        "single notice"
+                    Expect.isFalse
+                        (history f |> List.exists (fun row -> row.content = "unfinished"))
+                        "incomplete text stays private"
                 }
-        testCaseTask "restart cancels an attached turn and its suffix once and runs unattached work"
+        testCaseTask "restart cancels an attached turn once and runs unattached work"
         <| fun () ->
             task {
                 use f = fixture (fun c -> c)
-                create f [ "a", true; "b", false; "c", false ] |> ignore
+                create f [ "a", true; "c", false ] |> ignore
 
                 let enqueue dispatch =
                     f.store.PostGroupMessage(id, None, "request", dispatch, f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 
-                enqueue (serial [ "a"; "b" ])
+                enqueue (one "a")
 
                 (f.store.GroupWakeCandidate(sid "a")
                  |> Option.bind (fun candidate ->
@@ -923,19 +1051,13 @@ let groupTests =
                 Expect.equal (cursor ()) before "tool read never acknowledges unseen messages"
             }
         for operation in [ "archive"; "rewind"; "delete" ] do
-            testCaseTask $"%s{operation} cancels an unattached serial chain before its successor becomes eligible"
+            testCaseTask $"%s{operation} cancels an unattached wake"
             <| fun () ->
                 task {
                     use f = fixture (fun c -> c)
                     create f [ "first", true; "next", false ] |> ignore
 
-                    f.store.PostGroupMessage(
-                        id,
-                        None,
-                        "pending",
-                        GroupDispatch.All GroupOrder.Serial,
-                        f.config.clock ()
-                    )
+                    f.store.PostGroupMessage(id, None, "pending", one "first", f.config.clock ())
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -952,14 +1074,8 @@ let groupTests =
                     | _ -> f.host.DeleteGroup id |> Result.defaultWith failtest
 
                     do! settle f
-                    Expect.isEmpty (f.host.GroupPendingWakes id) "no remaining suffix"
-                    Expect.isEmpty f.model.Requests "no successor turn"
-
-                    if operation <> "delete" then
-                        Expect.hasLength
-                            (history f |> List.filter (fun m -> m.senderKind = GroupActorKind.System))
-                            1
-                            "stopped-chain notice"
+                    Expect.isEmpty (f.host.GroupPendingWakes id) "no pending wake"
+                    Expect.isEmpty f.model.Requests "cancelled wake never starts"
                 }
         testCaseTask "Bypass root cannot edit managed trees and a borrowed tree survives close and deletion"
         <| fun () ->

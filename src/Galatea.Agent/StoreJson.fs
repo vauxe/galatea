@@ -396,17 +396,12 @@ module internal StoreJson =
         }
 
     let groupPost (GroupId id) sender content dispatch =
-        let order =
-            function
-            | GroupOrder.Parallel -> text "Parallel"
-            | GroupOrder.Serial -> text "Serial"
-
         let recipients =
             match dispatch with
             | GroupDispatch.NoteOnly -> text "NoteOnly"
             | GroupDispatch.Coordinator -> text "Coordinator"
-            | GroupDispatch.All routing -> tagged "All" [ order routing ]
-            | GroupDispatch.Handles(names, routing) -> tagged "Handles" [ items text names; order routing ]
+            | GroupDispatch.All -> text "All"
+            | GroupDispatch.Handles names -> tagged "Handles" [ items text names ]
 
         array
             [

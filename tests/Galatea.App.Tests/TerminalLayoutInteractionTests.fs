@@ -31,7 +31,7 @@ let private respond (writer: ClientConnectionFixture) kind id (value: string) ca
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
+                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification "s" (id, document.RootElement)
@@ -43,7 +43,7 @@ let private respond (writer: ClientConnectionFixture) kind id (value: string) ca
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
+        """{"version":"v1","saved":{"kind":"openai","model":"echo"},"provider_models":{"openai":["echo"]}}"""
 
 let private next
     (reader: ClientConnectionFixture)

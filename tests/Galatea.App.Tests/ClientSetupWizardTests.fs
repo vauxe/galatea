@@ -15,11 +15,6 @@ open Galatea.Tui.SetupWizard
 
 let private initial = SettingsFixtures.unconfigured
 
-let private withEnv names =
-    { initial with
-        preset_env_present = names
-    }
-
 let private choose preset =
     Msg.SelectProvider(ProviderChoice.Preset preset)
 
@@ -225,7 +220,7 @@ let private registration state =
 
 let private chatSettings (state: ClientSnapshot) =
     { state with
-        conversationDefaults = Some(withEnv [ "ANTHROPIC_API_KEY" ])
+        conversationDefaults = Some initial
     }
 
 let private apply event state =
@@ -351,7 +346,7 @@ let private waitFocus (terminal: TerminalInteractionTests.TestPresentation) toke
 
 let private runOpenAiStep4Terminal models selected journey =
     let saved = ResizeArray<string * string option>()
-    let baseline = withEnv [ "OPENAI_API_KEY" ]
+    let baseline = initial
 
     let services =
         { fixtureServices baseline with
@@ -696,7 +691,6 @@ let private unitTests =
                                     status = "Ready"
                                 }
                             ]
-                    preset_env_present = [ "OPENAI_API_KEY" ]
                 }
 
             let wizard = enter snapshot
@@ -735,7 +729,7 @@ let private unitTests =
             for preset in
                 ProviderPresets.all
                 |> List.filter (fun preset -> preset.kind <> ProviderKind.ChatGpt) do
-                let state = enter (withEnv ProviderPresets.keyEnvironments) |> step (choose preset)
+                let state = enter initial |> step (choose preset)
 
                 let state =
                     if preset = ProviderPresets.compatible then
@@ -1200,16 +1194,18 @@ let private unitTests =
 
             let opening =
                 { session with
-                    conversationDefaults = Some { baseline with project = Some project }
+                    conversationDefaults = Some baseline
+                    projectDefaults = Some(project.workdir, Ok(Some project))
                 }
 
             let config = act (ClientAction.OpenPanel PanelKind.Settings) opening
 
             let settings id value =
-                ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, value)))
+                ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(value)))
 
             let loaded =
-                apply (settings config.panel.Value.request.Value baseline) config |> fst
+                apply (settings (PanelRouter.activeRequest config config.panel.Value).Value baseline) config
+                |> fst
 
             let detail target =
                 act (ClientAction.Detail(DetailAction.Open target))
@@ -1362,8 +1358,13 @@ let private unitTests =
 
                 Expect.equal
                     finished.conversationDefaults
-                    (Some fresh)
-                    "refresh provider readiness and retain project defaults"
+                    (Some { fresh with project = None })
+                    "refresh provider readiness"
+
+                Expect.equal
+                    (ClientState.projectDefaults finished project.workdir)
+                    (Some project)
+                    "retain project defaults"
 
                 Expect.equal
                     (ClientState.selectedSession finished).Value.binding
@@ -1440,11 +1441,37 @@ let private unitTests =
         testCase "A successful model save binds the draft or current Session and skips a configured PMX"
         <| fun () ->
             let initial = ClientState.create "/project" "draft" |> chatSettings
-            let draft, _ = modelSaved initial
+
+            let draft, effects =
+                modelSaved
+                    { initial with
+                        projectDefaults = Some(initial.workdir, Ok None)
+                    }
+
+            let sends =
+                List.choose (function
+                    | ClientEffect.Send request -> Some request
+                    | _ -> None)
+
+            Expect.isEmpty (sends effects) "saving setup does not re-read a confirmed empty project"
+
+            Expect.equal
+                (ClientState.projectResolution draft initial.workdir)
+                (Some(Ok None))
+                "the project is still absent"
+
+            let _, effects =
+                apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) draft
+
+            match sends effects with
+            | [ Request.HostStatus _ ] -> ()
+            | other -> failtestf "Expected only a host.status request, got %O" other
+
             let current = ClientState.conversation draft
-            Expect.equal (current.Provider(draft.sessions)) (Some "anthropic") "new provider bound to draft"
-            Expect.equal (current.Model(draft.sessions)) ProviderPresets.anthropic.model "new model bound to draft"
-            Expect.equal (current.Effort(draft.sessions)) (Some "medium") "Claude effort bound to draft"
+            let provider, model, effort = ClientState.conversationBinding draft current
+            Expect.equal provider (Some "anthropic") "new provider bound to draft"
+            Expect.equal model ProviderPresets.anthropic.model "new model bound to draft"
+            Expect.equal effort (Some "medium") "Claude effort bound to draft"
             Expect.isNone draft.setup "successful save opens the workspace immediately"
 
             let withSession =
@@ -1757,7 +1784,7 @@ let private unitTests =
                     ProviderPresets.grok
                 ]
 
-            let start = enter (withEnv (official |> List.choose _.keyEnvironment))
+            let start = enter initial
             let mutable wizard = start
             let dispatch message = wizard <- step message wizard
 
@@ -2092,7 +2119,7 @@ let private unitTests =
         testCase "Continuing syncs the pin in place and ignores superseded companion saves"
         <| fun () ->
             use fixture = new CompanionPackFixture.PackFixture()
-            let grok = pickCharacter (fixture.Load()) (withEnv [ "ANTHROPIC_API_KEY" ]) 6
+            let grok = pickCharacter (fixture.Load()) initial 6
 
             let advance preset expected wizard =
                 match wizard |> highlight (ProviderChoice.Preset preset) |> advanceWizard Msg.Advance with
@@ -2362,8 +2389,7 @@ let private unitTests =
         testCase "Native API endpoints remain implicit until edited"
         <| fun () ->
             for preset in [ ProviderPresets.anthropic; ProviderPresets.openAi ] do
-                let provider =
-                    enter (withEnv [ preset.keyEnvironment.Value ]) |> step (choose preset)
+                let provider = enter initial |> step (choose preset)
 
                 for endpoint in [ None; Some "https://gateway.test/v1" ] do
                     let edited =
@@ -2426,7 +2452,7 @@ let private unitTests =
         testCase "Model suggestions show the model ID followed by its source"
         <| fun () ->
             let settings =
-                { withEnv [ "ANTHROPIC_API_KEY" ] with
+                { initial with
                     provider_models = Map.ofList [ "anthropic", [ "configured-model" ] ]
                 }
 
@@ -2521,7 +2547,7 @@ let private unitTests =
                         Expect.equal provider.defaultModel None "no character defaults leak"
                     | _ -> failtest "Expected a custom provider"
 
-            let chat = pick (withEnv [ "OPENAI_API_KEY" ]) 5
+            let chat = pick initial 5
 
             Expect.stringContains
                 (wizardScreen 120 36 chat)
@@ -2681,8 +2707,9 @@ let private unitTests =
 
                 let id =
                     match effects with
-                    | [ Effect.DiscoverModels(id, OpenAiApi(kind, endpoint, ApiDiscoveryCredential.Pasted "fixture")) ] ->
-                        Expect.equal (kind, endpoint) (preset.kind, url) "draft endpoint"
+                    | [ Effect.DiscoverModels(id,
+                                              LocalApiKey(dialect, endpoint, ApiDiscoveryCredential.Pasted "fixture")) ] ->
+                        Expect.equal (dialect.kind, endpoint) (preset.kind, url) "draft endpoint"
                         id
                     | _ -> failtest "Expected gateway discovery"
 
@@ -3301,8 +3328,8 @@ let private unitTests =
         <| fun () ->
             for keyFile, keyEnv, credential in
                 [
-                    Some "/private/key", None, ApiDiscoveryCredential.KeyFile "/private/key"
-                    None, Some "TEAM_KEY", ApiDiscoveryCredential.Environment "TEAM_KEY"
+                    Some "/private/key", None, ApiDiscoveryCredential.Stored(CredentialSource.File "/private/key")
+                    None, Some "TEAM_KEY", ApiDiscoveryCredential.Stored(CredentialSource.Environment "TEAM_KEY")
                 ] do
                 let url = "https://gateway.test/v1"
 
@@ -3332,7 +3359,7 @@ let private unitTests =
                             (if attached then
                                  HostRegistration(Some "team")
                              else
-                                 AnthropicApi(url, credential))
+                                 LocalApiKey(ApiKeyDialect.Anthropic, url, credential))
                             "discovery follows saved credential"
                     | _ -> failtest "Expected Anthropic discovery"
 
@@ -3369,7 +3396,9 @@ let private unitTests =
                 effects
                 |> List.pick (function
                     | ClientEffect.Setup(Effect.DiscoverModels(id,
-                                                               AnthropicApi(url, ApiDiscoveryCredential.Pasted "fixture"))) ->
+                                                               LocalApiKey(ApiKeyDialect.Anthropic,
+                                                                           url,
+                                                                           ApiDiscoveryCredential.Pasted "fixture"))) ->
                         Expect.equal url ProviderKind.Anthropic.defaultBaseUrl "configured endpoint"
                         Some id
                     | _ -> None)
@@ -3408,26 +3437,25 @@ let private unitTests =
                         }
                 }
 
-            let committed =
-                attachWizard saving loaded |> send (Msg.Saved(operation, Ok saved, None))
+            let committed, effects =
+                attachWizard saving loaded
+                |> apply (ClientEvent.Setup(Msg.Saved(operation, Ok saved, None)))
 
             Expect.equal (cached committed) live "successful save publishes the replacement account"
 
+            let projectReadId =
+                effects
+                |> List.pick (function
+                    | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some "/project"))) -> Some id
+                    | _ -> None)
+
             for providers in [ Some(Map.ofList [ "anthropic", provider ]); None ] do
-                let loading, effects = apply ClientEvent.LoadConfiguration committed
-
-                let id =
-                    effects
-                    |> List.pick (function
-                        | ClientEffect.Send(Request.Settings(id, _)) -> Some id
-                        | _ -> None)
-
                 let refreshed, _ =
                     apply
                         (ClientEvent.Received(
                             ServerFrame.Reply(
+                                projectReadId,
                                 HostReply.Settings(
-                                    id,
                                     { saved with
                                         config =
                                             { saved.config with
@@ -3437,7 +3465,7 @@ let private unitTests =
                                 )
                             )
                         ))
-                        loading
+                        committed
 
                 Expect.isFalse
                     (refreshed.availableModels.ContainsKey(Some "anthropic"))
@@ -3706,30 +3734,6 @@ let private unitTests =
                 Expect.equal (line.Trim()) ("◇ " + name) "only the name and marker appear"
                 Expect.isTrue cells[1, 11].NoSelect "nameplate is excluded from copies"
 
-        testCaseTask "Standalone first-run settings report exported character environment names"
-        <| fun () ->
-            task {
-                let home = TestPaths.temporaryPath "setup-env-"
-                let services = SetupCommand.services home false
-                let! result = services.settings CancellationToken.None
-                let snapshot = result |> Result.defaultWith failtest
-
-                for key in
-                    [
-                        "GEMINI_API_KEY"
-                        "DASHSCOPE_API_KEY"
-                        "MOONSHOT_API_KEY"
-                        "ZHIPU_API_KEY"
-                        "XAI_API_KEY"
-                    ] do
-                    let present =
-                        not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable key))
-
-                    Expect.equal
-                        (List.contains key snapshot.preset_env_present)
-                        present
-                        "initial snapshot matches caller environment"
-            }
 
         testCase "A saved ChatGPT registration that cannot query models prompts for sign-in"
         <| fun () ->
@@ -3808,7 +3812,7 @@ let private unitTests =
                     |> step Msg.Advance
                 | _ -> failtest "Expected a registration check"
 
-            let saving, _, _ = apiModel (withEnv [ "ANTHROPIC_API_KEY" ]) |> save
+            let saving, _, _ = apiModel initial |> save
 
             let writing =
                 enter initial
@@ -4795,8 +4799,7 @@ let private unitTests =
             use fixture = new CompanionPackFixture.PackFixture()
             let pack = fixture.Load()
 
-            let start, _ =
-                startScenario true ClientPreferences.defaults (Some(withEnv [ "OPENAI_API_KEY" ]))
+            let start, _ = startScenario true ClientPreferences.defaults (Some initial)
 
             let wall = step (Msg.PacksDiscovered(start.packScan.Value, [ pack ], [])) start
             let confirm, effects, _ = advanceWizard (Msg.PickTile 5) wall
@@ -4919,13 +4922,7 @@ let private unitTests =
                 let buffer, _ = draw 120 36 (focusScenario wizard) frame
                 [ for y in 0..35 -> buffer.RowText y ] |> String.concat " "
 
-            for state in
-                [
-                    companionStep ()
-                    wizard
-                    credential
-                    apiModel (withEnv [ "ANTHROPIC_API_KEY" ])
-                ] do
+            for state in [ companionStep (); wizard; credential; apiModel initial ] do
                 let copy = screen state
 
                 for jargon in [ "0600"; "echoed" ] do
@@ -4998,7 +4995,7 @@ let private unitTests =
 
         testCase "The model summary distinguishes read-only fields from the bordered editor on short cards"
         <| fun () ->
-            let model = apiModel (withEnv [ "ANTHROPIC_API_KEY" ])
+            let model = apiModel initial
             let width, height = 50, 16
             let focus = SetupWizardView.key "ModelId"
 
@@ -5196,7 +5193,7 @@ let private unitTests =
                         | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get _)) -> Some id
                         | _ -> None)
 
-                apply (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, snapshot)))) pending
+                apply (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(snapshot)))) pending
                 |> fst
 
             let initialState =
@@ -5236,6 +5233,116 @@ let private unitTests =
                 }
 
             Expect.isNone (start initialState project).setup "workspace config suppresses setup"
+
+        testCase "cancelling setup resolves the active draft's project"
+        <| fun () ->
+            let opened =
+                ClientState.create "/project" "draft"
+                |> chatSettings
+                |> act ClientAction.OpenSetup
+
+            let closed, effects = apply (ClientEvent.Setup Msg.Cancel) opened
+
+            let id =
+                effects
+                |> List.pick (function
+                    | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some "/project"))) -> Some id
+                    | _ -> None)
+
+            Expect.isNone closed.setup "the wizard has closed"
+            Expect.isTrue closed.pending[id].current "the draft owns the project read"
+
+        testCase "automatic setup waits for the new workdir after an unrelated settings reply"
+        <| fun () ->
+            let before = TestPaths.absolutePath "/before"
+            let after = TestPaths.absolutePath "/after"
+
+            let get directory =
+                List.pick (function
+                    | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get target)) when target = directory ->
+                        Some id
+                    | _ -> None)
+
+            let reply id settings =
+                apply (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(settings))))
+                >> fst
+
+            let waiting, reads =
+                { ClientState.create before "main" with
+                    setupAutoOpen = true
+                }
+                |> apply ClientEvent.LoadConfiguration
+
+            let config, globals =
+                apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Settings)) waiting
+
+            let picker, pathReads =
+                apply (ClientEvent.Act(ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))) config
+
+            let read =
+                pathReads
+                |> List.pick (function
+                    | ClientEffect.ReadPathPicker(id, _) -> Some id
+                    | _ -> None)
+
+            let moved, projectReads =
+                apply (ClientEvent.PathPickerRead(read, Ok(PathPickerReadResult.Selected after))) picker
+
+            let stillWaiting =
+                moved
+                |> reply (get (Some before) reads) initial
+                |> reply (get None globals) initial
+
+            Expect.isNone stillWaiting.setup "the global reply does not resolve the active project"
+            Expect.isTrue stillWaiting.setupAutoOpen "automatic setup can still run once"
+            Expect.isFalse (ClientState.modelUnconfigured stillWaiting) "a project read is outstanding"
+
+            let project =
+                { initial with
+                    project =
+                        Some
+                            {
+                                workdir = after
+                                context_window = None
+                                provider = "project"
+                                model = "configured"
+                                reasoning_effort = None
+                            }
+                }
+
+            let finish settings =
+                reply (get (Some after) projectReads) settings stillWaiting
+
+            Expect.isNone (finish project).setup "the project binding suppresses setup"
+            Expect.isSome (finish initial).setup "a confirmed empty project can open setup"
+
+            let failed, _ =
+                apply
+                    (ClientEvent.Received(
+                        ServerFrame.Problem
+                            {
+                                owner = ProblemOwner.Request(get (Some after) projectReads)
+                                code = ProblemCode.Unavailable
+                                text = "temporarily unavailable"
+                            }
+                    ))
+                    stillWaiting
+
+            Expect.isNone failed.setup "a failed read cannot confirm an empty project"
+            Expect.isTrue failed.setupAutoOpen "a later successful read can still decide"
+            Expect.isSome (act ClientAction.OpenSetup failed).setup "manual setup stays available"
+
+            let disconnected, _ = apply (ClientEvent.Disconnected "lost") stillWaiting
+            let reconnected, _ = apply ClientEvent.Reconnected disconnected
+            Expect.isNone reconnected.setup "reconnect alone does not resolve the project"
+            let loading, reads = apply ClientEvent.LoadConfiguration reconnected
+            let retry, duplicate = apply ClientEvent.LoadConfiguration loading
+            Expect.isEmpty duplicate "an explicit load reuses the active project read"
+
+            Expect.isSome
+                (reply (get (Some after) reads) initial retry).setup
+                "a fresh project reply completes setup detection"
+
         testCase "Director reacts to setup activity and the starter prompt disappears on edit"
         <| fun () ->
             let initial = ClientState.create "/project" "draft"
@@ -5334,7 +5441,7 @@ let private terminalTests =
 
                 match settings with
                 | Request.Settings(id, SettingsRequest.Get _) ->
-                    do! peer.Notify(ServerFrame.Reply(HostReply.Settings(id, initial)), stop.Token)
+                    do! peer.Notify(ServerFrame.Reply(id, HostReply.Settings(initial)), stop.Token)
                 | unexpected -> failtestf "Expected configuration request, got %O" unexpected
 
                 do! scan.Task.WaitAsync stop.Token
@@ -5952,27 +6059,27 @@ let private terminalTests =
         }
         testCaseAsync "Saved provider and starter headers are skipped going down and up"
         <| async {
-            let settings =
-                { SettingsFixtures.defaults with
-                    preset_env_present = [ "OPENAI_API_KEY"; "ANTHROPIC_API_KEY" ]
-                }
-
             let! _ =
-                interact 100 30 (fixtureServices settings) ClientPreferences.defaults (fun device token ->
-                    task {
-                        do! waitFor device "Download 8 companions" token
-                        device.Push "\t\r"
-                        do! waitFor device "SAVED PROVIDERS" token
-                        do! waitFor device "STARTER PRESETS" token
-                        do! waitFor device "❯ openai" token
-                        device.Push "\u001b[B"
-                        do! waitFor device "❯ Anthropic" token
-                        device.Push "\u001b[A"
-                        do! waitFor device "❯ openai" token
-                        device.Push "\r"
-                        do! waitFor device "Environment · OPENAI_API_KEY" token
-                        device.Push "\u0003"
-                    })
+                interact
+                    100
+                    30
+                    (fixtureServices SettingsFixtures.defaults)
+                    ClientPreferences.defaults
+                    (fun device token ->
+                        task {
+                            do! waitFor device "Download 8 companions" token
+                            device.Push "\t\r"
+                            do! waitFor device "SAVED PROVIDERS" token
+                            do! waitFor device "STARTER PRESETS" token
+                            do! waitFor device "❯ openai" token
+                            device.Push "\u001b[B"
+                            do! waitFor device "❯ Anthropic" token
+                            device.Push "\u001b[A"
+                            do! waitFor device "❯ openai" token
+                            device.Push "\r"
+                            do! waitFor device "Environment · OPENAI_API_KEY" token
+                            device.Push "\u0003"
+                        })
 
             ()
         }
@@ -6175,10 +6282,7 @@ let private terminalTests =
 
                             settings, model, (model.packs |> List.find (fun pack -> pack.Id = "claude")), model.packs
                         else
-                            SettingsFixtures.defaults,
-                            apiModel (withEnv [ "ANTHROPIC_API_KEY" ]),
-                            fixturePack,
-                            [ fixturePack ]
+                            SettingsFixtures.defaults, apiModel initial, fixturePack, [ fixturePack ]
 
                     let options =
                         { CompanionOptions.defaults with

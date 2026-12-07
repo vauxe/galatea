@@ -156,16 +156,13 @@ type Event =
     | MessageAppended of StoredMessage
     | Delta of SessionId * after: MessageId option * reasoning: bool * text: string
     | TaskChanged of TaskRecord
-    | PermissionRequested of TaskRecord
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string
     | SessionFault of SessionId * reason: string
     | SessionChanged of SessionId
-    | SessionCleared of SessionId
     | TurnFinished of SessionId * input: MessageId
 
     | GroupUpdated of GroupId * membershipChanges: SessionId list
     | GroupMessage of GroupMessageRecord
-    | GroupDelta of GroupId * SessionId * handle: string * text: string
     | GroupDeleted of GroupId * SessionId list
 
 type SessionCapabilities =
@@ -302,7 +299,6 @@ type HostConfig =
         /// The user's home directory, for `~/` permission patterns.
         home: string
         publish: Event -> unit
-        onSessionCleared: SessionId -> unit
     }
 
 module HostConfig =
@@ -402,5 +398,4 @@ module HostConfig =
             clock = fun () -> DateTimeOffset.UtcNow
             home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
             publish = ignore
-            onSessionCleared = ignore
         }

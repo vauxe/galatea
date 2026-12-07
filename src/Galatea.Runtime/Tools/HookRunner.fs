@@ -26,8 +26,13 @@ type HooksConfiguration =
 
 [<RequireQualifiedAccess>]
 type internal HookEvent =
-    | PreToolUse of session: SessionId * workdir: string option * call: ToolCall
-    | PostToolUse of session: SessionId * workdir: string option * call: ToolCall * outcome: Outcome
+    | PreToolUse of session: SessionId * workdir: string option * toolName: string * arguments: string
+    | PostToolUse of
+        session: SessionId *
+        workdir: string option *
+        toolName: string *
+        arguments: string *
+        outcome: Outcome
     | Stop of session: SessionId * workdir: string option * text: string
 
 [<RequireQualifiedAccess>]
@@ -98,23 +103,23 @@ module internal HookRunner =
                 w.WriteString("session_id", session)
                 w.WriteString("workdir", Option.toObj workdir)
 
-            let tool (call: ToolCall) =
-                w.WriteString("tool_name", call.name)
+            let tool (name: string) arguments =
+                w.WriteString("tool_name", name)
                 w.WritePropertyName "tool_input"
 
-                match JsonCodec.decodeText JsonCodec.rawJson call.arguments with
+                match JsonCodec.decodeText JsonCodec.rawJson arguments with
                 | Ok value -> value.WriteTo w
-                | Error _ -> w.WriteStringValue call.arguments
+                | Error _ -> w.WriteStringValue arguments
 
             w.WriteStartObject()
 
             match event with
-            | HookEvent.PreToolUse(session, workdir, call) ->
+            | HookEvent.PreToolUse(session, workdir, name, arguments) ->
                 header "pre_tool_use" session workdir
-                tool call
-            | HookEvent.PostToolUse(session, workdir, call, outcome) ->
+                tool name arguments
+            | HookEvent.PostToolUse(session, workdir, name, arguments, outcome) ->
                 header "post_tool_use" session workdir
-                tool call
+                tool name arguments
                 w.WritePropertyName "outcome"
                 writeOutcome w outcome
             | HookEvent.Stop(session, workdir, text) ->
@@ -230,14 +235,14 @@ module internal HookRunner =
     let createWithLauncher isExecutable armTimeout config event (cancellation: CancellationToken) =
         let workdir, selected =
             match event with
-            | HookEvent.PreToolUse(_, workdir, call) ->
+            | HookEvent.PreToolUse(_, workdir, name, _) ->
                 workdir,
                 config.preToolUse
-                |> List.filter (fun hook -> HookMatcher.matches hook.matcher call.name)
-            | HookEvent.PostToolUse(_, workdir, call, _) ->
+                |> List.filter (fun hook -> HookMatcher.matches hook.matcher name)
+            | HookEvent.PostToolUse(_, workdir, name, _, _) ->
                 workdir,
                 config.postToolUse
-                |> List.filter (fun hook -> HookMatcher.matches hook.matcher call.name)
+                |> List.filter (fun hook -> HookMatcher.matches hook.matcher name)
             | HookEvent.Stop(_, workdir, _) -> workdir, config.stop
 
         let rec runHooks setsid input feedback =
@@ -291,55 +296,45 @@ module internal HookRunner =
             | HookOutcome.Block reason -> return Error reason
         }
 
-    let decorate config (adapter: ToolAdapter) =
-        { adapter with
-            run =
-                fun context arguments cancellation ->
-                    task {
-                        let call =
-                            {
-                                id = ""
-                                name = adapter.spec.name
-                                arguments = arguments
-                            }
+    let runTool config (adapter: ToolAdapter) (context: ToolContext) arguments cancellation =
+        task {
+            let name = adapter.spec.name
+            let run event = create config event cancellation
 
-                        let run event = create config event cancellation
-
-                        match! run (HookEvent.PreToolUse(context.session, context.directory, call)) with
-                        | HookOutcome.Block reason ->
-                            return
-                                {
-                                    outcome = Outcome.Denied reason
-                                    facts =
-                                        if adapter.kind = ToolKind.Shell then
-                                            Some(TaskFacts.Shell(None, false))
-                                        else
-                                            None
-                                }
-                        | HookOutcome.Continue _ ->
-                            cancellation.ThrowIfCancellationRequested()
-                            let! outcome = adapter.run context arguments cancellation
-
-                            let! post =
-                                run (HookEvent.PostToolUse(context.session, context.directory, call, outcome.outcome))
-
-                            cancellation.ThrowIfCancellationRequested()
-
-                            let text =
-                                match post with
-                                | HookOutcome.Continue text -> text
-                                | HookOutcome.Block reason -> Some reason
-
-                            return
-                                match text, outcome.outcome with
-                                | Some text, Outcome.Returned parts ->
-                                    { outcome with
-                                        outcome = Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
-                                    }
-                                | Some text, Outcome.Failed reason ->
-                                    { outcome with
-                                        outcome = Outcome.Failed(reason + "\n[Hook feedback]\n" + text)
-                                    }
-                                | _ -> outcome
+            match! run (HookEvent.PreToolUse(context.session, context.directory, name, arguments)) with
+            | HookOutcome.Block reason ->
+                return
+                    {
+                        outcome = Outcome.Denied reason
+                        facts =
+                            if adapter.kind = ToolKind.Shell then
+                                Some(TaskFacts.Shell(None, false))
+                            else
+                                None
                     }
+            | HookOutcome.Continue _ ->
+                cancellation.ThrowIfCancellationRequested()
+                let! outcome = adapter.run context arguments cancellation
+
+                let! post =
+                    run (HookEvent.PostToolUse(context.session, context.directory, name, arguments, outcome.outcome))
+
+                cancellation.ThrowIfCancellationRequested()
+
+                let text =
+                    match post with
+                    | HookOutcome.Continue text -> text
+                    | HookOutcome.Block reason -> Some reason
+
+                return
+                    match text, outcome.outcome with
+                    | Some text, Outcome.Returned parts ->
+                        { outcome with
+                            outcome = Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
+                        }
+                    | Some text, Outcome.Failed reason ->
+                        { outcome with
+                            outcome = Outcome.Failed(reason + "\n[Hook feedback]\n" + text)
+                        }
+                    | _ -> outcome
         }

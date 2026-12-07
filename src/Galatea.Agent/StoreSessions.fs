@@ -10,6 +10,12 @@ module internal StoreSessions =
     let private invalidFileNameCharacters =
         SearchValues.Create(ReadOnlySpan(Path.GetInvalidFileNameChars()))
 
+    let validSessionId (id: string) =
+        not (String.IsNullOrWhiteSpace id)
+        && id.Length <= 128
+        && id[0] <> '.'
+        && not (id.AsSpan().ContainsAny invalidFileNameCharacters)
+
     let sessionSettings parent (settings: Settings) =
         if Option.isSome parent then
             { settings with
@@ -109,13 +115,12 @@ module internal StoreSessions =
 
     let inputPartsPath = "$." + nameof MessageBody.Input + "[1]"
 
-    let queuedPreviewColumn =
-        """(SELECT id FROM messages WHERE session_id=sessions.id AND queued=1 AND first_user_id=id ORDER BY seq LIMIT 1)"""
+    let previewIdColumn =
+        """coalesce(sessions.first_user_id,
+             (SELECT id FROM messages WHERE session_id=sessions.id AND queued=1 AND first_user_id=id ORDER BY seq LIMIT 1))"""
 
     let previewColumn =
-        "(SELECT json_extract(body, @parts) FROM messages WHERE id=coalesce(sessions.first_user_id,"
-        + queuedPreviewColumn
-        + "))"
+        $"(SELECT json_extract(body, @parts) FROM messages WHERE id={previewIdColumn})"
 
     let previewPartsIn transaction (MessageId id) =
         query
@@ -143,19 +148,13 @@ module internal StoreSessions =
             |> List.exactlyOne
             |> readTodos)
 
-    let readSummaryRow (reader: SqliteDataReader) =
-        readSession reader,
-        ofUnix (reader.GetInt64 sessionColumnCount),
-        (text reader (sessionColumnCount + 1) |> Option.map StoreJson.readParts),
-        (text reader (sessionColumnCount + 2) |> readTodos)
-
-    let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
+    let readSummaryRow (reader: SqliteDataReader) : SessionSummaryRecord =
         {
-            session = session
-            firstUserParts = firstUserParts
-            lastActivityAt = lastActivityAt
-            unfinishedTasks = unfinishedTasks
-            todos = todos
+            session = readSession reader
+            firstUserParts = text reader (sessionColumnCount + 1) |> Option.map StoreJson.readParts
+            lastActivityAt = ofUnix (reader.GetInt64 sessionColumnCount)
+            unfinishedTasks = []
+            todos = text reader (sessionColumnCount + 2) |> readTodos
         }
 
     let createSession
@@ -194,20 +193,24 @@ module internal StoreSessions =
         let chosen =
             match chosenId with
             | None -> Ok(newId ())
-            | Some(SessionId chosen) when
-                String.IsNullOrWhiteSpace chosen
-                || chosen.Length > 128
-                || chosen.AsSpan().ContainsAny invalidFileNameCharacters
-                || chosen[0] = '.'
-                ->
-                Error "A Session ID must be a plain file name."
-            | Some(SessionId chosen) when (sessionIn transaction (SessionId chosen)).IsSome ->
-                Error "A Session with that ID already exists."
+            | Some(SessionId chosen) when not (validSessionId chosen) -> Error "A Session ID must be a plain file name."
             | Some(SessionId chosen) -> Ok chosen
 
         StoreWorktrees.checkDirectory transaction settings.workspace
         |> Result.bind (fun () -> root)
-        |> Result.bind (fun root -> chosen |> Result.map (fun id -> root, id))
+        |> Result.bind (fun root ->
+            chosen
+            |> Result.bind (fun id ->
+                if (sessionIn transaction (SessionId id)).IsSome then
+                    Error "A Session with that ID already exists."
+                elif
+                    not
+                        (query transaction "SELECT 1 FROM session_cleanup WHERE id=@id;" [ "@id", box id ] ignore)
+                            .IsEmpty
+                then
+                    Error "A Session directory with that ID is pending cleanup."
+                else
+                    Ok(root, id)))
         |> Result.map (fun (root, id) ->
 
             execute

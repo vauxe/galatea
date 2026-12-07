@@ -35,13 +35,18 @@ module internal SettingFields =
         |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
         |> Option.defaultValue []
 
-    let modelChoices settings =
-        settings |> Option.map _.model_choices |> Option.defaultValue []
-
     let modelChoicesFor provider settings =
         match provider with
         | Some name -> providerModels settings name
-        | None -> modelChoices settings
+        | None ->
+            settings
+            |> Option.map (fun snapshot ->
+                snapshot.provider_models
+                |> Map.values
+                |> Seq.concat
+                |> Seq.distinct
+                |> Seq.toList)
+            |> Option.defaultValue []
 
 module internal SettingChoices =
     let private cellDisplay =

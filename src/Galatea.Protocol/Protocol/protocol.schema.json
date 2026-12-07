@@ -6,7 +6,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -73,7 +73,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -132,7 +132,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -237,7 +237,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -283,7 +283,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -379,7 +379,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -422,7 +422,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -465,7 +465,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -508,7 +508,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -551,7 +551,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -594,7 +594,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -637,7 +637,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -680,7 +680,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -723,7 +723,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -766,7 +766,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -855,7 +855,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -926,7 +926,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -997,7 +997,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "request"
@@ -1089,7 +1089,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1141,7 +1141,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1212,7 +1212,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1264,7 +1264,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1316,7 +1316,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1400,7 +1400,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1477,7 +1477,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1554,7 +1554,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1602,7 +1602,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1654,7 +1654,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1706,7 +1706,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1773,7 +1773,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1825,7 +1825,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1877,7 +1877,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1929,7 +1929,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -1981,7 +1981,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -2047,7 +2047,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -2118,7 +2118,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -2170,7 +2170,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "reply"
@@ -2247,7 +2247,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2271,7 +2271,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2319,7 +2319,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2343,7 +2343,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2367,7 +2367,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2391,7 +2391,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2415,7 +2415,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2474,7 +2474,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2541,7 +2541,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2584,7 +2584,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2611,7 +2611,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2638,7 +2638,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2662,7 +2662,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2710,7 +2710,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 4
+                  "const": 5
                 },
                 "type": {
                   "const": "event"
@@ -2719,132 +2719,7 @@
                   "const": "group.message"
                 },
                 "data": {
-                  "type": "object",
-                  "properties": {
-                    "group_id": {
-                      "allOf": [
-                        {
-                          "allOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "maxLength": 256,
-                              "x-maxUtf8Bytes": 256
-                            }
-                          ]
-                        },
-                        {
-                          "pattern": "\\S"
-                        }
-                      ]
-                    },
-                    "session_id": {
-                      "allOf": [
-                        {
-                          "allOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "maxLength": 256,
-                              "x-maxUtf8Bytes": 256
-                            }
-                          ]
-                        },
-                        {
-                          "pattern": "\\S"
-                        }
-                      ]
-                    },
-                    "handle": {
-                      "type": "string"
-                    },
-                    "message": {
-                      "$ref": "#/$defs/GroupMessage"
-                    }
-                  },
-                  "required": [
-                    "group_id",
-                    "handle",
-                    "message"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "required": [
-                "v",
-                "type",
-                "event",
-                "data"
-              ],
-              "additionalProperties": false
-            },
-            {
-              "type": "object",
-              "properties": {
-                "v": {
-                  "const": 4
-                },
-                "type": {
-                  "const": "event"
-                },
-                "event": {
-                  "const": "group.delta"
-                },
-                "data": {
-                  "type": "object",
-                  "properties": {
-                    "group_id": {
-                      "allOf": [
-                        {
-                          "allOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "maxLength": 256,
-                              "x-maxUtf8Bytes": 256
-                            }
-                          ]
-                        },
-                        {
-                          "pattern": "\\S"
-                        }
-                      ]
-                    },
-                    "session_id": {
-                      "allOf": [
-                        {
-                          "allOf": [
-                            {
-                              "type": "string"
-                            },
-                            {
-                              "maxLength": 256,
-                              "x-maxUtf8Bytes": 256
-                            }
-                          ]
-                        },
-                        {
-                          "pattern": "\\S"
-                        }
-                      ]
-                    },
-                    "handle": {
-                      "type": "string"
-                    },
-                    "text": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "group_id",
-                    "session_id",
-                    "handle",
-                    "text"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/$defs/GroupMessage"
                 }
               },
               "required": [
@@ -2861,7 +2736,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "reply"
@@ -2922,7 +2797,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "event"
@@ -2968,7 +2843,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 4
+              "const": 5
             },
             "type": {
               "const": "event"
@@ -6253,18 +6128,11 @@
         {
           "type": "object",
           "properties": {
-            "order": {
-              "enum": [
-                "parallel",
-                "serial"
-              ]
-            },
             "kind": {
               "const": "all"
             }
           },
           "required": [
-            "order",
             "kind"
           ],
           "additionalProperties": false
@@ -6293,19 +6161,12 @@
                 }
               ]
             },
-            "order": {
-              "enum": [
-                "parallel",
-                "serial"
-              ]
-            },
             "kind": {
               "const": "handles"
             }
           },
           "required": [
             "handles",
-            "order",
             "kind"
           ],
           "additionalProperties": false
@@ -7892,26 +7753,8 @@
         "default_chatgpt": {
           "$ref": "#/$defs/ChatGptReadiness"
         },
-        "preset_env_present": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
         "project": {
           "$ref": "#/$defs/ProjectSettings"
-        },
-        "model_choices": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "reasoning_choices": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
         },
         "restart_required": {
           "type": "boolean"
@@ -7928,9 +7771,6 @@
         "config",
         "provider_models",
         "provider_readiness",
-        "preset_env_present",
-        "model_choices",
-        "reasoning_choices",
         "restart_required"
       ],
       "additionalProperties": false

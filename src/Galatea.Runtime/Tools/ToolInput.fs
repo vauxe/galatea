@@ -132,46 +132,6 @@ module internal ToolPaths =
             Error "The resolved path changed after the permission decision."
         | _ -> Ok path
 
-    let outsideGitMetadata root path =
-        let rec check (candidate: string) =
-            if HostFilePath.samePath candidate root then
-                true
-            else
-                match Path.GetDirectoryName candidate with
-                | null -> false
-                | parent ->
-                    let metadata = Path.Combine(parent, ".git")
-
-                    let outside =
-                        match Galatea.UnixFileStatus.entry metadata with
-                        | Some identity -> Galatea.UnixFileStatus.entry candidate <> Some identity
-                        | None ->
-                            not (String.Equals(Path.GetFileName candidate, ".git", StringComparison.OrdinalIgnoreCase))
-
-                    outside && check parent
-
-        check path
-
-    let writable (context: ToolContext) path =
-        result {
-            let! path = confirm context path
-
-            match context.settings.workspace with
-            | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) ->
-                let! actual = HostFilePath.resolveRealPath wt.path
-
-                do!
-                    check
-                        (HostFilePath.samePath actual wt.path
-                         && HostFilePath.within actual path
-                         && outsideGitMetadata actual path)
-                        "Managed worktree writes must stay inside the worktree and outside its Git metadata."
-            | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> ()
-            | _ -> return! Error "A writable workspace is required."
-
-            return path
-        }
-
     let scopeOf (context: ToolContext) : ToolScope =
         {
             directory = context.directory

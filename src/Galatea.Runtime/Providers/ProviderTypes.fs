@@ -52,12 +52,6 @@ module internal ProviderKinds =
             endpoint
 
 [<RequireQualifiedAccess>]
-type ProviderAuth =
-    | ApiKeyEnv of string
-    | ApiKeyFile of string
-    | ChatGptAuthFile of string
-
-[<RequireQualifiedAccess>]
 type ProviderDefinition =
     | ApiKey of dialect: ApiKeyDialect * endpoint: string * source: CredentialSource
     | ChatGpt of endpoint: string * authFile: string
@@ -71,12 +65,6 @@ type ProviderDefinition =
         match this with
         | ProviderDefinition.ApiKey(_, endpoint, _) -> endpoint
         | ProviderDefinition.ChatGpt(endpoint, _) -> endpoint
-
-    member this.auth =
-        match this with
-        | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) -> ProviderAuth.ApiKeyEnv name
-        | ProviderDefinition.ApiKey(_, _, CredentialSource.File path) -> ProviderAuth.ApiKeyFile path
-        | ProviderDefinition.ChatGpt(_, file) -> ProviderAuth.ChatGptAuthFile file
 
     member this.toDto =
         match this with
@@ -109,23 +97,16 @@ type ProviderConfiguration =
     member this.contextWindow = this.window.value
     member this.kind = this.definition.kind
     member this.baseUrl = this.definition.baseUrl
-    member this.auth = this.definition.auth
-
     member this.isDefaultEndpoint = ProviderKinds.isDefaultEndpoint this.kind this.baseUrl
 
     member this.keyEnvironment =
-        match this.auth with
-        | ProviderAuth.ApiKeyEnv name -> Some name
-        | _ -> None
-
-    member this.keyFile =
-        match this.auth with
-        | ProviderAuth.ApiKeyFile path -> Some path
+        match this.definition with
+        | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) -> Some name
         | _ -> None
 
     member this.authFile =
-        match this.auth with
-        | ProviderAuth.ChatGptAuthFile path -> Some path
+        match this.definition with
+        | ProviderDefinition.ChatGpt(_, path) -> Some path
         | _ -> None
 
 module internal ProviderJson =

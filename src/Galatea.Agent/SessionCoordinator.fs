@@ -8,8 +8,11 @@ open System.Threading.Tasks
 
 type internal YieldSignal() =
     let mutable requested = 0
+    let mutable groupPostRequested = 0
     member _.Request() = Volatile.Write(&requested, 1)
+    member _.RequestGroupPost() = Volatile.Write(&groupPostRequested, 1)
     member _.IsRequested = Volatile.Read(&requested) <> 0
+    member _.GroupPostRequested = Volatile.Read(&groupPostRequested) <> 0
 
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
@@ -21,7 +24,7 @@ type internal SettledCallReply =
 [<NoEquality; NoComparison>]
 type internal CallReply =
     | Settled of SettledCallReply
-    | Waiting of TaskRecord * reviewedTarget: Target * adapter: ToolAdapter option
+    | Waiting of TaskId * reviewedTarget: Target * adapter: ToolAdapter option
 
 [<NoEquality; NoComparison>]
 type internal SuspendedTurn =
@@ -53,8 +56,7 @@ type internal ClientTurn =
 [<RequireQualifiedAccess>]
 type internal GroupTurnPost =
     | Unposted
-    | Published of seq: int64
-    | WaitRequested of seq: int64
+    | Published
     | Settled
 
 type internal ActiveGroupTurn =
@@ -74,53 +76,14 @@ type private Step =
 
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
-type private SessionPhase =
-    | Idle
-    | Stepping of Step * SuspendedTurn option
-    | Suspended of SuspendedTurn
-    | Publishing of TaskCompletionSource<unit> * Step option * SuspendedTurn option
-    | Rewinding of Task * SessionPhase
-    | Deleting of Task * SessionPhase
+type internal SessionLifecycle =
+    | Rewinding of Task
+    | Deleting of Task
 
-module private SessionPhase =
-    let rec activity =
-        function
-        | SessionPhase.Idle -> None, None, None
-        | SessionPhase.Stepping(step, suspended) -> Some step, suspended, None
-        | SessionPhase.Suspended turn -> None, Some turn, None
-        | SessionPhase.Publishing(signal, step, suspended) -> step, suspended, Some signal
-        | SessionPhase.Rewinding(_, phase)
-        | SessionPhase.Deleting(_, phase) -> activity phase
-
-    let rec change transform =
-        function
-        | SessionPhase.Rewinding(task, phase) -> SessionPhase.Rewinding(task, change transform phase)
-        | SessionPhase.Deleting(task, phase) -> SessionPhase.Deleting(task, change transform phase)
-        | phase ->
-            match transform (activity phase) with
-            | step, suspended, Some signal -> SessionPhase.Publishing(signal, step, suspended)
-            | Some step, suspended, None -> SessionPhase.Stepping(step, suspended)
-            | None, Some suspended, None -> SessionPhase.Suspended suspended
-            | None, None, None -> SessionPhase.Idle
-
-    let step phase = let step, _, _ = activity phase in step
-
-    let suspended phase =
-        let _, suspended, _ = activity phase in suspended
-
-    let publication phase =
-        let _, _, publication = activity phase in publication
-
-    let isIdle =
-        function
-        | SessionPhase.Idle -> true
-        | _ -> false
-
-    let isLifecycle =
-        function
-        | SessionPhase.Rewinding _
-        | SessionPhase.Deleting _ -> true
-        | _ -> false
+    member this.Completion =
+        match this with
+        | SessionLifecycle.Rewinding completion
+        | SessionLifecycle.Deleting completion -> completion
 
 [<RequireQualifiedAccess>]
 type internal InstructionSnapshot =
@@ -163,7 +126,10 @@ type private SessionLive =
         instructions: (InstructionKey * InstructionSnapshot) option
         observation: CachedObservation option
         observationTicket: obj option
-        phase: SessionPhase
+        step: Step option
+        suspension: SuspendedTurn option
+        publication: TaskCompletionSource<unit> option
+        lifecycle: SessionLifecycle option
         activeTurn: ActiveTurn option
         preferOrdinary: bool
         toolStep: (Map<string, ToolAdapter> * TaskCompletionSource<unit> * (Set<string> -> Set<string>) option) option
@@ -174,10 +140,16 @@ type private SessionLive =
         toolFailures: int
     }
 
+/// The inline waiter and the finishing worker can reach a task in either order.
+[<RequireQualifiedAccess>]
+type private InlineReply =
+    | Waiting
+    | Finished of Outcome
+
 [<NoEquality; NoComparison>]
 type private TaskLive =
     {
-        slot: TaskSlot option
+        inlineReply: InlineReply option
         adapter: (ToolSpec * Task) option
         prompt: TaskCompletionSource<unit> option
     }
@@ -211,7 +183,10 @@ type internal SessionCoordinator(publish: Event -> unit) =
             instructions = None
             observation = None
             observationTicket = None
-            phase = SessionPhase.Idle
+            step = None
+            suspension = None
+            publication = None
+            lifecycle = None
             activeTurn = None
             preferOrdinary = false
             toolStep = None
@@ -224,7 +199,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     let emptyTask =
         {
-            slot = None
+            inlineReply = None
             adapter = None
             prompt = None
         }
@@ -242,13 +217,19 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let editTask id update =
         let next = update (taskLive id)
 
-        if next.slot.IsNone && next.adapter.IsNone && next.prompt.IsNone then
+        if next.inlineReply.IsNone && next.adapter.IsNone && next.prompt.IsNone then
             tasks.Remove id |> ignore
         else
             tasks[id] <- next
 
+    let idle (state: SessionLive) =
+        state.step.IsNone
+        && state.suspension.IsNone
+        && state.publication.IsNone
+        && state.lifecycle.IsNone
+
     let replace id current next =
-        match SessionPhase.step current.phase, SessionPhase.step next.phase with
+        match current.step, next.step with
         | None, Some _ ->
             if stepping = 0 then
                 stepsIdle <- newSignal ()
@@ -262,7 +243,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         | _ -> ()
 
         if
-            SessionPhase.isIdle next.phase
+            idle next
             && next.activeTurn.IsNone
             && not next.preferOrdinary
             && next.instructions.IsNone
@@ -285,14 +266,8 @@ type internal SessionCoordinator(publish: Event -> unit) =
         let current = live id
         replace id current (update current)
 
-    let changePhase id change =
-        edit id (fun state ->
-            { state with
-                phase = SessionPhase.change change state.phase
-            })
-
     let changeStep id change =
-        changePhase id (fun (step, suspension, publication) -> change step, suspension, publication)
+        edit id (fun state -> { state with step = change state.step })
 
     let startStep = { cancellation = None; rerun = false }
 
@@ -571,10 +546,8 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     for state in forSessions (fun _ state -> Some state) do
                         yield! state.workers.Values
 
-                        match state.phase with
-                        | SessionPhase.Rewinding(task, _)
-                        | SessionPhase.Deleting(task, _) -> yield task
-                        | _ -> ()
+                        for lifecycle in Option.toList state.lifecycle do
+                            yield lifecycle.Completion
                 |]
                 |> Array.distinct
             | Some ids ->
@@ -620,37 +593,30 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member _.Stepping =
         owner.ReadOrChange(fun () ->
-            forSessions (fun id state ->
-                if (SessionPhase.step state.phase).IsSome then
-                    Some id
-                else
-                    None)
+            forSessions (fun id state -> if state.step.IsSome then Some id else None)
             |> Set.ofArray)
 
     member _.IsStepping(id) =
-        owner.ReadOrChange(fun () -> (SessionPhase.step (live id).phase).IsSome)
+        owner.ReadOrChange(fun () -> (live id).step.IsSome)
 
     member _.IsIdle(id) =
         owner.ReadOrChange(fun () ->
             let state = live id
-            SessionPhase.isIdle state.phase && state.activeTurn.IsNone)
+            idle state && state.activeTurn.IsNone)
 
     member _.IsBusy =
         owner.ReadOrChange(fun () ->
             sessions.Values
-            |> Seq.exists (fun state ->
-                not (SessionPhase.isIdle state.phase)
-                || not state.workers.IsEmpty
-                || state.activeTurn.IsSome))
+            |> Seq.exists (fun state -> not (idle state) || not state.workers.IsEmpty || state.activeTurn.IsSome))
 
     member _.TryStart(id, rerun) =
         owner.ReadOrChange(fun () ->
-            let phase = (live id).phase
+            let state = live id
 
-            if SessionPhase.isLifecycle phase then
+            if state.lifecycle.IsSome then
                 false
             else
-                match SessionPhase.step phase with
+                match state.step with
                 | Some step ->
                     if rerun then
                         changeStep id (fun _ -> Some { step with rerun = true })
@@ -665,9 +631,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             let state = live id
 
             let again =
-                open_
-                && not (SessionPhase.isLifecycle state.phase)
-                && (more || SessionPhase.step state.phase |> Option.exists _.rerun)
+                open_ && state.lifecycle.IsNone && (more || state.step |> Option.exists _.rerun)
 
             changeStep id (fun _ -> if again then Some startStep else None)
 
@@ -680,7 +644,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         owner.ReadOrChange(fun () -> changeStep id (Option.map (fun step -> { step with cancellation = Some token })))
 
     member _.StepCancellation(id) =
-        owner.ReadOrChange(fun () -> SessionPhase.step (live id).phase |> Option.bind _.cancellation)
+        owner.ReadOrChange(fun () -> (live id).step |> Option.bind _.cancellation)
 
     member _.ClearRerun(id) =
         owner.ReadOrChange(fun () -> changeStep id (Option.map (fun step -> { step with rerun = false })))
@@ -715,54 +679,59 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     changeStep id (Option.map (fun step -> { step with rerun = false }))
                     edit id (fun state -> { state with stopBlocks = 0 })
 
-                SessionPhase.step state.phase |> Option.bind _.cancellation))
+                state.step |> Option.bind _.cancellation))
 
     member _.BeginPublication(id, signal) =
         owner.Settle(fun () ->
-            changePhase id (fun (step, suspended, _) ->
-                step |> Option.map (fun step -> { step with cancellation = None }), suspended, Some signal))
+            edit id (fun state ->
+                { state with
+                    step = state.step |> Option.map (fun step -> { step with cancellation = None })
+                    publication = Some signal
+                }))
 
     member _.EndPublication(id) =
         owner.Settle(fun () ->
-            SessionPhase.publication (live id).phase
+            (live id).publication
             |> Option.iter (fun signal ->
-                changePhase id (fun (step, suspended, _) -> step, suspended, None)
+                edit id (fun state -> { state with publication = None })
                 signal.SetResult()))
 
     member _.Publication(id) =
-        owner.ReadOrChange(fun () -> SessionPhase.publication (live id).phase)
+        owner.ReadOrChange(fun () -> (live id).publication)
 
     member _.Publications() =
-        owner.ReadOrChange(fun () -> forSessions (fun _ state -> SessionPhase.publication state.phase))
+        owner.ReadOrChange(fun () -> forSessions (fun _ state -> state.publication))
 
     member _.Suspend(id, turn) =
-        owner.ReadOrChange(fun () -> changePhase id (fun (step, _, publication) -> step, Some turn, publication))
+        owner.ReadOrChange(fun () -> edit id (fun state -> { state with suspension = Some turn }))
 
     member _.Suspension(id) =
-        owner.ReadOrChange(fun () -> SessionPhase.suspended (live id).phase)
+        owner.ReadOrChange(fun () -> (live id).suspension)
 
     member _.HasSuspendedTurn(id) =
-        owner.ReadOrChange(fun () -> (SessionPhase.suspended (live id).phase).IsSome)
+        owner.ReadOrChange(fun () -> (live id).suspension.IsSome)
 
     member _.InterruptSuspended(id) =
         owner.Settle(fun () ->
-            SessionPhase.suspended (live id).phase
+            (live id).suspension
             |> Option.map (fun turn ->
-                changePhase id (fun (step, _, publication) ->
-                    step, Some { turn with interrupted = true }, publication)
+                edit id (fun state ->
+                    { state with
+                        suspension = Some { turn with interrupted = true }
+                    })
 
                 turn.replies))
 
     member _.FinishSuspension(id) =
         owner.Settle(fun () ->
-            SessionPhase.suspended (live id).phase
+            (live id).suspension
             |> Option.iter (fun turn ->
-                changePhase id (fun (step, _, publication) -> step, None, publication)
+                edit id (fun state -> { state with suspension = None })
                 turn.settled.TrySetResult() |> ignore))
 
     member _.Suspensions() =
         owner.ReadOrChange(fun () ->
-            forSessions (fun id state -> SessionPhase.suspended state.phase |> Option.map (fun turn -> id, turn)))
+            forSessions (fun id state -> state.suspension |> Option.map (fun turn -> id, turn)))
 
     member _.BeginToolStep(id, adapters, signal) =
         owner.ReadOrChange(fun () ->
@@ -876,40 +845,36 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     preferOrdinary = preference
                 }))
 
-    member _.BeginLifecycle(ids, completion: Task, rewind) =
+    /// The host checks for overlapping reservations with the lifecycle gate held.
+    member _.BeginLifecycle(ids, lifecycle) =
         owner.Settle(fun () ->
             for id in ids do
                 edit id (fun state ->
                     { state with
-                        phase =
-                            if rewind then
-                                SessionPhase.Rewinding(completion, state.phase)
-                            else
-                                SessionPhase.Deleting(completion, state.phase)
+                        lifecycle = Some lifecycle
                     }))
 
     member _.EndLifecycle(ids, completion: TaskCompletionSource) =
         owner.Settle(fun () ->
             for id in ids do
                 edit id (fun state ->
-                    match state.phase with
-                    | SessionPhase.Rewinding(task, phase)
-                    | SessionPhase.Deleting(task, phase) when Object.ReferenceEquals(task, completion.Task) ->
-                        { state with phase = phase }
+                    match state.lifecycle with
+                    | Some lifecycle when Object.ReferenceEquals(lifecycle.Completion, completion.Task) ->
+                        { state with lifecycle = None }
                     | _ -> state)
 
             completion.SetResult())
 
     member _.RewindCompletion(id) =
         owner.ReadOrChange(fun () ->
-            match (live id).phase with
-            | SessionPhase.Rewinding(task, _) -> Some task
+            match (live id).lifecycle with
+            | Some(SessionLifecycle.Rewinding task) -> Some task
             | _ -> None)
 
     member _.IsDeleting(id) =
         owner.ReadOrChange(fun () ->
-            match (live id).phase with
-            | SessionPhase.Deleting _ -> true
+            match (live id).lifecycle with
+            | Some(SessionLifecycle.Deleting _) -> true
             | _ -> false)
 
     member _.ContextView(id) =
@@ -992,13 +957,13 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 let cached =
                     forSessions (fun id state ->
                         if state.instructions.IsSome then
-                            Some(id, state.phase)
+                            Some(id, state.step)
                         else
                             None)
 
                 if cached.Length >= 256 then
-                    for id, phase in cached do
-                        if (SessionPhase.step phase).IsNone then
+                    for id, step in cached do
+                        if step.IsNone then
                             edit id (fun state -> { state with instructions = None })
 
             edit id (fun state ->
@@ -1094,40 +1059,38 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | Outcome.Cancelled
             | Outcome.Denied _ -> ())
 
-    member _.StartTask(id, background) =
+    member _.BeginInlineWait(id) =
         owner.ReadOrChange(fun () ->
             editTask id (fun state ->
                 { state with
-                    slot = Some(if background then Background else WaitingInline)
+                    inlineReply = Some InlineReply.Waiting
                 }))
 
-    member _.AbandonTask(id) =
-        owner.Settle(fun () -> editTask id (fun state -> { state with slot = None }))
+    member _.AbandonInlineWait(id) =
+        owner.Settle(fun () -> editTask id (fun state -> { state with inlineReply = None }))
 
+    /// Returns the result if completion needs to notify the Session.
     member _.FinishTask(id, outcome) =
         owner.Settle(fun () ->
-            match (taskLive id).slot with
-            | Some Background ->
-                editTask id (fun state -> { state with slot = None })
-                Report.Notify outcome
-            | Some WaitingInline ->
+            match (taskLive id).inlineReply with
+            | Some InlineReply.Waiting ->
                 editTask id (fun state ->
                     { state with
-                        slot = Some(FinishedInline outcome)
+                        inlineReply = Some(InlineReply.Finished outcome)
                     })
 
-                Report.None
-            | Some(FinishedInline _) -> Report.None
-            | None -> Report.Notify outcome)
+                None
+            | Some(InlineReply.Finished _) -> None
+            | None -> Some outcome)
 
+    /// Returns the inline result if completion won the race.
     member _.EndInlineWait(id) =
         owner.Settle(fun () ->
-            match (taskLive id).slot with
-            | Some(FinishedInline outcome) ->
-                editTask id (fun state -> { state with slot = None })
-                Report.Inline outcome
-            | Some WaitingInline ->
-                editTask id (fun state -> { state with slot = Some Background })
-                Report.Background
-            | Some Background -> Report.Background
-            | None -> Report.None)
+            match (taskLive id).inlineReply with
+            | Some reply ->
+                editTask id (fun state -> { state with inlineReply = None })
+
+                match reply with
+                | InlineReply.Finished outcome -> Some outcome
+                | InlineReply.Waiting -> None
+            | None -> None)

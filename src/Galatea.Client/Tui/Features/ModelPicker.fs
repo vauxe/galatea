@@ -12,9 +12,11 @@ module internal ModelPicker =
 
     let update action (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelPage.ModelPicker local } ->
-            let activeModel, _ = modelPickerBinding state
-            let activeProvider = modelPickerProvider state
+        | Some {
+                   state = PanelPage.ModelPicker local
+                   scope = scope
+               } ->
+            let activeProvider, activeModel, _ = modelPickerBinding state
 
             let apply (provider: string option) (model: string) =
                 let model = model.Trim()
@@ -48,15 +50,16 @@ module internal ModelPicker =
                                     reasoning_effort = Change.replace effort
                                 }
 
-                            SettingsActions.bindWithDefault session binding defaults state
+                            SettingsActions.bindWithDefault (Some scope) session binding defaults state
                         | None ->
                             change
                                 state.selected
-                                (fun view ->
-                                    (view
-                                     |> ConversationState.providerChoice (view.providerChoice.choose provider)
-                                     |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                                     |> ConversationState.effortChoice (BindingChoice.effort effort)))
+                                (ConversationState.editDraft (fun draft ->
+                                    { draft with
+                                        provider = Option.orElse draft.provider provider
+                                        model = Some model
+                                        effort = Change.replace effort
+                                    }))
                                 state,
                             []
 
@@ -150,9 +153,8 @@ module internal ModelPicker =
 
     let view (frame: PanelRenderFrame) (local: ModelPickerModel) =
         let panel = frame.panel
-        let activeModel, _ = ClientState.modelPickerBinding frame.state
+        let activeProvider, activeModel, _ = modelPickerBinding frame.state
         let settings = frame.state.conversationDefaults
-        let activeProvider = ClientState.modelPickerProvider frame.state
         let editing = panel.settingField = Some FormField.CustomModel
 
         let act action =
@@ -165,7 +167,7 @@ module internal ModelPicker =
             settings
             |> Option.exists (fun settings -> SettingFields.providerChoices (Some settings) |> List.isEmpty)
 
-        let rows = pickerModels frame.state activeProvider activeModel local
+        let rows = pickerModels frame.state local
         let filtering = local.filter.Text.Trim() <> ""
 
         let selected =
@@ -260,7 +262,7 @@ module internal ModelPicker =
                 let settingsHint =
                     match settings with
                     | Some _ when noProviders -> Some "No providers configured. Run Setup to add a provider."
-                    | None when panel.request.IsSome -> Some "Loading model settings…"
+                    | None when frame.request.IsSome -> Some "Loading model settings…"
                     | None -> Some "Model settings unavailable."
                     | _ -> None
 
@@ -387,8 +389,8 @@ module internal ModelPicker =
         }
 
     let presentation (frame: PanelRenderFrame) (local: ModelPickerModel) =
-        let provider = ClientState.modelPickerProvider frame.state
-        let model, effort = ClientState.modelPickerBinding frame.state
+        let provider, model, effort = modelPickerBinding frame.state
+        let effort = Option.filter ModelReasoning.isEffort effort
 
         let current =
             match provider, model with

@@ -50,7 +50,7 @@ module internal RequestModel =
             scope = scope
             effort = settings.effort
             suppressThinking = false
-            imageDetail = ModelCapabilities.imageDetail configuration model
+            imageDetail = ModelRegistry.imageDetail configuration.kind configuration.baseUrl model
             maxEventBytes = eventBytes
             maxResponseBytes = totalBytes
         }
@@ -199,13 +199,18 @@ type internal NativeData =
     /// Plaintext reasoning and signed extensions returned by Chat Completions.
     | ChatContent of ChatReplay
 
+    member this.Dialect =
+        match this with
+        | NativeData.ResponsesItems _ -> ProviderDialect.Responses
+        | NativeData.MessagesContent _ -> ProviderDialect.Messages
+        | NativeData.ChatContent _ -> ProviderDialect.Chat
+
 [<NoComparison>]
 type internal NativeEnvelope =
     {
         kind: string
         model: string
         scope: string
-        dialect: string
         data: NativeData
     }
 
@@ -219,12 +224,11 @@ module internal Native =
         array
 
     let encode (model: RequestModel) data =
-        let dialect, content, extras =
+        let content, extras =
             match data with
-            | NativeData.ResponsesItems values -> "responses", rawArray values, []
-            | NativeData.MessagesContent values -> "messages", rawArray values, []
+            | NativeData.ResponsesItems values
+            | NativeData.MessagesContent values -> rawArray values, []
             | NativeData.ChatContent chat ->
-                "chat",
                 ProviderJson.text chat.reasoning,
                 [
                     match chat.messageExtra with
@@ -242,7 +246,7 @@ module internal Native =
             [
                 "kind", ProviderJson.text model.configuration.kind.key
                 "model", ProviderJson.text model.model
-                "dialect", ProviderJson.text dialect
+                "dialect", ProviderJson.text (ProviderDialect.key data.Dialect)
                 "scope", ProviderJson.text model.scope
                 "data", content
                 yield! extras
@@ -292,8 +296,8 @@ module internal Native =
                             })
                 | _ -> None
 
-            match Json.peekText "kind" root, Json.peekText "model" root, Json.peekText "scope" root, dialect, data with
-            | Some kind, Some model, Some scope, Some dialect, Some data when
+            match Json.peekText "kind" root, Json.peekText "model" root, Json.peekText "scope" root, data with
+            | Some kind, Some model, Some scope, Some data when
                 scope.Length = 64
                 && (scope |> Seq.forall (fun c -> Char.IsAsciiHexDigitLower c))
                 ->
@@ -302,7 +306,6 @@ module internal Native =
                         kind = kind
                         model = model
                         scope = scope
-                        dialect = dialect
                         data = data
                     }
             | _ -> None
@@ -314,7 +317,7 @@ module internal Native =
         |> Option.filter (fun envelope ->
             envelope.kind = model.configuration.kind.key
             && envelope.model = model.model
-            && envelope.dialect = (model.configuration.kind |> ProviderKinds.dialect |> ProviderDialect.key)
+            && envelope.data.Dialect = ProviderKinds.dialect model.configuration.kind
             && envelope.scope = model.scope)
         |> Option.map _.data
 

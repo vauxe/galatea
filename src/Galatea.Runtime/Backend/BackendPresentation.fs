@@ -12,34 +12,8 @@ open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
-/// Live presentation state of one backend. The service keeps it in a single cell and replaces it with
-/// the results of the pure transitions below; durable facts stay in the store.
-type internal Presentation =
-    {
-        /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
-        steps: Map<SessionId, MessageId option>
-        /// The last projections of changed open Sessions, so unchanged snapshots are skipped.
-        presented: Map<SessionId, SessionDetail * SessionListEntry>
-    }
-
-/// What the shell read about one Session after a change.
-type internal Observed =
-    {
-        summary: SessionSummaryRecord
-        estimatedTokens: int64
-        state: SessionState
-        stepping: bool
-    }
-
-    member this.Snapshot(context) =
-        BackendProjection.snapshot context this.state this.stepping this.summary this.estimatedTokens
-
 module internal Presentation =
-    let empty =
-        {
-            steps = Map.empty
-            presented = Map.empty
-        }
+    let empty: Map<SessionId, SessionDetail * SessionListEntry> = Map.empty
 
     /// Identifies Session events and whether their projection needs a fresh observation.
     let sessionOf =
@@ -50,33 +24,24 @@ module internal Presentation =
         | Event.TurnFinished(id, _) -> ValueSome(struct (id, false))
         | Event.SessionChanged id -> ValueSome(struct (id, true))
         | Event.MessageAppended stored -> ValueSome(struct (stored.message.session, true))
-        | Event.TaskChanged task
-        | Event.PermissionRequested task -> ValueSome(struct (task.session, true))
-        | Event.SessionCleared _
+        | Event.TaskChanged task -> ValueSome(struct (task.session, true))
         | Event.GroupUpdated _
         | Event.GroupMessage _
-        | Event.GroupDelta _
         | Event.GroupDeleted _ -> ValueNone
 
     /// A snapshot notification when the Session changed since the last one published.
-    let session context (observed: Observed) presentation =
-        let snapshot = observed.Snapshot context
+    let session
+        context
+        (observed: SessionObservation)
+        (presentation: Map<SessionId, SessionDetail * SessionListEntry>)
+        =
+        let snapshot = BackendProjection.snapshot context observed
         let id = observed.summary.session.id
 
-        let activity, priority =
-            BackendProjection.activity observed.state observed.summary.unfinishedTasks
-
-        let row =
-            {
-                snapshot = SessionSummary.ofDetail snapshot
-                activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) activity
-                priority = priority
-                last_activity = observed.summary.lastActivityAt.ToUnixTimeMilliseconds()
-            }
-
+        let row = BackendProjection.listEntry snapshot observed.summary
         let entry = snapshot, row
 
-        match presentation.presented.TryFind id with
+        match presentation.TryFind id with
         | Some prior when prior = entry -> [], presentation
         | prior ->
             [
@@ -85,45 +50,23 @@ module internal Presentation =
                 if prior |> Option.forall (fun (previous, _) -> previous <> snapshot) then
                     ServerFrame.Event(HostEvent.Session snapshot)
             ],
-            { presentation with
-                presented =
-                    if snapshot.state = SessionRunState.Closed then
-                        presentation.presented.Remove id
-                    else
-                        presentation.presented.Add(id, entry)
-            }
+            if snapshot.state = SessionRunState.Closed then
+                presentation.Remove id
+            else
+                presentation.Add(id, entry)
 
-    let private snapshotOf context (observed: Observed option) presentation =
+    let private snapshotOf context observed presentation =
         match observed with
         | Some observed -> session context observed presentation
         | None -> [], presentation
 
-    let private close id presentation =
-        { presentation with
-            steps = presentation.steps.Remove id
-        }
-
     let removeSessions ids presentation =
-        (presentation, ids)
-        ||> List.fold (fun current id ->
-            {
-                presented = current.presented.Remove id
-                steps = current.steps.Remove id
-            })
+        List.fold (fun current id -> Map.remove id current) presentation ids
 
     /// The notifications for one core event, given the Session facts the shell observed after it.
-    let event context fileLength (event: Event) (observed: Observed option) presentation =
+    let event context fileLength (event: Event) observed presentation =
         match event with
-        | Event.Delta(id, anchor, reasoning, text) ->
-            let after, presentation =
-                match presentation.steps.TryFind id with
-                | Some after -> after, presentation
-                | None ->
-                    anchor,
-                    { presentation with
-                        steps = presentation.steps.Add(id, anchor)
-                    }
-
+        | Event.Delta(id, after, reasoning, text) ->
             [
                 ServerFrame.Event(
                     HostEvent.Delta(
@@ -139,20 +82,9 @@ module internal Presentation =
             let record =
                 ServerFrame.Event(HostEvent.Message(BackendProjection.messageRecord context fileLength stored))
 
-            let message = stored.message
-
-            let presentation =
-                match message.body with
-                | MessageBody.Assistant _
-                | MessageBody.Summary _
-                | MessageBody.Notice _ -> close message.session presentation
-                | MessageBody.Input _
-                | MessageBody.Result _ -> presentation
-
             let snapshot, presentation = snapshotOf context observed presentation
             record :: snapshot, presentation
-        | Event.TaskChanged task
-        | Event.PermissionRequested task ->
+        | Event.TaskChanged task ->
             let snapshot, presentation = snapshotOf context observed presentation
 
             ServerFrame.Event(HostEvent.Task(BackendProjection.taskRecord context task))
@@ -191,13 +123,9 @@ module internal Presentation =
                 )
             ],
             presentation
-        | Event.SessionChanged id ->
-            let snapshot, presentation = snapshotOf context observed (close id presentation)
-            snapshot, presentation
-        | Event.SessionCleared _
+        | Event.SessionChanged _ -> snapshotOf context observed presentation
         | Event.GroupUpdated _
         | Event.GroupMessage _
-        | Event.GroupDelta _
         | Event.GroupDeleted _ -> [], presentation
 
 /// How a selector names a root Session.
@@ -206,36 +134,7 @@ module internal Selectors =
     let session (selector: string) =
         SessionId(SessionTarget.ofSelector selector)
 
-/// A client control on the core.
-[<RequireQualifiedAccess>]
-type internal ControlAction =
-    /// Interrupt the current model step.
-    | Stop of MessageId option
-    | Close
-    | Compact of string option
-    | Rewind of before: string
-    | Fork of selector: string * before: string option
-    | Budget of int64 option
-    | Bind of BindingRequest
-
 module internal Controls =
-    /// The Session a control names and its action, or the problem a removed or invalid control answers.
-    let decide (request: ControlRequest) =
-        match request with
-        | ControlRequest.Cancel(session, input) -> Ok(session, ControlAction.Stop(Option.map MessageId input))
-        | ControlRequest.Close session -> Ok(session, ControlAction.Close)
-        | ControlRequest.Compact(session, focus) -> Ok(session, ControlAction.Compact focus)
-        | ControlRequest.Rewind(session, before) -> Ok(session, ControlAction.Rewind before)
-        | ControlRequest.Fork(session, selector, before) -> Ok(session, ControlAction.Fork(selector, before))
-        | ControlRequest.Budget(_, tokens) when tokens < 0L -> Error "The budget must not be negative."
-        | ControlRequest.Budget(session, tokens) ->
-            Ok(session, ControlAction.Budget(if tokens = 0L then None else Some tokens))
-        | ControlRequest.Bind(_, change) when change = BindingRequest.empty ->
-            Error "bind requires an execution setting to change."
-        | ControlRequest.Bind(session, change) ->
-            RequestChecks.modelOptions change.provider change.model (Change.apply None change.reasoning_effort)
-            |> Result.map (fun () -> session, ControlAction.Bind change)
-
     let private isUserInput (stored: StoredMessage) =
         match stored.message.body with
         | MessageBody.Input(Source.User, _) -> true
@@ -332,26 +231,7 @@ module internal Answers =
             | _ -> return! Error "Unrecognized permission answer."
         }
 
-/// One Session in a listing, with the facts its filters read.
-type internal SessionRow =
-    {
-        snapshot: SessionDetail
-        activity: string
-        priority: int64
-        lastActivity: int64
-    }
-
 module internal Listing =
-    let row (snapshot: SessionDetail) state (summary: SessionSummaryRecord) =
-        let activity, priority = BackendProjection.activity state summary.unfinishedTasks
-
-        {
-            snapshot = snapshot
-            activity = activity
-            priority = priority
-            lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-        }
-
     let parseCursor (cursor: string) =
         let culture = CultureInfo.InvariantCulture
 
@@ -370,7 +250,7 @@ module internal Listing =
         | _ -> Error "Session cursor is invalid."
 
 
-    let finish (rows: SessionRow list, foundCount) =
+    let finish (rows: SessionListEntry list, foundCount) =
         let culture = CultureInfo.InvariantCulture
 
         let cursor count (last: SessionListEntry) =
@@ -397,15 +277,7 @@ module internal Listing =
         let rec measure rows =
             match rows with
             | [] -> ()
-            | row :: rest ->
-                let entry =
-                    {
-                        snapshot = SessionSummary.ofDetail row.snapshot
-                        activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.activity
-                        priority = row.priority
-                        last_activity = row.lastActivity
-                    }
-
+            | entry :: rest ->
                 JsonCodec.encode ProtocolCodecs.sessionListEntry writer entry
                 writer.Flush()
                 let length = buffer.WrittenCount

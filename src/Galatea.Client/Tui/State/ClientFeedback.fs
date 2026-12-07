@@ -89,7 +89,6 @@ type ClientOperation =
 type RequestSource =
     | Answer of session: string * question: string
     | Operation
-    | SettingsPanel of PanelKind
     | RecordText of record: RecordId * entry: string * field: RecordField
 
 [<RequireQualifiedAccess>]

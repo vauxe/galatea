@@ -37,7 +37,7 @@ Run `galatea worktrees` to inspect status, owners and borrowers. Use `galatea wo
 In the Hub, choose **Create from preset**, select a saved team and enter its target directory. In the new Group editor, choose each member’s workspace and optional coordinator flag, enter a preset name and select **Save as preset**.
 
 Group presets live in `groups/<name>.json`. Profiles in `profiles/<name>.md` supply a prompt along with optional model, tool, and permission defaults when creating a root Session (or prefilling an inline Group member's role prompt). Group members keep separate Session contexts. The Group composer previews the recipients before sending. Mention handles or
-`@all`, choose parallel or serial order, or send a note. Without mentions,
+`@all`, or send a note. Without mentions,
 a post targets the coordinator, or all eligible members in a flat Group.
 Continue wakes the next eligible member. Open a member Session to inspect
 its transcript, answer questions or approve tools. Use `/close` in an open member Session to cancel pending wakes and seal or reclaim its owned worktree. The Group and Session history are preserved. Post messages in the Group.

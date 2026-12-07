@@ -203,7 +203,10 @@ let private existingTests =
 
                     match effects with
                     | [ ClientEffect.Send(Request.HostStatus(id, None, None)) ] ->
-                        Expect.equal (accepted.panel |> Option.bind _.request) (Some id) "Status owns its host query"
+                        Expect.equal
+                            (accepted.panel |> Option.bind (PanelRouter.activeRequest accepted))
+                            (Some id)
+                            "Status owns its host query"
                     | other -> failtestf "Expected a host status query, got %O" other
 
                 testCase "composer Enter accepts a slash command using a repeatable conversation identity"
@@ -290,14 +293,14 @@ let private existingTests =
                             | _ -> None)
 
                     let other, _ =
-                        receive (ServerFrame.Reply(HostReply.Btw(id, "elsewhere", "wrong"))) opened
+                        receive (ServerFrame.Reply(id, HostReply.Btw("elsewhere", "wrong"))) opened
 
                     Expect.equal
                         other.panel.Value.notice
                         (Some(PanelNotice.Attention Response.mismatch))
                         "same ID on another Session reports a protocol error"
 
-                    Expect.isNone other.panel.Value.request "panel wait completed"
+                    Expect.isNone (PanelRouter.activeRequest other other.panel.Value) "panel wait completed"
 
                     let problem =
                         ServerFrame.Problem
@@ -415,7 +418,8 @@ let private existingTests =
                         step
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.History(id, "s", HistoryResponseFixtures.page messages [] None)
+                                    id,
+                                    HostReply.History("s", HistoryResponseFixtures.page messages [] None)
                                 )
                             ))
                             state
@@ -821,12 +825,12 @@ let private existingTests =
                             | _ -> None)
 
                     Expect.equal
-                        (compacting.panel |> Option.bind _.request)
+                        (compacting.panel |> Option.bind (PanelRouter.activeRequest compacting))
                         (Some id)
                         "Compact preserves the active read"
 
                     let context read value =
-                        receive (ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.Context value)))
+                        receive (ServerFrame.Reply(read, HostReply.History("s", HistoryReply.Context value)))
                         >> fst
 
                     let newest =
@@ -838,7 +842,7 @@ let private existingTests =
 
                     let resolved, _ =
                         receive
-                            (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, compact, "s", "compact", 0L)))
+                            (ServerFrame.Reply(compact, HostReply.Accepted(AdmissionKind.Control, "s", "compact", 0L)))
                             resolved
 
                     let final =
@@ -846,10 +850,9 @@ let private existingTests =
                         ||> List.fold (fun state old -> context old QueryResponseFixtures.context state)
 
                     match final.panel with
-                    | Some {
-                               state = PanelPage.Context actual
-                               request = None
-                           } -> Expect.equal actual (Some newest) "stale reads cannot replace the breakdown"
+                    | Some({ state = PanelPage.Context actual } as panel) ->
+                        Expect.isNone (PanelRouter.activeRequest final panel) "the Context read is settled"
+                        Expect.equal actual (Some newest) "stale reads cannot replace the breakdown"
                     | other -> failtestf "Expected the Context panel, got %O" other
 
                 testCase "reload dispatches a settings request and displays the result"
@@ -873,7 +876,7 @@ let private existingTests =
                     let next, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults))))
                             pending
 
                     Expect.equal
@@ -923,7 +926,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Message, "send", session.session, "input", 1L)
+                                    "send",
+                                    HostReply.Accepted(AdmissionKind.Message, session.session, "input", 1L)
                                 )
                             ))
                             pending
@@ -989,7 +993,7 @@ let private existingTests =
                     let rewinding, effects =
                         step
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
                             ))
                             preparing
 
@@ -1011,7 +1015,8 @@ let private existingTests =
                         step
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, control, "s", "control-record", 20L)
+                                    control,
+                                    HostReply.Accepted(AdmissionKind.Control, "s", "control-record", 20L)
                                 )
                             ))
                             typed
@@ -1039,7 +1044,7 @@ let private existingTests =
                     let ignored, effects =
                         step
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
                             ))
                             reopened
 
@@ -1064,7 +1069,7 @@ let private existingTests =
                         let _, effects =
                             step
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                    ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
                                 ))
                                 returned
 
@@ -1081,7 +1086,7 @@ let private existingTests =
                     let unchanged, effects =
                         step
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                ServerFrame.Reply(read, HostReply.History("s", HistoryReply.InputDraft draft))
                             ))
                             changed
 
@@ -1239,7 +1244,7 @@ let private existingTests =
                                 cursor = cursor
                             }
 
-                        receive (ServerFrame.Reply(HostReply.History(id, "s", HistoryReply.Conversation data))) state
+                        receive (ServerFrame.Reply(id, HostReply.History("s", HistoryReply.Conversation data))) state
 
                     let user position =
                         let parent = if position = 1L then None else Some(string (position - 1L))
@@ -1371,11 +1376,8 @@ let private existingTests =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.History(
-                                        id,
-                                        "s",
-                                        HistoryResponseFixtures.page [ assistant ] [ waiting ] None
-                                    )
+                                    id,
+                                    HostReply.History("s", HistoryResponseFixtures.page [ assistant ] [ waiting ] None)
                                 )
                             ))
                             initial
@@ -1421,8 +1423,8 @@ let private existingTests =
                         state
                         |> receive (
                             ServerFrame.Reply(
+                                id,
                                 HostReply.History(
-                                    id,
                                     "s",
                                     HistoryResponseFixtures.page [ oldTurn; reply; newTurn ] [ oldTask; newTask ] None
                                 )
@@ -1888,7 +1890,7 @@ let private existingTests =
 
                     let seeded, _ =
                         update
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted("not-pending", "s", 1))))
+                            (ClientEvent.Received(ServerFrame.Reply("not-pending", HostReply.Deleted("s", 1))))
                             seeded
 
                     Expect.isTrue (seeded.sessions.entries.ContainsKey "s") "foreign deletion has no authority"
@@ -1950,7 +1952,7 @@ let private existingTests =
 
                     let refreshed, _ =
                         update
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(retry, session))))
+                            (ClientEvent.Received(ServerFrame.Reply(retry, HostReply.SessionDetail(session))))
                             retrying
 
                     Expect.equal
@@ -1976,7 +1978,7 @@ let private existingTests =
                     let result, _ =
                         update
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.SessionDetail(id, { session with revision = 1L }))
+                                ServerFrame.Reply(id, HostReply.SessionDetail({ session with revision = 1L }))
                             ))
                             active
 
@@ -1990,7 +1992,7 @@ let private existingTests =
                     Expect.isFalse (retained.pending.ContainsKey id) "the stale error settles the read"
 
                     let readFirst, _ =
-                        update (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, latest)))) waiting
+                        update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(latest)))) waiting
 
                     let confirmed, _ = push session readFirst
 
@@ -2078,7 +2080,7 @@ let private existingTests =
 
                     let updated, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, newest))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(newest))))
                             withLive
 
                     Expect.equal
@@ -2350,7 +2352,8 @@ let private existingTests =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, "s", "cancel-input", 1L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, "s", "cancel-input", 1L)
                                 )
                             ))
                             requested
@@ -2738,7 +2741,7 @@ let private existingTests =
                     let rejected, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Capabilities(pageId, malformed))))
+                            (ClientEvent.Received(ServerFrame.Reply(pageId, HostReply.Capabilities(malformed))))
                             pageRequest
 
                     Expect.equal
@@ -2774,12 +2777,16 @@ let private existingTests =
                         "a new panel requested the same draft"
 
                     let reply id names =
-                        ServerFrame.Reply(HostReply.Capabilities(id, CapabilityPage.Draft([], None, Some names)))
+                        ServerFrame.Reply(id, HostReply.Capabilities(CapabilityPage.Draft([], None, Some names)))
                         |> ClientEvent.Received
                         |> fun event state -> ClientTransition.update 0L event state |> fst
 
                     let stale = reply oldId [ "stale" ] latest
-                    Expect.equal stale.panel.Value.request (Some latestId) "the active request is still pending"
+
+                    Expect.equal
+                        (PanelRouter.activeRequest stale stale.panel.Value)
+                        (Some latestId)
+                        "the active request is still pending"
 
                     Expect.equal
                         (ClientState.conversation stale).capabilities.Value.baseline
@@ -2955,7 +2962,7 @@ let private existingTests =
 
                     let hydrated, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(requestId, archived))))
+                            (ClientEvent.Received(ServerFrame.Reply(requestId, HostReply.SessionDetail(archived))))
                             refused
 
                     Expect.equal
@@ -2993,7 +3000,7 @@ let private existingTests =
 
                     let receive missing =
                         let root =
-                            (TestJson.node (ServerFrame.Reply(HostReply.SessionDetail(id, session)))
+                            (TestJson.node (ServerFrame.Reply(id, HostReply.SessionDetail(session)))
                              |> nonNull)
                                 .AsObject()
 
@@ -3144,7 +3151,7 @@ let private existingTests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.Sessions(query, (SessionPage.create [] None)))
+                                    ServerFrame.Reply(query, HostReply.Sessions((SessionPage.create [] None)))
                                 ))
                                 loading
 
@@ -3163,7 +3170,7 @@ let private existingTests =
                         let deleted, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted(id, session.session, 1))))
+                                (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Deleted(session.session, 1))))
                                 deleting
 
                         Expect.notEqual deleted.selected "main" "deletion opens a fresh draft"
@@ -3288,7 +3295,7 @@ let private existingTests =
                         ClientEvent.Received(
                             QueryResponseFixtures.notification (
                                 "sessions",
-                                browser.panel.Value.request.Value,
+                                (PanelRouter.activeRequest browser browser.panel.Value).Value,
                                 page.RootElement
                             )
                         )
@@ -3616,7 +3623,8 @@ module private PanelInteraction =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.History(id, "root", HistoryResponseFixtures.page [ item ] [] cursor)
+                                    id,
+                                    HostReply.History("root", HistoryResponseFixtures.page [ item ] [] cursor)
                                 )
                             ))
                             state
@@ -3635,7 +3643,7 @@ module private PanelInteraction =
                     let start, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.History(id, "root", firstPage))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.History("root", firstPage))))
                             loading
 
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Rewind) start
@@ -3705,8 +3713,8 @@ module private PanelInteraction =
                             0L
                             (ClientEvent.Received(
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.History(
-                                        id,
                                         "root",
                                         HistoryReply.InputDraft
                                             {

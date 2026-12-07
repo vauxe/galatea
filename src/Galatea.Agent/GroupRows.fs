@@ -41,7 +41,7 @@ module internal GroupRows =
     let eligibleMembers =
         " FROM group_members m JOIN groups g ON g.id=m.group_id JOIN sessions s ON s.id=m.session_id WHERE m.muted=0 AND g.archived=0 AND s.closed=0"
 
-    let get tx id : GroupRecord option =
+    let getWithMembers loadMembers tx id : GroupRecord option =
         query
             tx
             "SELECT title,archived,created_at,updated_at,(SELECT coalesce(max(seq),0) FROM group_messages WHERE group_id=@group) FROM groups WHERE id=@group"
@@ -56,8 +56,10 @@ module internal GroupRows =
                 createdAt = created
                 updatedAt = updated
                 latestSeq = latest
-                members = members tx id
+                members = loadMembers tx id
             })
+
+    let get tx id = getWithMembers members tx id
 
     let add tx id sid (handle: string) coordinator now =
         if not (Galatea.GroupHandle.isValid handle) then
@@ -158,9 +160,9 @@ module internal GroupRows =
     let selectWakes tx predicate args limit : GroupWake list =
         query
             tx
-            ("SELECT input_id,group_id,session_id,kind,chain_id,step_no,trigger_seq,attached_seq FROM group_wakes w WHERE "
+            ("SELECT input_id,group_id,session_id,kind,trigger_seq,attached_seq FROM group_wakes w WHERE "
              + predicate
-             + " ORDER BY created_at,trigger_seq,step_no,input_id"
+             + " ORDER BY created_at,trigger_seq,input_id"
              + limit)
             args
             (fun r ->
@@ -170,96 +172,39 @@ module internal GroupRows =
                     sessionId = SessionId(r.GetString 2)
                     kind =
                         match r.GetString 3 with
-                        | "serial" -> GroupWakeKind.Serial(r.GetString 4, r.GetInt64 5)
                         | "continue" -> GroupWakeKind.Continue
                         | _ -> GroupWakeKind.Parallel
-                    triggerSeq = r.GetInt64 6
-                    attachedSeq = integer r 7
+                    triggerSeq = r.GetInt64 4
+                    attachedSeq = integer r 5
                 })
 
     let wakes tx predicate args = selectWakes tx predicate args ""
 
-    let completeWake tx (wake: GroupWake) seq =
-        let deleted =
-            execute
-                tx
-                "DELETE FROM group_wakes WHERE input_id=@input AND attached_seq IS NOT NULL"
-                [ input wake.inputId ]
+    let cancelWhere tx predicate args =
+        execute tx ("DELETE FROM group_wakes AS w WHERE " + predicate) args |> ignore
 
-        match wake.kind with
-        | GroupWakeKind.Serial(chain, step) when deleted = 1 ->
-            execute
-                tx
-                "UPDATE group_wakes SET trigger_seq=@seq WHERE chain_id=@chain AND step_no=@step"
-                [ "@seq", box seq; "@step", box (step + 1L); "@chain", box chain ]
-            |> ignore
-        | _ -> ()
+    let completeWake tx receipt =
+        cancelWhere tx "input_id=@input AND attached_seq IS NOT NULL" [ input receipt ]
 
     let eligible =
         """attached_seq IS NULL
-        AND NOT EXISTS(SELECT 1 FROM group_wakes active WHERE active.session_id=w.session_id AND active.attached_seq IS NOT NULL)
-        AND NOT EXISTS
-        (SELECT 1 FROM group_wakes earlier WHERE earlier.chain_id=w.chain_id AND earlier.step_no<w.step_no)"""
-
-    let cancel tx (wake: GroupWake) recovery now =
-        let (MessageId receipt) = wake.inputId
-
-        let removed =
-            match wake.kind with
-            | GroupWakeKind.Serial(chain, step) ->
-                execute
-                    tx
-                    "DELETE FROM group_wakes WHERE chain_id=@chain AND step_no>=@step"
-                    [ "@chain", box chain; "@step", box step ]
-            | _ -> execute tx "DELETE FROM group_wakes WHERE input_id=@input" [ input wake.inputId ]
-
-        let notification =
-            match recovery, wake.kind with
-            | _, _ when removed = 0 -> None
-            | true, _ ->
-                Some("recover:" + receipt, "An agent turn may have been interrupted before the host restarted.")
-            | false, GroupWakeKind.Serial(chain, _) ->
-                Some("cancel:" + chain, "The serial Group conversation was stopped.")
-            | false, _ -> None
-
-        notification
-        |> Option.bind (fun (key, notice) ->
-            let canPost =
-                query
-                    tx
-                    """SELECT 1 FROM groups WHERE id=@group AND NOT EXISTS(SELECT 1 FROM group_messages WHERE post_id=@post)"""
-                    [ group wake.groupId; "@post", box key ]
-                    ignore
-
-            if canPost.IsEmpty then
-                None
-            else
-                Some(append tx wake.groupId "system" None "System" notice (Some { id = key; digest = notice }) now))
-
-    let cancelWhere tx predicate args now =
-        wakes tx predicate args |> List.choose (fun w -> cancel tx w false now)
-
-    let cancelSession tx sid now =
-        cancelWhere tx "session_id=@session" [ session sid ] now
+        AND NOT EXISTS(SELECT 1 FROM group_wakes active WHERE active.session_id=w.session_id AND active.attached_seq IS NOT NULL)"""
 
     let enqueue tx id trigger now (target: GroupMemberRecord) kind =
-        let name, chain, step =
+        let name =
             match kind with
-            | GroupWakeKind.Serial(chain, step) -> "serial", Some chain, Some step
-            | GroupWakeKind.Parallel -> "parallel", None, None
-            | GroupWakeKind.Continue -> "continue", None, None
+            | GroupWakeKind.Parallel -> "parallel"
+            | GroupWakeKind.Continue -> "continue"
 
         execute
             tx
-            """INSERT INTO group_wakes(input_id,group_id,session_id,kind,chain_id,step_no,trigger_seq,created_at)
-                      VALUES(@input,@group,@session,@kind,@chain,@step,@seq,@now)"""
+            """INSERT INTO group_wakes(input_id,group_id,session_id,kind,trigger_seq,created_at)
+                      VALUES(@input,@group,@session,@kind,@seq,@now)"""
             [
                 group id
                 session target.sessionId
                 "@input", box (newId ())
                 "@kind", box name
-                "@chain", optional chain
-                "@step", optional step
                 "@seq", box trigger
                 "@now", box (toUnix now)
             ]

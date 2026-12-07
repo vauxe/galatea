@@ -138,7 +138,7 @@ let private withFrozen version action =
     finally
         directory.Delete true
 
-let private withBaseline action = withFrozen "v2" action
+let private withBaseline action = withFrozen "v3" action
 
 let private rows directory sql =
     let connectionString = SqliteConnectionStringBuilder()
@@ -158,25 +158,26 @@ let private rows directory sql =
 
 let tests =
     testList
-        "SQLite v2 golden/integration"
+        "SQLite v3 golden/integration"
         [
-            testCase "the frozen v1 database is rejected without modification"
-            <| fun () ->
-                withFrozen "v1" (fun directory ->
-                    let path = Path.Combine(directory, "galatea.sqlite")
-                    let before = File.ReadAllBytes path
+            for version in [ "v1"; "v2" ] do
+                testCase $"the frozen {version} database is rejected without modification"
+                <| fun () ->
+                    withFrozen version (fun directory ->
+                        let path = Path.Combine(directory, "galatea.sqlite")
+                        let before = File.ReadAllBytes path
 
-                    for openDatabase in [ Store.Validate; fun path -> use store = Store.Open path in () ] do
-                        try
-                            openDatabase directory
-                            failtest "A v1 store must be refused."
-                        with :? InvalidDataException as failure ->
-                            Expect.stringContains
-                                failure.Message
-                                "version 1 does not match this build (2)"
-                                "schema version mismatch"
+                        for openDatabase in [ Store.Validate; fun path -> use store = Store.Open path in () ] do
+                            try
+                                openDatabase directory
+                                failtest $"A {version} store must be refused."
+                            with :? InvalidDataException as failure ->
+                                Expect.stringContains
+                                    failure.Message
+                                    $"version {version[1..]} does not match this build ({StoreSchema.schemaVersion})"
+                                    "schema version mismatch"
 
-                    Expect.equal (File.ReadAllBytes path) before "the original SQLite bytes remain intact")
+                        Expect.equal (File.ReadAllBytes path) before "the original SQLite bytes remain intact")
 
             testCase "deleting parents searches both foreign-key indexes on new and frozen stores"
             <| fun () ->
@@ -211,10 +212,14 @@ let tests =
                             Ok())
                         |> Result.defaultWith failtest)
 
-            testCase "open v2 history, tasks and Unicode post receipt"
+            testCase "open v3 history, tasks and Unicode post receipt"
             <| fun () ->
                 withBaseline (fun directory ->
-                    Expect.equal (rows directory "PRAGMA user_version") [ [ "2" ] ] "frozen schema"
+                    Expect.equal
+                        (rows directory "PRAGMA user_version")
+                        [ [ string StoreSchema.schemaVersion ] ]
+                        "frozen schema"
+
                     use store = Store.Open directory
                     let session = store.Session id |> Option.get
                     Expect.equal (session.settings, session.spent) (settings, usage) "session settings and counters"
@@ -230,7 +235,7 @@ let tests =
                         ]
                         "typed history"
 
-                    let summary = store.ObserveSummaries() |> List.exactlyOne
+                    let summary = listedSessions store true None |> List.exactlyOne
                     Expect.equal summary.firstUserParts (Some parts) "typed preview from the first user message"
                     Expect.equal summary.session session "summarized session"
                     Expect.equal summary.lastActivityAt now "last activity"
@@ -286,7 +291,7 @@ let tests =
                         [ [ post; "77AEE9EBC8C28AA96DEB7772AE1F24F36A45D5CE541F345E96B930D4D5A9525B" ] ]
                         "Unicode receipt")
 
-            testCase "new writes match frozen v2 JSON and receipt bytes"
+            testCase "new writes match frozen v3 JSON and receipt bytes"
             <| fun () ->
                 withBaseline (fun baseline ->
                     let newStore = Path.Combine(baseline, "new")

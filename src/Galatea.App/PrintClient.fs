@@ -105,7 +105,7 @@ module internal CliRequest =
     let subscribe observe connection cancellation request =
         task {
             match! exchange connection cancellation cancellation observe request with
-            | Ok(ServerFrame.Reply(HostReply.Subscribed(_, Some session))) -> return Ok session
+            | Ok(ServerFrame.Reply(_, HostReply.Subscribed(Some session))) -> return Ok session
             | Ok _ -> return Error "The host did not confirm the Session subscription."
             | Error reason -> return Error reason
         }
@@ -132,7 +132,7 @@ module internal PrintClient =
             | SessionSelection.New -> return Ok None
             | SessionSelection.ContinueWorkdir workdir ->
                 match! send (Request.ContinueSession(CliRequest.id (), workdir)) with
-                | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) ->
+                | Ok(ServerFrame.Reply(_, HostReply.SessionDetail(detail))) ->
                     return SessionDetail.verifyContinuation workdir.value (Some detail) |> Result.map Some
                 | Ok _ -> return Error "The host did not return the selected Session."
                 | Error reason -> return Error reason
@@ -141,11 +141,11 @@ module internal PrintClient =
                 | Error reason -> return Error reason
                 | Ok session ->
                     match! send (Request.GetSession(CliRequest.id (), session)) with
-                    | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) when
+                    | Ok(ServerFrame.Reply(_, HostReply.SessionDetail(detail))) when
                         detail.state <> SessionRunState.Closed
                         ->
                         return Ok(Some detail)
-                    | Ok(ServerFrame.Reply(HostReply.SessionDetail _)) -> return Error "The Session is closed."
+                    | Ok(ServerFrame.Reply(_, HostReply.SessionDetail _)) -> return Error "The Session is closed."
                     | Ok _ -> return Error("No open Session matches " + selector + ".")
                     | Error reason -> return Error reason
         }
@@ -190,21 +190,16 @@ module internal PrintClient =
         }
 
     type RunOutput(format: PrintFormat, output: TextWriter) =
-        let collected = StringBuilder()
-        let emitted = StringBuilder()
-        let mutable streamed = false
-        let mutable endedLine = true
-        let mutable session = None
-        let mutable selector = None
-        let mutable tokens = None
+        let textBuffer = StringBuilder()
+        let mutable needsNewline = false
+        let mutable target: (string * string) option = None
+        let mutable tokens = 0L
 
         member _.ReadsText = format <> PrintFormat.StreamJson
 
-        member _.Target(id, selected) =
-            session <- Some id
-            selector <- Some selected
+        member _.Target(id, selected) = target <- Some(id, selected)
 
-        member _.Tokens(total) = tokens <- Some total
+        member _.Tokens(total) = tokens <- total
 
         member _.Notification notification =
             if format = PrintFormat.StreamJson then
@@ -215,22 +210,21 @@ module internal PrintClient =
             if text.Length > 0 then
                 output.Write text
                 output.Flush()
-                streamed <- true
-                endedLine <- text.EndsWith('\n')
+                needsNewline <- not (text.EndsWith('\n'))
 
         member this.Delta(text: string) =
             if format = PrintFormat.Text then
                 this.WriteText text
-                emitted.Append text |> ignore
+                textBuffer.Append text |> ignore
 
         member this.Commit(text: string) =
             match format with
             | PrintFormat.Json ->
-                collected.Append text |> ignore
+                textBuffer.Append text |> ignore
                 Ok()
             | PrintFormat.Text ->
-                let prefix = emitted.ToString()
-                emitted.Clear() |> ignore
+                let prefix = textBuffer.ToString()
+                textBuffer.Clear() |> ignore
 
                 if text.StartsWith(prefix, StringComparison.Ordinal) then
                     this.WriteText(text.Substring prefix.Length)
@@ -251,14 +245,14 @@ module internal PrintClient =
                     JsonCodec.writeString JsonCodec.compact (fun w ->
                         w.WriteStartObject()
                         w.WriteString("error", error)
-                        w.WriteString("selector", Option.toObj selector)
-                        w.WriteString("session_id", Option.toObj session)
+                        w.WriteString("selector", target |> Option.map snd |> Option.toObj)
+                        w.WriteString("session_id", target |> Option.map fst |> Option.toObj)
                         w.WriteString("status", status)
-                        w.WriteString("text", collected.ToString())
-                        w.WriteNumber("tokens_charged", defaultArg tokens 0L)
+                        w.WriteString("text", textBuffer.ToString())
+                        w.WriteNumber("tokens_charged", tokens)
                         w.WriteEndObject())
                 )
-            | PrintFormat.Text when streamed && not endedLine -> output.WriteLine()
+            | PrintFormat.Text when needsNewline -> output.WriteLine()
             | _ -> ()
 
     let private belongs session notification =
@@ -344,7 +338,7 @@ module internal PrintClient =
                             CliRequest.ExchangeError.InvalidReply
                                 "Too much output arrived while reading the committed reply."
                         )
-                | Ok(ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice))) when
+                | Ok(ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice))) when
                     slice.record = record
                     && slice.field = RecordField.Text
                     && ClientProtocol.matchesTextRange range total slice
@@ -534,7 +528,7 @@ module internal PrintClient =
                             CancellationTokenSource.CreateLinkedTokenSource(cancellation, admission.Token)
 
                         match! CliRequest.exchangeTracked connection receive.Token admission.Token buffer message with
-                        | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, _, receipt, _)) as reply) ->
+                        | Ok(ServerFrame.Reply(_, HostReply.Accepted(_, _, receipt, _)) as reply) ->
                             buffered.Follow receipt
 
                             if not buffered.Ended then

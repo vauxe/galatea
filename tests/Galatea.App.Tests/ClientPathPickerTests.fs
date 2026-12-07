@@ -244,7 +244,7 @@ let private existingTests =
                     let config =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults))))
                             opened
                         |> fst
 
@@ -408,6 +408,24 @@ let private existingTests =
                             (Some PanelKind.Settings)
                             "Clear returns to Config"
                     | _ -> failtest "Expected clearing Model to save"
+
+                testCase "a pending preference save keeps a selected PMX path in its picker"
+                <| fun () ->
+                    let picker, read = openAvatar model (initial ())
+                    let saving, _ = act (ClientAction.OpenThemePicker(Some "light")) picker
+                    let path = Path.Combine(directory, "avatar.pmx")
+
+                    let rejected, effects =
+                        reply (Ok(PathPickerReadResult.Selected path)) (saving, read)
+
+                    Expect.isEmpty effects "the selected path does not start a competing save"
+                    Expect.equal rejected.preferencesPending saving.preferencesPending "the existing save stays pending"
+                    Expect.equal rejected.panel.Value.scope picker.panel.Value.scope "the picker stays open"
+
+                    Expect.equal
+                        (stateOf rejected).notice
+                        (Some "Model path not applied. Retry after the current save.")
+                        "visible refusal"
 
                 testCase "empty directories retain a parent row and a root without rows can regain tree focus"
                 <| fun () ->
@@ -750,7 +768,8 @@ let private existingTests =
                                                 do!
                                                     peer.Notify(
                                                         ServerFrame.Reply(
-                                                            HostReply.Settings(id, SettingsFixtures.defaults)
+                                                            id,
+                                                            HostReply.Settings(SettingsFixtures.defaults)
                                                         ),
                                                         lifetime.Token
                                                     )

@@ -70,9 +70,15 @@ type PathPickerLocation =
         highlighted: string option
     }
 
+[<RequireQualifiedAccess>]
+type PathPickerDestination =
+    | FooterWorkdir
+    | PanelField of panel: PanelId * field: FormField
+
 [<NoComparison>]
 type PathPickerState =
     {
+        destination: PathPickerDestination
         start: PathPickerRead
         options: PathPickerOptions
         filter: TextEditor
@@ -144,8 +150,9 @@ module internal PathPicker =
                 (fun (valid: string) -> valid.Equals(extension, StringComparison.OrdinalIgnoreCase))
                 extensions
 
-    let init (options: PathPickerOptions) current workdir =
+    let init destination (options: PathPickerOptions) current workdir =
         {
+            destination = destination
             start = PathPickerRead.Start(options.kind, current, workdir)
             options = options
             filter = EmptyEditor.value

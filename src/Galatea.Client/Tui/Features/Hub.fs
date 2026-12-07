@@ -240,7 +240,7 @@ module internal Hub =
         let newGroup = Some(HubRowId.NewGroup), "+ New group…", []
         let presets = Some HubRowId.Presets, "Create from preset…", []
 
-        let cursor = HubModel.cursor panel.request.IsSome browser
+        let cursor = HubModel.cursor frame.request.IsSome browser
 
         let sessionRows = sessionEntries query browser state.sessions
 
@@ -273,7 +273,7 @@ module internal Hub =
                 if values.IsEmpty then
                     yield
                         None,
-                        (if panel.request.IsSome then "Loading sessions…"
+                        (if frame.request.IsSome then "Loading sessions…"
                          elif not state.connected then "Reconnect to load sessions."
                          elif panel.notice.IsSome then "Session search failed."
                          else "No matching sessions."),
@@ -319,10 +319,8 @@ module internal Hub =
         let focused = browser.focusedRow
 
         let loadingMore =
-            panel.request
-            |> Option.bind state.pending.TryFind
-            |> Option.bind (fun pending ->
-                match pending.request with
+            frame.request
+            |> Option.bind (function
                 | Request.Sessions(_, query) -> query.cursor
                 | _ -> None)
 
@@ -467,7 +465,7 @@ module internal Hub =
 
                     yield mutedNote frame (name + " · " + warning)
 
-                    if panel.request.IsSome then
+                    if frame.request.IsSome then
                         let progress =
                             match deletion with
                             | HubConfirmation.CloseSession _ -> "Closing session…"
@@ -624,7 +622,7 @@ module internal Hub =
             yield
                 renderMenuHint
                     frame
-                    (if browser.confirmation.IsSome && panel.request.IsSome then
+                    (if browser.confirmation.IsSome && frame.request.IsSome then
                          ""
                      elif browser.confirmation.IsSome then
                          "Tab switch · Enter confirm focused"
@@ -642,7 +640,7 @@ module internal Hub =
             renderFilterHeading
                 { frame with width = width }
                 "Hub"
-                (if frame.panel.request.IsSome then
+                (if frame.request.IsSome then
                      None
                  else
                      Some($"{count} items"))

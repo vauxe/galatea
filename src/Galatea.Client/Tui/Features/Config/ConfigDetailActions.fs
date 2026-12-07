@@ -45,10 +45,10 @@ module internal ConfigDetailActions =
     let private openDetail detail (state: ClientSnapshot) =
         match detail with
         | SettingsDetail.SessionEffort ->
-            let text = ((conversation state).Effort(state.sessions)) |> Option.defaultValue ""
+            let _, _, effort = conversationBinding state (conversation state)
 
             openSettings detail None state
-            |> PanelRouter.update (DetailForms.seedValues [ ConfigFieldId.SessionEffort, text ]),
+            |> PanelRouter.update (DetailForms.seedValues [ ConfigFieldId.SessionEffort, defaultArg effort "" ]),
             []
         | SettingsDetail.TokenBudget ->
             match selectedSession state with
@@ -92,6 +92,7 @@ module internal ConfigDetailActions =
             notice "Reconnect to save configuration." state
         else
             querySettings
+                (state.panel |> Option.map _.scope)
                 (RequestContext.DetailSettingsSave destination)
                 (SettingsRequest.Update(snapshot.version, sections))
                 state
@@ -210,7 +211,7 @@ module internal ConfigDetailActions =
           _ ->
             if ClientRequests.savingDefaults state then
                 notice ClientRequests.saveInProgress state
-            elif panel.request.IsSome then
+            elif (PanelRouter.activeRequest state panel).IsSome then
                 state, []
             else
                 match detail, collection with
@@ -219,14 +220,14 @@ module internal ConfigDetailActions =
                 | SettingsDetail.Hook _, SettingsCollection.Hooks -> openDetail detail state
                 | _ -> state, []
         | DetailAction.SetSessionPermission mode, PanelPage.Settings _, _ ->
-            SettingsActions.sessionPermission mode state.conversationDefaults state
+            SettingsActions.sessionPermission (Some panel.scope) mode state.conversationDefaults state
         | DetailAction.ToggleRawPrompt, PanelPage.Settings _, _ when (conversation state).session.IsNone ->
             SettingsActions.actStepSetting (FormField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
         | DetailAction.SetSessionProfile name,
           PanelPage.SettingsDetail {
                                        detail = SettingsDetail.SessionProfile _
                                    },
-          _ when panel.request.IsNone ->
+          _ when (PanelRouter.activeRequest state panel).IsNone ->
             submitSetup
                 (fun setup ->
                     { setup with
@@ -238,7 +239,7 @@ module internal ConfigDetailActions =
                                 None
                     })
                 state
-        | _, _, _ when panel.request.IsSome -> state, []
+        | _, _, _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | _, PanelPage.SettingsDetail { baseVersion = Some version }, Some settings when version <> settings.version ->
             notice "Configuration changed. Reopen this form before saving." state
         | DetailAction.ChatGptSignIn,
@@ -256,7 +257,11 @@ module internal ConfigDetailActions =
             else
                 match ConfigForms.savedChatGpt detail settings read with
                 | Some name ->
-                    querySettings (RequestContext.VerifyChatGptProvider name) (credentialSettingsRequest state) state
+                    querySettings
+                        (Some panel.scope)
+                        (RequestContext.VerifyChatGptProvider name)
+                        (credentialSettingsRequest state)
+                        state
                 | None ->
                     match ConfigForms.sections detail settings.config read with
                     | Error reason -> notice reason state

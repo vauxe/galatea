@@ -204,17 +204,17 @@ let notification (kind, id, data: JsonElement) =
         match kind with
         | "sessions" ->
             sessionPage data
-            |> Result.map (fun page -> ServerFrame.Reply(HostReply.Sessions(id, page)))
+            |> Result.map (fun page -> ServerFrame.Reply(id, HostReply.Sessions(page)))
         | "settings" ->
             if data.TryGetProperty("entries") |> fst then
                 (TestJson.decode ProtocolCodecs.capabilityPage) data
-                |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page)))
+                |> Result.map (fun page -> ServerFrame.Reply(id, HostReply.Capabilities(page)))
             else
                 (TestJson.decode ProtocolCodecs.settingsSnapshot) data
-                |> Result.map (fun snapshot -> ServerFrame.Reply(HostReply.Settings(id, snapshot)))
+                |> Result.map (fun snapshot -> ServerFrame.Reply(id, HostReply.Settings(snapshot)))
         | "renamed" ->
             match data.TryGetProperty "session" with
-            | true, value -> Ok(ServerFrame.Reply(HostReply.Renamed(id, value.GetString() |> nonNull)))
+            | true, value -> Ok(ServerFrame.Reply(id, HostReply.Renamed(value.GetString() |> nonNull)))
             | _ -> Error "Rename fixture requires a Session."
         | _ -> failwith ("Unsupported fixture response: " + kind)
 
@@ -232,6 +232,24 @@ let configured settings (state: ClientSnapshot) =
     { ClientState.invalidateModelCapabilities settings state with
         conversationDefaults = Some settings
     }
+
+let provider state =
+    let provider, _, _ =
+        ClientState.conversationBinding state (ClientState.conversation state)
+
+    provider
+
+let model state =
+    let _, model, _ =
+        ClientState.conversationBinding state (ClientState.conversation state)
+
+    model
+
+let effort state =
+    let _, _, effort =
+        ClientState.conversationBinding state (ClientState.conversation state)
+
+    effort
 
 let withPmx options (state: ClientSnapshot) =
     { state with

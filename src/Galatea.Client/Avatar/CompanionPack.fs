@@ -786,7 +786,7 @@ module CompanionPackInstaller =
                 let installed = Path.Combine(target, Path.GetRelativePath(source, path))
 
                 let actual =
-                    SafeFs.withFileParent installed false (fun parent name ->
+                    SafeFs.withFileParent installed (fun parent name ->
                         use input = SafeFs.openAt parent name
                         BoundedIO.readOpenFile (max 1 expected.Length) "installed Companion asset" input)
 

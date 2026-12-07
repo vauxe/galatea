@@ -1840,7 +1840,8 @@ let tests =
                             let release =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let inputs = RenderInputs(Scene.initial, AnimationClock().Snapshot, 80, 20)
+                            let inputs =
+                                RenderInputs(Scene.initial, AnimationTime.Start(Stopwatch.GetTimestamp()), 80, 20)
 
                             let render (request: FrameRequest) _ =
                                 task {
@@ -1873,7 +1874,8 @@ let tests =
                             let entered =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            let inputs = RenderInputs(Scene.initial, AnimationClock().Snapshot, 80, 20)
+                            let inputs =
+                                RenderInputs(Scene.initial, AnimationTime.Start(Stopwatch.GetTimestamp()), 80, 20)
 
                             let render _ (token: CancellationToken) =
                                 task {
@@ -1902,7 +1904,7 @@ let tests =
                                 )
                                 <| fun () ->
                                     task {
-                                        let clock = AnimationClock().Snapshot
+                                        let clock = AnimationTime.Start(Stopwatch.GetTimestamp())
                                         let inputs = RenderInputs(Scene.initial, clock, 80, 20)
 
                                         let first =
@@ -2149,12 +2151,15 @@ let tests =
 
                             Expect.sequenceEqual bytes [| 1uy; 2uy; 3uy |] "caller data remained intact"
 
-                        for missing in AvatarAssets.gpuNames do
+                        let names = AvatarAssets.gpuNames ()
+
+                        for missing in names do
                             let entries =
-                                AvatarAssets.gpuNames
-                                |> List.filter ((<>) missing)
-                                |> List.map (fun n -> n, bytes)
-                                |> List.toArray
+                                [|
+                                    for name in names do
+                                        if name <> missing then
+                                            name, bytes
+                                |]
 
                             reject entries ("Missing GPU asset: " + missing)
 

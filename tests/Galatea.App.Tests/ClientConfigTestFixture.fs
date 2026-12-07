@@ -49,12 +49,24 @@ let initial () =
             conversationDefaults = Some settings
         }
 
-    ClientConversations.change "draft" (fun _ -> ClientState.draft state "/project") state
+    ClientConversations.change "draft" (fun _ -> ClientConversations.fresh "/project") state
+
+let settlePanelRequests (state: ClientSnapshot) =
+    match state.panel with
+    | Some panel ->
+        { state with
+            pending =
+                state.pending
+                |> Map.filter (fun _ request ->
+                    request.panelScope <> Some panel.scope
+                    && not (PanelRouter.usesSettings panel && request.context = RequestContext.SettingsRead))
+        }
+    | None -> state
 
 let config () =
     initial ()
     |> apply (ClientAction.OpenPanel PanelKind.Settings)
-    |> PanelRouter.update (fun panel -> { panel with request = None })
+    |> settlePanelRequests
 
 let withSession (snapshot: SessionDetail) =
     { ClientState.create "/project" snapshot.session with
@@ -67,9 +79,7 @@ let session () =
     withSession (QueryResponseFixtures.snapshot "root")
 
 let openPicker state =
-    state
-    |> apply ClientAction.OpenModelSettings
-    |> PanelRouter.update (fun panel -> { panel with request = None })
+    state |> apply ClientAction.OpenModelSettings |> settlePanelRequests
 
 let detail target state =
     apply (ClientAction.Detail(DetailAction.Open target)) state

@@ -18,7 +18,7 @@ let private objectField key (element: JsonElement) =
 let private textField key =
     objectField key >> Option.bind StrictJson.text
 
-let version = 4
+let version = 5
 
 let private envelope family fields =
     fields
@@ -51,7 +51,7 @@ let private replyFields name build inject =
     |> J.req "id" identity fst
     |> J.req "result" result snd
     |> J.objectCodec
-    |> J.variant name inject
+    |> J.variant name (fun (id, payload) -> id, inject payload)
 
 
 let private replyCase name fields =
@@ -296,25 +296,8 @@ let event: J.Codec<HostEvent> =
     let groupDeletedCase, writeGroupDeleted =
         eventCase "group.deleted" (groupDeletedFields |> J.objectCodec) HostEvent.GroupDeleted
 
-    let groupMessageFields =
-        J.record (fun group_id session_id handle message -> (group_id, session_id, handle, message))
-        |> J.req "group_id" identity (fun (group_id, _, _, _) -> group_id)
-        |> J.opt "session_id" identity (fun (_, session_id, _, _) -> session_id)
-        |> J.req "handle" J.string (fun (_, _, handle, _) -> handle)
-        |> J.req "message" groupMessage (fun (_, _, _, message) -> message)
-
     let groupMessageCase, writeGroupMessage =
-        eventCase "group.message" (groupMessageFields |> J.objectCodec) HostEvent.GroupMessage
-
-    let groupDeltaFields =
-        J.record (fun group_id session_id handle text -> (group_id, session_id, handle, text))
-        |> J.req "group_id" identity (fun (group_id, _, _, _) -> group_id)
-        |> J.req "session_id" identity (fun (_, session_id, _, _) -> session_id)
-        |> J.req "handle" J.string (fun (_, _, handle, _) -> handle)
-        |> J.req "text" J.string (fun (_, _, _, text) -> text)
-
-    let groupDeltaCase, writeGroupDelta =
-        eventCase "group.delta" (groupDeltaFields |> J.objectCodec) HostEvent.GroupDelta
+        eventCase "group.message" groupMessage HostEvent.GroupMessage
 
     J.variants
         [ "event" ]
@@ -334,7 +317,6 @@ let event: J.Codec<HostEvent> =
             groupUpdatedCase
             groupDeletedCase
             groupMessageCase
-            groupDeltaCase
         ]
         (function
          | HostEvent.SummaryUpdated entry -> writeSummary entry
@@ -350,32 +332,28 @@ let event: J.Codec<HostEvent> =
          | HostEvent.ToolCatalogChanged -> writeToolCatalogChanged ()
          | HostEvent.GroupUpdated snapshot -> writeGroupUpdated snapshot
          | HostEvent.GroupDeleted group_id -> writeGroupDeleted group_id
-         | HostEvent.GroupMessage(group_id, session_id, handle, message) ->
-             writeGroupMessage (group_id, session_id, handle, message)
-         | HostEvent.GroupDelta(group_id, session_id, handle, text) ->
-             writeGroupDelta (group_id, session_id, handle, text))
+         | HostEvent.GroupMessage message -> writeGroupMessage message)
 
-let reply: J.Codec<HostReply> =
+let reply: J.Codec<string * HostReply> =
     let historyFields =
         J.record (fun session items -> session, items)
         |> J.req "session" identity fst
         |> J.req "items" historyReply snd
 
     let historyCase, writeHistory =
-        replyCase "session.history" historyFields (fun (id, (session, items)) -> HostReply.History(id, session, items))
+        replyCase "session.history" historyFields HostReply.History
 
     let settingsFields =
         J.record (fun items -> items) |> J.req "items" settingsSnapshot id
 
     let settingsCase, writeSettings =
-        replyCase "settings" settingsFields (fun (id, items) -> HostReply.Settings(id, items))
+        replyCase "settings" settingsFields HostReply.Settings
 
     let availableModelsFields =
         J.record (fun items -> items) |> J.req "items" availableModelsReply id
 
     let availableModelsCase, writeAvailableModels =
-        replyCase "settings.available_models" availableModelsFields (fun (id, items) ->
-            HostReply.AvailableModels(id, items))
+        replyCase "settings.available_models" availableModelsFields HostReply.AvailableModels
 
     let acceptedFields inputCodec =
         J.record (fun session input sequence -> (session, input, sequence))
@@ -392,7 +370,7 @@ let reply: J.Codec<HostReply> =
                 else
                     J.string
             ))
-            (fun (id, (session, input, sequence)) -> HostReply.Accepted(kind, id, session, input, sequence))
+            (fun (session, input, sequence) -> HostReply.Accepted(kind, session, input, sequence))
 
     let messageCase, writeMessage = admission "session.message" AdmissionKind.Message
     let controlCase, writeControl = admission "session.control" AdmissionKind.Control
@@ -400,7 +378,7 @@ let reply: J.Codec<HostReply> =
     let quittingFields = J.record ()
 
     let quittingCase, writeQuitting =
-        replyCase "host.quit" quittingFields (fun (id, ()) -> HostReply.Quitting id)
+        replyCase "host.quit" quittingFields (fun () -> HostReply.Quitting)
 
     let detailCase, writeDetail =
         replyFields
@@ -411,60 +389,57 @@ let reply: J.Codec<HostReply> =
     let sessionsFields = J.record (fun items -> items) |> J.req "items" sessionPage id
 
     let sessionsCase, writeSessions =
-        replyCase "session.list" sessionsFields (fun (id, items) -> HostReply.Sessions(id, items))
+        replyCase "session.list" sessionsFields HostReply.Sessions
 
     let capabilitiesFields =
         J.record (fun items -> items) |> J.req "items" capabilityPage id
 
     let capabilitiesCase, writeCapabilities =
-        replyCase "settings.capabilities" capabilitiesFields (fun (id, items) -> HostReply.Capabilities(id, items))
+        replyCase "settings.capabilities" capabilitiesFields HostReply.Capabilities
 
     let renamedFields = J.record (fun session -> session) |> J.req "session" identity id
 
     let renamedCase, writeRenamed =
-        replyCase "session.rename" renamedFields (fun (id, session) -> HostReply.Renamed(id, session))
+        replyCase "session.rename" renamedFields HostReply.Renamed
 
     let profileFields = J.record (fun items -> items) |> J.req "items" profileReply id
 
-    let profileCase, writeProfile =
-        replyCase "profile" profileFields (fun (id, items) -> HostReply.Profile(id, items))
+    let profileCase, writeProfile = replyCase "profile" profileFields HostReply.Profile
 
     let worktreeFields =
         J.record (fun worktree -> worktree) |> J.req "worktree" worktreeReply id
 
     let worktreeCase, writeWorktree =
-        replyCase "worktree" worktreeFields (fun (id, worktree) -> HostReply.Worktree(id, worktree))
+        replyCase "worktree" worktreeFields HostReply.Worktree
 
     let groupPresetFields =
         J.record (fun items -> items) |> J.req "items" groupPresetReply id
 
     let groupPresetCase, writeGroupPreset =
-        replyCase "group.preset" groupPresetFields (fun (id, items) -> HostReply.GroupPreset(id, items))
+        replyCase "group.preset" groupPresetFields HostReply.GroupPreset
 
     let groupFields = J.record (fun items -> items) |> J.req "items" groupReply id
 
-    let groupCase, writeGroup =
-        replyCase "group" groupFields (fun (id, items) -> HostReply.Group(id, items))
+    let groupCase, writeGroup = replyCase "group" groupFields HostReply.Group
 
     let subscribedFields =
         J.record (fun session_id -> session_id) |> J.opt "session_id" identity id
 
     let subscribedCase, writeSubscribed =
-        replyCase "session.subscribe" subscribedFields (fun (id, session_id) -> HostReply.Subscribed(id, session_id))
+        replyCase "session.subscribe" subscribedFields HostReply.Subscribed
 
     let btwFields =
         J.record (fun session answer -> (session, answer))
         |> J.req "session" identity (fun (session, _) -> session)
         |> J.req "answer" J.string (fun (_, answer) -> answer)
 
-    let btwCase, writeBtw =
-        replyCase "session.btw" btwFields (fun (id, (session, answer)) -> HostReply.Btw(id, session, answer))
+    let btwCase, writeBtw = replyCase "session.btw" btwFields HostReply.Btw
 
     let hostStatusFields =
         J.record (fun status -> status) |> J.req "status" hostStatusSnapshot id
 
     let hostStatusCase, writeHostStatus =
-        replyCase "host.status" hostStatusFields (fun (id, status) -> HostReply.HostStatus(id, status))
+        replyCase "host.status" hostStatusFields HostReply.HostStatus
 
     let deletedFields =
         J.record (fun session_id deleted_count -> (session_id, deleted_count))
@@ -472,8 +447,7 @@ let reply: J.Codec<HostReply> =
         |> J.req "deleted_count" J.int (fun (_, deleted_count) -> deleted_count)
 
     let deletedCase, writeDeleted =
-        replyCase "session.delete" deletedFields (fun (id, (session_id, deleted_count)) ->
-            HostReply.Deleted(id, session_id, deleted_count))
+        replyCase "session.delete" deletedFields HostReply.Deleted
 
     J.variants
         [ "result"; "op" ]
@@ -499,31 +473,32 @@ let reply: J.Codec<HostReply> =
             hostStatusCase
             deletedCase
         ]
-        (function
-         | HostReply.History(id, session, items) -> writeHistory (id, (session, items))
-         | HostReply.Settings(id, items) -> writeSettings (id, items)
-         | HostReply.AvailableModels(id, items) -> writeAvailableModels (id, items)
-         | HostReply.Accepted(kind, id, session, input, sequence) ->
-             let write =
-                 match kind with
-                 | AdmissionKind.Message -> writeMessage
-                 | AdmissionKind.Control -> writeControl
-                 | AdmissionKind.Answer -> writeAnswer
+        (fun (id, payload) ->
+            match payload with
+            | HostReply.History(session, items) -> writeHistory (id, (session, items))
+            | HostReply.Settings items -> writeSettings (id, items)
+            | HostReply.AvailableModels items -> writeAvailableModels (id, items)
+            | HostReply.Accepted(kind, session, input, sequence) ->
+                let write =
+                    match kind with
+                    | AdmissionKind.Message -> writeMessage
+                    | AdmissionKind.Control -> writeControl
+                    | AdmissionKind.Answer -> writeAnswer
 
-             write (id, (session, input, sequence))
-         | HostReply.Quitting id -> writeQuitting (id, ())
-         | HostReply.SessionDetail(id, detail) -> writeDetail (id, detail)
-         | HostReply.Sessions(id, items) -> writeSessions (id, items)
-         | HostReply.Capabilities(id, items) -> writeCapabilities (id, items)
-         | HostReply.Renamed(id, session) -> writeRenamed (id, session)
-         | HostReply.Profile(id, items) -> writeProfile (id, items)
-         | HostReply.Worktree(id, worktree) -> writeWorktree (id, worktree)
-         | HostReply.GroupPreset(id, items) -> writeGroupPreset (id, items)
-         | HostReply.Group(id, items) -> writeGroup (id, items)
-         | HostReply.Subscribed(id, session_id) -> writeSubscribed (id, session_id)
-         | HostReply.Btw(id, session, answer) -> writeBtw (id, (session, answer))
-         | HostReply.HostStatus(id, status) -> writeHostStatus (id, status)
-         | HostReply.Deleted(id, session_id, deleted_count) -> writeDeleted (id, (session_id, deleted_count)))
+                write (id, (session, input, sequence))
+            | HostReply.Quitting -> writeQuitting (id, ())
+            | HostReply.SessionDetail detail -> writeDetail (id, detail)
+            | HostReply.Sessions items -> writeSessions (id, items)
+            | HostReply.Capabilities items -> writeCapabilities (id, items)
+            | HostReply.Renamed session -> writeRenamed (id, session)
+            | HostReply.Profile items -> writeProfile (id, items)
+            | HostReply.Worktree worktree -> writeWorktree (id, worktree)
+            | HostReply.GroupPreset items -> writeGroupPreset (id, items)
+            | HostReply.Group items -> writeGroup (id, items)
+            | HostReply.Subscribed session_id -> writeSubscribed (id, session_id)
+            | HostReply.Btw(session, answer) -> writeBtw (id, (session, answer))
+            | HostReply.HostStatus status -> writeHostStatus (id, status)
+            | HostReply.Deleted(session_id, deleted_count) -> writeDeleted (id, (session_id, deleted_count)))
 
 
 let private errorData =
@@ -580,7 +555,7 @@ let server =
         | _ -> None
 
     J.variants [ "type" ] discriminate [ result; pushed; rejected; failure; sessionFailure ] (function
-        | ServerFrame.Reply r -> writeResult r
+        | ServerFrame.Reply(id, payload) -> writeResult (id, payload)
         | ServerFrame.Event e -> writePushed e
         | ServerFrame.Problem p ->
             match p.owner with

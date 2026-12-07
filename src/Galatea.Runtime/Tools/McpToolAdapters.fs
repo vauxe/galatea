@@ -25,8 +25,8 @@ module McpToolAdapters =
             let token =
                 match auth with
                 | None -> None
-                | Some(McpAuth.Environment name) -> Environment.GetEnvironmentVariable name |> Option.ofObj
-                | Some(McpAuth.File path) ->
+                | Some(CredentialSource.Environment name) -> Environment.GetEnvironmentVariable name |> Option.ofObj
+                | Some(CredentialSource.File path) ->
                     BoundedIO.readFile 16_386 "MCP credential file" path
                     |> Utf8.decode
                     |> _.Trim()
@@ -117,7 +117,8 @@ module McpToolAdapters =
 
             base.Dispose disposing
 
-    type internal ResponseHandler(maximum: int, endpoint: Uri, auth: McpAuth option, inner: HttpMessageHandler) =
+    type internal ResponseHandler(maximum: int, endpoint: Uri, auth: CredentialSource option, inner: HttpMessageHandler)
+        =
         inherit DelegatingHandler(inner)
 
         member private _.Send(request, cancellation) = base.SendAsync(request, cancellation)

@@ -317,7 +317,8 @@ let tests =
                     (ClientTransition.update 0L)
                         (ClientEvent.Received(
                             ServerFrame.Reply(
-                                HostReply.Accepted(AdmissionKind.Message, "shell-local", "session", "record", 20L)
+                                "shell-local",
+                                HostReply.Accepted(AdmissionKind.Message, "session", "record", 20L)
                             )
                         ))
                         loaded

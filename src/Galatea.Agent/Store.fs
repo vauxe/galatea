@@ -26,7 +26,6 @@ type internal ReviewMount =
 type internal AttachedObservation =
     {
         head: MessageId option
-        firstUserId: MessageId option
         todos: TodoItem list option
     }
 
@@ -36,14 +35,12 @@ type internal SessionObservationMetadata =
         lastActivityAt: DateTimeOffset
         unfinishedTasks: ActiveTaskRecord list
         todos: TodoItem list option
-        indexedPreview: MessageId option
-        queuedPreview: MessageId option
+        previewId: MessageId option
         queuedIds: MessageId list
     }
 
 type internal SessionObservationMessages =
     {
-        attachedPreview: MessageId option
         preview: (MessageId * Part list option) option
         extendsCachedHead: bool
         suffix: Message list
@@ -146,6 +143,7 @@ type Store
         cancellation: CancellationToken
     ) =
     let writeGate = Lock()
+    let cleanupGate = Lock()
     let readGate = Lock()
     let observationGate = Lock()
     let historyGate = Lock()
@@ -315,6 +313,19 @@ type Store
 
              tableColumns tx, indexes, foreignKeys tx)
 
+    static let deletedSessionDirectories transaction =
+        query
+            transaction
+            "SELECT c.id, s.id IS NOT NULL FROM session_cleanup c LEFT JOIN sessions s ON s.id=c.id ORDER BY c.id;"
+            []
+            (fun row ->
+                let id = row.GetString 0
+
+                if not (validSessionId id) || row.GetBoolean 1 then
+                    raise (InvalidDataException "Invalid queued Session directory cleanup.")
+
+                id)
+
     static let validateExisting transaction =
         let requiredColumns, indexes, requiredForeignKeys = requiredSchema.Value
         let objects = schemaObjects transaction
@@ -323,13 +334,15 @@ type Store
             match objects.TryFind name with
             | Some [ ("index", definition) ] when definition = sql -> ()
             | None when not required -> ()
-            | _ -> raise (InvalidDataException $"Missing or incompatible v2 index '{name}'.")
+            | _ -> raise (InvalidDataException $"Missing or incompatible v{schemaVersion} index '{name}'.")
 
         if not (Set.isSubset requiredColumns (tableColumns transaction)) then
-            raise (InvalidDataException "The database is missing a required v2 table or column definition.")
+            raise (
+                InvalidDataException $"The database is missing a required v{schemaVersion} table or column definition."
+            )
 
         if foreignKeys transaction <> requiredForeignKeys then
-            raise (InvalidDataException "The database has incompatible v2 foreign key definitions.")
+            raise (InvalidDataException $"The database has incompatible v{schemaVersion} foreign key definitions.")
 
         if
             query transaction "PRAGMA integrity_check(1)" [] (fun r -> r.GetString 0)
@@ -339,6 +352,8 @@ type Store
 
         if not (query transaction "SELECT 1 FROM pragma_foreign_key_check LIMIT 1" [] ignore).IsEmpty then
             raise (InvalidDataException "The store contains an invalid foreign key.")
+
+        deletedSessionDirectories transaction |> ignore
 
         let scan sql decode =
             use command = new SqliteCommand(sql, transaction.Connection, transaction)
@@ -412,7 +427,7 @@ type Store
             && inspectDatabase immutable SqliteOpenMode.ReadOnly (fun tx ->
                 query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ])
         then
-            // A live v2 writer owns the WAL. Read its committed snapshot under SQLite locks.
+            // A live writer owns the WAL. Read its committed snapshot under SQLite locks.
             inspectDatabase database SqliteOpenMode.ReadOnly validate
         else
             // Even mode=ro may create shared memory or need journal recovery. Keep those writes private.
@@ -558,25 +573,19 @@ type Store
         $"%s{sessionColumns}, last_activity_at, %s{previewColumn}, "
         + todoColumn "sessions.head_id"
 
-    let readSummaries tx (rows: ((Session * DateTimeOffset * Part list option * TodoItem list option) * 'a) list) =
-        let tasks =
-            unfinishedTasksBySession tx (rows |> List.map (fun ((session, _, _, _), _) -> session.id))
-
-        rows
-        |> List.map (fun ((session, _, _, _) as row, extra) ->
-            metadata (tasks.TryFind session.id |> Option.defaultValue []) row, extra)
-
-    let listDetails tx predicate parameters =
+    let listDetails tx ids =
         let rows =
             query
                 tx
                 ("SELECT "
                  + summaryColumns
-                 + ", (SELECT group_id FROM group_members WHERE session_id=sessions.id) FROM sessions "
-                 + predicate)
-                (("@parts", box inputPartsPath) :: parameters)
+                 + ", (SELECT group_id FROM group_members WHERE session_id=sessions.id) FROM sessions"
+                 + " WHERE id IN (SELECT value FROM json_each(@ids))")
+                [ "@parts", box inputPartsPath; "@ids", box (StoreJson.strings ids) ]
                 (fun r -> readSummaryRow r, text r (sessionColumnCount + 3) |> Option.map GroupId)
-            |> readSummaries tx
+
+        let tasks =
+            unfinishedTasksBySession tx (rows |> List.map (fun (row, _) -> row.session.id))
 
         let ids =
             rows
@@ -597,7 +606,9 @@ type Store
 
         rows
         |> List.map (fun (row, group) ->
-            row,
+            { row with
+                unfinishedTasks = defaultArg (tasks.TryFind row.session.id) []
+            },
             group,
             Workspace.worktreeRef row.session.settings.workspace
             |> Option.bind (fun wt -> trees.TryFind wt.id))
@@ -835,6 +846,14 @@ type Store
     member _.Directory = directory
 
     member _.SessionDirectory(SessionId id) = Path.Combine(directory, "sessions", id)
+
+    /// Reads deletion intents from a private backup snapshot. SQLite may replay its journal here.
+    static member internal DeletedSessionDirectories(directory: string) =
+        inspectDatabase (Path.Combine(directory, "galatea.sqlite")) SqliteOpenMode.ReadWrite (fun tx ->
+            if query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ] then
+                deletedSessionDirectories tx |> Set.ofList
+            else
+                Set.empty)
 
     /// Checks a copied database without initializing or upgrading it.
     static member Validate(directory: string) = preflight directory false
@@ -1185,7 +1204,8 @@ type Store
                     session :: sessions
                 | None -> sessions
 
-            owners |> List.collect (fun sid -> GroupRows.cancelSession transaction sid now))
+            for sid in owners do
+                GroupRows.cancelWhere transaction "session_id=@session" [ GroupRows.session sid ])
 
     /// Points the Session at an earlier message and can detach queued reports without deleting them.
     member internal _.MoveHead(session, head: MessageId option, ?detachQueued: MessageId list) =
@@ -1225,8 +1245,7 @@ type Store
                         MessageBody.Notice reason, None, now
                 ]
 
-            groupYield
-            |> Option.iter (fun (wake, seq: int64) -> GroupRows.completeWake transaction wake seq)
+            groupYield |> Option.iter (GroupRows.completeWake transaction)
 
             appendAfter transaction session current.head bodies)
 
@@ -1270,10 +1289,10 @@ type Store
             match client with
             | None -> Ok(queueMessage transaction session 1L None None body now)
             | Some request ->
-                match byClientId transaction session request.id with
-                | Some(existing, digest) when digest = Some request.digest -> Ok existing
-                | Some _ -> Error "This request ID was already used for different content."
-                | None ->
+                match replayReceipt transaction session request with
+                | Ok(Some existing) -> Ok existing
+                | Error reason -> Error reason
+                | Ok None ->
                     let (SessionId id) = session
 
                     let full =
@@ -1293,10 +1312,10 @@ type Store
 
     member internal _.QueueWhenIdle(SessionId id as session, body, now, client: ClientRequest, binding, budget, busy) =
         writeResult (fun transaction ->
-            match byClientId transaction session client.id with
-            | Some(existing, digest) when digest = Some client.digest -> Ok(existing, None)
-            | Some _ -> Error "This request ID was already used for different content."
-            | None ->
+            match replayReceipt transaction session client with
+            | Ok(Some existing) -> Ok(existing, None)
+            | Error reason -> Error reason
+            | Ok None ->
                 match sessionIn transaction session with
                 | None -> Error "The Session does not exist."
                 | Some current when current.closed -> Error "The Session is closed."
@@ -1338,19 +1357,12 @@ type Store
 
                         stored, Some(current, next)))
 
-    member _.HasAttachedInput(SessionId session, MessageId message) =
-        read (fun transaction ->
-            query
-                transaction
-                "SELECT 1 FROM messages WHERE session_id = @session AND id = @id AND queued = 0;"
-                [ "@session", box session; "@id", box message ]
-                ignore
-            |> List.isEmpty
-            |> not)
-
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =
         read (fun transaction -> byClientId transaction session clientId)
+
+    member internal _.ReplayReceipt(session, request) =
+        read (fun transaction -> replayReceipt transaction session request)
 
     /// Attaches queued input after the head in arrival order and returns it.
     member _.AttachQueued(session) =
@@ -1358,17 +1370,6 @@ type Store
 
     member internal _.HasQueued(id, ?requiringStep: bool) =
         read (fun transaction -> hasQueuedIn transaction id (defaultArg requiringStep false))
-
-    member internal _.HasObservedMessages(SessionId id) =
-        read (fun transaction ->
-            query
-                transaction
-                """SELECT EXISTS(
-                    SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice')
-                );"""
-                [ "@session", box id ]
-                (fun reader -> reader.GetBoolean 0)
-            |> List.exactlyOne)
 
     /// Reads at most limit original attached rows, newest first, including ancestors behind a Summary.
     member internal _.RecentBranch(SessionId session, MessageId head, limit: int) =
@@ -1533,46 +1534,19 @@ type Store
         else
             read (fun transaction -> todosAtIn transaction head)
 
-    /// Metadata and current context for one Session from the same committed snapshot.
-    member _.ObserveActive(SessionId id) =
-        read (fun transaction ->
-            query
-                transaction
-                ($"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn}, "
-                 + todoColumn "sessions.head_id"
-                 + " FROM sessions WHERE id = @id;")
-                [ "@id", box id; "@parts", box inputPartsPath ]
-                readSummaryRow
-            |> List.tryHead
-            |> Option.map (fun ((session, _, _, _) as row) ->
-                metadata (unfinishedTasksIn transaction session.id) row,
-                pathIn transaction session.id session.head false false
-                @ queuedIn transaction session.id))
-
     member internal _.ReadSessionObservation(SessionId id as sessionId, cached: AttachedObservation option) =
         read (fun transaction ->
             query
                 transaction
-                $"SELECT %s{sessionColumns}, last_activity_at, first_user_id FROM sessions WHERE id = @id;"
+                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewIdColumn} FROM sessions WHERE id = @id;"
                 [ "@id", box id ]
                 (fun reader ->
                     readSession reader,
                     ofUnix (reader.GetInt64 sessionColumnCount),
                     text reader (sessionColumnCount + 1) |> Option.map MessageId)
             |> List.tryHead
-            |> Option.map (fun (session, lastActivity, indexedPreview) ->
+            |> Option.map (fun (session, lastActivity, previewId) ->
                 let sameHead = cached |> Option.filter (fun entry -> entry.head = session.head)
-
-                let queuedPreview =
-                    match sameHead with
-                    | Some { firstUserId = Some _ } -> None
-                    | _ ->
-                        query
-                            transaction
-                            $"SELECT %s{queuedPreviewColumn} FROM sessions WHERE id = @id;"
-                            [ "@id", box id ]
-                            (fun reader -> text reader 0 |> Option.map MessageId)
-                        |> List.exactlyOne
 
                 {
                     session = session
@@ -1582,8 +1556,7 @@ type Store
                         match sameHead with
                         | Some entry -> entry.todos
                         | None -> todosAtIn transaction session.head
-                    indexedPreview = indexedPreview
-                    queuedPreview = queuedPreview
+                    previewId = previewId
                     queuedIds = queuedIdsIn transaction sessionId
                 }))
 
@@ -1625,11 +1598,8 @@ type Store
             then
                 None
             else
-                let attachedPreview = snapshot.indexedPreview
-                let previewId = attachedPreview |> Option.orElse snapshot.queuedPreview
-
                 let preview =
-                    match previewId, cachedPreview with
+                    match snapshot.previewId, cachedPreview with
                     | None, _ -> Some None
                     | Some id, Some(cachedId, _) when id = cachedId -> Some cachedPreview
                     | Some id, _ ->
@@ -1646,7 +1616,6 @@ type Store
                 preview
                 |> Option.map (fun parts ->
                     {
-                        attachedPreview = attachedPreview
                         preview = parts
                         extendsCachedHead = extendsCachedHead
                         suffix = suffix
@@ -1707,21 +1676,6 @@ type Store
 
             collect (size + 1) [] sessions)
 
-    member _.ObserveSummaries(?includeClosed: bool) =
-        read (fun tx ->
-            let select = "SELECT " + summaryColumns + " FROM sessions WHERE closed="
-
-            let rows =
-                if defaultArg includeClosed true then
-                    select + "0 UNION ALL " + select + "1"
-                else
-                    select + "0"
-
-            query tx (rows + " ORDER BY last_activity_at DESC") [ "@parts", box inputPartsPath ] (fun r ->
-                readSummaryRow r, ())
-            |> readSummaries tx
-            |> List.map fst)
-
     member internal _.LatestStandaloneRoot(matchesDirectory, cancellation: CancellationToken) =
         // The directory comparison can touch the filesystem. Its reader never holds the Store's shared read gate.
         cancellation.ThrowIfCancellationRequested()
@@ -1754,7 +1708,7 @@ type Store
             sessionId: string option,
             directoryFilter: string option,
             search: string option,
-            cursor,
+            cursor: (int64 * int64 * string) option,
             size
         ) =
         read (fun tx ->
@@ -1905,10 +1859,7 @@ type Store
                 if keys.IsEmpty then
                     Map.empty
                 else
-                    listDetails
-                        tx
-                        "WHERE id IN (SELECT value FROM json_each(@ids))"
-                        [ "@ids", box (StoreJson.strings keys) ]
+                    listDetails tx keys
                     |> List.map (fun ((row, _, _) as detail) -> row.session.id, detail)
                     |> Map.ofList
 
@@ -2049,7 +2000,7 @@ type Store
     member internal _.InlineToolFacts(message, call) =
         read (fun transaction -> inlineToolFacts transaction message call)
 
-    member internal _.DeleteRows(SessionId id, now: DateTimeOffset, ?reclaimed: string list) =
+    member internal _.DeleteRows(SessionId id, ?reclaimed: string list) =
         write (fun transaction ->
             let removed =
                 query
@@ -2057,9 +2008,6 @@ type Store
                     "SELECT id FROM sessions WHERE parent_id = @id OR id = @id ORDER BY id = @id;"
                     [ "@id", box id ]
                     (fun reader -> reader.GetString 0)
-
-            for sid in removed do
-                GroupRows.cancelSession transaction (SessionId sid) now |> ignore
 
             let json = StoreJson.strings removed
 
@@ -2081,28 +2029,40 @@ type Store
                 execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
                 |> ignore
 
+            execute
+                transaction
+                "INSERT INTO session_cleanup(id) SELECT value FROM json_each(@ids);"
+                [ "@ids", box json ]
+            |> ignore
+
             for tree in defaultArg reclaimed [] do
                 StoreWorktrees.removeUnowned transaction tree |> ignore
 
             List.rev removed |> List.map SessionId)
 
-    member internal this.DeleteDirectories(ids) =
-        let failures =
-            ids
-            |> List.choose (fun id ->
-                let path = this.SessionDirectory id
+    member internal this.ReclaimDeletedDirectories() =
+        // The Host owns directory reclamation. Serialize attempts while allowing other SQLite writes.
+        Galatea.Sync.withLock cleanupGate (fun () ->
+            for id in read deletedSessionDirectories do
+                let path = this.SessionDirectory(SessionId id)
 
-                try
-                    Directory.Delete(path, true)
-                    None
-                with
-                | :? DirectoryNotFoundException when not (Directory.Exists path || File.Exists path) -> None
-                | :? IOException
-                | :? UnauthorizedAccessException as failure -> Some failure)
+                let removed =
+                    try
+                        Directory.Delete(path, true)
+                        true
+                    with
+                    | :? DirectoryNotFoundException when not (Directory.Exists path || File.Exists path) -> true
+                    | :? IOException
+                    | :? UnauthorizedAccessException as failure ->
+                        System.Diagnostics.Trace.TraceWarning(
+                            $"Could not reclaim Session directory '{path}': {failure.Message}"
+                        )
 
-        match failures with
-        | [] -> Ok()
-        | first :: _ -> Error first
+                        false
+
+                if removed then
+                    write (fun tx -> execute tx "DELETE FROM session_cleanup WHERE id=@id;" [ "@id", box id ])
+                    |> ignore)
 
     interface IDisposable with
         member _.Dispose() =

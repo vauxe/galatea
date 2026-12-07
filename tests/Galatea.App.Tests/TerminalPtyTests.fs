@@ -234,7 +234,7 @@ type private PtyBackend(directory: string) =
                     match request with
                     | Request.GetSession(id, target) ->
                         match details.TryGetValue target with
-                        | true, detail -> Task.FromResult(ServerFrame.Reply(HostReply.SessionDetail(id, detail)))
+                        | true, detail -> Task.FromResult(ServerFrame.Reply(id, HostReply.SessionDetail(detail)))
                         | _ ->
                             Task.FromResult(
                                 ServerFrame.Problem
@@ -312,8 +312,8 @@ type private PtyBackend(directory: string) =
 
                     do!
                         ServerFrame.Reply(
+                            requireText request "id",
                             HostReply.History(
-                                requireText request "id",
                                 requireText request "args.session",
                                 HistoryResponseFixtures.page [] [] None
                             )
@@ -465,7 +465,8 @@ let private run setupOnly () =
                                 emit (
                                     Protocol.encode (
                                         ServerFrame.Reply(
-                                            HostReply.Settings(requireText request "id", SettingsFixtures.unconfigured)
+                                            requireText request "id",
+                                            HostReply.Settings(SettingsFixtures.unconfigured)
                                         )
                                     )
                                 )
@@ -474,8 +475,8 @@ let private run setupOnly () =
                         | "session.history" ->
                             do!
                                 ServerFrame.Reply(
+                                    requireText request "id",
                                     HostReply.History(
-                                        requireText request "id",
                                         requireText request "args.session",
                                         HistoryResponseFixtures.page [] [] None
                                     )
@@ -548,18 +549,13 @@ let private run setupOnly () =
                 let settings =
                     ClientSettings.State(agent, Config.load agent |> Result.defaultWith failtest)
 
-                let initial =
-                    let snapshot = settings.Get(None, []) |> Result.defaultWith failtest
-
-                    { snapshot with
-                        preset_env_present = [ "OPENAI_API_KEY" ]
-                    }
+                let initial = settings.Get(None, []) |> Result.defaultWith failtest
 
                 let first = nextRequest ()
                 Expect.equal (requireText first "op") "settings" "first launch reads host metadata"
 
                 do!
-                    ServerFrame.Reply(HostReply.Settings(requireText first "id", initial))
+                    ServerFrame.Reply(requireText first "id", HostReply.Settings(initial))
                     |> Protocol.encode
                     |> emit
 
@@ -658,7 +654,7 @@ let private run setupOnly () =
                 Expect.isFalse (save.GetRawText().Contains key) "wire request only carries the path"
 
                 do!
-                    ServerFrame.Reply(HostReply.Settings(requireText save "id", saved))
+                    ServerFrame.Reply(requireText save "id", HostReply.Settings(saved))
                     |> Protocol.encode
                     |> emit
 
@@ -681,7 +677,7 @@ let private run setupOnly () =
                 Expect.equal (requireText status "op") "host.status" "independent Status request"
 
                 do!
-                    ServerFrame.Reply(HostReply.HostStatus(requireText status "id", QueryResponseFixtures.hostStatus))
+                    ServerFrame.Reply(requireText status "id", HostReply.HostStatus(QueryResponseFixtures.hostStatus))
                     |> Protocol.encode
                     |> emit
 
@@ -709,7 +705,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(AdmissionKind.Message, requireText first "id", session, "i", 1L)
+                                requireText first "id",
+                                HostReply.Accepted(AdmissionKind.Message, session, "i", 1L)
                             )
                         )
                     )
@@ -755,11 +752,8 @@ let private run setupOnly () =
 
                 do!
                     ServerFrame.Reply(
-                        HostReply.History(
-                            requireText initialHistory "id",
-                            session,
-                            HistoryResponseFixtures.page [] [] None
-                        )
+                        requireText initialHistory "id",
+                        HostReply.History(session, HistoryResponseFixtures.page [] [] None)
                     )
                     |> Protocol.encode
                     |> emit
@@ -888,13 +882,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Message,
-                                    requireText submitted "id",
-                                    session,
-                                    "followup-input",
-                                    4L
-                                )
+                                requireText submitted "id",
+                                HostReply.Accepted(AdmissionKind.Message, session, "followup-input", 4L)
                             )
                         )
                     )
@@ -927,13 +916,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Message,
-                                    requireText typed "id",
-                                    session,
-                                    "typed-input",
-                                    5L
-                                )
+                                requireText typed "id",
+                                HostReply.Accepted(AdmissionKind.Message, session, "typed-input", 5L)
                             )
                         )
                     )
@@ -948,13 +932,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Control,
-                                    requireText interrupted "id",
-                                    session,
-                                    "escape-stop",
-                                    6L
-                                )
+                                requireText interrupted "id",
+                                HostReply.Accepted(AdmissionKind.Control, session, "escape-stop", 6L)
                             )
                         )
                     )
@@ -983,13 +962,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Control,
-                                    requireText cancelled "id",
-                                    session,
-                                    "cancel-input",
-                                    6L
-                                )
+                                requireText cancelled "id",
+                                HostReply.Accepted(AdmissionKind.Control, session, "cancel-input", 6L)
                             )
                         )
                     )
@@ -1073,13 +1047,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Message,
-                                    requireText secondRetry "id",
-                                    retrySession,
-                                    "retry-input",
-                                    3L
-                                )
+                                requireText secondRetry "id",
+                                HostReply.Accepted(AdmissionKind.Message, retrySession, "retry-input", 3L)
                             )
                         )
                     )
@@ -1100,13 +1069,8 @@ let private run setupOnly () =
                     emit (
                         Protocol.encode (
                             ServerFrame.Reply(
-                                HostReply.Accepted(
-                                    AdmissionKind.Message,
-                                    requireText firstRetry "id",
-                                    retrySession,
-                                    "recovered-input",
-                                    4L
-                                )
+                                requireText firstRetry "id",
+                                HostReply.Accepted(AdmissionKind.Message, retrySession, "recovered-input", 4L)
                             )
                         )
                     )
@@ -1312,7 +1276,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let settings =
                 SettingsFixtures.json
-                    """{"version":"v1","saved":{"kind":"openai","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[]}"""
+                    """{"version":"v1","saved":{"kind":"openai","model":"fake"},"provider_models":{"openai":["fake","custom-model"]}}"""
 
             let mutable sessionsResponse = ""
 
@@ -1347,7 +1311,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                                 do!
                                     send (
                                         ServerFrame.Reply(
-                                            HostReply.Group(text "id" request, GroupReply.Listed([], None))
+                                            text "id" request,
+                                            HostReply.Group(GroupReply.Listed([], None))
                                         )
                                     )
 
@@ -1386,8 +1351,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                     do!
                         send (
                             ServerFrame.Reply(
+                                text "id" request,
                                 HostReply.AvailableModels(
-                                    text "id" request,
                                     {
                                         provider = Some "openai"
                                         models = models
@@ -1481,7 +1446,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(AdmissionKind.Message, text "id" first, workflowSession, "first-input", 1L)
+                        text "id" first,
+                        HostReply.Accepted(AdmissionKind.Message, workflowSession, "first-input", 1L)
                     )
                 )
 
@@ -1828,13 +1794,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(
-                            AdmissionKind.Control,
-                            permissionCycleId,
-                            child.session,
-                            "control-" + permissionCycleId,
-                            4L
-                        )
+                        permissionCycleId,
+                        HostReply.Accepted(AdmissionKind.Control, child.session, "control-" + permissionCycleId, 4L)
                     )
                 )
 
@@ -2056,7 +2017,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             let! status =
                 expectRequest "independent host status" (fun request -> text "op" request = "host.status")
 
-            do! send (ServerFrame.Reply(HostReply.HostStatus(text "id" status, QueryResponseFixtures.hostStatus)))
+            do! send (ServerFrame.Reply(text "id" status, HostReply.HostStatus(QueryResponseFixtures.hostStatus)))
             until (fun () -> screen.Contains "◇ Status" && screen.Contains "connected") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
@@ -2076,11 +2037,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                     do!
                         send (
                             ServerFrame.Reply(
-                                HostReply.History(
-                                    text "id" query,
-                                    text "args.session" query,
-                                    HistoryReply.Context breakdown
-                                )
+                                text "id" query,
+                                HostReply.History(text "args.session" query, HistoryReply.Context breakdown)
                             )
                         )
 
@@ -2118,7 +2076,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 expectRequest "host status after returning to the tab" (fun request ->
                     text "op" request = "host.status")
 
-            do! send (ServerFrame.Reply(HostReply.HostStatus(text "id" status, QueryResponseFixtures.hostStatus)))
+            do! send (ServerFrame.Reply(text "id" status, HostReply.HostStatus(QueryResponseFixtures.hostStatus)))
             write "\u001b"
             settle ()
             until (fun () -> not (screen.Contains "◇ Status")) "Status returns to the conversation"
@@ -2149,7 +2107,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(AdmissionKind.Control, text "id" compact, workflowSession, "compact", 0L)
+                        text "id" compact,
+                        HostReply.Accepted(AdmissionKind.Control, workflowSession, "compact", 0L)
                     )
                 )
 
@@ -2162,7 +2121,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Capabilities(text "id" capabilities, QueryResponseFixtures.capabilities "child-id")
+                        text "id" capabilities,
+                        HostReply.Capabilities(QueryResponseFixtures.capabilities "child-id")
                     )
                 )
 
@@ -2182,11 +2142,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.History(
-                            text "id" refreshed,
-                            text "args.session" refreshed,
-                            HistoryReply.Context malformed
-                        )
+                        text "id" refreshed,
+                        HostReply.History(text "args.session" refreshed, HistoryReply.Context malformed)
                     )
                 )
 
@@ -2211,13 +2168,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(
-                            AdmissionKind.Control,
-                            text "id" focused,
-                            text "args.session" focused,
-                            "compact",
-                            0L
-                        )
+                        text "id" focused,
+                        HostReply.Accepted(AdmissionKind.Control, text "args.session" focused, "compact", 0L)
                     )
                 )
 
@@ -2234,7 +2186,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    ServerFrame.Reply(HostReply.Btw(text "id" side, text "args.session_id" side, "private side answer"))
+                    ServerFrame.Reply(text "id" side, HostReply.Btw(text "args.session_id" side, "private side answer"))
                 )
 
             until (fun () -> screen.Contains "private side answer") "panel displays answer"
@@ -2259,13 +2211,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(
-                            AdmissionKind.Message,
-                            text "id" pasted,
-                            text "args.session_id" side,
-                            "pasted-input",
-                            9L
-                        )
+                        text "id" pasted,
+                        HostReply.Accepted(AdmissionKind.Message, text "args.session_id" side, "pasted-input", 9L)
                     )
                 )
 
@@ -2283,13 +2230,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(
-                            AdmissionKind.Message,
-                            text "id" literal,
-                            text "args.session_id" side,
-                            "literal-input",
-                            10L
-                        )
+                        text "id" literal,
+                        HostReply.Accepted(AdmissionKind.Message, text "args.session_id" side, "literal-input", 10L)
                     )
                 )
 
@@ -2323,7 +2265,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 send (
                     ServerFrame.Reply(
-                        HostReply.Accepted(AdmissionKind.Message, text "id" shellShare, "child-id", "shell-input", 5L)
+                        text "id" shellShare,
+                        HostReply.Accepted(AdmissionKind.Message, "child-id", "shell-input", 5L)
                     )
                 )
 
@@ -2846,8 +2789,8 @@ let tryRunSpatialChild (argv: string array) =
                         let response =
                             match request with
                             | Request.Settings(id, SettingsRequest.Get _) ->
-                                ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))
-                            | Request.Sessions(id, _) -> ServerFrame.Reply(HostReply.Sessions(id, page))
+                                ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults))
+                            | Request.Sessions(id, _) -> ServerFrame.Reply(id, HostReply.Sessions(page))
                             | Request.Group(id, GroupRequest.List(None, None)) ->
                                 let groups =
                                     if groupJourney then
@@ -2855,18 +2798,16 @@ let tryRunSpatialChild (argv: string array) =
                                     else
                                         []
 
-                                ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(groups, None)))
+                                ServerFrame.Reply(id, HostReply.Group(GroupReply.Listed(groups, None)))
                             | Request.Group(id, GroupRequest.Subscribe target) when groupJourney ->
                                 ServerFrame.Reply(
-                                    HostReply.Group(
-                                        id,
-                                        GroupReply.Subscribed(target |> Option.map (fun _ -> spatialGroup))
-                                    )
+                                    id,
+                                    HostReply.Group(GroupReply.Subscribed(target |> Option.map (fun _ -> spatialGroup)))
                                 )
                             | Request.Group(id, GroupRequest.History _) when groupJourney ->
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.Group(
-                                        id,
                                         GroupReply.History
                                             {
                                                 group_id = spatialGroup.group_id
@@ -2876,7 +2817,7 @@ let tryRunSpatialChild (argv: string array) =
                                     )
                                 )
                             | Request.ReadHistory(id, _) ->
-                                ServerFrame.Reply(HostReply.History(id, "s", HistoryResponseFixtures.page [] [] None))
+                                ServerFrame.Reply(id, HostReply.History("s", HistoryResponseFixtures.page [] [] None))
                             | _ -> failwithf "Unexpected spatial PTY request: %O" request
 
                         do! peer.Notify(response, token)
@@ -3102,10 +3043,7 @@ let tests =
                                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                                 let setup = SetupCommand.standaloneServices directory |> Result.defaultWith failtest
 
-                                let snapshot =
-                                    { SettingsFixtures.unconfigured with
-                                        preset_env_present = [ "ANTHROPIC_API_KEY" ]
-                                    }
+                                let snapshot = SettingsFixtures.unconfigured
 
                                 let reply (operation: Task<_>) settings =
                                     task {
@@ -3121,7 +3059,7 @@ let tests =
                                         Expect.isTrue ok "host received the request"
 
                                         do!
-                                            ServerFrame.Reply(HostReply.Settings(requireText request "id", settings))
+                                            ServerFrame.Reply(requireText request "id", HostReply.Settings(settings))
                                             |> Protocol.encode
                                             |> backend.Emit
 

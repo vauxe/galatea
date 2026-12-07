@@ -211,23 +211,23 @@ type AdmissionKind =
 
 [<RequireQualifiedAccess>]
 type HostReply =
-    | History of id: string * session: string * items: HistoryReply
-    | Settings of id: string * items: SettingsSnapshot
-    | AvailableModels of id: string * items: AvailableModelsReply
-    | Accepted of operation: AdmissionKind * id: string * session: string * input: string * sequence: int64
-    | Quitting of id: string
-    | SessionDetail of id: string * detail: SessionDetail
-    | Sessions of id: string * items: SessionPage
-    | Capabilities of id: string * items: CapabilityPage
-    | Renamed of id: string * session: string
-    | Profile of id: string * items: ProfileReply
-    | Worktree of id: string * worktree: WorktreeReply
-    | GroupPreset of id: string * items: GroupPresetReply
-    | Group of id: string * items: GroupReply
-    | Subscribed of id: string * session_id: string option
-    | Btw of id: string * session: string * answer: string
-    | HostStatus of id: string * status: HostStatusSnapshot
-    | Deleted of id: string * session_id: string * deleted_count: int
+    | History of session: string * items: HistoryReply
+    | Settings of items: SettingsSnapshot
+    | AvailableModels of items: AvailableModelsReply
+    | Accepted of operation: AdmissionKind * session: string * input: string * sequence: int64
+    | Quitting
+    | SessionDetail of detail: SessionDetail
+    | Sessions of items: SessionPage
+    | Capabilities of items: CapabilityPage
+    | Renamed of session: string
+    | Profile of items: ProfileReply
+    | Worktree of worktree: WorktreeReply
+    | GroupPreset of items: GroupPresetReply
+    | Group of items: GroupReply
+    | Subscribed of session_id: string option
+    | Btw of session: string * answer: string
+    | HostStatus of status: HostStatusSnapshot
+    | Deleted of session_id: string * deleted_count: int
 
 [<RequireQualifiedAccess>]
 type HostEvent =
@@ -244,12 +244,11 @@ type HostEvent =
     | Stopping
     | GroupUpdated of snapshot: GroupSnapshot
     | GroupDeleted of group_id: string
-    | GroupMessage of group_id: string * session_id: string option * handle: string * message: GroupMessage
-    | GroupDelta of group_id: string * session_id: string * handle: string * text: string
+    | GroupMessage of message: GroupMessage
 
 [<RequireQualifiedAccess>]
 type ServerFrame =
-    | Reply of HostReply
+    | Reply of id: string * reply: HostReply
     | Event of HostEvent
     | Problem of ProtocolProblem
 
@@ -278,38 +277,18 @@ module SessionTarget =
 module Response =
     let requestId =
         function
-        | ServerFrame.Reply(HostReply.SessionDetail(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.History(id, _, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Accepted(_, id, _, _, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Settings(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.AvailableModels(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Sessions(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Capabilities(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Renamed(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Profile(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Worktree(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.GroupPreset(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Group(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Subscribed(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Btw(id, _, _)) -> Some id
-        | ServerFrame.Reply(HostReply.HostStatus(id, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Deleted(id, _, _)) -> Some id
-        | ServerFrame.Reply(HostReply.Quitting id) -> Some id
+        | ServerFrame.Reply(id, _) -> Some id
         | ServerFrame.Problem { owner = ProblemOwner.Request id } -> Some id
         | _ -> None
 
     let consistent =
         function
-        | ServerFrame.Reply(HostReply.History(_, session, HistoryReply.Conversation page)) ->
+        | ServerFrame.Reply(_, HostReply.History(session, HistoryReply.Conversation page)) ->
             List.forall (fun (row: MessageSnapshot) -> row.session = session) page.messages
             && List.forall (fun (row: TaskSnapshot) -> row.session = session) page.tasks
-        | ServerFrame.Reply(HostReply.History(_, session, HistoryReply.RequestPreview preview)) ->
+        | ServerFrame.Reply(_, HostReply.History(session, HistoryReply.RequestPreview preview)) ->
             preview.preview_at_current_head.session = session
-        | ServerFrame.Reply(HostReply.Group(_, GroupReply.History page)) -> GroupHistory.advances 0L page
-        | ServerFrame.Event(HostEvent.GroupMessage(group, session, handle, row)) ->
-            row.group_id = group
-            && row.sender.sessionId = session
-            && row.sender.handle = handle
+        | ServerFrame.Reply(_, HostReply.Group(GroupReply.History page)) -> GroupHistory.advances 0L page
         | _ -> true
 
     let mismatch =
@@ -320,11 +299,11 @@ module Response =
         | Some id when id = Request.id request && consistent notification ->
             match request, notification with
             | _, ServerFrame.Problem _ -> true
-            | Request.Message message, ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, _, target, _, _)) ->
+            | Request.Message message, ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Message, target, _, _)) ->
                 match message.target with
                 | MessageTarget.Session id -> id = target
                 | MessageTarget.Selector(selector, _) -> SessionTarget.ofSelector selector = target
-            | Request.Control(_, control), ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, _, target, _, _)) ->
+            | Request.Control(_, control), ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Control, target, _, _)) ->
                 (match control with
                  | ControlRequest.Fork(_, selector, _) -> SessionTarget.ofSelector selector = target
                  | ControlRequest.Cancel(name, _)
@@ -333,42 +312,42 @@ module Response =
                  | ControlRequest.Rewind(name, _)
                  | ControlRequest.Budget(name, _)
                  | ControlRequest.Bind(name, _) -> name = target)
-            | Request.Settings(_, SettingsRequest.Capabilities q), ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+            | Request.Settings(_, SettingsRequest.Capabilities q), ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
                 q.session_id = page.session_id
-            | Request.ContinueSession _, ServerFrame.Reply(HostReply.SessionDetail _) -> true
-            | Request.GetSession(_, target), ServerFrame.Reply(HostReply.SessionDetail(_, detail)) ->
+            | Request.ContinueSession _, ServerFrame.Reply(_, HostReply.SessionDetail _) -> true
+            | Request.GetSession(_, target), ServerFrame.Reply(_, HostReply.SessionDetail(detail)) ->
                 target = detail.session
-            | Request.Rename(_, rename), ServerFrame.Reply(HostReply.Renamed(_, target)) -> rename.session_id = target
-            | Request.DeleteSession(_, name, _), ServerFrame.Reply(HostReply.Deleted(_, target, _)) -> name = target
-            | Request.Sessions(_, query), ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+            | Request.Rename(_, rename), ServerFrame.Reply(_, HostReply.Renamed(target)) -> rename.session_id = target
+            | Request.DeleteSession(_, name, _), ServerFrame.Reply(_, HostReply.Deleted(target, _)) -> name = target
+            | Request.Sessions(_, query), ServerFrame.Reply(_, HostReply.Sessions(page)) ->
                 match query.session_id, page.entries with
                 | None, _
                 | Some _, [] -> true
                 | Some id, [ entry ] -> entry.snapshot.session = id
                 | Some _, _ -> false
             | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _ | SettingsRequest.Reload)),
-              ServerFrame.Reply(HostReply.Settings _)
-            | Request.HostStatus _, ServerFrame.Reply(HostReply.HostStatus _)
-            | Request.QuitAgent _, ServerFrame.Reply(HostReply.Quitting _) -> true
+              ServerFrame.Reply(_, HostReply.Settings _)
+            | Request.HostStatus _, ServerFrame.Reply(_, HostReply.HostStatus _)
+            | Request.QuitAgent _, ServerFrame.Reply(_, HostReply.Quitting) -> true
             | Request.Settings(_, SettingsRequest.AvailableModels provider),
-              ServerFrame.Reply(HostReply.AvailableModels(_, reply)) ->
+              ServerFrame.Reply(_, HostReply.AvailableModels(reply)) ->
                 Option.map (fun (name: ProviderName) -> name.value) provider = reply.provider
-            | Request.Btw(_, session, _), ServerFrame.Reply(HostReply.Btw(_, target, _)) -> target = session
-            | Request.ReadHistory(_, req), ServerFrame.Reply(HostReply.History(_, session, reply)) ->
+            | Request.Btw(_, session, _), ServerFrame.Reply(_, HostReply.Btw(target, _)) -> target = session
+            | Request.ReadHistory(_, req), ServerFrame.Reply(_, HostReply.History(session, reply)) ->
                 req.session = session && HistoryReply.matches req.view reply
-            | Request.Profile(_, req), ServerFrame.Reply(HostReply.Profile(_, reply)) ->
+            | Request.Profile(_, req), ServerFrame.Reply(_, HostReply.Profile(reply)) ->
                 ProfileRequest.matches req reply
-            | Request.Worktree(_, req), ServerFrame.Reply(HostReply.Worktree(_, reply)) ->
+            | Request.Worktree(_, req), ServerFrame.Reply(_, HostReply.Worktree(reply)) ->
                 WorktreeRequest.matches req reply
-            | Request.GroupPreset(_, req), ServerFrame.Reply(HostReply.GroupPreset(_, reply)) ->
+            | Request.GroupPreset(_, req), ServerFrame.Reply(_, HostReply.GroupPreset(reply)) ->
                 GroupPresetRequest.matches req reply
-            | Request.Group(_, req), ServerFrame.Reply(HostReply.Group(_, reply)) -> GroupRequest.matches req reply
-            | Request.SubscribeSession(_, id), ServerFrame.Reply(HostReply.Subscribed(_, session)) -> session = Some id
-            | Request.Subscribe(_, target), ServerFrame.Reply(HostReply.Subscribed(_, session)) ->
+            | Request.Group(_, req), ServerFrame.Reply(_, HostReply.Group(reply)) -> GroupRequest.matches req reply
+            | Request.SubscribeSession(_, id), ServerFrame.Reply(_, HostReply.Subscribed(session)) -> session = Some id
+            | Request.Subscribe(_, target), ServerFrame.Reply(_, HostReply.Subscribed(session)) ->
                 Option.map2 SessionTarget.matches target session = Some true
                 || (target.IsNone && session.IsNone)
             | Request.Answer(_, name, question, _),
-              ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Answer, _, target, input, _)) ->
+              ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Answer, target, input, _)) ->
                 question = input && name = target
             | _ -> false
         | _ -> false

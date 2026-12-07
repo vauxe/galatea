@@ -69,26 +69,6 @@ module ProfileRequest =
         | _ -> false
 
 [<RequireQualifiedAccess>]
-type GroupOrder =
-    | Parallel
-    | Serial
-
-    member this.key =
-        match this with
-        | GroupOrder.Parallel -> "parallel"
-        | GroupOrder.Serial -> "serial"
-
-    static member internal ofWireKey =
-        function
-        | "parallel" -> Some GroupOrder.Parallel
-        | "serial" -> Some GroupOrder.Serial
-        | _ -> None
-
-    static member parse value =
-        GroupOrder.ofWireKey value |> ofOption "Unknown group order."
-
-
-[<RequireQualifiedAccess>]
 type GroupSender =
     | User
     | System
@@ -250,8 +230,8 @@ module internal GroupSummary =
 type GroupDispatch =
     | NoteOnly
     | Coordinator
-    | All of order: GroupOrder
-    | Handles of handles: string list * order: GroupOrder
+    | All
+    | Handles of handles: string list
 
 type GroupMessage =
     {

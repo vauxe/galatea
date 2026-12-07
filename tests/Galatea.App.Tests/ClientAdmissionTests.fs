@@ -46,7 +46,7 @@ let tests =
                         let unknown, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Renamed("m", "s"))))
+                                (ClientEvent.Received(ServerFrame.Reply("m", HostReply.Renamed("s"))))
                                 submitted
 
                         Expect.isTrue (ClientState.admissionUnknown "m" unknown) "unknown admission"
@@ -145,9 +145,9 @@ let tests =
                                 0L
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        "shell-looking-id",
                                         HostReply.Accepted(
                                             AdmissionKind.Message,
-                                            "shell-looking-id",
                                             SessionTarget.ofSelector "main",
                                             "input:raw",
                                             1L
@@ -396,7 +396,10 @@ let tests =
                             full.conversations["main"].queued
                             "existing Session writes go directly to the sender"
 
-                        let retrying, retryEffects = apply (ClientAction.RetryPending "1") full
+                        let unknown, _ =
+                            ClientTransition.update 0L (ClientEvent.InvalidReply("1", "invalid receipt")) full
+
+                        let retrying, retryEffects = apply (ClientAction.RetryPending "1") unknown
                         Expect.equal (unconfirmed retrying) (unconfirmed full) "explicit retry reuses its original slot"
 
                         Expect.isTrue
@@ -427,7 +430,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, "1", "session", "input", 1L)
+                                        "1",
+                                        HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                     )
                                 ))
                                 refused
@@ -609,9 +613,9 @@ let tests =
                                 0L
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
+                                        "request",
                                         HostReply.Accepted(
                                             AdmissionKind.Message,
-                                            "request",
                                             SessionTarget.ofSelector "main",
                                             "input",
                                             1L
@@ -678,7 +682,8 @@ let tests =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Message, "request", "session", "input", 1L)
+                                        "request",
+                                        HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
                                     )
                                 ))
                                 again
@@ -705,6 +710,56 @@ let tests =
                         Expect.isFalse (ClientState.admissionUnknown "request" refused) "rejection ends retry state"
                         let _, retryEffects = apply (ClientAction.RetryPending "request") refused
                         Expect.isEmpty retryEffects "resolved rejection has no request to resend"
+
+                    testCase "repeated retry sends a restored draft once and a late receipt leaves it intact"
+                    <| fun () ->
+                        let key = EditorKey.Message "main"
+                        let editor = TextEditor("alpha").SetCursor(2)
+                        let initial = ClientState.create "/project" "main"
+                        let edited, _ = apply (ClientAction.SetEditor(key, editor)) initial
+                        let submitted, sends = apply ClientAction.ComposerEnter edited
+
+                        let id, request =
+                            sends
+                            |> List.pick (function
+                                | ClientEffect.Send(Request.Message message as request) -> Some(message.id, request)
+                                | _ -> None)
+
+                        let offline, _ =
+                            ClientTransition.update 0L (ClientEvent.Disconnected "lost") submitted
+
+                        let online, _ = ClientTransition.update 0L ClientEvent.Reconnected offline
+                        let retrying, retry = apply (ClientAction.RetryPending id) online
+                        let duplicate, second = apply (ClientAction.RetryPending id) retrying
+
+                        Expect.equal retry [ ClientEffect.Send request ] "retry reuses the original wire request"
+                        Expect.isEmpty second "in-flight retry suppresses a second send"
+                        Expect.isFalse (ClientState.admissionUnknown id duplicate) "pending receipt is in flight"
+                        Expect.equal (duplicate.interaction.editor key) editor "draft and cursor survive while retrying"
+
+                        let accepted, _ =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        id,
+                                        HostReply.Accepted(
+                                            AdmissionKind.Message,
+                                            SessionTarget.ofSelector "main",
+                                            "input",
+                                            1L
+                                        )
+                                    )
+                                ))
+                                duplicate
+
+                        Expect.equal (accepted.interaction.editor key) editor "acceptance preserves restored contents"
+
+                        Expect.stringContains
+                            accepted.notice.Value
+                            "Check the restored draft"
+                            "late success warns about duplicate text"
+
                     testCase "capacity refusal keeps completed shell output local and labels it unshared"
                     <| fun () ->
                         let full = ClientState.create "/project" "main" |> fill

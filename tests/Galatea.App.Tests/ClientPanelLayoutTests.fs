@@ -133,7 +133,7 @@ let private existingTests =
                         |> ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some visible)))
+                                ServerFrame.Reply("runtime", HostReply.Group(GroupReply.Subscribed(Some visible)))
                             ))
                         |> fst
 
@@ -784,7 +784,11 @@ module private SheetGeometry =
                         Expect.equal (geometry covered) baseline "covered details share viewport height"
 
                         let loading =
-                            PanelRouter.update (fun panel -> { panel with request = Some "pending" }) state
+                            ClientState.sendPanelRequest
+                                RequestContext.Default
+                                (Request.HostStatus("pending", None, None))
+                                state
+                            |> fst
 
                         Expect.equal (geometry loading) baseline "loading does not move chrome"
                 testCase "embedded rules without right tokens reach the edge without a trailing gap"
@@ -940,7 +944,7 @@ module private ListScaling =
                                 }
                         ]
 
-                    let picker = ChoicePicker.init "Choose" options None false
+                    let picker = ChoicePicker.init ChoiceDestination.ThemeShortcut "Choose" options None
                     let state = initial () |> PanelRouter.openPanel (PanelPage.ChoicePicker picker)
                     let screen = check PanelList.Choices.terminalKey 8 state
                     Expect.stringContains screen "Description-end" "the whole wrapped description fits"

@@ -89,7 +89,10 @@ let private loadedChildHub () =
     hub
     |> update (
         ClientEvent.Received(
-            ServerFrame.Reply(HostReply.Sessions(hub.panel.Value.request.Value, panelResponse [ child ]))
+            ServerFrame.Reply(
+                (PanelRouter.activeRequest hub hub.panel.Value).Value,
+                HostReply.Sessions(panelResponse [ child ])
+            )
         )
     )
     |> update (ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated parent)))
@@ -150,26 +153,31 @@ let private withSessionPanel entries check =
                     { state with
                         sessions = QueryResponseFixtures.listed nextEntries
                     }
-                    |> PanelRouter.update (fun panel ->
-                        { ClientPanel.updateSessions
-                              (HubModel.accept
-                                  SessionsQuery.empty
-                                  (panelResponse nextEntries)
-                                  (QueryResponseFixtures.listed nextEntries))
-                              panel with
-                            request = None
-                        }))
+                    |> ClientConfigTestFixture.settlePanelRequests
+                    |> PanelRouter.update (
+                        ClientPanel.updateSessions (
+                            HubModel.accept
+                                SessionsQuery.empty
+                                (panelResponse nextEntries)
+                                (QueryResponseFixtures.listed nextEntries)
+                        )
+                    ))
 
         let updateStatus request notice =
             app.Post(fun () ->
-                state <-
-                    PanelRouter.update
-                        (fun panel ->
-                            { panel with
-                                request = request
-                                notice = notice
-                            })
-                        state)
+                let next = ClientConfigTestFixture.settlePanelRequests state
+
+                let next =
+                    match request with
+                    | Some id ->
+                        ClientState.sendPanelRequest
+                            RequestContext.Default
+                            (Request.Sessions(id, SessionsQuery.empty))
+                            next
+                        |> fst
+                    | None -> next
+
+                state <- PanelRouter.update (fun panel -> { panel with notice = notice }) next)
 
         use _viewLifetime =
             { new IAsyncDisposable with
@@ -705,16 +713,17 @@ let private existingTests =
                             query = Some "needle"
                         }
 
-                    let row id path : Galatea.App.Backend.SessionRow =
+                    let row id path : SessionListEntry =
                         {
                             snapshot =
                                 { QueryResponseFixtures.snapshot id with
                                     title = Some(String('x', 600) + "needle")
                                     workspace = WorkspaceSnapshot.Dir(path, SnapshotAccess.ReadWrite)
                                 }
+                                |> SessionSummary.ofDetail
                             priority = 1L
                             activity = ""
-                            lastActivity = 0L
+                            last_activity = 0L
                         }
 
                     let rows = [ row "a" (String('<', 180000)); row "b" "/project" ]
@@ -723,7 +732,7 @@ let private existingTests =
 
                     Expect.isLessThan
                         (System.Text.Encoding.UTF8.GetByteCount(
-                            Protocol.encode (ServerFrame.Reply(HostReply.Sessions("id", first)))
+                            Protocol.encode (ServerFrame.Reply("id", HostReply.Sessions(first)))
                         ))
                         ClientLimits.maxObjectUtf8Bytes
                         "full wire frame fits"
@@ -761,7 +770,7 @@ let private existingTests =
                     let title = Some(String('<', 1_048_576))
                     let ids = [ for index in 1..100 -> $"session-%03d{index}" ]
 
-                    let row id : Galatea.App.Backend.SessionRow =
+                    let row id : SessionListEntry =
                         {
                             snapshot =
                                 { snapshot id SessionRunState.Idle with
@@ -769,9 +778,10 @@ let private existingTests =
                                     title = title
                                     workspace = WorkspaceSnapshot.Dir(String('x', 13000), SnapshotAccess.ReadWrite)
                                 }
+                                |> SessionSummary.ofDetail
                             activity = "Idle"
                             priority = 2L
-                            lastActivity = 1L
+                            last_activity = 1L
                         }
 
                     let rows = ids |> List.map row
@@ -791,7 +801,7 @@ let private existingTests =
                         let ordinary = SessionPage.create page.entries page.cursor
 
                         let reply p =
-                            ServerFrame.Reply(HostReply.Sessions("req", p))
+                            ServerFrame.Reply("req", HostReply.Sessions(p))
 
                         Expect.equal
                             (Protocol.encode (reply page))
@@ -807,7 +817,7 @@ let private existingTests =
 
                         use document =
                             JsonDocument.Parse(
-                                (NotificationLine.encode (ServerFrame.Reply(HostReply.Sessions("req", page)))).bytes
+                                (NotificationLine.encode (ServerFrame.Reply("req", HostReply.Sessions(page)))).bytes
                             )
 
                         Expect.equal (TestJson.operation document.RootElement) "session.list" "wire reply kind"
@@ -852,13 +862,13 @@ let private existingTests =
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
                             (ClientState.create (absolutePath "/project") "draft")
 
-                    let firstId = opened.panel.Value.request.Value
+                    let firstId = (PanelRouter.activeRequest opened opened.panel.Value).Value
 
                     let first = SessionPage.create [ item "one" None "One" "Idle" 2 1L ] (Some "next")
 
                     let loaded, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(firstId, first))))
+                            (ClientEvent.Received(ServerFrame.Reply(firstId, HostReply.Sessions(first))))
                             opened
 
                     Expect.equal (QueryResponseFixtures.panelRows loaded).Count 1 "first page is reconciled"
@@ -866,12 +876,12 @@ let private existingTests =
                     let request = ClientAction.SearchSessions(Some "next")
 
                     let pending, _ = (ClientTransition.update 0L) (ClientEvent.Act request) loaded
-                    let secondId = pending.panel.Value.request.Value
+                    let secondId = (PanelRouter.activeRequest pending pending.panel.Value).Value
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
                     let appended, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(secondId, second))))
+                            (ClientEvent.Received(ServerFrame.Reply(secondId, HostReply.Sessions(second))))
                             pending
 
                     Expect.equal
@@ -881,7 +891,7 @@ let private existingTests =
 
                     let duplicate, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(secondId, second))))
+                            (ClientEvent.Received(ServerFrame.Reply(secondId, HostReply.Sessions(second))))
                             appended
 
                     Expect.equal duplicate.panel appended.panel "duplicate reply is inert"
@@ -908,7 +918,8 @@ let private existingTests =
                         |> step (
                             ClientEvent.Received(
                                 ServerFrame.Reply(
-                                    HostReply.Sessions(hub.panel.Value.request.Value, panelResponse [ child ])
+                                    (PanelRouter.activeRequest hub hub.panel.Value).Value,
+                                    HostReply.Sessions(panelResponse [ child ])
                                 )
                             )
                         )
@@ -973,7 +984,7 @@ let private existingTests =
 
                     let loaded =
                         opened
-                        |> update (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(request, status))))
+                        |> update (ClientEvent.Received(ServerFrame.Reply(request, HostReply.HostStatus(status))))
 
                     let row = item "0" (Some "root") "updated" "Idle" 2 0L
 
@@ -1048,7 +1059,7 @@ let private existingTests =
 
                     let confirmed, _ =
                         waiting
-                        |> update (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, detail))))
+                        |> update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.SessionDetail(detail))))
 
                     Expect.equal
                         (ClientState.desiredSubscription confirmed)
@@ -1062,7 +1073,7 @@ let private existingTests =
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
                             (ClientState.create (absolutePath "/project") "a")
 
-                    let requestId = opened.panel.Value.request.Value
+                    let requestId = (PanelRouter.activeRequest opened opened.panel.Value).Value
 
                     let switched, _ =
                         (ClientTransition.update 0L) (ClientEvent.Act(ClientAction.NewSession "b")) opened
@@ -1071,7 +1082,7 @@ let private existingTests =
 
                     let received, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(requestId, response))))
+                            (ClientEvent.Received(ServerFrame.Reply(requestId, HostReply.Sessions(response))))
                             switched
 
                     Expect.equal received.selected "b" "late query does not change selection"
@@ -1549,7 +1560,7 @@ module private PanelInteraction =
 
         ClientTransition.update
             0L
-            (ClientEvent.Received(ServerFrame.Reply(HostReply.Group(request, GroupReply.Listed(groups, None)))))
+            (ClientEvent.Received(ServerFrame.Reply(request, HostReply.Group(GroupReply.Listed(groups, None)))))
             state
         |> fst
 
@@ -1699,7 +1710,7 @@ module private PanelInteraction =
                     let completed, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Worktree(id, WorktreeReply.Reclaimed wt))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Worktree(WorktreeReply.Reclaimed wt))))
                             pending
 
                     Expect.isNone completed.panel.Value.sessions.Value.confirmation "confirmation cleared"
@@ -1799,7 +1810,8 @@ module private PanelInteraction =
                             (fun id -> Request.Control(id, ControlRequest.Close "root")),
                             (fun id ->
                                 ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                                 )),
                             "Session closed. History is kept."
                             "m",
@@ -1814,7 +1826,8 @@ module private PanelInteraction =
                                 )),
                             (fun id ->
                                 ServerFrame.Reply(
-                                    HostReply.Worktree(id, WorktreeReply.Applied(wt, dir, "1 file changed"))
+                                    id,
+                                    HostReply.Worktree(WorktreeReply.Applied(wt, dir, "1 file changed"))
                                 )),
                             "Applied worktree wt to /repo."
                         ]
@@ -1884,7 +1897,7 @@ module private PanelInteraction =
                             ] do
                             let finished, _ = ClientTransition.update 0L (ClientEvent.Received reply) pending
                             Expect.isNone finished.panel.Value.sessions.Value.confirmation "confirmation cleared"
-                            Expect.isNone finished.panel.Value.request "request cleared"
+                            Expect.isNone (PanelRouter.activeRequest finished finished.panel.Value) "request cleared"
                             Expect.equal finished.panel.Value.notice (Some status) "result visible"
                             let focused = resolveFocused finished
 
@@ -1921,7 +1934,7 @@ module private PanelInteraction =
                     let received, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, panelResponse [ row ]))))
+                            (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Sessions(panelResponse [ row ]))))
                             live
 
                     Expect.equal
@@ -2003,7 +2016,7 @@ module private PanelInteraction =
                         )
                         |> apply (ClientAction.SearchSessions(Some "older"))
 
-                    Expect.isSome pending.panel.Value.request "the next page is in flight"
+                    Expect.isSome (PanelRouter.activeRequest pending pending.panel.Value) "the next page is in flight"
                     let screen, _ = frame 110 40 ignore pending
                     Expect.stringContains screen "Loading more sessions" "the selected pagination row reports loading"
                     Expect.isFalse (screen.Contains "Selected Session is unavailable") "pagination is still valid"

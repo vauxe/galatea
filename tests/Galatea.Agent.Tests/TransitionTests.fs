@@ -22,11 +22,12 @@ type private LoopOperation =
 
 let private outcome = Outcome.Returned [ Part.Text "done" ]
 
-let private reports (background: bool) (events: TaskEvent list) =
+let private checkTaskReports background events expected =
+    let coordinator = SessionCoordinator(ignore)
     let id = TaskId "t"
 
-    let coordinator = SessionCoordinator(ignore)
-    coordinator.StartTask(id, background)
+    if not background then
+        coordinator.BeginInlineWait id
 
     let reported =
         events
@@ -34,32 +35,8 @@ let private reports (background: bool) (events: TaskEvent list) =
             | Finish -> coordinator.FinishTask(id, outcome)
             | WaitEnds -> coordinator.EndInlineWait id)
 
-    coordinator.EndInlineWait id, reported
-
-/// Every task delivers its result exactly once: inline to the waiting step, or as one notification.
-let private deliveredOnce (reports: Report list) =
-    let inlineCount =
-        reports
-        |> List.filter (function
-            | Report.Inline _ -> true
-            | _ -> false)
-        |> List.length
-
-    let notifyCount =
-        reports
-        |> List.filter (function
-            | Report.Notify _ -> true
-            | _ -> false)
-        |> List.length
-
-    let handed =
-        reports
-        |> List.exists (function
-            | Report.Background -> true
-            | _ -> false)
-
-    (inlineCount = 1 && notifyCount = 0 && not handed)
-    || (inlineCount = 0 && notifyCount = 1 && handed)
+    Expect.equal reported expected "the outcome is delivered by the expected transition"
+    Expect.isNone (coordinator.EndInlineWait id) "the outcome was already delivered"
 
 let private session = SessionId "s"
 
@@ -149,21 +126,11 @@ let tests =
 
                     testCase "a task finishing in any order relative to its wait reports exactly once"
                     <| fun () ->
-                        let events =
-                            Gen.elements [ [ Finish; WaitEnds ]; [ WaitEnds; Finish ] ] |> Arb.fromGen
-
-                        Check.One(
-                            config,
-                            Prop.forAll events (fun order ->
-                                let after, reported = reports false order
-                                deliveredOnce reported && (after = Report.None))
-                        )
+                        checkTaskReports false [ Finish; WaitEnds ] [ None; Some outcome ]
+                        checkTaskReports false [ WaitEnds; Finish ] [ None; Some outcome ]
 
                     testCase "a task started in the background always notifies once"
-                    <| fun () ->
-                        let after, reported = reports true [ Finish ]
-                        Expect.equal reported [ Report.Notify outcome ] "notified"
-                        Expect.equal after Report.None "slot released"
+                    <| fun () -> checkTaskReports true [ Finish ] [ Some outcome ]
 
                     testCase "a Session never runs two loops and a wake during a loop reruns once"
                     <| fun () ->

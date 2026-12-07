@@ -441,9 +441,7 @@ let tests =
 
                     let prompt =
                         f.events
-                        |> Seq.tryPick (function
-                            | Event.PermissionRequested task -> Some task
-                            | _ -> None)
+                        |> Seq.tryPick permissionPrompt
                         |> Option.defaultWith (fun () -> failtest "no permission prompt")
 
                     let waiting =
@@ -528,11 +526,7 @@ let tests =
                     send f s.id "clean"
                     do! settle f
 
-                    let prompt =
-                        f.events
-                        |> Seq.pick (function
-                            | Event.PermissionRequested task -> Some task
-                            | _ -> None)
+                    let prompt = f.events |> Seq.pick permissionPrompt
 
                     Expect.isOk (f.host.Answer(prompt.id, false)) "denial accepted"
 
@@ -1200,8 +1194,6 @@ let tests =
                     let ended =
                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let cleared = ConcurrentQueue<SessionId>()
-
                     let adapter =
                         { tool "slow" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "unused") with
                             run =
@@ -1225,7 +1217,6 @@ let tests =
                                         { config.toolSnapshot () with
                                             adapters = [ adapter ]
                                         }
-                                onSessionCleared = cleared.Enqueue
                             })
 
                     let root = createdIn f (settings PermissionMode.Ask)
@@ -1262,7 +1253,6 @@ let tests =
                             (Directory.Exists(f.store.SessionDirectory id))
                             "files removed after final writes"
 
-                        Expect.contains cleared id "Session cleanup callback ran"
 
                     Expect.isSome (f.store.Session unrelated.id) "unrelated Session remains open"
                 }
@@ -1643,14 +1633,7 @@ let tests =
             <| fun () ->
                 task {
                     for followUp in [ true; false ] do
-                        let cleared = ConcurrentQueue<SessionId>()
-
-                        use f =
-                            fixture (fun config ->
-                                { config with
-                                    onSessionCleared = cleared.Enqueue
-                                })
-
+                        use f = fixture id
                         let root = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "kept" [])
                         send f root.id "keep this"
@@ -1738,17 +1721,8 @@ let tests =
 
                         Expect.hasLength f.model.Requests 4 "no stale wake starts a model step"
 
-                        Expect.sequenceEqual
-                            cleared
-                            [ root.id; abandoned.id ]
-                            "rewind clears the root and abandoned child"
-
                         f.host.Close root.id
-
-                        Expect.sequenceEqual
-                            cleared
-                            [ root.id; abandoned.id; root.id; retained.id ]
-                            "close clears the root and remaining child"
+                        Expect.isTrue (f.store.Session retained.id).Value.closed "close also stops the retained child"
                 }
 
             testCaseTask "rewind refuses a suspended turn and cancels abandoned tasks across a summary"
@@ -1860,11 +1834,19 @@ let tests =
                     let mutable ranPending = false
                     let mutable committedObservation = false
 
-                    let run arguments (_: CancellationToken) =
+                    let run arguments (cancellation: CancellationToken) =
                         task {
                             if arguments = "hold slot" then
-                                started.SetResult()
-                                do! releaseSlot.Task.WaitAsync within
+                                let registration =
+                                    cancellation.Register(fun () ->
+                                        committed.SetResult()
+                                        Expect.isTrue (continueRewind.Wait within) "rewind settlement released")
+
+                                try
+                                    started.SetResult()
+                                    do! releaseSlot.Task.WaitAsync within
+                                finally
+                                    registration.Unregister() |> ignore
                             else
                                 ranPending <- true
 
@@ -1888,10 +1870,6 @@ let tests =
                         fixture (fun c ->
                             { c with
                                 maxTasks = 1
-                                onSessionCleared =
-                                    fun _ ->
-                                        if committed.TrySetResult() then
-                                            Expect.isTrue (continueRewind.Wait within) "rewind settlement released"
                                 toolSnapshot =
                                     fun () ->
                                         { c.toolSnapshot () with
@@ -2169,7 +2147,7 @@ let tests =
                                 settings = { root.settings with mode = mode }
                             }
 
-                        let! decision, usage, _ =
+                        let! decision, _ =
                             HostTools.decide
                                 f.store
                                 f.config
@@ -2187,7 +2165,6 @@ let tests =
                             (Decision.Deny HostTools.hostScopeDisabledReason)
                             "disabled even before admission"
 
-                        Expect.isNone usage "no classifier call"
                 }
 
             testCaseTask "a child refuses privileged command targets before classification in every mode"
@@ -2232,7 +2209,7 @@ let tests =
                                         target = fun _ arguments -> Ok(Target.Command(scope, arguments))
                                     }
 
-                                let! decision, usage, _ =
+                                let! decision, _ =
                                     HostTools.decide
                                         f.store
                                         f.config
@@ -2249,7 +2226,6 @@ let tests =
                                 | Decision.Deny _ -> ()
                                 | other -> failtestf "unexpected %O for %O in %O" other scope mode
 
-                                Expect.isNone usage "no classifier usage"
                 }
 
             testCaseTask "Auto mode asks for oversized arguments or commands without invoking the classifier"

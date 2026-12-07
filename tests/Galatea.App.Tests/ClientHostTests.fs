@@ -325,9 +325,9 @@ let tests =
                                             do!
                                                 peer.Notify(
                                                     ServerFrame.Reply(
+                                                        message.id,
                                                         HostReply.Accepted(
                                                             AdmissionKind.Message,
-                                                            message.id,
                                                             (match message.target with
                                                              | MessageTarget.Selector(s, _) ->
                                                                  SessionTarget.ofSelector s

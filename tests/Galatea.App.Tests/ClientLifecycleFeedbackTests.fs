@@ -79,7 +79,7 @@ let tests =
 
                 let accepted =
                     receive (
-                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, requestId effects, "root", "", 0L))
+                        ServerFrame.Reply(requestId effects, HostReply.Accepted(AdmissionKind.Control, "root", "", 0L))
                     )
 
                 let summary =
@@ -326,9 +326,9 @@ let tests =
 
                 let search entries cursor =
                     state
+                    |> ClientConfigTestFixture.settlePanelRequests
                     |> PanelRouter.update (fun panel ->
                         { panel with
-                            request = None
                             state =
                                 PanelPage.Search
                                     { SearchState.init () with
@@ -367,8 +367,8 @@ let tests =
 
                 let page id cursor =
                     ServerFrame.Reply(
+                        id,
                         HostReply.History(
-                            id,
                             "root",
                             HistoryReply.Conversation
                                 {
@@ -393,7 +393,12 @@ let tests =
                 omits "More results" loading
                 let after, stale = act (ClientAction.SearchHistory cursor) loading
                 Expect.isEmpty stale "old cursor ignored while searching"
-                Expect.equal after.panel.Value.request (Some(requestId sent)) "beta remains pending"
+
+                Expect.equal
+                    (PanelRouter.activeRequest after after.panel.Value)
+                    (Some(requestId sent))
+                    "beta remains pending"
+
                 let betaCursor = Some "beta-cursor"
                 let beta = receive (page (requestId sent) betaCursor) after
                 shows "More results" beta
@@ -436,7 +441,11 @@ let tests =
                         | _ -> None)
 
                 Expect.notEqual fresh (requestId sent) "new request"
-                Expect.equal exposed.panel.Value.request (Some fresh) "uncovered page owns new read"
+
+                Expect.equal
+                    (PanelRouter.activeRequest exposed exposed.panel.Value)
+                    (Some fresh)
+                    "uncovered page owns new read"
 
             testCase "Hub opened offline requests Groups and filtered Sessions on reconnect"
             <| fun () ->
@@ -500,7 +509,7 @@ let tests =
 
                 let loaded =
                     receive
-                        (ServerFrame.Reply(HostReply.Sessions(requestId effects, (SessionPage.create entries None))))
+                        (ServerFrame.Reply(requestId effects, HostReply.Sessions((SessionPage.create entries None))))
                         loading
 
                 match loaded.panel.Value.state with
@@ -524,7 +533,7 @@ let tests =
 
                 let loaded =
                     receive
-                        (ServerFrame.Reply(HostReply.GroupPreset(requestId effects, GroupPresetReply.Listed [ "team" ])))
+                        (ServerFrame.Reply(requestId effects, HostReply.GroupPreset(GroupPresetReply.Listed [ "team" ])))
                         retrying
 
                 Expect.isFalse
@@ -557,7 +566,7 @@ let tests =
                         | _ -> None)
 
                 let loaded =
-                    receive (ServerFrame.Reply(HostReply.Sessions(id, (SessionPage.create [] None)))) online
+                    receive (ServerFrame.Reply(id, HostReply.Sessions((SessionPage.create [] None)))) online
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
@@ -616,6 +625,9 @@ let tests =
             <| fun () ->
                 let loading = ClientState.create "/project" "draft" |> openPanel PanelKind.Status
                 shows "Loading host status…" loading
-                let failed = refuse loading.panel.Value.request.Value loading
+
+                let failed =
+                    refuse (PanelRouter.activeRequest loading loading.panel.Value).Value loading
+
                 shows "Host status unavailable." failed
         ]

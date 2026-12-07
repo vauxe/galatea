@@ -72,7 +72,6 @@ type SettingsModel =
         fields: Map<FormField, TextEditor>
         filter: TextEditor
         selected: string option
-        pendingPick: (PanelId * FormField) option
     }
 
     member this.Select value = { this with selected = Some value }
@@ -82,7 +81,6 @@ type SettingsModel =
             fields = Map.empty
             filter = EmptyEditor.value
             selected = None
-            pendingPick = None
         }
 
 [<NoComparison>]
@@ -92,7 +90,6 @@ type ConfigDetailModel =
         detail: SettingsDetail
         baseVersion: string option
         fields: Map<FormField, TextEditor>
-        pendingPathField: (PanelId * ConfigFieldId) option
     }
 
     member this.Select value = { this with selected = Some value }
@@ -103,7 +100,6 @@ type ConfigDetailModel =
             detail = detail
             baseVersion = baseVersion
             fields = Map.empty
-            pendingPathField = None
         }
 
 [<RequireQualifiedAccess>]
@@ -201,7 +197,6 @@ type ProfilesModel =
         names: string list
         filter: TextEditor
         selected: string option
-        pendingPick: (PanelId * string) option
     }
 
     member this.Select value = { this with selected = Some value }
@@ -211,7 +206,6 @@ type ProfilesModel =
             names = names
             filter = EmptyEditor.value
             selected = None
-            pendingPick = None
         }
 
 [<NoComparison>]
@@ -219,15 +213,9 @@ type ProfileForm =
     {
         mode: ProfileDetail
         fields: Map<FormField, TextEditor>
-        pendingPick: (PanelId * string) option
     }
 
-    static member Create mode =
-        {
-            mode = mode
-            fields = Map.empty
-            pendingPick = None
-        }
+    static member Create mode = { mode = mode; fields = Map.empty }
 
 [<NoComparison>]
 type ToolsModel =

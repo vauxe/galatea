@@ -26,9 +26,14 @@ let private keyFileTests =
                 Fixtures.withDirectorySync "galatea-key-config-" (fun directory ->
                     let path = AgentDirectory.apiKeyPath directory "main" |> ok
 
-                    for kind in [ "anthropic"; "openai"; "openai-compat" ] do
-                        let configured = Config.parse (keyFileConfig kind path "") |> ok
-                        Expect.equal configured.providers["main"].auth (ProviderAuth.ApiKeyFile path) kind
+                    for dialect in [ ApiKeyDialect.Anthropic; ApiKeyDialect.OpenAi; ApiKeyDialect.OpenAiCompat ] do
+                        let kind = dialect.kind
+                        let configured = Config.parse (keyFileConfig kind.key path "") |> ok
+
+                        let expected =
+                            ProviderDefinition.ApiKey(dialect, kind.defaultBaseUrl, CredentialSource.File path)
+
+                        Expect.equal configured.providers["main"] expected kind.key
 
                         let settings: Galatea.Agent.Settings =
                             {
@@ -45,8 +50,8 @@ let private keyFileTests =
                             }
 
                         Expect.equal
-                            ((Config.ModelBindings().Read settings |> ok |> Option.get).keyFile)
-                            (Some path)
+                            ((Config.ModelBindings().Read settings |> ok |> Option.get).definition)
+                            expected
                             "saved profile"
 
                     for kind, file, fields in

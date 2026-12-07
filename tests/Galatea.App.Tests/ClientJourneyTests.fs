@@ -48,7 +48,7 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
+                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
@@ -60,7 +60,7 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
+        """{"version":"v1","saved":{"kind":"openai","model":"echo"},"provider_models":{"openai":["echo"]}}"""
 
 let private sessionNotice id selector title state =
     ServerFrame.Event(
@@ -182,7 +182,7 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
                                 do!
                                     send
                                         writer
-                                        (ServerFrame.Reply(HostReply.Settings(id, startupSettings)))
+                                        (ServerFrame.Reply(id, HostReply.Settings(startupSettings)))
                                         cancellation.Token
                             | request -> failtestf "Expected startup settings query, got %O" request
 
@@ -376,7 +376,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [])))
+                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])))
                                         cancellation
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
@@ -417,7 +417,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Saved saved)))
+                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Saved saved)))
                                         cancellation
 
                                 do! presentation.TabToMetric("profile-detail:button:detail:start", cancellation)
@@ -615,8 +615,8 @@ let tests =
                                         send
                                             writer
                                             (ServerFrame.Reply(
+                                                id,
                                                 HostReply.AvailableModels(
-                                                    id,
                                                     {
                                                         provider = Some "openai"
                                                         models = []
@@ -1207,9 +1207,9 @@ let tests =
                                                     send
                                                         writer
                                                         (ServerFrame.Reply(
+                                                            message.id,
                                                             HostReply.Accepted(
                                                                 AdmissionKind.Message,
-                                                                message.id,
                                                                 "session-id",
                                                                 "shell-input",
                                                                 1L
@@ -1484,12 +1484,12 @@ let tests =
                                             do!
                                                 send
                                                     writer
-                                                    (ServerFrame.Reply(HostReply.Quitting "unrelated"))
+                                                    (ServerFrame.Reply("unrelated", HostReply.Quitting))
                                                     cancellation
 
                                             do! expectNoUserRequest reader writer cancellation
                                             Expect.isFalse (restored ()) "an unrelated reply leaves the window open"
-                                            do! send writer (ServerFrame.Reply(HostReply.Quitting id)) cancellation
+                                            do! send writer (ServerFrame.Reply(id, HostReply.Quitting)) cancellation
 
                                             return!
                                                 eventually
@@ -2111,7 +2111,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ])))
+                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ])))
                                         cancellation
 
                                 do! presentation.WaitFor("reviewer", cancellation)
@@ -2140,7 +2140,7 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [])))
+                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])))
                                         cancellation
 
                                 do! presentation.WaitFor("No profiles saved yet.", cancellation)
@@ -2166,7 +2166,7 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults)))
+                                            (ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults)))
                                             cancellation
                                 | other -> failtestf "Expected Config query, got %O" other
 
@@ -2217,7 +2217,7 @@ let tests =
 
                                 match requested with
                                 | SettingsRequest(id, _) ->
-                                    do! send writer (ServerFrame.Reply(HostReply.Settings(id, settings))) cancellation
+                                    do! send writer (ServerFrame.Reply(id, HostReply.Settings(settings))) cancellation
                                 | other -> failtestf "Expected Config query, got %O" other
 
                                 do! presentation.WaitFor("openai / echo", cancellation)
@@ -2265,7 +2265,7 @@ let tests =
                                         version = "moved"
                                     }
 
-                                do! send writer (ServerFrame.Reply(HostReply.Settings(id, updated))) cancellation
+                                do! send writer (ServerFrame.Reply(id, HostReply.Settings(updated))) cancellation
                                 do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
 
                                 Expect.stringStarts
@@ -2309,7 +2309,8 @@ let tests =
                                         send
                                             writer
                                             (ServerFrame.Reply(
-                                                HostReply.Sessions(id, SessionPage.create [ entry ] None)
+                                                id,
+                                                HostReply.Sessions(SessionPage.create [ entry ] None)
                                             ))
                                             cancellation
                                 | other -> failtestf "Expected Sessions query, got %O" other
@@ -2450,9 +2451,9 @@ let tests =
                                                 send
                                                     writer
                                                     (ServerFrame.Reply(
+                                                        reqId,
                                                         HostReply.Accepted(
                                                             AdmissionKind.Answer,
-                                                            reqId,
                                                             "sess-gate",
                                                             "a1/call-approve",
                                                             1L
@@ -2721,9 +2722,9 @@ let tests =
                                             send
                                                 writer
                                                 (ServerFrame.Reply(
+                                                    bindingId,
                                                     HostReply.Accepted(
                                                         AdmissionKind.Control,
-                                                        bindingId,
                                                         rootSession.session,
                                                         "control-" + bindingId,
                                                         0L
@@ -2761,7 +2762,7 @@ let tests =
                                             do!
                                                 send
                                                     writer
-                                                    (ServerFrame.Reply(HostReply.Settings(id, updated)))
+                                                    (ServerFrame.Reply(id, HostReply.Settings(updated)))
                                                     cancellation
                                         | other -> failtestf "Expected a model default update, got %O" other
 
@@ -2921,8 +2922,8 @@ let tests =
                                         send
                                             writer
                                             (ServerFrame.Reply(
+                                                id,
                                                 HostReply.History(
-                                                    id,
                                                     writer.HistorySession id,
                                                     HistoryResponseFixtures.page messages [] (Some "older")
                                                 )
@@ -2992,8 +2993,8 @@ let tests =
                                         send
                                             writer
                                             (ServerFrame.Reply(
+                                                id,
                                                 HostReply.History(
-                                                    id,
                                                     writer.HistorySession id,
                                                     HistoryResponseFixtures.page [ older ] [] None
                                                 )
@@ -3145,7 +3146,8 @@ let tests =
                                                 send
                                                     writer
                                                     (ServerFrame.Reply(
-                                                        HostReply.History(id, "sess-rewind", historyPage)
+                                                        id,
+                                                        HostReply.History("sess-rewind", historyPage)
                                                     ))
                                                     cancellation
                                         | other -> failtestf "Expected initial history read, got %O" other
@@ -3181,7 +3183,7 @@ let tests =
                                             do!
                                                 send
                                                     writer
-                                                    (ServerFrame.Reply(HostReply.History(id, "sess-rewind", olderPage)))
+                                                    (ServerFrame.Reply(id, HostReply.History("sess-rewind", olderPage)))
                                                     cancellation
                                         | other -> failtestf "Expected earlier history, got %O" other
 

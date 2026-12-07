@@ -295,12 +295,15 @@ module Composer =
     let starterPrompt = "What can you tell me about this workspace?"
 
     let showsStarter (state: ClientSnapshot) =
+        let _, model, _ =
+            ClientState.conversationBinding state (ClientState.conversation state)
+
         not state.starterDismissed
         && state.setup.IsNone
         && state.panel.IsNone
         && not (ClientState.omniPaletteVisible state)
         && (ClientState.composerEditor state).Length = 0
-        && ((ClientState.conversation state).Model(state.sessions)).IsSome
+        && model.IsSome
 
     let setupEnterEligible state =
         let conversation = ClientState.conversation state

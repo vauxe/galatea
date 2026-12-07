@@ -36,21 +36,13 @@ let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
         maxResponseBytes = 4_194_304
     }
 
-let private replaceCredential auth (definition: ProviderDefinition) =
-    match auth with
-    | ProviderAuth.ChatGptAuthFile file -> ProviderDefinition.ChatGpt(definition.baseUrl, file)
-    | ProviderAuth.ApiKeyEnv name ->
-        ProviderDefinition.ApiKey(
-            ApiKeyDialect.tryOfKind definition.kind |> Option.get,
-            definition.baseUrl,
-            CredentialSource.Environment name
-        )
-    | ProviderAuth.ApiKeyFile file ->
-        ProviderDefinition.ApiKey(
-            ApiKeyDialect.tryOfKind definition.kind |> Option.get,
-            definition.baseUrl,
-            CredentialSource.File file
-        )
+let private withApiKey source (config: ProviderConfiguration) =
+    match config.definition with
+    | ProviderDefinition.ApiKey(dialect, endpoint, _) ->
+        { config with
+            definition = ProviderDefinition.ApiKey(dialect, endpoint, source)
+        }
+    | ProviderDefinition.ChatGpt _ -> failtest "The fixture must use an API key provider."
 
 let private replaceEndpoint url =
     function
@@ -2009,8 +2001,8 @@ let private httpTests =
                             let services = SetupCommand.services directory false
 
                             let source =
-                                Galatea.Tui.SetupWizard.OpenAiApi(
-                                    kind,
+                                Galatea.Tui.SetupWizard.LocalApiKey(
+                                    (ApiKeyDialect.tryOfKind kind |> Option.get),
                                     endpoint + "/api/v1/",
                                     Galatea.Tui.SetupWizard.ApiDiscoveryCredential.Pasted "fixture-key"
                                 )
@@ -2253,12 +2245,8 @@ let private httpTests =
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let config =
-                            { configuration ProviderKind.Anthropic endpoint with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ApiKeyEnv key)
-                                        (configuration ProviderKind.Anthropic endpoint).definition
-                            }
+                            configuration ProviderKind.Anthropic endpoint
+                            |> withApiKey (CredentialSource.Environment key)
 
                         let server =
                             task {
@@ -2313,12 +2301,8 @@ let private httpTests =
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let config =
-                            { configuration ProviderKind.OpenAi endpoint with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ApiKeyEnv key)
-                                        (configuration ProviderKind.OpenAi endpoint).definition
-                            }
+                            configuration ProviderKind.OpenAi endpoint
+                            |> withApiKey (CredentialSource.Environment key)
 
                         let server =
                             task {
@@ -2388,12 +2372,8 @@ let private httpTests =
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let config =
-                            { configuration ProviderKind.OpenAiCompat endpoint with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ApiKeyEnv key)
-                                        (configuration ProviderKind.OpenAiCompat endpoint).definition
-                            }
+                            configuration ProviderKind.OpenAiCompat endpoint
+                            |> withApiKey (CredentialSource.Environment key)
 
                         let server =
                             task {
@@ -2495,10 +2475,7 @@ let private httpTests =
                         for kind, _, errorKind, started in wireErrorCases do
                             let config = configuration kind endpoint
 
-                            let config =
-                                { config with
-                                    definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
-                                }
+                            let config = config |> withApiKey (CredentialSource.Environment key)
 
                             let adapter = testScope config (settings "fixture-model")
 
@@ -2538,11 +2515,11 @@ let private httpTests =
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let config =
-                            { configuration ProviderKind.OpenAiCompat endpoint with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ApiKeyEnv key)
-                                        (configuration ProviderKind.OpenAiCompat endpoint).definition
+                            configuration ProviderKind.OpenAiCompat endpoint
+                            |> withApiKey (CredentialSource.Environment key)
+
+                        let config =
+                            { config with
                                 maxResponseBytes = 2048
                                 maxOutputTokens = 100L
                             }
@@ -2623,10 +2600,7 @@ let private httpTests =
 
                         let config =
                             { configuration ProviderKind.ChatGpt "http://127.0.0.1:9" with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ChatGptAuthFile path)
-                                        (configuration ProviderKind.ChatGpt "http://127.0.0.1:9").definition
+                                definition = ProviderDefinition.ChatGpt("http://127.0.0.1:9", path)
                             }
 
                         ChatGptCredentials.write path registration
@@ -2635,7 +2609,11 @@ let private httpTests =
                         let! notSent =
                             refreshFailure config (fun _ _ _ ->
                                 Task.FromResult(
-                                    ChatGptAuth.NotSent(ProviderErrors.notSentError (HttpRequestException "offline"))
+                                    Error(
+                                        ChatGptOAuth.GrantFailure.NotSent(
+                                            ProviderErrors.notSentError (HttpRequestException "offline")
+                                        )
+                                    )
                                 ))
 
                         Expect.equal notSent.kind ProviderErrorKind.Unavailable "unsent refresh is transient"
@@ -2645,14 +2623,16 @@ let private httpTests =
                         let! rejected =
                             refreshFailure config (fun _ _ _ ->
                                 Task.FromResult(
-                                    ChatGptAuth.Rejected(
-                                        {
-                                            kind = ProviderErrorKind.Authentication
-                                            message = "refused"
-                                            started = false
-                                            retryAfter = None
-                                        },
-                                        Some "invalid_grant"
+                                    Error(
+                                        ChatGptOAuth.GrantFailure.Rejected(
+                                            {
+                                                kind = ProviderErrorKind.Authentication
+                                                message = "refused"
+                                                started = false
+                                                retryAfter = None
+                                            },
+                                            Some "invalid_grant"
+                                        )
                                     )
                                 ))
 
@@ -2673,7 +2653,7 @@ let private httpTests =
 
                         let! blocked =
                             refreshFailure config (fun _ _ _ ->
-                                Task.FromException<ChatGptAuth.RefreshResult>(
+                                Task.FromException<Result<ChatGptOAuth.Tokens, ChatGptOAuth.GrantFailure>>(
                                     InvalidOperationException "an uncertain refresh must not be repeated"
                                 ))
 
@@ -2689,13 +2669,7 @@ let private credentialRegressionTests =
             testCaseTask "ModelAdapter returns provider credential failures instead of throwing"
             <| fun () ->
                 task {
-                    let config =
-                        { configuration ProviderKind.ChatGpt "https://example.test" with
-                            definition =
-                                replaceCredential
-                                    (ProviderAuth.ChatGptAuthFile "/tmp/fixture.json")
-                                    (configuration ProviderKind.ChatGpt "https://example.test").definition
-                        }
+                    let config = configuration ProviderKind.ChatGpt "https://example.test"
 
                     let scope =
                         scopeWithSource config (fun _ -> Error(ChatGptOAuth.localError "unsafe credentials"))
@@ -2819,13 +2793,7 @@ let private credentialRegressionTests =
                             [ "bad:name", "value" ]
                             [ "Authorization", "Bearer é" ]
                         ] do
-                        let config =
-                            { configuration ProviderKind.ChatGpt "https://example.test" with
-                                definition =
-                                    replaceCredential
-                                        (ProviderAuth.ChatGptAuthFile "/tmp/fixture.json")
-                                        (configuration ProviderKind.ChatGpt "https://example.test").definition
-                            }
+                        let config = configuration ProviderKind.ChatGpt "https://example.test"
 
                         let source: ChatGptAuth.Source =
                             {
@@ -2860,9 +2828,7 @@ let private deadlineClient (send: CancellationToken -> Task<HttpResponseMessage>
 let private apiKeyConfiguration kind endpoint key =
     let config = configuration kind endpoint
 
-    { config with
-        definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
-    }
+    config |> withApiKey (CredentialSource.Environment key)
 
 let private testAdapterFor client clock config =
     scopeWithTransport
@@ -2899,10 +2865,7 @@ let private wireCompatibilityTest =
 
                     let config = configuration kind "https://provider.invalid"
 
-                    let config =
-                        { config with
-                            definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
-                        }
+                    let config = config |> withApiKey (CredentialSource.Environment key)
 
                     let transport =
                         ProviderHttpStream.readWith
@@ -3773,16 +3736,15 @@ let private scopeTests =
                 let config kind =
                     let config = configuration kind "https://provider.invalid/Case"
 
-                    let auth =
-                        if kind = ProviderKind.ChatGpt then
-                            ProviderAuth.ChatGptAuthFile "/tmp/galatea-identity.json"
-                        else
-                            ProviderAuth.ApiKeyEnv key
-
-                    { config with
-                        provider = "shared"
-                        definition = replaceCredential auth config.definition
-                    }
+                    match config.definition with
+                    | ProviderDefinition.ChatGpt(endpoint, _) ->
+                        { config with
+                            provider = "shared"
+                            definition = ProviderDefinition.ChatGpt(endpoint, "/tmp/galatea-identity.json")
+                        }
+                    | ProviderDefinition.ApiKey _ ->
+                        { config with provider = "shared" }
+                        |> withApiKey (CredentialSource.Environment key)
 
                 let send (config: ProviderConfiguration) account bearer modelRequest =
                     task {
@@ -3896,10 +3858,7 @@ let private persistentScopeTests =
 
                         let baseConfig = configuration ProviderKind.OpenAi "https://provider.invalid"
 
-                        let config =
-                            { baseConfig with
-                                definition = replaceCredential (ProviderAuth.ApiKeyFile path) baseConfig.definition
-                            }
+                        let config = baseConfig |> withApiKey (CredentialSource.File path)
 
                         let sent = ResizeArray<_>()
 
@@ -4009,10 +3968,7 @@ let private persistentScopeTests =
                             for kind, raw, markers in cases do
                                 let config = configuration kind "https://provider.invalid"
 
-                                let config =
-                                    { config with
-                                        definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
-                                    }
+                                let config = config |> withApiKey (CredentialSource.Environment key)
 
                                 let send home (history: ModelRequest) =
                                     task {
@@ -4424,12 +4380,16 @@ let private boundaryRegressionTests =
                 Expect.isTrue official.isDefaultEndpoint "normalized OpenAI endpoint"
 
                 Expect.equal
-                    (ModelCapabilities.imageDetail official "gpt-5.4")
+                    (RequestModel.resolve official (settings "gpt-5.4") fixtureScope).imageDetail
                     (Some "original")
                     "official model capability"
 
                 let anthropic = configuration ProviderKind.Anthropic "https://api.anthropic.com/"
-                Expect.equal (ModelCapabilities.imageDetail anthropic "gpt-5.4") (Some "high") "other dialect"
+
+                Expect.equal
+                    (RequestModel.resolve anthropic (settings "gpt-5.4") fixtureScope).imageDetail
+                    (Some "high")
+                    "other dialect"
 
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
@@ -4478,10 +4438,7 @@ let private boundaryRegressionTests =
                             File.WriteAllText(Path.Combine(directory, "provider-scope.key"), "bad")
                             let config = configuration ProviderKind.OpenAiCompat "https://proxy.invalid/v1"
 
-                            let config =
-                                { config with
-                                    definition = replaceCredential (ProviderAuth.ApiKeyEnv key) config.definition
-                                }
+                            let config = config |> withApiKey (CredentialSource.Environment key)
 
                             let configured = settings "fixture-model"
                             let model = RequestModel.resolve config configured fixtureScope

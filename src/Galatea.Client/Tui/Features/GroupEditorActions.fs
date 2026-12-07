@@ -95,7 +95,7 @@ module internal GroupEditorActions =
         | Error reason -> notice reason state
         | Ok operation ->
             let id, next = requestId state
-            ClientState.sendRequest RequestContext.Default (Request.GroupPreset(id, operation)) next
+            ClientState.sendPanelRequest RequestContext.Default (Request.GroupPreset(id, operation)) next
 
     let private namedPreset make name state =
         match ProfileName.tryCreate name with
@@ -201,7 +201,7 @@ module internal GroupEditorActions =
             ->
             let id, next = requestId state
 
-            ClientState.sendRequest
+            ClientState.sendPanelRequest
                 (RequestContext.GroupProfile index)
                 (Request.Profile(id, ProfileRequest.Get(ProfileName.create profile)))
                 next
@@ -341,13 +341,11 @@ module internal GroupEditorActions =
         | _,
           Some({
                    state = PanelPage.GroupEditor(GroupDetail.Edit editor)
-                   request = None
-               } as panel) -> actEditor action editor panel state
+               } as panel) when (PanelRouter.activeRequest state panel).IsNone -> actEditor action editor panel state
         | GroupAction.Save,
-          Some {
+          Some({
                    state = PanelPage.GroupEditor(GroupDetail.ConfirmDelete(cid, _))
-                   request = None
-               } -> submit (GroupRequest.Delete cid) state
+               } as panel) when (PanelRouter.activeRequest state panel).IsNone -> submit (GroupRequest.Delete cid) state
         | GroupAction.Manage cid, None ->
             match state.activeGroup with
             | Some view when view.snapshot.group_id = cid -> ClientGroups.manageGroup view state

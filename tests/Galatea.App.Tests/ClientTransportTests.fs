@@ -282,8 +282,8 @@ let tests =
 
                             let note =
                                 ServerFrame.Reply(
+                                    "request",
                                     HostReply.AvailableModels(
-                                        "request",
                                         {
                                             provider = Some "openai"
                                             models = bounded
@@ -767,7 +767,7 @@ let tests =
                                 }
 
                             Protocol.encode (
-                                ServerFrame.Reply(HostReply.HostStatus("h", { status with sessions = [ row ] }))
+                                ServerFrame.Reply("h", HostReply.HostStatus({ status with sessions = [ row ] }))
                             )
 
                         let boundary = String.replicate 128 "🌊"
@@ -779,11 +779,11 @@ let tests =
 
                         let replies =
                             [
-                                ServerFrame.Reply(HostReply.Subscribed("s", Some(SessionTarget.ofSelector "new-root")))
-                                ServerFrame.Reply(HostReply.Subscribed("u", None))
-                                ServerFrame.Reply(HostReply.HostStatus("h", status))
-                                ServerFrame.Reply(HostReply.Deleted("d", SessionTarget.ofSelector "root", 2))
-                                ServerFrame.Reply(HostReply.Deleted("f", SessionTarget.ofSelector "root", 3))
+                                ServerFrame.Reply("s", HostReply.Subscribed(Some(SessionTarget.ofSelector "new-root")))
+                                ServerFrame.Reply("u", HostReply.Subscribed(None))
+                                ServerFrame.Reply("h", HostReply.HostStatus(status))
+                                ServerFrame.Reply("d", HostReply.Deleted(SessionTarget.ofSelector "root", 2))
+                                ServerFrame.Reply("f", HostReply.Deleted(SessionTarget.ofSelector "root", 3))
                             ]
 
                         for request, reply in List.zip requests replies do
@@ -828,7 +828,7 @@ let tests =
                             request
                             "typed host action"
 
-                        let notification = ServerFrame.Reply(HostReply.Quitting "stop-host")
+                        let notification = ServerFrame.Reply("stop-host", HostReply.Quitting)
 
                         Expect.equal
                             (Protocol.encode notification |> ClientProtocol.readFrame 4096 |> ok)
@@ -918,13 +918,13 @@ let tests =
                             )
 
                         Expect.isFalse
-                            (Response.matches request (ServerFrame.Reply(HostReply.Renamed("other", "session-id"))))
+                            (Response.matches request (ServerFrame.Reply("other", HostReply.Renamed("session-id"))))
                             "another request cannot acknowledge this rename"
 
                         Expect.isTrue
                             (Response.matches
                                 request
-                                (ServerFrame.Reply(HostReply.Renamed("rename", SessionTarget.ofSelector "main"))))
+                                (ServerFrame.Reply("rename", HostReply.Renamed(SessionTarget.ofSelector "main"))))
                             "the receipt carries the canonical Session ID"
 
                     testCase "answer receipts match the question and canonical root ID"
@@ -936,9 +936,9 @@ let tests =
                             (Response.matches
                                 request
                                 (ServerFrame.Reply(
+                                    "answer",
                                     HostReply.Accepted(
                                         AdmissionKind.Answer,
-                                        "answer",
                                         SessionTarget.ofSelector "main",
                                         "turn/question",
                                         1L
@@ -950,9 +950,9 @@ let tests =
                             (Response.matches
                                 request
                                 (ServerFrame.Reply(
+                                    "answer",
                                     HostReply.Accepted(
                                         AdmissionKind.Answer,
-                                        "answer",
                                         SessionTarget.ofSelector "main",
                                         "turn/other",
                                         1L
@@ -964,14 +964,15 @@ let tests =
                             (Response.matches
                                 request
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Answer, "other", "session-id", "turn/question", 1L)
+                                    "other",
+                                    HostReply.Accepted(AdmissionKind.Answer, "session-id", "turn/question", 1L)
                                 )))
                             "another request cannot acknowledge this answer"
 
                     testCase "NDJSON accepts exactly one MiB of escaped JSON and charges its LF separately"
                     <| fun () ->
                         let frame padding =
-                            ServerFrame.Reply(HostReply.Btw("limit", "s", "猫\n" + String('x', padding)))
+                            ServerFrame.Reply("limit", HostReply.Btw("s", "猫\n" + String('x', padding)))
 
                         let overhead = (NotificationLine.encode (frame 0)).bytes.Length - 1
                         let exact = frame (ClientLimits.maxObjectUtf8Bytes - overhead)
@@ -1011,7 +1012,7 @@ let tests =
 
                             writer.Post(
                                 NotificationLine.encode (
-                                    ServerFrame.Reply(HostReply.Btw("large-query", "session", payload))
+                                    ServerFrame.Reply("large-query", HostReply.Btw("session", payload))
                                 )
                             )
 
@@ -1050,7 +1051,7 @@ let tests =
                             use writer = new ClientOutput(output, 4096L, ignore)
 
                             let line =
-                                NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text")))
+                                NotificationLine.encode (ServerFrame.Reply("id", HostReply.Btw("s", "text")))
 
                             writer.Post line
                             writer.Post line
@@ -1087,7 +1088,7 @@ let tests =
                                         raise fault)
                                 )
 
-                            writer.Post(NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text"))))
+                            writer.Post(NotificationLine.encode (ServerFrame.Reply("id", HostReply.Btw("s", "text"))))
                             do! entered.Task.WaitAsync(TimeSpan.FromSeconds 2.)
 
                             let asynchronous = (writer :> IAsyncDisposable).DisposeAsync().AsTask()
@@ -1788,8 +1789,8 @@ let tests =
                                                                         16_777_216
                                                                         (item.GetRawText())
                                                                 with
-                                                                | Ok(ServerFrame.Reply(HostReply.History(_,
-                                                                                                         _,
+                                                                | Ok(ServerFrame.Reply(_,
+                                                                                       HostReply.History(_,
                                                                                                          HistoryReply.Conversation page))) ->
                                                                     Galatea.Tui.RecordProjection.items
                                                                         page.messages

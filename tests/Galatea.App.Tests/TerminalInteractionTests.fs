@@ -550,7 +550,7 @@ let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) c
             (send
                 writer
                 ((if kind = "settings" && not (value.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot value.RootElement))
+                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot value.RootElement))
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification (writer.HistorySession id) (id, value.RootElement)
@@ -561,7 +561,7 @@ let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) c
     }
 
 let private testSettings =
-    """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[]}"""
+    """{"version":"v1","saved":{"kind":"openai","model":"echo"},"provider_models":{"openai":["echo","review-model"]}}"""
 
 let private expectRequest
     (reader: ClientConnectionFixture)
@@ -596,7 +596,7 @@ let private expectRequest
                     do! sendQuery writer "history" id """{"entries":[]}""" cancellation
                     return! loop ()
                 | Request.Group(id, GroupRequest.List(None, None)) ->
-                    do! writer.Notify(ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([], None))), cancellation)
+                    do! writer.Notify(ServerFrame.Reply(id, HostReply.Group(GroupReply.Listed([], None))), cancellation)
                     return! loop ()
                 | other -> return failtestf "Expected %s, got %O. Screen: %s" expected other presentation.Screen
         }
@@ -626,8 +626,8 @@ let private replyToModelDiscovery reader (writer: ClientConnectionFixture) prese
                         })
 
                 ServerFrame.Reply(
+                    Request.id request,
                     HostReply.AvailableModels(
-                        Request.id request,
                         {
                             provider = Some "openai"
                             models = models
@@ -1018,7 +1018,7 @@ let private editorSocketBurstTest =
                 File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                 listener.Listen 1
 
-                let attaching = SocketClientConnection.Attach(root, path, token)
+                let attaching = SocketClientConnection.AttachRunning(root, token)
                 use! socket = listener.AcceptAsync token
                 socket.SendBufferSize <- 8192
                 use stream = new NetworkStream(socket)
@@ -1779,9 +1779,9 @@ let private pendingImagesTest =
                                 do!
                                     peer.Notify(
                                         ServerFrame.Reply(
+                                            retry.id,
                                             HostReply.Accepted(
                                                 AdmissionKind.Message,
-                                                retry.id,
                                                 (SessionTarget.ofSelector (Message.selector retry).Value),
                                                 "image-input",
                                                 1L
@@ -2630,8 +2630,8 @@ let tests =
                                                 do!
                                                     notify (
                                                         ServerFrame.Reply(
+                                                            Request.id history,
                                                             HostReply.History(
-                                                                Request.id history,
                                                                 peer.HistorySession(Request.id history),
                                                                 HistoryReply.Conversation
                                                                     {
@@ -2709,9 +2709,9 @@ let tests =
                                                 do!
                                                     notify (
                                                         ServerFrame.Reply(
+                                                            Request.id stop,
                                                             HostReply.Accepted(
                                                                 AdmissionKind.Control,
-                                                                Request.id stop,
                                                                 "session-id",
                                                                 "stop-record",
                                                                 2L
@@ -2776,8 +2776,8 @@ let tests =
                                                 do!
                                                     notify (
                                                         ServerFrame.Reply(
+                                                            Request.id read,
                                                             HostReply.History(
-                                                                Request.id read,
                                                                 peer.HistorySession(Request.id read),
                                                                 HistoryReply.InputDraft
                                                                     {
@@ -2827,8 +2827,8 @@ let tests =
                                                 do!
                                                     notify (
                                                         ServerFrame.Reply(
+                                                            Request.id refresh,
                                                             HostReply.History(
-                                                                Request.id refresh,
                                                                 peer.HistorySession(Request.id refresh),
                                                                 HistoryReply.Conversation
                                                                     {
@@ -2899,9 +2899,9 @@ let tests =
                                                 do!
                                                     notify (
                                                         ServerFrame.Reply(
+                                                            Request.id rewind,
                                                             HostReply.Accepted(
                                                                 AdmissionKind.Control,
-                                                                Request.id rewind,
                                                                 "session-id",
                                                                 "rewind-record",
                                                                 3L
@@ -3023,10 +3023,8 @@ let tests =
                                             do!
                                                 peer.Notify(
                                                     ServerFrame.Reply(
-                                                        HostReply.HostStatus(
-                                                            Request.id statusRequest,
-                                                            QueryResponseFixtures.hostStatus
-                                                        )
+                                                        Request.id statusRequest,
+                                                        HostReply.HostStatus(QueryResponseFixtures.hostStatus)
                                                     ),
                                                     cancellation.Token
                                                 )
@@ -3130,8 +3128,11 @@ let tests =
                                                             "reasoning_effort", box ("high")
                                                         ])
                                                 )
-                                                "model_choices", box ([| "echo"; "selected-model" |])
-                                                "reasoning_choices", box ([| "high" |])
+                                                "provider_models",
+                                                box (
+                                                    TestJson.objectValue
+                                                        [ "openai", box [| "echo"; "selected-model" |] ]
+                                                )
                                             ]
                                     )
 
@@ -3242,7 +3243,7 @@ let tests =
 
                                     do!
                                         writer.Notify(
-                                            ServerFrame.Reply(HostReply.Settings(id, updated)),
+                                            ServerFrame.Reply(id, HostReply.Settings(updated)),
                                             cancellation.Token
                                         )
                                 | other -> failtestf "Expected a versioned model update, got %O" other
@@ -3348,7 +3349,8 @@ let tests =
                                     send
                                         writer
                                         (ServerFrame.Reply(
-                                            HostReply.Settings(Request.id settings, SettingsFixtures.unconfigured)
+                                            Request.id settings,
+                                            HostReply.Settings(SettingsFixtures.unconfigured)
                                         ))
                                         cancellation.Token
 
@@ -3542,7 +3544,8 @@ let tests =
                                 do!
                                     writer.Notify(
                                         ServerFrame.Reply(
-                                            HostReply.Group(Request.id groups, GroupReply.Listed([], None))
+                                            Request.id groups,
+                                            HostReply.Group(GroupReply.Listed([], None))
                                         ),
                                         cancellation.Token
                                     )
@@ -3995,13 +3998,8 @@ let tests =
                                         (send
                                             writer
                                             (ServerFrame.Reply(
-                                                HostReply.Accepted(
-                                                    AdmissionKind.Message,
-                                                    message.id,
-                                                    rootId,
-                                                    "input-id",
-                                                    1L
-                                                )
+                                                message.id,
+                                                HostReply.Accepted(AdmissionKind.Message, rootId, "input-id", 1L)
                                             ))
                                             cancellation.Token)
 

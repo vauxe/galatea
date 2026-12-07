@@ -64,6 +64,7 @@ type internal PanelRenderFrame =
     {
         state: ClientSnapshot
         panel: ClientPanel
+        request: Request option
         terminalLink: string option
         width: int
         height: int

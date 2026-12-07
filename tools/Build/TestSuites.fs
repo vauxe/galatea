@@ -206,7 +206,7 @@ let internal checkReport (path: string) =
     if executed = 0 || failures <> 0 || errors <> 0 then
         failwith "empty or failing test report"
 
-    executed, skipped, failures, errors
+    executed, skipped
 
 let private filtered repo suite label arguments environment timeout verify =
     let directory = resultsDirectory repo
@@ -231,7 +231,7 @@ let private filtered repo suite label arguments environment timeout verify =
         if code <> 0 then
             failwithf "%s tests exited with %d." label code
 
-        let executed, skipped, _, _ = checkReport report
+        let executed, skipped = checkReport report
         verify executed skipped
         printfn "%s: %d executed, %d skipped" label executed skipped
     with _ ->
@@ -323,7 +323,7 @@ let private runAsync invoke repo (projects: Suite list) (kinds: string list) =
                                     if code <> 0 then
                                         failwithf "exit %d" code
 
-                                    let executed, skipped, _, _ = checkReport report
+                                    let executed, skipped = checkReport report
 
                                     Sync.withLock consoleLock (fun () ->
                                         printfn

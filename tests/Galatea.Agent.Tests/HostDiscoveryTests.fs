@@ -451,11 +451,7 @@ let discoveryTests =
 
                 do!
                     eventually
-                        (fun () ->
-                            f.events
-                            |> Seq.exists (function
-                                | Event.PermissionRequested _ -> true
-                                | _ -> false))
+                        (fun () -> f.events |> Seq.exists (permissionPrompt >> Option.isSome))
                         "discovery awaits approval"
 
                 Expect.isEmpty (f.store.Session s.id).Value.activatedTools "approval precedes activation"

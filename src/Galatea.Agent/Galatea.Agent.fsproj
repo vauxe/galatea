@@ -38,7 +38,6 @@
     <Compile Include="SummaryRetention.fs" />
     <Compile Include="SessionQuery.fs" />
     <Compile Include="Recovery.fs" />
-    <Compile Include="HostHistory.fs" />
     <Compile Include="SessionCoordinator.fs" />
     <Compile Include="HostWorktrees.fs" />
     <Compile Include="ToolSearch.fs" />

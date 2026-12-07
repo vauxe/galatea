@@ -94,7 +94,7 @@ let private appendGroupReply (store: Store) (wake: GroupWake) text =
             parts = if text = "" then [] else [ Part.Text text ]
         }
 
-    store.AppendGroupReply(wake.sessionId, wake.inputId, None, turn, now)
+    store.AppendGroupReply(wake.sessionId, wake.inputId, false, turn, now)
 
 let private bodies (path: Message list) = path |> List.map _.body
 
@@ -343,7 +343,10 @@ let private storageRegressions =
                     connection.Open()
                     use tx = connection.BeginTransaction()
                     let schema = StoreSchema.schema.Replace(original, replacement)
-                    StoreSql.execute tx (schema + "PRAGMA user_version=2") [] |> ignore
+
+                    StoreSql.execute tx (schema + $"PRAGMA user_version={StoreSchema.schemaVersion}") []
+                    |> ignore
+
                     tx.Commit()
 
                     Expect.throwsT<InvalidDataException> (fun () -> Store.Validate directory) "restore validation"
@@ -381,7 +384,10 @@ let private storageRegressions =
                 connection.Open()
                 use tx = connection.BeginTransaction()
                 let schema = StoreSchema.schema.Replace("UNIQUE (group_id, handle),", "")
-                StoreSql.execute tx (schema + "PRAGMA user_version=2") [] |> ignore
+
+                StoreSql.execute tx (schema + $"PRAGMA user_version={StoreSchema.schemaVersion}") []
+                |> ignore
+
                 tx.Commit()
 
                 Expect.throwsT<InvalidDataException>
@@ -399,7 +405,7 @@ let private storageRegressions =
 
                 cmd.CommandText <-
                     StoreSchema.schema.Replace("turn_id TEXT NOT NULL", "turn_id TEXT COLLATE NOCASE NOT NULL")
-                    + "PRAGMA user_version=2"
+                    + $"PRAGMA user_version={StoreSchema.schemaVersion}"
 
                 cmd.ExecuteNonQuery() |> ignore
 
@@ -545,24 +551,6 @@ let private storageRegressions =
                     ))
                     "mount with missing parent refused")
 
-        testCase "direct restore refuses an active source and is retryable after validation failure"
-        <| fun () ->
-            withDirectory (fun directory ->
-                let source = Path.Combine(directory, "source")
-                let target = Directory.CreateDirectory(Path.Combine(directory, "target")).FullName
-
-                do
-                    use _store = Store.Open source
-                    Expect.isError (Backup.restore source target) "active source"
-
-                let database = Path.Combine(source, "galatea.sqlite")
-                let original = File.ReadAllBytes database
-                File.WriteAllText(database, "damaged archive")
-                Expect.isError (Backup.restore source target) "invalid snapshot"
-                Expect.isEmpty (Directory.GetFileSystemEntries target) "failed restore removed its own lock"
-                File.WriteAllBytes(database, original)
-                Expect.isOk (Backup.restore source target) "same destination can be retried")
-
         testCase "store and maintenance reject linked lock files including dangling links"
         <| fun () ->
             withDirectory (fun directory ->
@@ -575,7 +563,7 @@ let private storageRegressions =
                 let lockPath = Path.Combine(source, "store.lock")
                 File.Delete lockPath
                 let victim = Path.Combine(directory, "victim")
-                let target = Path.Combine(directory, "target")
+                let target = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
 
                 for exists in [ false; true ] do
                     if exists then
@@ -583,15 +571,10 @@ let private storageRegressions =
 
                     File.CreateSymbolicLink(lockPath, victim) |> ignore
                     Expect.throwsT<IOException> (fun () -> use _store = Store.Open source in ()) "shared lock"
-                    Expect.isError (Backup.create source target) "backup source lock"
-                    Expect.isError (Backup.restore source target) "restore source lock"
+                    Expect.isError (Backup.stage ignore source target) "backup source lock"
+                    Expect.isError (Backup.stage Store.Validate source target) "restore source lock"
+                    Expect.isEmpty (Directory.GetFileSystemEntries target) "no staged files on lock refusal"
                     File.Delete lockPath
-                    Directory.CreateDirectory target |> ignore
-                    let destinationLock = Path.Combine(target, "store.lock")
-                    File.CreateSymbolicLink(destinationLock, victim) |> ignore
-                    Expect.isError (Backup.restore source target) "restore target lock"
-                    Expect.equal (FileInfo(destinationLock).LinkTarget) victim "existing destination lock preserved"
-                    File.Delete destinationLock
                     Expect.equal (File.Exists victim) exists "dangling target was never created"
 
                     if exists then
@@ -611,11 +594,15 @@ let private storageRegressions =
                         (fun () -> use _store = Store.Open source in ())
                         "source lock held throughout copy"
 
-                    let target = Path.Combine(directory, "target")
-                    Expect.equal (Backup.create source target) (Error "Cannot acquire store.lock.") "competing backup"
+                    let target = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
 
                     Expect.equal
-                        (Backup.restore source target)
+                        (Backup.stage ignore source target)
+                        (Error "Cannot acquire store.lock.")
+                        "competing backup"
+
+                    Expect.equal
+                        (Backup.stage Store.Validate source target)
                         (Error "Cannot acquire store.lock.")
                         "competing restore")
 
@@ -629,42 +616,16 @@ let private storageRegressions =
                         (fun () -> copyTo snapshot.FullName)
                         "concurrent first opener invalidates snapshot"))
 
-        testCase "a backup cannot be restored before its sessions directory is published"
-        <| fun () ->
-            withDirectory (fun directory ->
-                let source = Path.Combine(directory, "source")
-                let target = Directory.CreateDirectory(Path.Combine(directory, "target")).FullName
-
-                do
-                    use _store = Store.Open source
-                    File.WriteAllText(Path.Combine(source, "sessions", "note"), "retained")
-
-                BackupFiles.withLockedSource source (fun copyTo ->
-                    let stage snapshot =
-                        copyTo snapshot
-                        // Occupy the destination after staging, so publishing sessions must fail.
-                        File.WriteAllText(Path.Combine(target, "sessions"), "occupied")
-
-                    Expect.throwsT<IOException>
-                        (fun () -> Backup.copy ignore stage target)
-                        "session publication failed")
-
-                Expect.isFalse (File.Exists(Path.Combine(target, "galatea.sqlite"))) "no database was published"
-
-                Expect.isError
-                    (Backup.restore target (Path.Combine(directory, "restored")))
-                    "incomplete archive refused")
-
         testCase "new and existing store lock files allow shared stores and exclude maintenance until the last close"
         <| fun () ->
             withDirectory (fun directory ->
                 let source = Path.Combine(directory, "source")
-                let target = Path.Combine(directory, "backup")
+                let target = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
 
                 let expectMaintenanceBlocked () =
                     let busy = Error "Cannot acquire store.lock."
-                    Expect.equal (Backup.create source target) busy "backup while the store is open"
-                    Expect.equal (Backup.restore source target) busy "restore while the store is open"
+                    Expect.equal (Backup.stage ignore source target) busy "backup while the store is open"
+                    Expect.equal (Backup.stage Store.Validate source target) busy "restore while the store is open"
 
                 do
                     use second =
@@ -674,7 +635,7 @@ let private storageRegressions =
 
                     expectMaintenanceBlocked ()
 
-                Expect.isOk (Backup.create source target) "closing the last holder releases the lock")
+                Expect.isOk (Backup.stage ignore source target) "closing the last holder releases the lock")
 
         testCase "snapshot copy refuses to merge an existing destination directory"
         <| fun () ->
@@ -734,7 +695,8 @@ let private storageRegressions =
                         Expect.equal (command.ExecuteScalar() :?> int64) 0L "the base file lacks the WAL row"
 
                     File.Delete(db + "-shm")
-                    Backup.create directory backup |> Result.defaultWith failtest
+                    Directory.CreateDirectory backup |> ignore
+                    Backup.stage ignore directory backup |> Result.defaultWith failtest
                     use saved = Store.Open backup
                     Expect.equal (bodies (saved.Path session)) [ user "only in WAL" ] "backup includes the WAL commit"
                 finally
@@ -809,7 +771,7 @@ let private storageRegressions =
 
                 Expect.isNone reported "empty head clears the settled message ID")
 
-        testCase "a rolled back row deletion leaves closed rows available to retry after file cleanup"
+        testCase "a rolled back row deletion keeps the Session directories intact"
         <| fun () ->
             withDirectory (fun directory ->
                 use store = Store.Open directory
@@ -849,9 +811,10 @@ let private storageRegressions =
                              [ user "keep" ])
                         "each transcript is intact"
 
-                    Expect.isFalse
-                        (Directory.Exists(store.SessionDirectory session.id))
-                        "directories were removed first"
+                    Expect.equal
+                        (File.ReadAllText(Path.Combine(store.SessionDirectory session.id, "keep.txt")))
+                        "keep"
+                        "the failed commit never scheduled file cleanup"
 
                 command.CommandText <- "DROP TRIGGER refuse_delete;"
                 command.ExecuteNonQuery() |> ignore
@@ -867,7 +830,45 @@ let private storageRegressions =
 
                 Expect.isFalse
                     (Directory.Exists(store.SessionDirectory leaf.id))
-                    "already absent directories are accepted")
+                    "a successful commit reclaims the directories")
+
+        testCase "committed Session deletions survive interruption and stay out of backups"
+        <| fun () ->
+            withDirectory (fun directory ->
+                let root = Path.Combine(directory, "store")
+                let archive = Path.Combine(directory, "archive")
+                let id = SessionId "deleted"
+                let folder = Path.Combine(root, "sessions", "deleted")
+
+                do
+                    use store = Store.Open root
+                    created store (settings, None, None, now, Some id) |> ignore
+                    // A file in place of the directory forces the reclaimer's recoverable I/O failure.
+                    File.WriteAllText(folder, "deleted payload")
+                    Expect.equal (store.DeleteRows id) [ id ] "logical delete commits"
+                    store.ReclaimDeletedDirectories()
+                    Expect.isNone (store.Session id) "deletion stays committed after cleanup fails"
+                    Expect.isTrue (File.Exists folder) "the failed cleanup can be retried"
+
+                Directory.CreateDirectory archive |> ignore
+                Expect.isOk (Backup.stage ignore root archive) "a pending cleanup does not prevent backup"
+                Expect.isFalse (File.Exists(Path.Combine(archive, "sessions", "deleted"))) "deleted data is excluded"
+
+                use reopened = Store.Open root
+
+                Expect.isError
+                    (reopened.CreateSession(settings, SessionLineage.Root None, None, now, id = id))
+                    "pending cleanup reserves the old ID"
+
+                File.Delete folder
+                Directory.CreateDirectory folder |> ignore
+                File.WriteAllText(Path.Combine(folder, "payload"), "left by an interrupted deletion")
+                StartupRecovery.run reopened now ignore
+                Expect.isFalse (Directory.Exists folder) "the durable intent reclaims the old files"
+                created reopened (settings, None, None, now, Some id) |> ignore
+                Directory.CreateDirectory folder |> ignore
+                reopened.ReclaimDeletedDirectories()
+                Expect.isTrue (Directory.Exists folder) "a retry leaves the recreated Session intact")
 
         testCase "a failed root or child spend update rolls back both charges"
         <| fun () ->
@@ -1029,7 +1030,7 @@ let private storageRegressions =
                         (fun () -> use reopened = Store.Open directory in ())
                         "opening the dirty store must fail")
 
-        testCase "a fresh Session store has the schema v2 columns and indexes"
+        testCase "a fresh Session store has the schema v3 columns and indexes"
         <| fun () ->
             withDirectory (fun directory ->
                 use store = Store.Open directory
@@ -1040,7 +1041,11 @@ let private storageRegressions =
                 use command = connection.CreateCommand()
 
                 command.CommandText <- "PRAGMA user_version;"
-                Expect.equal (command.ExecuteScalar() :?> int64) 2L "a fresh database has schema v2"
+
+                Expect.equal
+                    (command.ExecuteScalar() :?> int64)
+                    StoreSchema.schemaVersion
+                    "a fresh database has the current schema"
 
                 let names sql =
                     command.CommandText <- sql
@@ -1125,8 +1130,7 @@ let private storageRegressions =
                     (names "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name;")
                     [
                         "group_timeline"
-                        "group_wakes_chain_step"
-                        "group_wakes_group"
+                        "group_wakes_by_group"
                         "group_wakes_session"
                         "messages_queued_user"
                         "messages_session"
@@ -1209,9 +1213,7 @@ let private admissionAndPagingTests =
                     |> Result.defaultWith failtest
 
                 let preview (session: Session) =
-                    store.ObserveSummaries()
-                    |> List.find (fun summary -> summary.session.id = session.id)
-                    |> _.firstUserParts
+                    (listedSession store session.id).firstUserParts
 
                 let child = delegateTo root rootInput.message.id "delegated prompt"
                 let expected = Some [ Part.Text "delegated prompt" ]
@@ -1447,7 +1449,7 @@ let private admissionAndPagingTests =
 
 let private todoTests =
     [
-        testCase "SQLite v2 reopens existing messages, settings and branch state"
+        testCase "SQLite v3 reopens existing messages, settings and branch state"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -1463,7 +1465,8 @@ let private todoTests =
 
                     command.CommandText <-
                         schema
-                        + """PRAGMA user_version = 2;
+                        + $"PRAGMA user_version = {StoreSchema.schemaVersion};"
+                        + """
                            INSERT INTO sessions(id, root_id, head_id, settings, spent, created_at, last_activity_at, first_user_id, workspace_path, workspace_access)
                            VALUES ('legacy', 'legacy', 'first', @settings, @spent, 0, 0, 'first', @directory, @access);
                            INSERT INTO messages(id, session_id, kind, body, created_at, first_user_id)
@@ -1495,10 +1498,10 @@ let private todoTests =
 
                 do
                     use store = Store.Open directory
-                    let active, path = store.ObserveActive(session).Value
-                    Expect.equal (bodies path) [ user "old input" ] "v2 message survives"
-                    Expect.equal active.session.settings settings "v2 tool selection survives"
-                    Expect.isNone active.todos "v2 rows have no checklist"
+                    let summary = listedSession store session
+                    Expect.equal (store.Path session |> bodies) [ user "old input" ] "v2 message survives"
+                    Expect.equal summary.session.settings settings "v2 tool selection survives"
+                    Expect.isNone summary.todos "v2 rows have no checklist"
 
                     store.Append(
                         session,
@@ -1509,10 +1512,7 @@ let private todoTests =
 
                 use reopened = Store.Open directory
 
-                Expect.equal
-                    (reopened.ObserveActive(session).Value |> fst).todos
-                    (Some items)
-                    "v2 writes survive reopen")
+                Expect.equal (listedSession reopened session).todos (Some items) "v2 writes survive reopen")
 
         testCase "todo state follows rewind, fork, queued attachment and Summary copies"
         <| fun () ->
@@ -1553,15 +1553,11 @@ let private todoTests =
                 for point, expected in [ first, None; updateA, Some a; updateB, Some b; clear, Some [] ] do
                     store.MoveHead(session.id, Some point)
 
-                    Expect.equal
-                        (store.ObserveActive(session.id).Value |> fst).todos
-                        expected
-                        "rewind follows the selected branch"
+                    Expect.equal (listedSession store session.id).todos expected "rewind follows the selected branch"
 
                     let copy = forkRoot store session
 
-                    let copyRow =
-                        store.ObserveSummaries() |> List.find (fun row -> row.session.id = copy.id)
+                    let copyRow = listedSession store copy.id
 
                     Expect.equal copyRow.todos expected "fork rebuilds the checklist pointer in its own history"
 
@@ -1573,10 +1569,7 @@ let private todoTests =
 
                 let trailing = store.AttachQueued session.id |> List.map _.message
 
-                Expect.equal
-                    (store.ObserveActive(session.id).Value |> fst).todos
-                    (Some b)
-                    "attaching queued input inherits B"
+                Expect.equal (listedSession store session.id).todos (Some b) "attaching queued input inherits B"
 
                 let summary =
                     store.AppendSummary(session.id, Some updateB, "summary", trailing, now)
@@ -1665,7 +1658,7 @@ let private todoTests =
                     "the unpaired task is cancelled"
 
                 Expect.equal
-                    (reopened.ObserveActive(session).Value |> fst).todos
+                    (listedSession reopened session).todos
                     (Some previous)
                     "the abandoned result stays off branch"
 
@@ -1694,7 +1687,7 @@ let private unifiedStoreTests =
 
                     Expect.isFalse (File.Exists(Path.Combine(directory, "galatea.sqlite"))) "no new database"
                     Expect.equal (File.ReadAllText attachment) "keep" "legacy attachment retained")
-        testCase "Group creation, posts, sequential dispatch and settlement are atomic"
+        testCase "Group creation, posts, dispatch and settlement are atomic"
         <| fun () ->
             withDirectory (fun dir ->
                 use store = Store.Open dir
@@ -1714,12 +1707,17 @@ let private unifiedStoreTests =
                 |> ignore
 
                 let post names =
-                    store.PostGroupMessage(id, None, "review", GroupDispatch.Handles(names, GroupOrder.Serial), now)
+                    store.PostGroupMessage(id, None, "review", GroupDispatch.Handles names, now)
 
                 Expect.isError (post [ "a"; "missing" ]) "reject the whole dispatch"
                 Expect.isEmpty (store.GroupHistory(id, 0L, 10)) "no partial append"
-                post [ "@B"; "a"; "b" ] |> Result.defaultWith failtest |> ignore
-                Expect.equal (store.ReadyGroupSessions()) [ SessionId "b" ] "caller order and distinct targets"
+                let request = post [ "@B"; "a"; "b" ] |> Result.defaultWith failtest |> fst
+
+                Expect.equal
+                    (set (store.ReadyGroupSessions()))
+                    (set [ SessionId "a"; SessionId "b" ])
+                    "distinct targets"
+
                 let first, _ = (claimWake store (SessionId "b")).Value
 
                 let pending =
@@ -1737,13 +1735,13 @@ let private unifiedStoreTests =
                 Expect.equal (tasks |> List.map _.id) [ pending.id ] "unfinished member task"
                 Expect.equal wakes (store.GroupPendingWakes id) "both attached and pending wakes"
 
-                let _, post = appendGroupReply store first "answer"
-                let reply = post |> Option.defaultWith (fun () -> failtest "expected a Group reply")
+                let _, reply = appendGroupReply store first "answer"
+                Expect.isSome reply "successful turn published a Group reply"
 
                 let a, _ = (claimWake store (SessionId "a")).Value
-                Expect.equal a.triggerSeq reply.seq "serial handoff sees committed reply"
-                store.CancelGroupWake(a.inputId, now) |> ignore
-                Expect.isEmpty (store.GroupPendingWakes id) "settlement drained chain"
+                Expect.equal a.triggerSeq request.seq "parallel targets keep the original trigger"
+                store.CancelGroupWake a.inputId
+                Expect.isEmpty (store.GroupPendingWakes id) "settlement drained both wakes"
 
                 let count table =
                     store.QueryHistory(
@@ -1766,7 +1764,7 @@ let private unifiedStoreTests =
                     ] do
                     Expect.isError (count table) ("Group membership does not grant raw SQL access to " + table)
 
-                Expect.isOk (store.DeleteGroup(id, now)) "delete"
+                Expect.isOk (store.DeleteGroup id) "delete"
                 Expect.isEmpty (store.GroupHistory(id, 0L, 1)) "cascade removes messages")
 
         testCase "bounded oldest-first claims advance only through complete messages and coalesce only covered wakes"
@@ -1789,7 +1787,7 @@ let private unifiedStoreTests =
                     |> Result.defaultWith failtest
                     |> fst
 
-                let wake = GroupDispatch.All GroupOrder.Parallel
+                let wake = GroupDispatch.All
 
                 let messages =
                     [
@@ -1874,10 +1872,9 @@ let private unifiedStoreTests =
                 for _ in 1..5 do
                     post (String('語', 5300)) GroupDispatch.NoteOnly |> ignore
 
-                let target =
-                    post ("target" + String('字', 5300)) (GroupDispatch.All GroupOrder.Parallel)
+                let target = post ("target" + String('字', 5300)) (GroupDispatch.All)
 
-                let later = post "later" (GroupDispatch.All GroupOrder.Parallel)
+                let later = post "later" (GroupDispatch.All)
                 let wake, input = (claimWake store (sid)).Value
 
                 match input.message.body with
@@ -1911,7 +1908,7 @@ let private unifiedStoreTests =
                 |> Result.defaultWith failtest
                 |> ignore
 
-                let wake = GroupDispatch.All GroupOrder.Parallel
+                let wake = GroupDispatch.All
 
                 let post time dispatch text =
                     store.PostGroupMessage(group, None, text, dispatch, time)
@@ -1951,7 +1948,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 for i in 1..70 do
-                    store.PostGroupMessage(g, None, string i, GroupDispatch.All GroupOrder.Parallel, now)
+                    store.PostGroupMessage(g, None, string i, GroupDispatch.All, now)
                     |> Result.defaultWith failtest
                     |> ignore
 
@@ -1974,42 +1971,6 @@ let private unifiedStoreTests =
                 let next, _ = (claimWake store (s)).Value
                 appendGroupReply store next "" |> ignore
                 Expect.isEmpty (store.GroupPendingWakes g) "covered wakes coalesced without empty calls")
-
-        testCase "a serial handoff already consumed by a parallel turn still references its trigger"
-        <| fun () ->
-            withDirectory (fun dir ->
-                use store = Store.Open dir
-                let g = GroupId "team"
-                let a, b = SessionId "a", SessionId "b"
-
-                let add s h =
-                    GroupMemberEdit.Add(GroupMemberSession.Create(s, settings), h, false)
-
-                store.CreateGroup(g, "Team", [ add a "a"; add b "b" ], now)
-                |> Result.defaultWith failtest
-                |> ignore
-
-                let post text dispatch =
-                    store.PostGroupMessage(g, None, text, dispatch, now)
-                    |> Result.defaultWith failtest
-                    |> fst
-
-                let initial = post "serial" (GroupDispatch.All GroupOrder.Serial)
-                let first, _ = (claimWake store (a)).Value
-
-                post "independent" (GroupDispatch.Handles([ "b" ], GroupOrder.Parallel))
-                |> ignore
-
-                let independent, _ = (claimWake store (b)).Value
-                appendGroupReply store independent "" |> ignore
-                appendGroupReply store first "" |> ignore
-                let last, input = (claimWake store (b)).Value
-                Expect.equal last.triggerSeq initial.seq "empty reply propagated the existing trigger"
-
-                match input.message.body with
-                | MessageBody.Input(_, [ Part.Text cue ]) ->
-                    Expect.stringContains cue ($"[#%d{initial.seq}]") "reference the consumed trigger"
-                | other -> failtestf "Expected serial cue, got %O" other)
 
         testCase "timeline worktree visibility follows the recipient mount and roster positions survive removals"
         <| fun () ->
@@ -2049,7 +2010,7 @@ let private unifiedStoreTests =
                     )
                     |> Result.defaultWith failtest
 
-                store.PostGroupMessage(g, None, "read", GroupDispatch.All GroupOrder.Parallel, now)
+                store.PostGroupMessage(g, None, "read", GroupDispatch.All, now)
                 |> Result.defaultWith failtest
                 |> ignore
 
@@ -2118,12 +2079,10 @@ let private unifiedStoreTests =
                 let post dispatch =
                     store.PostGroupMessage(id, None, "wake", dispatch, now)
 
-                Expect.isOk (post (GroupDispatch.All GroupOrder.Parallel)) "all members can receive a wake"
+                Expect.isOk (post (GroupDispatch.All)) "all members can receive a wake"
 
                 for _ in 1..33 do
-                    Expect.isOk
-                        (post (GroupDispatch.Handles([ "1" ], GroupOrder.Parallel)))
-                        "no per-member queue ceiling"
+                    Expect.isOk (post (GroupDispatch.Handles [ "1" ])) "no per-member queue ceiling"
 
                 Expect.hasLength (store.GroupPendingWakes id) 290 "no global wake ceiling")
 
@@ -2161,9 +2120,7 @@ let private unifiedStoreTests =
                 Expect.isEmpty (store.Tasks child.id) "forks never start or copy side effects"
 
                 let preview () =
-                    store.ObserveSummaries()
-                    |> List.find (fun row -> row.session.id = child.id)
-                    |> _.firstUserParts
+                    (listedSession store child.id).firstUserParts
 
                 Expect.equal
                     (preview ())
@@ -2217,24 +2174,23 @@ let tests =
         "store"
         [
             testList
-                "SQLite v2 JSON/unit"
+                "SQLite v3 JSON/unit"
                 [
-                    testCase "agent post receipts retain escaped content, handles and routing order"
+                    testCase "agent post receipts retain escaped content and handles"
                     <| fun () ->
                         for dispatch, expected in
                             [
                                 GroupDispatch.NoteOnly, "\"NoteOnly\""
                                 GroupDispatch.Coordinator, "\"Coordinator\""
-                                GroupDispatch.All GroupOrder.Parallel, """{"All":["Parallel"]}"""
-                                GroupDispatch.Handles([ "é"; "乙" ], GroupOrder.Serial),
-                                """{"Handles":[["\u00E9","\u4E59"],"Serial"]}"""
+                                GroupDispatch.All, "\"All\""
+                                GroupDispatch.Handles [ "é"; "乙" ], """{"Handles":[["\u00E9","\u4E59"]]}"""
                             ] do
                             Expect.equal
                                 (StoreJson.groupPost (GroupId "g") (Some(SessionId "s")) "中😀" dispatch)
                                 ("""["g","s","\u4E2D\uD83D\uDE00",""" + expected + "]")
                                 "receipt input bytes"
 
-                    testCase "v2 readers require complete fields and exact union arity"
+                    testCase "store readers require complete fields and exact union arity"
                     <| fun () ->
                         for body in
                             [
@@ -3660,7 +3616,7 @@ let tests =
                                 (TaskState.Done Outcome.Cancelled)
                                 "open prompt is cancelled")
 
-                    testCase "backup rejects overlapping paths and restores only into absent or empty targets"
+                    testCase "backup and validated restore stages reject overlapping paths"
                     <| fun () ->
                         withDirectory (fun directory ->
                             let source = Path.Combine(directory, "source")
@@ -3674,42 +3630,28 @@ let tests =
                             let nested = Path.Combine(source, "sessions", "backup")
 
                             for destination in [ source; nested; directory ] do
-                                Expect.isError (Backup.create source destination) destination
+                                Expect.isError (Backup.stage ignore source destination) destination
 
                             Expect.isFalse (Directory.Exists nested) "overlap is refused before writing"
 
                             let alias = Path.Combine(directory, "alias")
                             Directory.CreateSymbolicLink(alias, Path.Combine(source, "sessions")) |> ignore
                             let destination = Path.Combine(alias, "backup")
-                            Expect.isError (Backup.create source destination) "alias enters the source tree"
+                            Expect.isError (Backup.stage ignore source destination) "alias enters the source tree"
                             Expect.isFalse (Directory.Exists destination) "aliased overlap is refused before writing"
 
-                            let backup = Path.Combine(directory, "backup;copy")
-                            Expect.isOk (Backup.create source backup) "a sibling backup succeeds"
+                            let backup =
+                                Directory.CreateDirectory(Path.Combine(directory, "backup;copy")).FullName
 
-                            let occupied = Path.Combine(directory, "occupied")
-                            Directory.CreateDirectory occupied |> ignore
-                            let existing = Path.Combine(occupied, "user-file")
-                            File.WriteAllText(existing, "keep")
+                            Expect.isOk (Backup.stage ignore source backup) "a sibling backup succeeds"
 
-                            for destination in
-                                [ backup; Path.Combine(backup, "restore"); directory; occupied; existing ] do
-                                Expect.isError (Backup.restore backup destination) destination
+                            for destination in [ backup; Path.Combine(backup, "restore"); directory ] do
+                                Expect.isError (Backup.stage Store.Validate backup destination) destination
 
-                            Expect.equal (File.ReadAllText existing) "keep" "unrelated contents are intact"
-
-                            Expect.isFalse
-                                (File.Exists(Path.Combine(occupied, "store.lock")))
-                                "refusal does not create a lock"
-
-                            let fresh = Path.Combine(directory, "fresh")
-                            let empty = Path.Combine(directory, "empty")
-                            Directory.CreateDirectory empty |> ignore
-
-                            for destination in [ fresh; empty ] do
-                                Expect.isOk (Backup.restore backup destination) "restore succeeds"
-                                use restored = Store.Open destination
-                                Expect.equal (bodies (restored.Path original)) [ user "retained" ] "history was copied")
+                            let stage = Directory.CreateDirectory(Path.Combine(directory, "stage")).FullName
+                            Expect.isOk (Backup.stage Store.Validate backup stage) "validated restore stage succeeds"
+                            use restored = Store.Open stage
+                            Expect.equal (bodies (restored.Path original)) [ user "retained" ] "history was copied")
 
                     testCase "deleting a Session removes its descendants and files"
                     <| fun () ->
@@ -3804,8 +3746,7 @@ let tests =
 
                             Expect.isEmpty (candidates ()) "a restart has no remaining candidates"
 
-                            let metadata =
-                                store.ObserveSummaries() |> List.find (fun row -> row.session.id = unpaired.id)
+                            let metadata = listedSession store unpaired.id
 
                             Expect.equal metadata.lastActivityAt recoveredAt "recovery appends advance activity"
                             let abandoned = (store.Session unpaired.id).Value.head.Value
@@ -3857,17 +3798,13 @@ let tests =
                             let append (session: Session) seconds body =
                                 store.Append(session.id, body, now.AddSeconds seconds).message
 
-                            let rows includeClosed =
-                                store.ObserveSummaries(includeClosed = includeClosed)
+                            let rows includeClosed = listedSessions store includeClosed None
 
-                            let row id =
-                                rows true |> List.find (fun item -> item.session.id = id)
+                            let row id = listedSession store id
 
                             Expect.equal (row root.id).lastActivityAt now "creation stamps empty Sessions"
                             let first = append root 1. (user "original preview")
-                            Expect.isTrue (store.HasObservedMessages root.id) "user input counts as observed"
                             let answer = append root 2. (assistant [ call "wait"; call "done" ])
-                            Expect.isTrue (store.HasObservedMessages root.id) "assistant messages count"
 
                             let latest =
                                 store.AppendSummary(root.id, Some answer.id, "summary", [], now.AddSeconds 3.)
@@ -3890,7 +3827,12 @@ let tests =
                                 "rewound preview"
 
                             store.MoveHead(root.id, None)
-                            Expect.isTrue (store.HasObservedMessages root.id) "rewound assistant messages still count"
+
+                            Expect.contains
+                                (store.Log root.id |> List.map _.message)
+                                answer
+                                "the log retains the abandoned assistant answer"
+
                             Expect.equal (row root.id).lastActivityAt now "empty rewind restores creation time"
                             Expect.isNone (row root.id).firstUserParts "abandoned input cannot supply a preview"
 
@@ -3936,20 +3878,14 @@ let tests =
                             invalidateBody directory closedTurn.id
 
                             Expect.equal
-                                (store.ObserveSummaries(includeClosed = false)
-                                 |> List.map (fun item -> item.session.id))
+                                (rows false |> List.map (fun item -> item.session.id))
                                 [ root.id; child.id; other.id ]
                                 "closed transcripts are never decoded by an open-only snapshot"
 
                             Expect.equal
                                 (rows true |> List.map (fun item -> item.session.id))
                                 [ closed.id; root.id; child.id; other.id ]
-                                "all rows follow activity, including closed Sessions"
-
-                            Expect.equal
-                                (rows false |> List.map (fun item -> item.session.id))
-                                [ root.id; child.id; other.id ]
-                                "closed Sessions are omitted")
+                                "all idle and closed rows follow activity")
 
                     testCase "the persisted user preview follows attached, rewound, forked, and compacted branches"
                     <| fun () ->
@@ -3960,12 +3896,7 @@ let tests =
                             let before = store.Append(root.id, MessageBody.Notice "before input", now)
 
                             let preview (session: Session) expected =
-                                let summary =
-                                    store.ObserveSummaries() |> List.find (fun row -> row.session.id = session.id)
-
-                                let active, _ = store.ObserveActive(session.id).Value
-                                Expect.equal summary.firstUserParts expected "summary preview"
-                                Expect.equal active.firstUserParts expected "active preview"
+                                Expect.equal (listedSession store session.id).firstUserParts expected "summary preview"
 
                             let first = Some [ Part.Text "first" ]
                             let queued = store.Queue(root.id, user "first", now) |> Result.defaultWith failtest
@@ -4007,10 +3938,7 @@ let tests =
                             (store :> IDisposable).Dispose()
                             use reopened = Store.Open directory
 
-                            Expect.equal
-                                (reopened.ObserveActive(root.id).Value |> fst).firstUserParts
-                                second
-                                "preview persisted")
+                            Expect.equal (listedSession reopened root.id).firstUserParts second "preview persisted")
 
                     testCase "clean marking agrees with full recovery across an older background handle and rewinds"
                     <| fun () ->
@@ -4159,7 +4087,7 @@ let tests =
                                 (Some writable)
                                 "mode and binding survive reopening")
 
-                    testCase "a version 3 store is refused without changing its database"
+                    testCase "a future schema version is refused without changing its database"
                     <| fun () ->
                         withDirectory (fun directory ->
                             Directory.CreateDirectory directory |> ignore
@@ -4172,8 +4100,8 @@ let tests =
                                 use command = connection.CreateCommand()
 
                                 command.CommandText <-
-                                    """
-                                PRAGMA user_version = 3;
+                                    $"PRAGMA user_version = {StoreSchema.schemaVersion + 1L};"
+                                    + """
                                 CREATE TABLE preserved(value TEXT);
                                 INSERT INTO preserved VALUES ('keep');
                                 """
@@ -4184,11 +4112,11 @@ let tests =
 
                             try
                                 use _store = Store.Open directory
-                                failtest "a version 3 store must be refused"
+                                failtest "a future store version must be refused"
                             with :? InvalidDataException as error ->
                                 Expect.stringContains
                                     error.Message
-                                    "version 3 does not match this build (2)"
+                                    $"version {StoreSchema.schemaVersion + 1L} does not match this build ({StoreSchema.schemaVersion})"
                                     "version refusal"
 
                             Expect.equal

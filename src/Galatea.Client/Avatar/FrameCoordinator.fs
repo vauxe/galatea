@@ -23,32 +23,12 @@ type AnimationTime =
            else
                float (timestamp - this.Anchor) / float Stopwatch.Frequency)
 
-/// Owned by the UI thread. Pause/resume publishes a replacement anchor.
-type AnimationClock(?getTimestamp: unit -> int64) =
-    let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
-
-    let mutable current =
+    static member Start(timestamp) =
         {
-            Anchor = getTimestamp ()
+            Anchor = timestamp
             Seconds = 0.
             Paused = false
         }
-
-    member _.Snapshot = current
-    member _.Time = current.At(getTimestamp ())
-
-    member _.Paused
-        with get () = current.Paused
-        and set value =
-            if value <> current.Paused then
-                let now = getTimestamp ()
-
-                current <-
-                    {
-                        Anchor = now
-                        Seconds = current.At now
-                        Paused = value
-                    }
 
 [<Struct>]
 [<NoComparison>]

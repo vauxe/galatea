@@ -96,7 +96,7 @@ let run session json (output: TextWriter) cancellation connection =
 
             match! CliRequest.send connection cancellation query with
             | Error reason -> return Error reason
-            | Ok(ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RequestPreview page))) ->
+            | Ok(ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RequestPreview page))) ->
                 match pages with
                 | first :: _ when first.preview_at_current_head <> page.preview_at_current_head ->
                     return Error "Request preview changed while paging. Run the command again."

@@ -29,40 +29,6 @@ module SessionDisplay =
     let listed (entry: SessionListEntry) =
         name entry.snapshot.title entry.snapshot.preview
 
-[<RequireQualifiedAccess>]
-type BindingChoice =
-    | Inherited of string option
-    | Explicit of string
-    | Cleared
-
-    member this.value =
-        match this with
-        | BindingChoice.Cleared -> None
-        | BindingChoice.Inherited value -> value
-        | BindingChoice.Explicit value -> Some value
-
-    member this.patch =
-        match this with
-        | BindingChoice.Inherited _ -> None
-        | BindingChoice.Explicit value -> Some(Some value)
-        | BindingChoice.Cleared -> Some None
-
-    member this.explicitValue = Option.flatten this.patch
-
-    static member effort value =
-        value
-        |> Option.map BindingChoice.Explicit
-        |> Option.defaultValue BindingChoice.Cleared
-
-    member this.withDefault value =
-        match this with
-        | BindingChoice.Inherited _ -> BindingChoice.Inherited value
-        | BindingChoice.Cleared
-        | BindingChoice.Explicit _ -> this
-
-    member this.choose value =
-        value |> Option.map BindingChoice.Explicit |> Option.defaultValue this
-
 /// Storage identity and optional display entry are separate coordinates.
 type HistoryTarget =
     {
@@ -87,24 +53,13 @@ type GroupReturn =
     }
 
 [<NoComparison>]
-type GroupStream =
-    {
-        handle: string
-        text: ClientText
-        utf8Bytes: int64
-    }
-
-[<NoComparison>]
 type GroupView =
     {
-        order: GroupOrder
         note: bool
         snapshot: GroupSnapshot
         messages: Map<int64, GroupMessage>
         answerOptions: Map<string * string, string>
-        streams: Map<string, GroupStream>
         syncedThrough: int64
-        historyRequest: string option
     }
 
 [<RequireQualifiedAccess>]
@@ -319,7 +274,6 @@ type ClientPanel =
         view: UiViewState
         owner: string
         state: PanelPage
-        request: string option
         notice: PanelNotice option
     }
 
@@ -372,11 +326,8 @@ module ClientPanel =
             view = UiViewState.Empty
             owner = owner
             state = state
-            request = None
             notice = None
         }
-
-    let withRequest request panel = { panel with request = request }
 
     let updateSessions update panel =
         match panel.state with
@@ -554,12 +505,12 @@ type RequestContext =
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | ConversationBody of displayId: string
-    | ConversationCatchUp of ConversationPage list
+    | ConversationHistory of reveal: HistoryTarget option * pages: ConversationPage list
     | GroupCandidates of append: bool
     | GroupProfile of draft: int
     | GroupAnswer of groupId: string
     | SetupBind
-    | SettingsRead of panel: PanelKind
+    | SettingsRead
     | CapabilitySearch of followUp: string option
     | DetailSettingsSave of DetailSaveDestination
     | CredentialSettingsRead
@@ -686,18 +637,13 @@ module DraftSetup =
             permissionMode = None
         }
 
-type ConversationOptions =
-    {
-        provider: BindingChoice
-        model: BindingChoice
-        effort: BindingChoice
-    }
-
 type DraftConversation =
     {
         workdir: string
         setup: DraftSetup
-        options: ConversationOptions
+        provider: string option
+        model: string option
+        effort: Change<string>
     }
 
 [<RequireQualifiedAccess>]
@@ -877,7 +823,6 @@ type ConversationState =
         historyLoaded: bool
         historyThrough: int64 option
         historyRepair: HistoryRepair option
-        historyRequest: (string * HistoryTarget option) option
         desiredHistoryTarget: HistoryTarget option
         reveal: HistoryTarget option
         expanded: Set<string>
@@ -904,20 +849,6 @@ type ConversationState =
         | Conversation.Draft draft -> draft.setup
         | Conversation.Bound _ -> DraftSetup.empty
 
-    member private this.options =
-        match this.binding with
-        | Conversation.Draft draft -> draft.options
-        | Conversation.Bound _ ->
-            {
-                provider = BindingChoice.Inherited None
-                model = BindingChoice.Inherited None
-                effort = BindingChoice.Inherited None
-            }
-
-    member this.providerChoice = this.options.provider
-    member this.modelChoice = this.options.model
-    member this.effortChoice = this.options.effort
-
     member this.Workdir(sessions: SessionIndex) =
         match this.binding with
         | Conversation.Draft draft -> draft.workdir
@@ -926,52 +857,19 @@ type ConversationState =
             |> Option.bind (_.workspace >> WorkspaceSnapshot.directory)
             |> Option.defaultValue ""
 
-    member this.Provider(sessions: SessionIndex) =
-        match this.binding with
-        | Conversation.Draft draft -> draft.options.provider.value
-        | Conversation.Bound session -> sessions.detail session |> Option.bind _.binding.provider
-
-    member this.Model(sessions: SessionIndex) =
-        match this.binding with
-        | Conversation.Draft draft -> draft.options.model.value
-        | Conversation.Bound session -> sessions.detail session |> Option.map _.binding.model
-
-    member this.Effort(sessions: SessionIndex) =
-        match this.binding with
-        | Conversation.Draft draft -> draft.options.effort.value
-        | Conversation.Bound session -> sessions.detail session |> Option.bind _.binding.reasoning_effort
-
 module ConversationState =
     let updateTimeline update (view: ConversationState) =
         { view with
             timeline = update view.timeline
         }
 
-    let private editDraft change (view: ConversationState) =
+    let editDraft change (view: ConversationState) =
         match view.binding with
         | Conversation.Draft draft ->
             { view with
                 binding = Conversation.Draft(change draft)
             }
         | Conversation.Bound _ -> view
-
-    let private options change =
-        editDraft (fun draft ->
-            { draft with
-                options = change draft.options
-            })
-
-    let workdir value =
-        editDraft (fun draft -> { draft with workdir = value })
-
-    let providerChoice value =
-        options (fun options -> { options with provider = value })
-
-    let modelChoice value =
-        options (fun options -> { options with model = value })
-
-    let effortChoice value =
-        options (fun options -> { options with effort = value })
 
     let setup value (view: ConversationState) =
         match view.binding with
@@ -1129,7 +1027,6 @@ type ClientAction =
     | OpenGroupSession of string
     | ReturnToGroupOrParent
     | Navigate of SpatialNavigation
-    | ToggleGroupOrder
     | ToggleGroupNote
     | PostGroupNote
     | RetryGroupHistory of string
@@ -1512,6 +1409,23 @@ module PanelStack =
 
     let show (panel, covered) = create (Some panel) covered
 
+[<RequireQualifiedAccess>]
+type SessionSubscription =
+    | Session of string
+    | Selector of string
+
+[<RequireQualifiedAccess>]
+type GroupSubscription =
+    | Inactive
+    | Requested of string
+    | Confirmed of string
+
+    member this.target =
+        match this with
+        | GroupSubscription.Inactive -> None
+        | GroupSubscription.Requested group
+        | GroupSubscription.Confirmed group -> Some group
+
 [<NoComparison>]
 type ClientSnapshot =
     {
@@ -1526,15 +1440,13 @@ type ClientSnapshot =
         groupRead: GroupListRead option
         groupListQuery: string option
         groupListError: string option
-        subscribedGroup: string option
-        groupOpenVersion: int64
+        sessionSubscription: SessionSubscription option
+        groupSubscription: GroupSubscription
         requestPrefix: string
         requestSequence: int64
         panelSequence: int64
-        footerPathPicker: PanelId option
         customThemes: Map<string, VsCodeTheme.CustomTheme>
         themeDiagnostics: string list
-        themePicker: PanelId option
         workdir: string
         conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
@@ -1552,7 +1464,7 @@ type ClientSnapshot =
         pendingCopy: PendingCopy option
         availableModels: Map<string option, AvailableModelEntry>
         conversationDefaults: SettingsSnapshot option
-        settingsPanelRead: string option
+        projectDefaults: (string * Result<ProjectSettings option, unit>) option
         companionPacks: CompanionPack list
         terminalGraphics: AvatarDisplay option
         preferences: ClientPreferences
@@ -1570,6 +1482,11 @@ type ClientSnapshot =
 
     member this.connected = this.connection = ConnectionState.Connected
     member this.reconnecting = this.connection = ConnectionState.Reconnecting
+
+    member this.subscribedGroup =
+        match this.groupSubscription with
+        | GroupSubscription.Confirmed group -> Some group
+        | _ -> None
 
     member this.setupData: SetupWizard.Data =
         {
@@ -1589,6 +1506,15 @@ type ClientSnapshot =
 
     member this.panel = this.panelStack.panel
     member this.coveredPanels = this.panelStack.covered
+
+    member this.themePicker =
+        Option.toList this.panel @ List.map fst this.coveredPanels
+        |> List.tryPick (fun panel ->
+            match panel.state with
+            | PanelPage.ChoicePicker {
+                                         destination = ChoiceDestination.ThemeShortcut
+                                     } -> Some panel.scope
+            | _ -> None)
 
     member this.attention =
         this.sessions.details
@@ -1732,7 +1658,6 @@ type ClientEvent =
     | TerminalFocusChanged of bool
     | ReadersPrepared of Map<ReaderKey, TranscriptState> * (string -> Rect option)
     | StageFeedbackChanged of ClientFeedback
-    | SubscriptionRegistered of Request
     | Tick
     | ConfirmationExpired of int64
     | Disconnected of string

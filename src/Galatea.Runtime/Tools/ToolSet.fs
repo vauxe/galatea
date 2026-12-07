@@ -18,15 +18,13 @@ type internal ToolSetOptions =
         shellEnvironment: Settings -> Set<string> * Set<string>
         mcpEnvironment: Set<string> -> string -> bool
         /// The `read` adapter with the host's image support.
-        fileRead: FileTracker -> ToolAdapter
+        fileRead: ToolAdapter
         webRedirectDecision: Settings -> Uri -> Decision
         prepareImage: byte array -> Result<string * byte array, string>
         hooks: unit -> HooksConfiguration
         mcp: McpMountOptions list
         providerName: Settings -> string option
         profileNames: unit -> Result<string list, string>
-        /// Directories whose subdirectories hold `SKILL.md` files.
-        skillDirectories: string list
     }
 
 /// The host's tool adapters and the owner of their live resources (MCP connections).
@@ -35,7 +33,6 @@ type internal ToolSet =
     {
         snapshot: unit -> ToolSnapshot
         getNotices: unit -> string list
-        fileTracker: FileTracker
         loadedMcp: unit -> McpMountOptions list
         reload: Host -> McpMountOptions list -> CancellationToken -> Task<Result<string list * SessionId list, string>>
         close: unit -> Task
@@ -100,12 +97,6 @@ module internal ToolSet =
         :> Task
 
     let create (options: ToolSetOptions) (cancellation: CancellationToken) =
-        let tracker = FileTracker()
-
-        let readers = [ options.fileRead tracker ]
-
-        let files = readers @ [ FileTools.edit tracker; FileTools.write tracker ]
-
         let pool = WebFetchTool.createPool ()
 
         let web =
@@ -119,18 +110,15 @@ module internal ToolSet =
             { adapter with
                 run =
                     fun context arguments cancellation ->
-                        let active =
-                            if context.isChild || context.settings.mode = PermissionMode.Plan then
-                                adapter
-                            else
-                                HookRunner.decorate (options.hooks ()) adapter
-
-                        active.run context arguments cancellation
+                        if context.isChild || context.settings.mode = PermissionMode.Plan then
+                            adapter.run context arguments cancellation
+                        else
+                            HookRunner.runTool (options.hooks ()) adapter context arguments cancellation
             }
 
         let build skills external =
             {
-                adapters = files @ [ web ] @ skills @ external |> List.map decorate
+                adapters = options.fileRead :: web :: (skills @ external) |> List.map decorate
                 shell =
                     Some(fun caps ->
                         ShellTool.forSession options.shell options.shellEnvironment options.allowUnsandboxed caps
@@ -215,11 +203,11 @@ module internal ToolSet =
                                 | Error reason -> return Error reason
                                 | Ok(mounts, mcpNotices) ->
                                     return
-                                        SkillTool.withGuide
+                                        SkillTool.create
                                             options.providerName
                                             options.profileNames
                                             (mounts |> List.map (fst >> _.prefix))
-                                            options.skillDirectories
+                                            (Path.Combine(options.directory, "skills"))
                                         |> Result.bind (fun (skill, skillNotices) ->
                                             validate
                                                 {
@@ -362,7 +350,6 @@ module internal ToolSet =
                             {
                                 snapshot = fun () -> (read ()).snapshot
                                 getNotices = fun () -> (read ()).notices
-                                fileTracker = tracker
                                 loadedMcp = fun () -> (read ()).mounts |> Map.keys |> Seq.toList
                                 reload = fun host -> reload (Some host)
                                 close = fun () -> closing.Value

@@ -41,7 +41,6 @@ type TerminalCapabilities =
         KeyboardFlags: int option
         /// DECRQM setting for color palette update notifications (mode 2031).
         ColorUpdateMode: ModeSetting option
-        SynchronizedOutput: bool
         RemoteSession: bool
         Multiplexed: bool
         KittyGraphics: bool
@@ -57,7 +56,6 @@ type TerminalCapabilities =
             Foreground = None
             KeyboardFlags = None
             ColorUpdateMode = None
-            SynchronizedOutput = false
             RemoteSession = false
             Multiplexed = false
             KittyGraphics = false
@@ -276,7 +274,9 @@ module TerminalCapabilities =
             }
 
     let internal resolveOutput environment (capabilities: TerminalCapabilities) =
-        let options = output environment capabilities.SynchronizedOutput capabilities.Name
+        let options =
+            output environment capabilities.Output.SynchronizedOutput capabilities.Name
+
         withGraphics environment { capabilities with Output = options }
 
     let internal environment (device: ITerminalDevice) environment =
@@ -379,7 +379,10 @@ module TerminalCapabilities =
             }
         | ModeReport(2026, setting) ->
             { current with
-                SynchronizedOutput = setting = ModeSetting.Enabled || setting = ModeSetting.Disabled
+                Output =
+                    { current.Output with
+                        SynchronizedOutput = setting = ModeSetting.Enabled || setting = ModeSetting.Disabled
+                    }
             }
         | TerminalName name -> { current with Name = name }
         | CellPixelSize(width, height) ->

@@ -114,17 +114,12 @@ module internal GroupProjection =
 module internal GroupCommands =
     open GroupProjection
 
-    let private coreOrder =
-        function
-        | GroupOrder.Parallel -> Galatea.Agent.GroupOrder.Parallel
-        | GroupOrder.Serial -> Galatea.Agent.GroupOrder.Serial
-
     let private coreDispatch =
         function
         | GroupDispatch.NoteOnly -> Galatea.Agent.GroupDispatch.NoteOnly
         | GroupDispatch.Coordinator -> Galatea.Agent.GroupDispatch.Coordinator
-        | GroupDispatch.All order -> Galatea.Agent.GroupDispatch.All(coreOrder order)
-        | GroupDispatch.Handles(names, order) -> Galatea.Agent.GroupDispatch.Handles(names, coreOrder order)
+        | GroupDispatch.All -> Galatea.Agent.GroupDispatch.All
+        | GroupDispatch.Handles names -> Galatea.Agent.GroupDispatch.Handles names
 
     let private get (host: Host) group =
         host.GetGroup(GroupId group) |> ofOption "Group is unavailable."

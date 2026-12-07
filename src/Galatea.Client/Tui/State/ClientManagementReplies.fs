@@ -21,7 +21,6 @@ module internal ClientManagementReplies =
         finish id (fun pending state ->
             PanelRouter.replyWithFocus
                 pending
-                id
                 (fun panel ->
                     match reply with
                     | WorktreeReply.Reclaimed _ ->
@@ -62,7 +61,6 @@ module internal ClientManagementReplies =
                             Some("Deleted preset " + name)
 
                     { panel with
-                        request = None
                         notice = Option.map PanelNotice.Info message
                         state =
                             PanelPage.GroupEditor(
@@ -80,23 +78,17 @@ module internal ClientManagementReplies =
                     match reply with
                     | GroupPresetReply.Saved preset ->
                         { panel with
-                            request = None
                             notice = Some(PanelNotice.Info("Saved preset " + preset.name))
                         }
-                    | _ -> { panel with request = None }
+                    | _ -> panel
                 | _ -> panel
 
-            PanelRouter.reply pending id apply state, [])
+            PanelRouter.reply pending apply state, [])
 
     let profileReply id reply =
         finish id (fun pending next ->
             let complete update =
-                PanelRouter.reply pending id (fun panel ->
-                    update
-                        { panel with
-                            request = None
-                            notice = None
-                        })
+                PanelRouter.reply pending (fun panel -> update { panel with notice = None })
 
             let updateList update =
                 PanelRouter.map (fun panel ->
@@ -160,7 +152,7 @@ module internal ClientManagementReplies =
 
                 complete update next, []
             | ProfileReply.Found profile ->
-                let active = next.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+                let active = next.panel |> Option.exists (PanelRouter.matchesRequest pending)
 
                 let loaded =
                     complete
@@ -208,8 +200,7 @@ module internal ClientManagementReplies =
                                               } -> original = name
                     | _ -> false
 
-                let changed =
-                    PanelRouter.complete pending id next |> updateList (List.filter ((<>) name))
+                let changed = next |> updateList (List.filter ((<>) name))
 
                 let changed =
                     { changed with
@@ -228,8 +219,8 @@ module internal ClientManagementReplies =
     let hostStatus id status =
         finish id (fun pending next ->
             match pending.request with
-            | Request.HostStatus(_, cursor, size) when PanelRouter.exists (PanelRouter.matchesRequest pending id) next ->
-                let accepted = PanelRouter.acceptHostStatus pending id cursor.IsSome status next
+            | Request.HostStatus(_, cursor, size) when PanelRouter.exists (PanelRouter.matchesRequest pending) next ->
+                let accepted = PanelRouter.acceptHostStatus pending cursor.IsSome status next
 
                 match status.cursor with
                 | None -> accepted, []
@@ -418,7 +409,7 @@ module internal ClientManagementReplies =
                         | ActiveSurface.Group _ -> next.active
                     lastSession = id
                     groupReturn = None
-                    conversations = next.conversations.Add(id, draft next workdir)
+                    conversations = next.conversations.Add(id, ClientConversations.fresh workdir)
                     interaction =
                         { next.interaction with
                             focusIntent = FocusIntent.Composer
@@ -442,15 +433,9 @@ module internal ClientManagementReplies =
 
     let deleted id session count (state: ClientSnapshot) =
         let next =
-            match state.pending.TryFind id with
-            | Some pending ->
-                PanelRouter.complete
-                    pending
-                    id
-                    { state with
-                        pending = state.pending.Remove id
-                    }
-            | None -> state
+            { state with
+                pending = state.pending.Remove id
+            }
 
         let next, interrupted = removeSessions session next
 
@@ -460,15 +445,14 @@ module internal ClientManagementReplies =
             }
 
         match next.panel with
-        | Some {
-                   state = PanelPage.Hub browser
-                   request = None
-               } when next.connected ->
+        | Some({ state = PanelPage.Hub browser } as panel) when
+            next.connected && (PanelRouter.activeRequest next panel).IsNone
+            ->
             let query = HubModel.query browser
             let id, next = requestId next
 
             let next, refreshed =
-                sendRequest RequestContext.Default (Request.Sessions(id, query)) next
+                sendPanelRequest RequestContext.Default (Request.Sessions(id, query)) next
 
             next, interrupted @ refreshed
         | _ -> next, interrupted

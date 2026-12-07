@@ -140,15 +140,13 @@ module ClientChrome =
             | None -> (ClientState.conversation state).session |> Option.exists sessionWaiting)
 
     let internal historyProgress (state: ClientSnapshot) =
-        let view = ClientState.conversation state
-
         selected state
         |> Option.filter (fun snapshot ->
             state.connected
             && state.hostInstance = Some snapshot.instance
             && ClientState.missingHead snapshot state)
         |> Option.map (fun _ ->
-            if view.historyRequest.IsSome then
+            if (ClientRequests.historyRead state.selected state).IsSome then
                 false, "Syncing", "Loading saved messages."
             else
                 true, "History gap", "History: incomplete; reload history to retry.")

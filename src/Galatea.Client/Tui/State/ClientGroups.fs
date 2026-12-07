@@ -13,14 +13,11 @@ module internal ClientGroups =
 
     let private empty snapshot =
         {
-            order = GroupOrder.Parallel
             note = false
             snapshot = snapshot
             answerOptions = Map.empty
             messages = Map.empty
-            streams = Map.empty
             syncedThrough = 0L
-            historyRequest = None
         }
 
     let private change cid transform (state: ClientSnapshot) =
@@ -64,13 +61,6 @@ module internal ClientGroups =
                 groupDirectory = state.groupDirectory.Add(id, entry)
                 groupRead = read
             }
-
-    let private canStream (member_: GroupMember) =
-        not member_.muted
-        && member_.turn_active = Some true
-        && match member_.state with
-           | Some(SessionRunState.Running | SessionRunState.Waiting) -> true
-           | _ -> false
 
     let private settleQuestions cid settled (state: ClientSnapshot) =
         let keep group sid question =
@@ -135,9 +125,6 @@ module internal ClientGroups =
 
         let previous = state.groupView cid
 
-        let streamingMembers =
-            snapshot.members |> List.filter canStream |> List.map _.session_id |> Set.ofList
-
         let questions members =
             members
             |> List.choose (fun (member_: GroupMember) ->
@@ -166,9 +153,6 @@ module internal ClientGroups =
                     { snapshot with
                         latest_seq = max view.snapshot.latest_seq snapshot.latest_seq
                     }
-                streams =
-                    view.streams
-                    |> Map.filter (fun sessionId _ -> streamingMembers.Contains sessionId)
             }
 
         updateDirectory cid (GroupDirectoryEntry.Viewed view) state
@@ -267,24 +251,27 @@ module internal ClientGroups =
     let historyFailure cid (state: ClientSnapshot) =
         state.feedback.conditions.TryFind(operationOwner cid ClientOperation.GroupHistory)
 
+    let historyPending cid (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            match pending.request with
+            | Request.Group(_, GroupRequest.History(group, _)) -> group = cid
+            | _ -> false)
+
     let catchUp cid (state: ClientSnapshot) =
         match state.groupView cid with
         | Some view when
             state.connected
             && desiredGroupSubscription state = Some cid
-            && view.historyRequest.IsNone
+            && not (historyPending cid state)
             && view.syncedThrough < view.snapshot.latest_seq
             ->
             let id, next = requestId state
 
             let next =
-                change
-                    cid
-                    (fun view -> { view with historyRequest = Some id })
-                    { next with
-                        feedback =
-                            ClientFeedback.resolve (operationOwner cid ClientOperation.GroupHistory) next.feedback
-                    }
+                { next with
+                    feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupHistory) next.feedback
+                }
 
             sendBackground
                 cid
@@ -301,7 +288,6 @@ module internal ClientGroups =
                 { state.interaction with
                     focusIntent = FocusIntent.Composer
                 }
-            groupOpenVersion = state.groupOpenVersion + 1L
             groupReturn = None
             feedback =
                 { state.feedback with
@@ -324,14 +310,27 @@ module internal ClientGroups =
         state |> PanelRouter.openPanel (editorPanel view.snapshot), []
 
     let openGroup cid (state: ClientSnapshot) =
+        let state =
+            match state.groupSubscription with
+            | GroupSubscription.Requested group when
+                group = cid
+                && not (
+                    state.pending
+                    |> Map.exists (fun _ pending ->
+                        match pending.request with
+                        | Request.Group(_, GroupRequest.Subscribe(Some pendingGroup)) -> pendingGroup = cid
+                        | _ -> false)
+                )
+                ->
+                { state with
+                    groupSubscription = GroupSubscription.Inactive
+                }
+            | _ -> state
+
         if (state.groupView cid).IsSome then
             show cid state |> catchUp cid
         elif state.connected && not (deleted cid state) then
-            { state with
-                groupOpenVersion = state.groupOpenVersion + 1L
-            }
-            |> PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Loading cid)),
-            []
+            PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Loading cid)) state, []
         else
             state, []
 
@@ -371,13 +370,6 @@ module internal ClientGroups =
                 }
         | _ -> state, []
 
-    let leaveSubscription group state =
-        let next = { state with subscribedGroup = None }
-
-        match group with
-        | Some cid -> change cid (fun view -> { view with streams = Map.empty }) next
-        | None -> next
-
     let private mergeMessage (message: GroupMessage) (view: GroupView) =
         { view with
             messages = view.messages.Add(message.seq, message)
@@ -387,21 +379,19 @@ module internal ClientGroups =
                 }
         }
 
-    let private receiveMessage cid (message: GroupMessage) state =
+    let private receiveMessage (message: GroupMessage) state =
+        let cid = message.group_id
+
         if desiredGroupSubscription state = Some cid then
             change
                 cid
                 (fun view ->
                     let caughtUp =
                         state.subscribedGroup = Some cid
-                        && view.historyRequest.IsNone
+                        && not (historyPending cid state)
                         && view.syncedThrough >= view.snapshot.latest_seq
 
                     { mergeMessage message view with
-                        streams =
-                            message.sender.sessionId
-                            |> Option.map view.streams.Remove
-                            |> Option.defaultValue view.streams
                         syncedThrough =
                             if caughtUp then
                                 max view.syncedThrough message.seq
@@ -412,9 +402,9 @@ module internal ClientGroups =
         else
             state
 
-    let private receiveHistory id (page: GroupHistory) (state: ClientSnapshot) =
+    let private receiveHistory (page: GroupHistory) (state: ClientSnapshot) =
         match state.groupView page.group_id with
-        | Some view when view.historyRequest = Some id ->
+        | Some view ->
             let cursor =
                 page.next_after
                 |> Option.orElseWith (fun () -> page.messages |> List.tryLast |> Option.map _.seq)
@@ -425,7 +415,6 @@ module internal ClientGroups =
                     page.group_id
                     (fun view ->
                         { List.fold (fun current message -> mergeMessage message current) view page.messages with
-                            historyRequest = None
                             syncedThrough = max view.syncedThrough cursor
                         })
                     state
@@ -434,48 +423,7 @@ module internal ClientGroups =
                 catchUp page.group_id next
             else
                 next, []
-        | _ -> state, []
-
-    let private receiveDelta cid sessionId handle (text: string) state =
-        let append (view: GroupView) =
-            if
-                view.snapshot.members
-                |> List.exists (fun m -> m.session_id = sessionId && canStream m)
-            then
-                let previous =
-                    view.streams.TryFind sessionId
-                    |> Option.defaultWith (fun () ->
-                        {
-                            handle = handle
-                            text = ClientText.ofString ""
-                            utf8Bytes = 0L
-                        })
-
-                let remaining = GroupLimits.maximumContentBytes - previous.utf8Bytes
-
-                let suffix = UnicodeText.prefixUtf8Bytes remaining text
-
-                if suffix = "" then
-                    view
-                else
-                    { view with
-                        streams =
-                            view.streams.Add(
-                                sessionId,
-                                {
-                                    handle = handle
-                                    text = ClientText.append suffix previous.text
-                                    utf8Bytes = previous.utf8Bytes + int64 (Encoding.UTF8.GetByteCount suffix)
-                                }
-                            )
-                    }
-            else
-                view
-
-        if desiredGroupSubscription state = Some cid then
-            change cid append state
-        else
-            state
+        | None -> state, []
 
     let private messageEntry (message: GroupMessage) =
         {
@@ -504,52 +452,11 @@ module internal ClientGroups =
                 entries, lazy (entries |> List.map (fun entry -> entry.id, entry) |> Map.ofList)
         )
 
-    let private streamPrefix = "group-stream:"
+    let tryEntry (view: GroupView) entryId =
+        let _, byId = historyEntries view.messages
+        byId.Value.TryFind entryId
 
-    let private streamEntry id (stream: GroupStream) text =
-        {
-            id = id
-            kind = TranscriptKind.AssistantMessage
-            summary = TranscriptSummary.plain ("@" + stream.handle)
-            text = text
-            readFailed = false
-            state = ItemState.Streaming
-            complete = false
-            expanded = true
-        }
-
-    let tryStream (view: GroupView) (entryId: string) =
-        if entryId.StartsWith(streamPrefix, StringComparison.Ordinal) then
-            view.streams.TryFind(entryId.Substring streamPrefix.Length)
-        else
-            None
-
-    let tryEntry (view: GroupView) includeBody entryId =
-        match tryStream view entryId with
-        | Some stream ->
-            let text =
-                if includeBody then
-                    ClientText.materialize stream.text
-                else
-                    ""
-
-            Some(streamEntry entryId stream text)
-        | None ->
-            let _, byId = historyEntries view.messages
-            byId.Value.TryFind entryId
-
-    let entries (view: GroupView) =
-        let entries, _ = historyEntries view.messages
-
-        if view.streams.IsEmpty then
-            entries
-        else
-            [
-                yield! entries
-                for KeyValue(sid, stream) in
-                    view.streams |> Seq.sortBy (fun (KeyValue(sid, stream)) -> stream.handle, sid) do
-                    yield streamEntry (streamPrefix + sid) stream (ClientText.materialize stream.text)
-            ]
+    let entries (view: GroupView) = historyEntries view.messages |> fst
 
     let eligible (member_: GroupMember) =
         not member_.muted
@@ -603,7 +510,7 @@ module internal ClientGroups =
             |> Seq.distinct
             |> Seq.toList
 
-        let all () = Ok(GroupDispatch.All view.order)
+        let all () = Ok GroupDispatch.All
 
         if note || view.note then
             Ok GroupDispatch.NoteOnly
@@ -618,7 +525,7 @@ module internal ClientGroups =
                 with
                 | Some m when eligible m -> Ok m.handle
                 | _ -> Error("Unavailable member @" + name))
-            |> Result.map (fun handles -> GroupDispatch.Handles(handles, view.order))
+            |> Result.map GroupDispatch.Handles
         else
             match coordinator with
             | Some m when eligible m -> Ok GroupDispatch.Coordinator
@@ -638,26 +545,8 @@ module internal ClientGroups =
             coordinator
             |> Option.map (fun member_ -> "→ @" + member_.handle)
             |> Option.defaultValue ""
-        | Ok(GroupDispatch.All order) ->
-            $"→ @all ({(view.snapshot.members |> List.filter eligible |> List.length)}) · {order.key}"
-        | Ok(GroupDispatch.Handles(names, order)) -> "→ @" + String.concat ", @" names + " · " + order.key
-
-    let toggleOrder (state: ClientSnapshot) =
-        match state.activeGroup with
-        | Some view ->
-            change
-                view.snapshot.group_id
-                (fun v ->
-                    { v with
-                        order =
-                            if v.order = GroupOrder.Parallel then
-                                GroupOrder.Serial
-                            else
-                                GroupOrder.Parallel
-                    })
-                state,
-            []
-        | None -> state, []
+        | Ok GroupDispatch.All -> $"→ @all ({(view.snapshot.members |> List.filter eligible |> List.length)})"
+        | Ok(GroupDispatch.Handles names) -> "→ @" + String.concat ", @" names
 
     let toggleNote (state: ClientSnapshot) =
         match state.activeGroup with
@@ -707,15 +596,6 @@ module internal ClientGroups =
 
     let fail id request reason (state: ClientSnapshot) =
         match request with
-        | GroupRequest.History(cid, _) ->
-            change
-                cid
-                (fun view ->
-                    if view.historyRequest = Some id then
-                        { view with historyRequest = None }
-                    else
-                        view)
-                state
         | GroupRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
         | GroupRequest.List _ ->
             { state with
@@ -726,7 +606,6 @@ module internal ClientGroups =
 
     let disconnected (state: ClientSnapshot) =
         { state with
-            subscribedGroup = None
             groupRead = None
             groupDirectory =
                 state.groupDirectory
@@ -734,12 +613,6 @@ module internal ClientGroups =
                     match entry with
                     | GroupDirectoryEntry.Deleted -> false
                     | _ -> true)
-                |> Map.map (fun _ entry ->
-                    entry.mapView (fun view ->
-                        { view with
-                            historyRequest = None
-                            streams = Map.empty
-                        }))
         }
 
     let private delete cid (state: ClientSnapshot) =
@@ -769,7 +642,11 @@ module internal ClientGroups =
 
         let next =
             { updateDirectory cid GroupDirectoryEntry.Deleted state with
-                subscribedGroup = state.subscribedGroup |> Option.filter ((<>) cid)
+                groupSubscription =
+                    if state.subscribedGroup = Some cid then
+                        GroupSubscription.Requested cid
+                    else
+                        state.groupSubscription
                 groupReturn = state.groupReturn |> Option.filter (fun returning -> returning.groupId <> cid)
                 interaction =
                     { state.interaction with
@@ -920,8 +797,7 @@ module internal ClientGroups =
                     pending = state.pending.Remove id
                 }
 
-            let ownsPage = state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
-            let completed = PanelRouter.complete pending id next
+            let ownsPage = state.panel |> Option.exists (PanelRouter.matchesRequest pending)
 
             match pending.request, response with
             | Request.Group(_, GroupRequest.List(query, _)), GroupReply.Listed(summaries, nextCursor) ->
@@ -938,22 +814,26 @@ module internal ClientGroups =
                         RequestContext.Default
                         (Request.Group(id, GroupRequest.List(query, Some cursor)))
                         next
-            | _, GroupReply.History page -> receiveHistory id page completed
+            | Request.Group(_, GroupRequest.History(cid, _)), GroupReply.History page when page.group_id = cid ->
+                receiveHistory page next
             | _, GroupReply.Posted message ->
                 change
                     message.group_id
-                    (mergeMessage message)
-                    { completed with
-                        drafts = completed.drafts.Remove id
-                        feedback = ClientFeedback.resolve (requestOwner pending) completed.feedback
+                    // The receipt can arrive ahead of earlier broadcasts on the subscription.
+                    (fun view ->
+                        { view with
+                            messages = view.messages.Add(message.seq, message)
+                        })
+                    { next with
+                        drafts = next.drafts.Remove id
+                        feedback = ClientFeedback.resolve (requestOwner pending) next.feedback
                     },
                 []
-            | _, GroupReply.Deleted cid -> delete cid completed |> closeDeletedDetail cid, []
+            | _, GroupReply.Deleted cid -> delete cid next |> closeDeletedDetail cid, []
             | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved cid when not (deleted cid next) ->
                 next
-                |> PanelRouter.reply pending id (fun panel ->
+                |> PanelRouter.reply pending (fun panel ->
                     { panel with
-                        request = None
                         notice = None
                         state =
                             match next.groupView cid with
@@ -965,7 +845,7 @@ module internal ClientGroups =
                 not (deleted cid next)
                 ->
                 if ownsPage then
-                    completed
+                    next
                     |> PanelRouter.update (fun panel ->
                         { panel with
                             state = PanelPage.GroupEditor(GroupDetail.Loading cid)
@@ -973,21 +853,21 @@ module internal ClientGroups =
                         }),
                     []
                 else
-                    { completed with
+                    { next with
                         pending =
-                            completed.pending
+                            next.pending
                             |> Map.filter (fun _ pending ->
                                 match pending.request with
                                 | Request.Group(_, GroupRequest.List _) -> false
                                 | _ -> true)
                     }
                     |> list
-            | _ -> completed, []
+            | _ -> next, []
         | None -> state, []
 
     let receive notification (state: ClientSnapshot) =
         match notification with
-        | ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some snapshot))) when
+        | ServerFrame.Reply(id, HostReply.Group(GroupReply.Subscribed(Some snapshot))) when
             desiredGroupSubscription state = Some snapshot.group_id
             && not (deleted snapshot.group_id state)
             ->
@@ -997,7 +877,7 @@ module internal ClientGroups =
                 mergeSnapshot
                     snapshot
                     { state with
-                        subscribedGroup = Some cid
+                        groupSubscription = GroupSubscription.Confirmed cid
                         pending = state.pending.Remove id
                     }
 
@@ -1006,20 +886,19 @@ module internal ClientGroups =
                        state = PanelPage.GroupEditor(GroupDetail.Loading group)
                    } when group = cid -> show cid next |> catchUp cid
             | _ -> catchUp cid next
-        | ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed None)) when
+        | ServerFrame.Reply(id, HostReply.Group(GroupReply.Subscribed None)) when
             (desiredGroupSubscription state).IsNone
             ->
             { state with
-                subscribedGroup = None
+                groupSubscription = GroupSubscription.Inactive
                 pending = state.pending.Remove id
             },
             []
-        | ServerFrame.Reply(HostReply.Group(id, response)) -> reply id response state
+        | ServerFrame.Reply(id, HostReply.Group(response)) -> reply id response state
         | ServerFrame.Event(HostEvent.GroupUpdated snapshot) when (state.groupView snapshot.group_id).IsSome ->
             mergeSnapshot snapshot state, []
         | ServerFrame.Event(HostEvent.GroupDeleted cid) -> delete cid state |> closeDeletedDetail cid, []
-        | ServerFrame.Event(HostEvent.GroupMessage(cid, _, _, message)) -> receiveMessage cid message state, []
-        | ServerFrame.Event(HostEvent.GroupDelta(cid, sid, handle, text)) -> receiveDelta cid sid handle text state, []
+        | ServerFrame.Event(HostEvent.GroupMessage message) -> receiveMessage message state, []
         | _ -> state, []
 
     let settleAnswer cid sid question (state: ClientSnapshot) =

@@ -12,7 +12,6 @@ type Running =
     {
         Child: Process
         Completion: Task<int>
-        Stop: unit -> unit
         Close: unit -> Task<unit>
     }
 
@@ -95,7 +94,6 @@ let start (info: ProcessStartInfo) =
     {
         Child = child
         Completion = completion
-        Stop = stop
         Close =
             fun () ->
                 task {

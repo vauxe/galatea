@@ -200,6 +200,12 @@ module internal StoreMessages =
             (fun reader -> readStoredMessage reader, text reader 7)
         |> List.tryHead
 
+    let replayReceipt transaction session (request: ClientRequest) =
+        match byClientId transaction session request.id with
+        | Some(stored, digest) when digest = Some request.digest -> Ok(Some stored)
+        | Some _ -> Error "This request ID was already used for different content."
+        | None -> Ok None
+
     let validHead transaction (SessionId id) head =
         head
         |> Option.forall (fun (MessageId message) ->

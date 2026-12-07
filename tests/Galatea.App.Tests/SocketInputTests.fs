@@ -147,9 +147,7 @@ let private subscriptionHandoff () =
                         created_at = 0L
                     }
 
-                ServerFrame.Event(
-                    HostEvent.GroupMessage(group, message.sender.sessionId, message.sender.handle, message)
-                )
+                ServerFrame.Event(HostEvent.GroupMessage message)
 
             use transport = SocketInput.create directory 1 ignore stop.Token
 
@@ -192,8 +190,8 @@ let private subscriptionHandoff () =
                 )
 
             try
-                let! path = ready directory running
-                let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
+                let! _ = ready directory running
+                let! attached = SocketClientConnection.AttachRunning(directory, stop.Token)
                 let client = attached |> ok
 
                 let read () =
@@ -219,7 +217,7 @@ let private subscriptionHandoff () =
 
                     for expected in
                         [
-                            ServerFrame.Reply(HostReply.Group("sub", GroupReply.Subscribed(Some(snapshot group))))
+                            ServerFrame.Reply("sub", HostReply.Group(GroupReply.Subscribed(Some(snapshot group))))
                             posted group
                             ServerFrame.Event(
                                 HostEvent.GroupUpdated
@@ -286,9 +284,9 @@ let private integration =
                         Expect.isTrue (File.Exists path) "discovery leaves replacement to the socket owner"
 
                         let inode () =
-                            match BackendDiscovery.verifySocket directory path |> ok with
-                            | Some(struct (inode, _)) -> inode
-                            | None -> failtest "expected a private socket at the published path"
+                            match Galatea.UnixFileStatus.pathStatus path with
+                            | Some status -> status.inode
+                            | None -> failtest "expected a socket at the published path"
 
                         let stale = inode ()
                         let staging = BackendDiscovery.prepareSocketStaging path |> ok
@@ -664,7 +662,7 @@ let private integration =
 
                                         Expect.equal
                                             subscribed
-                                            (ServerFrame.Reply(HostReply.Subscribed("detail", Some id)))
+                                            (ServerFrame.Reply("detail", HostReply.Subscribed(Some id)))
                                             "receipt first"
 
                                         let detail () =
@@ -819,7 +817,7 @@ let private integration =
                                     match request with
                                     | Request.QuitAgent id ->
                                         stop.Cancel()
-                                        return ServerFrame.Reply(HostReply.Quitting id)
+                                        return ServerFrame.Reply(id, HostReply.Quitting)
                                     | _ ->
                                         entered.SetResult()
                                         do! Task.Delay(Timeout.Infinite, cancellation)
@@ -854,7 +852,7 @@ let private integration =
 
                         Expect.contains
                             replies
-                            (ServerFrame.Reply(HostReply.Quitting "quit"))
+                            (ServerFrame.Reply("quit", HostReply.Quitting))
                             "quit reply reaches its requester"
 
                         Expect.contains replies (ServerFrame.Event HostEvent.Stopping) "shutdown is announced"
@@ -1226,7 +1224,7 @@ let private integration =
                                                         |> Option.defaultWith (fun () -> failtest "connection ended")
                                                         |> ok
                                                     with
-                                                    | ServerFrame.Reply(HostReply.Subscribed("sub", Some _)) ->
+                                                    | ServerFrame.Reply("sub", HostReply.Subscribed(Some _)) ->
                                                         subscribed <- true
                                                     | other -> do! apply (ClientEvent.Received other)
 
@@ -1315,15 +1313,14 @@ let private integration =
 
                 }
 
-            testCaseTask "an admitted socket stays counted while its disconnected side question cleans up" (fun () ->
+            testCaseTask "side requests share a capacity and keep their socket counted through cleanup" (fun () ->
                 withDirectory "socket-cleanup-" (fun directory ->
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                         use transport = SocketInput.create directory 2 ignore stop.Token
 
-                        let started =
-                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                        let mutable started = 0
 
                         let cancelling =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1337,9 +1334,9 @@ let private integration =
                                     use _registration =
                                         cancellation.Register(fun () -> cancelling.TrySetResult() |> ignore)
 
-                                    started.SetResult()
+                                    Interlocked.Increment(&started) |> ignore
                                     do! finish.Task
-                                    return ServerFrame.Reply(HostReply.Quitting(Request.id request))
+                                    return ServerFrame.Reply(Request.id request, HostReply.Quitting)
                                 })
 
                         let server = transport.Run(handler)
@@ -1352,13 +1349,30 @@ let private integration =
                                         let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
                                         let! _ = receive reader stop.Token
 
-                                        do!
-                                            send
-                                                stream
-                                                (ClientProtocol.encode (Request.Btw("side", "session", "why?")))
-                                                stop.Token
+                                        for index in 1..8 do
+                                            let request = Request.Btw($"side-{index}", "session", "why?")
+                                            do! send stream (ClientProtocol.encode request) stop.Token
 
-                                        do! started.Task.WaitAsync stop.Token
+                                        let modelList =
+                                            Request.Settings("models", SettingsRequest.AvailableModels None)
+
+                                        let! rejection =
+                                            post stream reader "models" (ClientProtocol.encode modelList)
+
+                                        let error = rejection.GetProperty "error"
+
+                                        Expect.equal
+                                            (error.GetProperty("code").GetString())
+                                            "unavailable"
+                                            "shared cap"
+
+                                        Expect.equal
+                                            (error.GetProperty("text").GetString())
+                                            "This connection has too many pending requests."
+                                            "model-list overload has a request error"
+
+                                        Expect.equal (Volatile.Read(&started)) 8 "only eight handlers start"
+
                                         stream.Dispose()
                                         do! cancelling.Task.WaitAsync stop.Token
                                         Expect.equal transport.Clients 1 "release waits for side-question cleanup"

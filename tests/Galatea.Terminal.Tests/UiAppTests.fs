@@ -1152,6 +1152,7 @@ let tests =
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             let running = app.RunAsync cancellation.Token
                             let mutable callbackRan = false
+                            let mutable editorResultApplied = false
                             let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
 
                             do!
@@ -1164,7 +1165,7 @@ let tests =
                                                 app.Suspend(fun token ->
                                                     registration <- token.Register(fun () -> callbackRan <- true)
                                                     app.Stop()
-                                                    Task.FromResult ignore)
+                                                    Task.FromResult(fun () -> editorResultApplied <- true))
                                                 |> ignore)
 
                                             do! awaitRun running
@@ -1174,6 +1175,10 @@ let tests =
                                                 "run completion waits for the cancellation callback"
 
                                             Expect.equal device.Stops 1 "suspension restores the terminal once"
+
+                                            Expect.isFalse
+                                                editorResultApplied
+                                                "stopping discards a completed editor result"
                                         })
                                     (fun () ->
                                         task {
@@ -1764,7 +1769,7 @@ let tests =
                                             "OSC 11 background"
 
                                         Expect.equal app.Capabilities.KeyboardFlags (Some 0) "keyboard flags answered"
-                                        Expect.isTrue app.Capabilities.SynchronizedOutput "DECRPM answered"
+                                        Expect.isTrue app.Capabilities.Output.SynchronizedOutput "DECRPM answered"
                                         Expect.isTrue (device.Read _.AlternateScreen) "alternate screen"
 
                                         Expect.equal

@@ -1,13 +1,21 @@
 namespace Galatea.Agent
 
 open System
-open System.Runtime.ExceptionServices
 open System.Threading
 open StoreSql
 open StoreSessions
 
 [<AutoOpen>]
 module internal StoreFixture =
+    let listedSessions (store: Store) includeClosed session =
+        let rows, _ =
+            store.ListingPage(Set.empty, includeClosed, (fun _ -> true), session, None, None, None, 30)
+
+        rows |> List.map (fun (summary, _, _) -> summary)
+
+    let listedSession store (SessionId id) =
+        listedSessions store true (Some id) |> List.exactlyOne
+
     type Store with
         member store.SeedAgentChild(settings, parent, origin, prompt, now, context, ?id, ?autoClose) =
             let child = defaultArg id (SessionId(newId ()))
@@ -60,10 +68,6 @@ module internal StoreFixture =
             |> Result.defaultWith invalidOp
 
         member store.DeleteSeededSession id =
-            let ids = id :: (store.Descendants id |> List.map _.id)
-
-            match store.DeleteDirectories ids with
-            | Ok() -> store.DeleteRows(id, DateTimeOffset.UnixEpoch)
-            | Error failure ->
-                ExceptionDispatchInfo.Throw failure
-                raise failure
+            let deleted = store.DeleteRows id
+            store.ReclaimDeletedDirectories()
+            deleted

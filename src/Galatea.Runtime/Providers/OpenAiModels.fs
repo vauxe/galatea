@@ -130,3 +130,12 @@ module internal OpenAiModels =
         }
 
     let queryModels = queryModelsWith ProviderClient.http
+
+module internal ApiKeyModels =
+    let query (dialect: ApiKeyDialect) endpoint secret cancellation =
+        let baseUrl = ProviderKinds.apiBase dialect.kind endpoint
+
+        match dialect with
+        | ApiKeyDialect.Anthropic -> AnthropicModels.queryModels baseUrl secret cancellation
+        | ApiKeyDialect.OpenAi
+        | ApiKeyDialect.OpenAiCompat -> OpenAiModels.queryModels baseUrl secret cancellation

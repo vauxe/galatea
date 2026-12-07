@@ -33,13 +33,20 @@ let tests =
                     let entered = signal ()
                     use release = new ManualResetEventSlim()
 
+                    let mutable rewinding = None
+
                     use f =
                         fixture (fun config ->
                             { config with
-                                onSessionCleared =
-                                    fun _ ->
-                                        entered.SetResult()
-                                        Expect.isTrue (release.Wait within) "rewind publication released"
+                                publish =
+                                    fun event ->
+                                        config.publish event
+
+                                        match event with
+                                        | Event.SessionChanged id when rewinding = Some id ->
+                                            entered.SetResult()
+                                            Expect.isTrue (release.Wait within) "rewind publication released"
+                                        | _ -> ()
                             })
 
                     let session = createdIn f (settings PermissionMode.Ask)
@@ -47,6 +54,8 @@ let tests =
                     f.host.Runtime.IncrementStopBlocks session.id
                     f.host.Runtime.RecordToolOutcome(session.id, Outcome.Failed "fixture")
                     Expect.equal (f.host.SessionMetrics session.id) (1, 1) "established metrics"
+
+                    rewinding <- Some session.id
 
                     let rewind =
                         Task.Factory

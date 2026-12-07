@@ -125,7 +125,7 @@ let tests =
                                 cursor
 
                         let receive id data state =
-                            transition (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, data)))) state
+                            transition (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Sessions(data)))) state
                             |> fst
 
                         for attentionFirst in [ false; true ] do
@@ -318,17 +318,22 @@ let tests =
                             |> fst
                             |> updatePage (PanelAction.SetFieldText(FormField.HubQuery, "original"))
                             |> fst
+                            |> fun state ->
+                                { state with
+                                    pending =
+                                        state.pending
+                                        |> Map.filter (fun _ request ->
+                                            request.panelScope <> Some state.panel.Value.scope)
+                                }
                             |> PanelRouter.update (fun panel ->
-                                { ClientPanel.updateSessions
-                                      (HubModel.accept
-                                          { SessionsQuery.empty with
-                                              query = Some "original"
-                                          }
-                                          (SessionPage.create [] (Some "next"))
-                                          SessionIndex.Empty)
-                                      panel with
-                                    request = None
-                                })
+                                ClientPanel.updateSessions
+                                    (HubModel.accept
+                                        { SessionsQuery.empty with
+                                            query = Some "original"
+                                        }
+                                        (SessionPage.create [] (Some "next"))
+                                        SessionIndex.Empty)
+                                    panel)
 
                         let originalId = state.panel.Value.scope
                         let queued = ResizeArray<ClientAction>()
@@ -387,7 +392,10 @@ let tests =
                                 next, acc @ nextEffects)
 
                         Expect.isNonEmpty effects "the active page can query"
-                        Expect.isSome accepted.panel.Value.request "query belongs to the active page"
+
+                        Expect.isSome
+                            (PanelRouter.activeRequest accepted accepted.panel.Value)
+                            "query belongs to the active page"
 
                         state <- state |> act ClientAction.OpenAttention |> fst
 
@@ -586,6 +594,7 @@ let tests =
                             {
                                 state = opened
                                 panel = opened.panel.Value
+                                request = None
                                 terminalLink = None
                                 width = 76
                                 height = 24
@@ -995,10 +1004,8 @@ let tests =
                                 0L
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Sessions(
-                                            opened.panel.Value.request.Value,
-                                            (SessionPage.create [] (Some "30"))
-                                        )
+                                        (PanelRouter.activeRequest opened opened.panel.Value).Value,
+                                        HostReply.Sessions((SessionPage.create [] (Some "30")))
                                     )
                                 ))
                                 opened

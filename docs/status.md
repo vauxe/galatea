@@ -2,19 +2,20 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
-The current [client protocol](client.md) (version 4) returns whole Group directory summaries, adds `session.continue`, enforces tightened DTO shapes, and requires a four-byte minimum record-text window. Clients and hosts must use the same wire version. SQLite uses the version 2 storage baseline.
+The current [client protocol](client.md) (version 5) requires a matching client and host. SQLite uses the version 3 storage baseline.
 
 ## Compatibility
 
-- `galatea.sqlite` uses SQLite `user_version` 2 as the unified single-database store (combining Sessions with normalized workspace columns, messages, tasks with structured facts, managed worktrees, and Groups). Earlier v1 stores and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
+- `galatea.sqlite` uses SQLite `user_version` 3. Earlier and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
 - Legacy inline provider configurations must be converted to named `providers` entries.
+- Legacy permission rules and hook matchers referencing the removed `edit` or `write` tools no longer match any built-in tool; update existing `config.json` entries to match `read`, `shell`, or MCP tools as appropriate.
 
 ## Agent core
 
 - Sessions are never deleted automatically; remove a subtree explicitly with `galatea delete <session> [--force]` or `delete_session`.
 - The background host inherits its launch environment (including provider credentials), and a Session waiting for user input keeps the host alive indefinitely.
 - Real-model compaction handoff quality and cost are not yet qualified.
-- Concurrent tool batches bound in-flight leaf admissions per turn. Across turns, each queued background task retains its pending record and a waiter until a host execution slot opens or the task is cancelled. The host has no separate backlog limit.
+- Concurrent tool batches bound in-flight leaf admissions per turn. Across turns, the host queues admitted leaf tasks until an execution slot opens or the task is cancelled. The host has no separate backlog limit.
 
 ## Tools and providers
 
@@ -29,7 +30,7 @@ The current [client protocol](client.md) (version 4) returns whole Group directo
 
 TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets, the four-step setup wizard (`galatea setup` and `/setup`) with the 3×3 silhouette companion roster and `key_file` support, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI, Config wiring, and pinned `companions-v1` GitHub Release downloads (verified end-to-end against the public release in a tmux PTY). [Terminal client](terminal-client.md) defines the interaction contract. Real desktop terminal OAuth/resize runs and hardware GPU acceptance of the unified director and companion wiring remain pending.
 
-- Attached Group wakes settle as interrupted on startup recovery (cancelling any remaining serial suffix with an idempotent recovery notice) without automatically replaying turns that may have external side effects, while unstarted pending wakes resume cleanly. Open private children interrupted across a restart settle symmetrically through `RecoverPrivateChildren` (delivering unreported saved replies or one idempotent interruption report to their open on-branch parent via `parent_reported_id`). Startup also seals restored worktrees whose path falls outside the active host's managed worktree root, completes missing diff summaries on sealed local checkouts, and seals or auto-reclaims ownerless active checkouts; deleting a restored owner Session removes its local store record without touching the foreign checkout on disk.
+- Attached Group wakes settle as interrupted on startup recovery without automatically replaying turns that may have external side effects, while unstarted pending wakes resume cleanly. Open private children interrupted across a restart settle symmetrically through `RecoverPrivateChildren` (delivering unreported saved replies or one idempotent interruption report to their open on-branch parent via `parent_reported_id`). Startup also seals restored worktrees whose path falls outside the active host's managed worktree root, completes missing diff summaries on sealed local checkouts, and seals or auto-reclaims ownerless active checkouts; deleting a restored owner Session removes its local store record without touching the foreign checkout on disk.
 - `Group.List` paginates summaries under the 1 MiB wire frame budget. If a subscription contains a serialized `GroupSnapshot` that exceeds the frame limit, the transport replaces the reply with a `too_large` problem frame.
 - Session snapshots include the profile name and workspace state but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.
@@ -61,7 +62,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
 
-The Linux artifact gate opens the frozen v2 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+The Linux artifact gate opens the frozen v3 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
 
 Local Linux x64 / WSL2 measurements from one Release run:
 

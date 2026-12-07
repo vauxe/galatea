@@ -48,11 +48,11 @@ let tests =
 
                         for notification in
                             [
-                                ServerFrame.Reply(HostReply.Capabilities(id, QueryResponseFixtures.capabilities "s"))
+                                ServerFrame.Reply(id, HostReply.Capabilities(QueryResponseFixtures.capabilities "s"))
                                 ServerFrame.Reply(
+                                    id,
                                     HostReply.Accepted(
                                         AdmissionKind.Message,
-                                        id,
                                         "unexpected-session",
                                         "unexpected-input",
                                         1L

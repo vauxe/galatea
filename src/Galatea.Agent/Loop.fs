@@ -185,13 +185,6 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
 
         retryWait error jittered
 
-    /// A classifier verdict as a permission decision. A block or a failure opens a prompt.
-    let classified (verdict: Result<Verdict * Usage, string>) =
-        match verdict with
-        | Ok(Verdict.Allow, usage) -> Decision.Allow, Some usage
-        | Ok(Verdict.Block, usage) -> Decision.Ask, Some usage
-        | Error _ -> Decision.Ask, None
-
     let describeOutcome (task: TaskRecord) outcome =
         let (TaskId id) = task.id
         let header = Part.Text $"Task %s{id} (%s{task.name}) finished."

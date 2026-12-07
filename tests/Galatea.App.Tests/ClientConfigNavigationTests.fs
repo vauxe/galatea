@@ -30,8 +30,8 @@ let private complete provider models effects state =
 
     receive
         (ServerFrame.Reply(
+            id,
             HostReply.AvailableModels(
-                id,
                 {
                     provider = Some provider
                     models = models
@@ -100,7 +100,10 @@ let tests =
                             config ()
                             |> ClientConversations.change
                                 "draft"
-                                (ConversationState.modelChoice (BindingChoice.Explicit "gpt-6.2-astra"))
+                                (ConversationState.editDraft (fun draft ->
+                                    { draft with
+                                        model = Some "gpt-6.2-astra"
+                                    }))
 
                         Expect.equal
                             state.focusOrigin.key
@@ -575,7 +578,7 @@ let tests =
                             "persistent partial success outlives connection notice"
 
                         Expect.equal
-                            ((ClientState.conversation reconnected).Model(reconnected.sessions))
+                            (QueryResponseFixtures.model reconnected)
                             (Some "next")
                             "draft keeps selected model"
 
@@ -599,7 +602,7 @@ let tests =
 
                         let saved, _ =
                             receive
-                                (ServerFrame.Reply(HostReply.Settings(retryId, { settings with version = "saved" })))
+                                (ServerFrame.Reply(retryId, HostReply.Settings({ settings with version = "saved" })))
                                 retry
 
                         Expect.isFalse
@@ -627,7 +630,8 @@ let tests =
                         let bound, effects =
                             receive
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, bindId, "root", "control-" + bindId, 0L)
+                                    bindId,
+                                    HostReply.Accepted(AdmissionKind.Control, "root", "control-" + bindId, 0L)
                                 ))
                                 other
 
@@ -678,7 +682,10 @@ let tests =
                                     initial ()
                                     |> ClientConversations.change
                                         "draft"
-                                        (ConversationState.modelChoice (BindingChoice.Explicit "chat-override"))
+                                        (ConversationState.editDraft (fun draft ->
+                                            { draft with
+                                                model = Some "chat-override"
+                                            }))
 
                             let picker = openPicker state
 
@@ -690,6 +697,29 @@ let tests =
                                 "current provider and model"
 
                             Expect.isFalse (screen.Contains "Also save as default") "defaults save automatically"
+
+                    testCase "Model picker uses saved settings to discover models while the draft binding is unresolved"
+                    <| fun () ->
+                        let waiting, _ =
+                            update
+                                ClientEvent.LoadConfiguration
+                                { initial () with
+                                    projectDefaults = None
+                                }
+
+                        let picker, effects = act ClientAction.OpenModelSettings waiting
+                        let screen, _ = frame 84 24 ignore picker
+
+                        Expect.stringContains screen "Select model · Not set" "the draft binding is still unknown"
+                        Expect.isFalse (screen.Contains "echo · ✓") "the saved default is not an active binding"
+
+                        Expect.isTrue
+                            (requests effects
+                             |> List.exists (function
+                                 | Request.Settings(_, SettingsRequest.AvailableModels(Some provider)) ->
+                                     provider.value = "openai"
+                                 | _ -> false))
+                            "the saved provider remains a discovery hint"
 
                     testCase
                         "Reopening Model reuses a live catalog and highlights the discovered binding online and offline"
@@ -740,8 +770,8 @@ let tests =
                         let ready, _ =
                             receive
                                 (ServerFrame.Reply(
+                                    discoverId,
                                     HostReply.AvailableModels(
-                                        discoverId,
                                         {
                                             provider = Some "openai"
                                             models = [ discovered ]
@@ -840,7 +870,10 @@ let tests =
 
                         let openingBuffer, _, listBounds, dockBounds, _, y = layout opened
                         let openingRow = openingBuffer.RowText y
-                        Expect.isSome opened.panel.Value.request "the settings read is also in flight"
+
+                        Expect.isSome
+                            (PanelRouter.activeRequest opened opened.panel.Value)
+                            "the settings read is also in flight"
 
                         Expect.stringContains
                             openingRow
@@ -851,7 +884,10 @@ let tests =
 
                         let settingsReady =
                             receive
-                                (ServerFrame.Reply(HostReply.Settings(opened.panel.Value.request.Value, config)))
+                                (ServerFrame.Reply(
+                                    (PanelRouter.activeRequest opened opened.panel.Value).Value,
+                                    HostReply.Settings(config)
+                                ))
                                 opened
                             |> fst
 
@@ -970,7 +1006,10 @@ let tests =
 
                         let singleProvider =
                             receive
-                                (ServerFrame.Reply(HostReply.Settings(singleProvider.panel.Value.request.Value, config)))
+                                (ServerFrame.Reply(
+                                    (PanelRouter.activeRequest singleProvider singleProvider.panel.Value).Value,
+                                    HostReply.Settings(config)
+                                ))
                                 singleProvider
                             |> fst
 
@@ -1114,7 +1153,7 @@ let tests =
                         Expect.stringContains (screen unavailable) "Model settings unavailable." "failed settings"
 
                         let unconfigured, _ =
-                            receive (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured))) waiting
+                            receive (ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.unconfigured))) waiting
 
                         Expect.stringContains (screen unconfigured) "No providers configured." "no configuration"
                         Expect.isFalse ((screen unconfigured).Contains "Also save as default") "no dead toggle"
@@ -1123,8 +1162,11 @@ let tests =
                             initial ()
                             |> ClientConversations.change "draft" (fun view ->
                                 view
-                                |> ConversationState.modelChoice (BindingChoice.Explicit "private")
-                                |> ConversationState.effortChoice (BindingChoice.Explicit "bespoke"))
+                                |> ConversationState.editDraft (fun draft -> { draft with model = Some "private" })
+                                |> ConversationState.editDraft (fun draft ->
+                                    { draft with
+                                        effort = Change.Set "bespoke"
+                                    }))
                             |> openPicker
 
                         Expect.stringContains
@@ -1162,7 +1204,7 @@ let tests =
 
                         let removed, _ =
                             receive
-                                (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured)))
+                                (ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.unconfigured)))
                                 withEffort
 
                         let panel = removed.panel.Value
@@ -1187,7 +1229,7 @@ let tests =
                         let draft, effects = initial () |> openPicker |> act choose
                         Expect.equal draft.notice (Some "Saving default model…") "default write pending"
                         let id, _, _ = defaultSave effects
-                        let saved, _ = receive (ServerFrame.Reply(HostReply.Settings(id, settings))) draft
+                        let saved, _ = receive (ServerFrame.Reply(id, HostReply.Settings(settings))) draft
                         Expect.equal saved.notice (Some ClientFeedback.defaultsSavedNotice) "default write confirmed"
                         Expect.isSome (ClientFeedback.confirmationId saved.feedback) "confirmation severity"
                         let original = QueryResponseFixtures.snapshot "root"
@@ -1243,7 +1285,8 @@ let tests =
                         let accepted, _ =
                             receive
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                                 ))
                                 pending
 
@@ -1270,7 +1313,8 @@ let tests =
                         let accepted, effects =
                             receive
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                                 ))
                                 pending
 
@@ -1294,10 +1338,80 @@ let tests =
                             (Some "Applied to this chat; saving global default failed: version conflict")
                             "explicit partial success"
 
+                        Expect.equal (QueryResponseFixtures.model failed) (Some "next") "chat binding retained"
+                    testCase "Config owns Bind and preference saves confirmed in a choice picker"
+                    <| fun () ->
+                        let state =
+                            session ()
+                            |> apply (ClientAction.OpenPanel PanelKind.Settings)
+                            |> settlePanelRequests
+
+                        let scope = state.panel.Value.scope
+
+                        let confirm field (value: SettingChoice) state =
+                            state
+                            |> apply (ClientAction.OpenSettingChoice field)
+                            |> choice (ChoicePickerAction.Confirm value.key)
+
+                        let expectSaving (pending: ClientSnapshot) =
+                            Expect.equal pending.panel.Value.scope scope "returns to the originating Config"
+                            let screen, _ = frame 110 40 ignore pending
+                            Expect.stringContains screen "Saving…" "Config shows progress"
+
+                        let expectFailure (failed: ClientSnapshot) =
+                            Expect.equal failed.panel.Value.scope scope "failure stays in Config"
+
+                            Expect.equal
+                                failed.panel.Value.notice
+                                (Some(PanelNotice.Attention "refused"))
+                                "panel notice"
+
+                        let bindingState, effects =
+                            confirm
+                                (FormField.SettingsRow SettingsRowId.SessionPermissionMode)
+                                (SettingChoice.Permission SessionPermissionMode.Bypass)
+                                state
+
+                        let id, _ = binding effects
+
                         Expect.equal
-                            ((ClientState.conversation failed).Model(failed.sessions))
-                            (Some "next")
-                            "chat binding retained"
+                            (PanelRouter.activeRequest bindingState bindingState.panel.Value)
+                            (Some id)
+                            "owned Bind"
+
+                        expectSaving bindingState
+                        refuse id "refused" bindingState |> fst |> expectFailure
+
+                        let saving, effects =
+                            confirm FormField.Theme (SettingChoice.Theme ClientTheme.Light) state
+
+                        let id =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.SavePreferences(id, _) -> Some id
+                                | _ -> None)
+
+                        Expect.equal
+                            saving.preferencesPending.Value.origin
+                            (PreferenceSaveOrigin.Config(Some scope))
+                            "owned save"
+
+                        expectSaving saving
+
+                        update (ClientEvent.PreferencesSaved(id, Error "refused")) saving
+                        |> fst
+                        |> expectFailure
+
+                        let picker = saving |> apply (ClientAction.OpenSettingChoice FormField.Theme)
+                        let rejected, effects = choice (ChoicePickerAction.Confirm "dark") picker
+                        Expect.isEmpty effects "busy preferences refuse a second save"
+                        Expect.equal rejected.panel.Value.scope picker.panel.Value.scope "picker remains open"
+
+                        Expect.equal
+                            rejected.panel.Value.notice
+                            (Some(PanelNotice.Attention "Choice not applied. Retry after the current save."))
+                            "picker shows the refusal"
+
                     testCase "Permission mode writes the default only after Bind and preserves rules"
                     <| fun () ->
                         let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
@@ -1330,7 +1444,8 @@ let tests =
                         let accept id state =
                             receive
                                 (ServerFrame.Reply(
-                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                    id,
+                                    HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                                 ))
                                 state
 
@@ -1441,16 +1556,13 @@ let tests =
                         let state = config () |> openPicker
                         let pending, effects = act choose state
 
-                        Expect.equal
-                            ((ClientState.conversation pending).Model(pending.sessions))
-                            (Some "next")
-                            "draft updates immediately"
+                        Expect.equal (QueryResponseFixtures.model pending) (Some "next") "draft updates immediately"
 
                         let id, _, _ = defaultSave effects
                         let failed, _ = refuse id "disk full" pending
 
                         Expect.equal
-                            ((ClientState.conversation failed).Model(failed.sessions))
+                            (QueryResponseFixtures.model failed)
                             (Some "next")
                             "failed save keeps draft binding"
 
@@ -1557,12 +1669,15 @@ let tests =
                                         state
                                         |> ClientConversations.change "draft" (fun view ->
                                             view
-                                            |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-5.4")
-                                            |> ConversationState.effortChoice (BindingChoice.Explicit "low"))
+                                            |> ConversationState.editDraft (fun draft ->
+                                                { draft with model = Some "gpt-5.4" })
+                                            |> ConversationState.editDraft (fun draft ->
+                                                { draft with effort = Change.Set "low" }))
 
                                 let state =
                                     if connected then
                                         ClientState.querySettings
+                                            None
                                             RequestContext.Default
                                             (SettingsRequest.Update(
                                                 settings.version,
@@ -1596,16 +1711,13 @@ let tests =
                                         (confirmed.feedback.conditions.ContainsKey owner)
                                         "the stale refusal is cleared"
 
-                                let draft = ClientState.conversation confirmed
+                                let binding = (ClientState.conversation confirmed).binding
 
-                                match value with
-                                | SettingChoice.Permission mode ->
+                                match value, binding with
+                                | SettingChoice.Permission mode, Conversation.Draft draft ->
                                     Expect.equal draft.setup.permissionMode (Some mode) "mode is applied to the draft"
-                                | SettingChoice.Effort effort ->
-                                    Expect.equal
-                                        draft.effortChoice
-                                        (BindingChoice.Explicit effort)
-                                        "effort is applied to the draft"
+                                | SettingChoice.Effort effort, Conversation.Draft draft ->
+                                    Expect.equal draft.effort (Change.Set effort) "effort is applied to the draft"
                                 | _ -> failtest "Expected a chat default choice"
 
                                 Expect.isEmpty (requests effects) "no additional host request"
@@ -1668,7 +1780,7 @@ let tests =
                         let completeSave save state =
                             let pending, effects = save state
                             let id, _, _ = defaultSave effects
-                            receive (ServerFrame.Reply(HostReply.Settings(id, settings))) pending |> fst
+                            receive (ServerFrame.Reply(id, HostReply.Settings(settings))) pending |> fst
 
                         for section, save, other, saveOther in
                             [
@@ -1701,6 +1813,7 @@ let tests =
 
                             let pending, _ =
                                 ClientState.querySettings
+                                    None
                                     RequestContext.Default
                                     (SettingsRequest.Update(
                                         settings.version,
@@ -1716,13 +1829,14 @@ let tests =
 
                                     receive
                                         (ServerFrame.Reply(
-                                            HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                            id,
+                                            HostReply.Accepted(AdmissionKind.Control, "root", "control-" + id, 0L)
                                         ))
                                         applied
                                     |> fst
                                 else
                                     Expect.equal
-                                        ((ClientState.conversation applied).Model(applied.sessions))
+                                        (QueryResponseFixtures.model applied)
                                         (Some "next")
                                         "draft applied before busy save refusal"
 
@@ -1763,10 +1877,7 @@ let tests =
                                 Expect.equal patch.model (Some "next") "session binding"
                                 Expect.equal selected.pending[id].context RequestContext.Default "no default to save"
                             else
-                                Expect.equal
-                                    ((ClientState.conversation selected).Model(selected.sessions))
-                                    (Some "next")
-                                    "draft binding"
+                                Expect.equal (QueryResponseFixtures.model selected) (Some "next") "draft binding"
 
                             Expect.isFalse
                                 (requests effects
@@ -1816,8 +1927,8 @@ let tests =
                                 "never Bind"
 
                             Expect.equal
-                                (ClientState.conversation selected).modelChoice
-                                before.modelChoice
+                                (ClientState.conversation selected).binding
+                                before.binding
                                 "explicit or live binding unchanged"
 
                             let id, _, sections = defaultSave effects
@@ -1838,8 +1949,8 @@ let tests =
                             let saved, _ =
                                 receive
                                     (ServerFrame.Reply(
+                                        id,
                                         HostReply.Settings(
-                                            id,
                                             { settings with
                                                 version = "new"
                                                 config =
@@ -1856,8 +1967,8 @@ let tests =
                                     selected
 
                             Expect.equal
-                                (ClientState.conversation saved).modelChoice
-                                before.modelChoice
+                                (ClientState.conversation saved).binding
+                                before.binding
                                 "receipt preserves explicit override"
 
                             Expect.equal saved.panel.Value.name PanelKind.Settings "back to Config"
@@ -1886,10 +1997,7 @@ let tests =
 
                         defaultSave effects |> ignore
 
-                        Expect.equal
-                            ((ClientState.conversation applied).Model(applied.sessions))
-                            (Some "custom-s")
-                            "explicit draft model"
+                        Expect.equal (QueryResponseFixtures.model applied) (Some "custom-s") "explicit draft model"
                     testCase "Unconfigured model picker defaults to Setup and keeps keyboard selection across redraws"
                     <| fun () ->
                         let state =
@@ -1969,7 +2077,10 @@ let tests =
                         let loading, _ =
                             ClientState.create "/project" "draft" |> act ClientAction.OpenModelSettings
 
-                        Expect.isSome loading.panel.Value.request "loading state keeps pending settings request"
+                        Expect.isSome
+                            (PanelRouter.activeRequest loading loading.panel.Value)
+                            "loading state keeps pending settings request"
+
                         (modelList loading).OnFocus 0
                         let focused, _ = act (Seq.exactlyOne actions) loading
 

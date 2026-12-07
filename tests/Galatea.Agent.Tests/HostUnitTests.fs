@@ -125,7 +125,7 @@ let tests =
                             (fun outcome release ->
                                 release ()
                                 Expect.isNone outcome "uncommitted outcome withheld"
-                                Report.None),
+                                None),
                             (fun _ -> reported <- true)
                         )
 
@@ -153,6 +153,217 @@ let tests =
                         (f.store.Task row.id).Value.state
                         (TaskState.Active ActiveTaskState.Running)
                         "durable state available for recovery"
+                }
+
+            testCaseTask "a saturated tool queue cancels and drains without starting pending tools"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    use shutdown = new CancellationTokenSource()
+                    let owner = ScheduleOwner()
+
+                    use runner =
+                        new HostTaskRunner(f.store, { f.config with maxTasks = 1 }, shutdown.Token, owner)
+
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let time = DateTimeOffset.UtcNow
+
+                    let entered =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let release =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let start name run =
+                        let call = call name "probe" "{}"
+
+                        let origin =
+                            f.store.Append(session.id, MessageBody.Assistant(turn "" [ call ]), time)
+
+                        let record =
+                            f.store.CreateTask(
+                                session.id,
+                                call,
+                                TaskState.Active ActiveTaskState.Pending,
+                                origin.message.id
+                            )
+
+                        let _, worker =
+                            runner.Start(
+                                record,
+                                CancellationToken.None,
+                                (fun _ -> true),
+                                run,
+                                (fun result ->
+                                    f.store.SetTaskState(record.id, TaskState.Done result.outcome, time) |> ignore
+                                    true),
+                                (fun _ release ->
+                                    release ()
+                                    None),
+                                ignore
+                            )
+
+                        record.id, worker
+
+                    let _, running =
+                        start "running" (fun _ token ->
+                            task {
+                                entered.SetResult()
+                                do! release.Task.WaitAsync token
+                                return ToolResult.ofOutcome (Outcome.Returned [])
+                            })
+
+                    do! entered.Task.WaitAsync within
+                    let mutable starts = 0
+
+                    let queued _ _ =
+                        Interlocked.Increment(&starts) |> ignore
+                        Task.FromResult(ToolResult.ofOutcome (Outcome.Returned []))
+
+                    let stopped, stoppedWorker = start "stop" queued
+                    let pending, pendingWorker = start "pending" queued
+
+                    try
+                        Expect.equal runner.Counts (1, 2) "only the slot holder starts"
+                        do! runner.Cancel(stopped).WaitAsync within
+                        do! stoppedWorker.WaitAsync within
+                        Expect.equal runner.Counts (1, 1) "stopping removes the queued entry"
+
+                        do! shutdown.CancelAsync()
+                        do! Task.WhenAll(running, pendingWorker).WaitAsync within
+
+                        Expect.equal starts 0 "neither queued tool starts"
+                        Expect.equal runner.Counts (0, 0) "shutdown drains the queue"
+
+                        for id in [ stopped; pending ] do
+                            Expect.equal
+                                (f.store.Task id).Value.state
+                                (TaskState.Done Outcome.Cancelled)
+                                "unstarted tool outcome"
+                    finally
+                        release.TrySetResult() |> ignore
+                }
+
+            for cancel, maxTasks in [ true, 1; false, 0; false, -1 ] do
+                let name =
+                    if cancel then
+                        "external Host cancellation settles queued leaves before shutdown"
+                    else
+                        $"Host capacity %d{maxTasks} admits one leaf and drains the queue in FIFO order"
+
+                testCaseTask name
+                <| fun () ->
+                    task {
+                        let root = Directory.CreateTempSubdirectory("galatea-leaves-")
+
+                        try
+                            use store = Store.Open root.FullName
+                            use cancellation = new CancellationTokenSource()
+                            let model = FakeModel()
+                            let entered = Array.init 3 (fun _ -> signal ())
+                            let release = Array.init 3 (fun _ -> signal ())
+
+                            let adapter =
+                                { tool "probe" ToolKind.Read TimeSpan.Zero (fun arguments _ ->
+                                      task {
+                                          let index = int arguments
+                                          entered[index].SetResult()
+                                          do! release[index].Task.WaitAsync within
+                                          return Outcome.Returned []
+                                      }) with
+                                    inlineWait = fun _ -> ToolInlineWait.Background
+                                }
+
+                            let config =
+                                { HostConfig.defaults store (fun _ -> model.Adapter) [ adapter ] with
+                                    maxTasks = maxTasks
+                                }
+
+                            use host = Host.Start(store, config, cancellation = cancellation.Token)
+
+                            let session =
+                                host.CreateSession(settings PermissionMode.Bypass)
+                                |> Result.defaultWith failtest
+
+                            model.Reply(fun _ ->
+                                turn "" [ for index in 0..2 -> call (string index) "probe" (string index) ])
+
+                            for _ in 0..3 do
+                                model.Reply(fun _ -> turn "done" [])
+
+                            host.Send(session.id, [ Part.Text "start" ])
+                            |> Result.defaultWith failtest
+                            |> ignore
+
+                            try
+                                do! entered[0].Task.WaitAsync within
+                                let! stepsIdle = host.WhenStepsIdle within
+                                Expect.isTrue stepsIdle "the model has received handles for the batch"
+                                let _, running, pending, limit = host.RuntimeMetrics()
+                                Expect.equal (running, pending, limit) (1, 2, 1) "one shared effective capacity"
+
+                                if cancel then
+                                    do! cancellation.CancelAsync().WaitAsync within
+
+                                    do!
+                                        eventually
+                                            (fun () ->
+                                                store.Tasks session.id
+                                                |> List.filter (fun row -> row.callId <> "0")
+                                                |> List.forall (fun row ->
+                                                    row.state = TaskState.Done Outcome.Cancelled))
+                                            "both queued leaves settle while the first still owns the slot"
+
+                                    Expect.isFalse entered[1].Task.IsCompleted "the second leaf never starts"
+                                    Expect.isFalse entered[2].Task.IsCompleted "the third leaf never starts"
+                                    release[0].SetResult()
+                                else
+                                    release[0].SetResult()
+                                    do! entered[1].Task.WaitAsync within
+                                    Expect.isFalse entered[2].Task.IsCompleted "the third leaf waits behind the second"
+                                    release[1].SetResult()
+                                    do! entered[2].Task.WaitAsync within
+                                    release[2].SetResult()
+
+                                let! idle = host.WhenIdle within
+                                Expect.isTrue idle "all leaves settle before ShutdownAsync"
+                            finally
+                                for gate in release do
+                                    gate.TrySetResult() |> ignore
+                        finally
+                            root.Delete true
+                    }
+
+            testCaseTask "deletion stays committed when SQLite refuses to clear its cleanup intent"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let path = f.store.SessionDirectory session.id
+                    Directory.CreateDirectory path |> ignore
+
+                    let execute sql =
+                        f.store.WriteTransaction(fun tx ->
+                            StoreSql.execute tx sql [] |> ignore
+                            Ok())
+                        |> Result.defaultWith failtest
+
+                    execute
+                        "CREATE TRIGGER refuse_cleanup BEFORE DELETE ON session_cleanup BEGIN SELECT RAISE(ABORT,'cleanup write refused'); END"
+
+                    let! deleted = f.host.Delete(session.id, true)
+                    Expect.isOk deleted "committed deletion is reported as successful"
+                    Expect.isNone (f.store.Session session.id) "the Session row is gone"
+                    Expect.isFalse (Directory.Exists path) "the directory was removed"
+
+                    Expect.equal
+                        (Store.DeletedSessionDirectories f.store.Directory)
+                        (Set.singleton (sessionText session.id))
+                        "the cleanup intent remains"
+
+                    execute "DROP TRIGGER refuse_cleanup"
+                    f.store.ReclaimDeletedDirectories()
+                    Expect.isEmpty (Store.DeletedSessionDirectories f.store.Directory) "retry clears the cleanup intent"
                 }
 
             testCaseTask "suspended settlement faults drain the turn and wait for throwing fault subscribers"

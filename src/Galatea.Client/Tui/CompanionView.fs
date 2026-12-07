@@ -17,7 +17,6 @@ type private CompanionRenderFailure =
 [<NoComparison>]
 type private RenderResult =
     {
-        version: int64
         frame: Result<TerminalFrame.Image, CompanionRenderFailure>
         worker: int
         hits: int64
@@ -27,16 +26,15 @@ type private RenderResult =
 [<NoComparison>]
 type private RenderJob =
     {
-        version: int64
         request: CompanionRenderRequest
         reply: TaskCompletionSource<RenderResult option>
         mutable started: bool
+        mutable observed: bool
     }
 
 [<NoComparison>]
 type private DesiredFrames =
     {
-        version: int64
         stage: RenderJob option
         gallery: RenderJob list
     }
@@ -174,15 +172,9 @@ type internal CompanionView
     let cancellation = new CancellationTokenSource()
     let token = cancellation.Token
 
-    let empty =
-        {
-            version = 0L
-            stage = None
-            gallery = []
-        }
+    let empty = { stage = None; gallery = [] }
 
     let mutable desired = empty
-    let mutable acceptedStage = 0L
     let mutable completedGallery = []
     let cacheStats = Array.create workerCount (struct (0L, 0L))
     let mutable readyHits = 0L
@@ -202,10 +194,10 @@ type internal CompanionView
 
     let job request =
         {
-            version = desired.version + 1L
             request = request
             reply = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
             started = false
+            observed = false
         }
 
     let retire job = job.reply.TrySetResult None |> ignore
@@ -308,7 +300,6 @@ type internal CompanionView
 
                                     let result =
                                         {
-                                            version = job.version
                                             frame = frame
                                             worker = worker
                                             hits =
@@ -358,7 +349,6 @@ type internal CompanionView
     let ready job =
         if job.reply.Task.IsCompletedSuccessfully then
             job.reply.Task.Result
-            |> Option.filter (fun result -> result.version = job.version)
         else
             None
 
@@ -368,7 +358,7 @@ type internal CompanionView
                 idle <- signal ()
 
             match desired.stage, next.stage with
-            | Some old, next when next |> Option.forall (fun job -> job.version <> old.version) -> retire old
+            | Some old, next when next |> Option.forall (fun job -> not (obj.ReferenceEquals(job, old))) -> retire old
             | _ -> ()
 
             if not (obj.ReferenceEquals(desired.gallery, next.gallery)) then
@@ -376,11 +366,7 @@ type internal CompanionView
                     if not (next.gallery |> List.exists (fun job -> obj.ReferenceEquals(job, old))) then
                         retire old
 
-            desired <-
-                { next with
-                    version = desired.version + 1L
-                }
-
+            desired <- next
             completeIdle ()
             notifyWorkers ())
 
@@ -411,11 +397,11 @@ type internal CompanionView
 
         match
             desired.stage
-            |> Option.filter (fun job -> job.version <> acceptedStage)
+            |> Option.filter (fun job -> not job.observed)
             |> Option.bind (fun job -> ready job |> Option.map (fun result -> job, result))
         with
         | Some(job, result) ->
-            acceptedStage <- job.version
+            job.observed <- true
             recordStats result
             let request = job.request
 
@@ -686,11 +672,7 @@ type internal CompanionView
             image <- None
             speakingFace <- None
 
-            publish
-                { desired with
-                    stage = None
-                    gallery = []
-                }
+            publish { stage = None; gallery = [] }
 
     member this.Publish
         (

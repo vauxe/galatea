@@ -28,16 +28,18 @@ let private act action state =
     ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private receive id settings state =
-    ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, settings)))) state
+    ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings(settings)))) state
     |> fst
 
 let private panelSettings (state: ClientSnapshot) = state.conversationDefaults
 
-let private sent effects =
+let private settingsRequests effects =
     effects
-    |> List.pick (function
+    |> List.choose (function
         | ClientEffect.Send(Request.Settings(id, request)) -> Some(id, request)
         | _ -> None)
+
+let private sent effects = settingsRequests effects |> List.head
 
 let private refresh snapshot state =
     let pending, effects = act (ClientAction.OpenPanel PanelKind.Settings) state
@@ -68,6 +70,7 @@ let private chatGptProviderForm root =
     let client =
         { draft with
             conversationDefaults = Some original
+            projectDefaults = Some(root, Ok original.project)
         }
         |> refresh original
 
@@ -85,44 +88,6 @@ let private integrationTests =
     testList
         "integration"
         [
-            testCase "host effort suggestions describe the selected model"
-            <| fun () ->
-                temporary (fun root ->
-                    AgentDirectory.initialize root
-
-                    for model, effort, expected in
-                        [
-                            "gpt-5.4", "custom", [ "none"; "low"; "medium"; "high"; "xhigh"; "custom" ]
-                            "gpt-4o", "", []
-                            "private", "tiny", [ "tiny" ]
-                        ] do
-                        let raw =
-                            TestJson.text (
-                                TestJson.objectValue
-                                    [
-                                        "providers",
-                                        box (
-                                            (JsonElement.Parse """{"team":{"kind":"openai","key_env":"FIXTURE_KEY"}}""")
-                                        )
-                                        "model",
-                                        box (
-                                            (TestJson.objectValue
-                                                [
-                                                    "provider", box ("team")
-                                                    "model", box (model)
-                                                    if effort <> "" then
-                                                        "reasoning_effort", box effort
-                                                ])
-                                        )
-                                    ]
-                            )
-
-                        File.WriteAllText(Config.configurationPath root, raw)
-
-                        let snapshot =
-                            ClientSettings.State(root, Config.load root |> ok).Get(None, []) |> ok
-
-                        Expect.equal snapshot.reasoning_choices expected model)
             testCase "reload notices fit a valid settings snapshot within the wire budget"
             <| fun () ->
                 temporary (fun root ->
@@ -260,7 +225,7 @@ let private integrationTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                ServerFrame.Reply(HostReply.Settings(verifyId, host.Get(Some root, []) |> ok))
+                                ServerFrame.Reply(verifyId, HostReply.Settings(host.Get(Some root, []) |> ok))
                             ))
                             checking
 
@@ -323,17 +288,17 @@ let private integrationTests =
                         let closed, refresh =
                             ClientTransition.update 0L (ClientEvent.Setup SetupWizard.Msg.Escape) managing
 
-                        let readId, request = sent refresh
+                        let readId, request = settingsRequests refresh |> List.exactlyOne
                         Expect.equal request (SettingsRequest.Get(Some root)) "refresh renamed project binding"
                         let refreshed = receive readId (host.Get(Some root, []) |> ok) closed
 
                         Expect.equal
-                            refreshed.conversationDefaults.Value.project.Value.provider
-                            "renamed"
+                            (ClientState.projectDefaults refreshed root |> Option.map _.provider)
+                            (Some "renamed")
                             "fresh project provider"
 
                         Expect.equal
-                            ((ClientState.conversation refreshed).Provider(refreshed.sessions))
+                            (QueryResponseFixtures.provider refreshed)
                             (Some "renamed")
                             "draft inherits the rename"
 
@@ -1808,10 +1773,11 @@ let private unitTests =
                          | _ -> false))
                     "draft selection saves the global provider and model"
 
-                let view = ClientState.conversation selected
+                let provider, model, _ =
+                    ClientState.conversationBinding selected (ClientState.conversation selected)
 
                 Expect.equal
-                    (view.Provider(selected.sessions), view.Model(selected.sessions))
+                    (provider, model)
                     (Some "gateway", Some "gateway-model")
                     "provider and its model move together"
 
@@ -1860,6 +1826,85 @@ let private unitTests =
                     (Some SettingsFixtures.defaults.version)
                     "Config receives a live version"
 
+            testCase "project reads settle the requested draft when the host normalizes its directory"
+            <| fun () ->
+                let directory = TestPaths.absolutePath "/project"
+
+                let workdir =
+                    Path.Combine(directory, "sub", "..") + string Path.DirectorySeparatorChar
+
+                let project =
+                    {
+                        workdir = directory
+                        context_window = None
+                        provider = "openai"
+                        model = "project-model"
+                        reasoning_effort = None
+                    }
+
+                let update = ClientTransition.update 0L
+
+                let waiting, effects =
+                    update ClientEvent.LoadConfiguration (ClientState.create workdir "draft")
+
+                let id, request = settingsRequests effects |> List.exactlyOne
+                Expect.equal request (SettingsRequest.Get(Some workdir)) "read the draft directory"
+
+                for returned, expected in
+                    [
+                        project, Ok(Some project)
+                        { project with
+                            workdir = directory + "-other"
+                        },
+                        Error()
+                    ] do
+                    let settings =
+                        { SettingsFixtures.defaults with
+                            project = Some returned
+                        }
+
+                    let settled, effects =
+                        update (ClientEvent.Received(ServerFrame.Reply(id, HostReply.Settings settings))) waiting
+
+                    Expect.equal
+                        (ClientState.projectResolution settled workdir)
+                        (Some expected)
+                        "settle the requested project"
+
+                    Expect.isEmpty (settingsRequests effects) "the completed read needs no retry"
+
+            testCase "credential read failures settle the active draft's project"
+            <| fun () ->
+                let workdir = TestPaths.absolutePath "/project"
+
+                for context in
+                    [
+                        RequestContext.CredentialSettingsRead
+                        RequestContext.VerifyChatGptProvider "account"
+                    ] do
+                    let waiting, effects =
+                        ClientState.create workdir "draft"
+                        |> ClientState.querySettings None context (SettingsRequest.Get(Some workdir))
+
+                    let id, _ = settingsRequests effects |> List.exactlyOne
+                    Expect.isTrue (ClientState.readingProjectDefaults waiting workdir) "reuse the credential read"
+
+                    let failed, effects =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Problem
+                                    {
+                                        owner = ProblemOwner.Request id
+                                        code = ProblemCode.Refused
+                                        text = "Read failed."
+                                    }
+                            ))
+                            waiting
+
+                    Expect.equal (ClientState.projectResolution failed workdir) (Some(Error())) "remember the failure"
+                    Expect.isEmpty (settingsRequests effects) "no duplicate project read after the failure"
+
             testCase "global settings reads and writes preserve project draft inheritance"
             <| fun () ->
                 let workdir = "/project"
@@ -1887,10 +1932,7 @@ let private unitTests =
                         pending
 
                 let checkProject state =
-                    Expect.equal
-                        (state.conversationDefaults |> Option.bind _.project)
-                        (Some project)
-                        "project is retained"
+                    Expect.equal (ClientState.projectDefaults state workdir) (Some project) "project is retained"
 
                     Expect.equal
                         (ClientState.draftDefaults state workdir)
@@ -1905,6 +1947,7 @@ let private unitTests =
 
                 let changed, effects =
                     ClientState.querySettings
+                        None
                         RequestContext.Default
                         (SettingsRequest.Update(globalSettings.version, [ ConfigurationSection.Shell None ]))
                         configured
@@ -1928,14 +1971,88 @@ let private unitTests =
 
                 let cleared = receive (sent effects |> fst) globalSettings refreshing
 
-                Expect.isNone
-                    (cleared.conversationDefaults |> Option.bind _.project)
-                    "a fresh project read clears a removed file"
+                Expect.isNone (ClientState.projectDefaults cleared workdir) "a fresh project read clears a removed file"
 
                 Expect.equal
                     (ClientState.draftDefaults cleared workdir |> fun (_, model, _) -> model)
                     (Some globalSettings.saved.Value.model)
                     "drafts fall back to the global model"
+
+            testCase "reloading providers retires the resolved project binding and reads the active draft again"
+            <| fun () ->
+                let workdir = "/project"
+
+                let latest =
+                    { SettingsFixtures.defaults with
+                        version = "new"
+                    }
+
+                let providers = latest.config.providers.Value
+
+                let previous =
+                    { latest with
+                        version = "old"
+                        config =
+                            { latest.config with
+                                providers = Some(providers.Add("project", providers["openai"]))
+                            }
+                        project =
+                            Some
+                                {
+                                    workdir = workdir
+                                    context_window = None
+                                    provider = "project"
+                                    model = "old-project-model"
+                                    reasoning_effort = None
+                                }
+                    }
+
+                let transition = ClientTransition.update 0L
+
+                let pending, read =
+                    transition ClientEvent.LoadConfiguration (ClientState.create workdir "draft")
+
+                let prior = receive (sent read |> fst) previous pending
+                let reloading, reload = act ClientAction.ReloadSettings prior
+
+                let refreshed, effects =
+                    transition
+                        (ClientEvent.Received(ServerFrame.Reply(sent reload |> fst, HostReply.Settings(latest))))
+                        reloading
+
+                Expect.isNone
+                    (ClientState.projectDefaults refreshed workdir)
+                    "a new global configuration drops the old resolution"
+
+                Expect.notEqual
+                    (QueryResponseFixtures.provider refreshed)
+                    (Some "project")
+                    "the removed provider leaves the draft"
+
+                let refreshId, request = sent effects
+
+                Expect.equal
+                    request
+                    (SettingsRequest.Get(Some workdir))
+                    "the draft is resolved against the new providers"
+
+                let failed, _ =
+                    transition
+                        (ClientEvent.Received(
+                            ServerFrame.Problem
+                                {
+                                    owner = ProblemOwner.Request refreshId
+                                    code = ProblemCode.Refused
+                                    text = "Project provider must name a configured provider."
+                                }
+                        ))
+                        refreshed
+
+                Expect.isNone
+                    (QueryResponseFixtures.provider failed)
+                    "a refused project read leaves no inherited provider"
+
+                Expect.isFalse (failed.pending.ContainsKey refreshId) "the refusal settles the refresh"
 
             testCase "settings operations and snapshots cross the wire without JSON state"
             <| fun () ->
@@ -1980,8 +2097,8 @@ let private unitTests =
 
                 let notification =
                     ServerFrame.Reply(
+                        "request",
                         HostReply.Settings(
-                            "request",
                             { SettingsFixtures.defaults with
                                 notices = Some [ "Reload notice" ]
                             }
@@ -2009,15 +2126,7 @@ let private unitTests =
                     target.AsObject().Remove name |> ignore
                     TestJson.element node
 
-                for name in
-                    [
-                        "version"
-                        "config"
-                        "provider_models"
-                        "model_choices"
-                        "reasoning_choices"
-                        "restart_required"
-                    ] do
+                for name in [ "version"; "config"; "provider_models"; "restart_required" ] do
                     Expect.isError
                         ((TestJson.decode ProtocolCodecs.settingsSnapshot) (remove "" name))
                         (name + " is required")
@@ -2030,7 +2139,7 @@ let private unitTests =
                 for invalid in
                     [
                         original.Replace("\"restart_required\":false", "\"restart_required\":null")
-                        original.Replace("\"model_choices\":[]", "\"model_choices\":[42]")
+                        original.Replace("\"provider_models\":{}", "\"provider_models\":{\"openai\":[42]}")
                         original.Replace("\"version\":", "\"reasoning_free_text\":true,\"version\":")
                         original.Replace("\"version\":", "\"local\":{},\"version\":")
                         original.Replace("\"version\":", "\"extra\":true,\"version\":")
@@ -2058,7 +2167,7 @@ let private unitTests =
                 Expect.isFalse
                     (Response.matches
                         get
-                        (ServerFrame.Reply(HostReply.Capabilities("r", QueryResponseFixtures.capabilities "s"))))
+                        (ServerFrame.Reply("r", HostReply.Capabilities(QueryResponseFixtures.capabilities "s"))))
                     "catalog replies cannot satisfy settings reads"
 
                 let catalog =
@@ -2078,7 +2187,7 @@ let private unitTests =
                     )
 
                 Expect.isFalse
-                    (Response.matches catalog (ServerFrame.Reply(HostReply.Settings("r", SettingsFixtures.defaults))))
+                    (Response.matches catalog (ServerFrame.Reply("r", HostReply.Settings(SettingsFixtures.defaults))))
                     "defaults cannot satisfy catalog reads"
 
             testCase
@@ -2112,7 +2221,7 @@ let private unitTests =
 
                 let directory = Path.Combine(Path.GetTempPath(), "galatea-cd")
 
-                let applied, _ =
+                let applied, effects =
                     ClientTransition.update
                         0L
                         (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected directory)))
@@ -2120,12 +2229,49 @@ let private unitTests =
 
                 Expect.isNone applied.panel "confirmation closes the picker"
 
+                Expect.equal
+                    (settingsRequests effects |> List.map snd)
+                    [ SettingsRequest.Get(Some directory) ]
+                    "the new directory is resolved once"
+
                 Expect.equal applied.focusOrigin.region FocusRegion.Composer "confirmation restores composer focus"
 
                 Expect.equal
                     ((ClientState.conversation applied).Workdir(applied.sessions))
                     directory
                     "confirmation updates the draft directory"
+
+            testCase "accepting the current directory clears its old refusal and closes the picker"
+            <| fun () ->
+                let workdir = Path.GetTempPath()
+
+                let initial, effects =
+                    ClientState.create workdir "main"
+                    |> act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.ReadPathPicker(id, _) -> Some id
+                        | _ -> None)
+
+                let withRefusals =
+                    { initial with
+                        feedback =
+                            initial
+                            |> ClientRequests.localFeedback ClientOperation.Binding "Old directory refusal."
+                            |> fun feedback -> { initial with feedback = feedback }
+                            |> ClientRequests.localFeedback ClientOperation.Copy "Clipboard unavailable."
+                    }
+
+                let applied, effects =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected workdir)))
+                        withRefusals
+
+                Expect.isNone applied.panel "the unchanged directory is accepted"
+                Expect.isEmpty (settingsRequests effects) "the directory needs no new read"
 
             testCase "covered settings panels receive successful and failed reads once"
             <| fun () ->
@@ -2138,7 +2284,7 @@ let private unitTests =
 
                     let event =
                         if succeeded then
-                            ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))
+                            ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults))
                         else
                             ServerFrame.Problem
                                 {
@@ -2152,7 +2298,11 @@ let private unitTests =
 
                     let restored = act ClientAction.ClosePanel received |> fst
                     Expect.equal restored.panel.Value.name PanelKind.Settings "return to the owning panel"
-                    Expect.isNone restored.panel.Value.request "completion clears the saved request"
+
+                    Expect.isNone
+                        (PanelRouter.activeRequest restored restored.panel.Value)
+                        "completion clears the saved request"
+
                     Expect.isFalse (restored.pending.ContainsKey id) "the request is retired"
 
                     if succeeded then
@@ -2171,147 +2321,68 @@ let private unitTests =
 
                     Expect.equal duplicate.panel restored.panel "duplicate completion cannot change the restored panel"
 
-            testCase "repeated same-name navigation instances retain their own reads"
+            testCase "the Settings read settles after a model picker that shares it closes"
             <| fun () ->
-                for reverse in [ false; true ] do
-                    let first, effects =
-                        act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
+                let opened, effects =
+                    act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
 
-                    let firstId, _ = sent effects
-                    let covered = act (ClientAction.OpenPanel PanelKind.Close) first |> fst
-                    let second, effects = act (ClientAction.OpenPanel PanelKind.Settings) covered
-                    let replacedId, _ = sent effects
+                let id, request = sent effects
+                Expect.equal request (SettingsRequest.Get None) "read global settings"
 
-                    let refreshed, effects = act (ClientAction.OpenPanel PanelKind.Settings) second
+                let picker, effects = act ClientAction.OpenModelSettings opened
+                Expect.isEmpty (settingsRequests effects) "the model picker shares the in-flight read"
 
-                    let secondId, _ = sent effects
+                Expect.equal
+                    (PanelRouter.activeRequest picker picker.panel.Value)
+                    (Some id)
+                    "the model picker displays the shared loading state"
 
-                    Expect.isTrue
-                        refreshed.pending[firstId].current
-                        "refresh cannot retire a covered same-name instance"
+                let returned, effects = act ClientAction.ClosePanel picker
+                Expect.isEmpty (settingsRequests effects) "returning does not start another read"
+                Expect.equal returned.panel.Value.scope opened.panel.Value.scope "the first panel is restored"
 
-                    Expect.isFalse
-                        refreshed.pending[replacedId].current
-                        "only the active instance's old read is superseded"
+                let ready = receive id SettingsFixtures.defaults returned
+                Expect.equal (panelSettings ready) (Some SettingsFixtures.defaults) "the read still applies"
+                Expect.isNone (PanelRouter.activeRequest ready ready.panel.Value) "one receipt settles both panels"
 
-                    let covered = act (ClientAction.OpenPanel PanelKind.Close) refreshed |> fst
-                    let third, effects = act (ClientAction.OpenPanel PanelKind.Settings) covered
-                    let thirdId, _ = sent effects
+                Expect.isEmpty ready.pending "only the shared global read was sent"
 
-                    let replies =
-                        [
-                            firstId, "first"
-                            secondId, "second"
-                            thirdId, "third"
-                            replacedId, "obsolete"
-                        ]
-
-                    let completed =
-                        (third, (if reverse then List.rev replies else replies))
-                        ||> List.fold (fun state (id, version) ->
-                            receive
-                                id
-                                { SettingsFixtures.defaults with
-                                    version = version
-                                }
-                                state)
-
-                    Expect.equal
-                        (panelSettings completed |> Option.map _.version)
-                        (Some "third")
-                        "visible instance gets its own reply"
-
-                    let second =
-                        completed
-                        |> act ClientAction.ClosePanel
-                        |> fst
-                        |> act ClientAction.ClosePanel
-                        |> fst
-
-                    Expect.equal
-                        (panelSettings second |> Option.map _.version)
-                        (Some "third")
-                        "middle panel reads the latest shared configuration"
-
-                    let first =
-                        second
-                        |> act ClientAction.ClosePanel
-                        |> fst
-                        |> act ClientAction.ClosePanel
-                        |> fst
-
-                    Expect.equal
-                        (panelSettings first |> Option.map _.version)
-                        (Some "third")
-                        "oldest panel also reads the latest shared configuration"
-
-                    Expect.isEmpty first.pending "all receipts retire independently"
-
-            testCase "closing and reopening a page cannot apply an earlier read to the new page"
+            testCase "a reopened Settings page reuses the pending global read"
             <| fun () ->
                 let first, effects =
                     act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
 
-                let oldId, _ = sent effects
+                let id, _ = sent effects
                 let closed = act ClientAction.ClosePanel first |> fst
-                Expect.isNone closed.panel "dismissal releases the panel"
                 let reopened, effects = act (ClientAction.OpenPanel PanelKind.Settings) closed
-                let newId, _ = sent effects
+                Expect.isEmpty (settingsRequests effects) "a new panel instance uses the same read"
+                Expect.notEqual reopened.panel.Value.scope first.panel.Value.scope "the panels have distinct identities"
 
-                let late =
-                    receive
-                        oldId
-                        { SettingsFixtures.defaults with
-                            version = "old"
-                        }
-                        reopened
-
-                Expect.isNone (panelSettings late) "the old reply cannot fill a new instance"
-                Expect.equal late.panel.Value.request (Some newId) "the new read remains pending"
-
-                let ready =
-                    receive
-                        newId
-                        { SettingsFixtures.defaults with
-                            version = "new"
-                        }
-                        late
-
-                Expect.equal
-                    (panelSettings ready |> Option.map _.version)
-                    (Some "new")
-                    "only the new reply is displayed"
-
-                Expect.isEmpty ready.pending "both receipts retire"
-
-                let readyFirst =
-                    receive
-                        newId
-                        { SettingsFixtures.defaults with
-                            version = "new"
-                        }
-                        reopened
+                let ready = receive id SettingsFixtures.defaults reopened
+                Expect.equal (panelSettings ready) (Some SettingsFixtures.defaults) "the shared reply fills the page"
 
                 let moved = Galatea.Terminal.TextEditor("echo").SetCursor(1)
 
-                let movedState =
+                let edited =
                     act
                         (ClientAction.UpdatePanel(PanelAction.SetField(FormField.Default SettingField.Model, moved)))
-                        readyFirst
+                        ready
                     |> fst
 
-                let late =
+                let duplicate =
                     receive
-                        oldId
+                        id
                         { SettingsFixtures.defaults with
-                            version = "old"
+                            version = "obsolete"
                         }
-                        movedState
+                        edited
+
+                Expect.equal (panelSettings duplicate) (Some SettingsFixtures.defaults) "a retired reply cannot reapply"
 
                 Expect.equal
-                    (ClientEditors.pageEditor late.panel.Value (FormField.Default SettingField.Model) "").Cursor
+                    (ClientEditors.pageEditor duplicate.panel.Value (FormField.Default SettingField.Model) "").Cursor
                     1
-                    "a dismissed read cannot reset a newer field"
+                    "a retired reply does not reset a field"
 
             testCase "disconnect ends loading on visible and covered pages without losing drafts"
             <| fun () ->
@@ -2335,8 +2406,14 @@ let private unitTests =
                 let disconnected =
                     ClientTransition.update 0L (ClientEvent.Disconnected "offline") covered |> fst
 
-                Expect.isNone disconnected.panel.Value.request "visible page stops loading"
-                Expect.isNone (fst disconnected.coveredPanels.Head).request "covered page stops loading"
+                Expect.isNone
+                    (PanelRouter.activeRequest disconnected disconnected.panel.Value)
+                    "visible page stops loading"
+
+                Expect.isNone
+                    (PanelRouter.activeRequest disconnected (fst disconnected.coveredPanels.Head))
+                    "covered page stops loading"
+
                 let returned = act ClientAction.ClosePanel disconnected |> fst
 
                 Expect.equal
@@ -2348,11 +2425,11 @@ let private unitTests =
             <| fun () ->
                 let snapshot =
                     { SettingsFixtures.defaults with
-                        model_choices = [ String.replicate 1_048_576 "x" ]
+                        provider_models = Map.ofList [ "openai", [ String.replicate 1_048_576 "x" ] ]
                     }
 
                 match
-                    NotificationLine.encode (ServerFrame.Reply(HostReply.Settings("large-settings", snapshot)))
+                    NotificationLine.encode (ServerFrame.Reply("large-settings", HostReply.Settings(snapshot)))
                     |> fun line -> System.Text.Encoding.UTF8.GetString(line.bytes.Span)
                     |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
                     |> ok
@@ -2609,7 +2686,7 @@ module private Presentation =
                             "no inferred OpenAI or internal catalog slugs"
 
                         Expect.equal
-                            (Set.ofList settings.model_choices)
+                            (SettingFields.modelChoicesFor None (Some settings) |> Set.ofList)
                             (set [ "Vendor/Keep-MY-ID"; "Custom-Review" ])
                             "global choices derive from the same explicit bindings"
                     finally

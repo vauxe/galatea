@@ -47,21 +47,7 @@ module internal StatusPanelState =
     let accept append (status: HostStatusSnapshot) (state: StatusPanelState) =
         let snapshot =
             match append, state.snapshot with
-            | true, Some previous ->
-                // Only the page boundary can split one Session's ordered tasks.
-                let prepend (prior: HostSessionStatus) (remaining: HostSessionStatus list) =
-                    match remaining with
-                    | first :: rest when prior.session = first.session ->
-                        { first with
-                            tasks = prior.tasks @ first.tasks
-                        }
-                        :: rest
-                    | _ -> prior :: remaining
-
-                { status with
-                    sessions = List.foldBack prepend previous.sessions status.sessions
-                    sessions_dir_bytes = previous.sessions_dir_bytes
-                }
+            | true, Some previous -> HostStatusSnapshot.merge (previous, [ status ])
             | _ -> status
 
         { state with snapshot = Some snapshot }

@@ -97,23 +97,45 @@ module internal PanelRouter =
             }
         | _ -> state
 
+    let matchesRequest (pending: PendingRequest) (panel: ClientPanel) =
+        pending.current
+        && pending.panelScope = Some panel.scope
+        && pending.target = panel.owner
+
+    let usesSettings (panel: ClientPanel) =
+        match panel.state with
+        | PanelPage.Settings _
+        | PanelPage.ModelPicker _
+        | PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } -> true
+        | _ -> false
+
+    let settingsRead (state: ClientSnapshot) =
+        state.pending
+        |> Map.tryFindKey (fun _ pending -> pending.current && pending.context = RequestContext.SettingsRead)
+
+    let activeRequest (state: ClientSnapshot) (panel: ClientPanel) =
+        state.pending
+        |> Map.toSeq
+        |> Seq.choose (fun (id, pending) -> if matchesRequest pending panel then Some id else None)
+        |> Seq.sortByDescending (fun id -> id.Length, id)
+        |> Seq.tryHead
+        |> Option.orElseWith (fun () -> if usesSettings panel then settingsRead state else None)
+
     let private deactivate (state: ClientSnapshot) =
         match state.panel with
         | None -> state, None
         | Some panel ->
-            let retire (request: PendingRequest) =
-                match request.context with
-                | RequestContext.PrepareRewind _ -> { request with current = false }
-                | _ -> request
-
             let view, remaining = scopedView panel state.interaction.terminal.View
 
             { setView remaining state with
                 panelStack = PanelStack.create None state.coveredPanels
                 pending =
-                    match panel.request with
-                    | Some id -> state.pending |> Map.change id (Option.map retire)
-                    | None -> state.pending
+                    (state.pending, state.pending)
+                    ||> Map.fold (fun pending id request ->
+                        match request.context with
+                        | RequestContext.PrepareRewind _ when matchesRequest request panel ->
+                            pending.Add(id, { request with current = false })
+                        | _ -> pending)
             },
             Some { panel with view = view }
 
@@ -187,8 +209,6 @@ module internal PanelRouter =
         let next = setView view state
 
         { next with
-            footerPathPicker = next.footerPathPicker |> Option.filter live.Contains
-            themePicker = next.themePicker |> Option.filter live.Contains
             interaction =
                 { next.interaction with
                     readers = readers
@@ -355,6 +375,9 @@ module internal PanelRouter =
                 | _ -> panel)
             state
 
+    let mapSettingsReaders transform =
+        map (fun panel -> if usesSettings panel then transform panel else panel)
+
     let exists predicate (state: ClientSnapshot) =
         Option.exists predicate state.panel
         || List.exists (fst >> predicate) state.coveredPanels
@@ -375,22 +398,14 @@ module internal PanelRouter =
             |> evictClosed
         | None -> state
 
-    let matchesRequest (pending: PendingRequest) id (panel: ClientPanel) =
-        pending.panelScope = Some panel.scope
-        && panel.owner = pending.target
-        && panel.request = Some id
-
-    let reply pending id transform state =
+    let reply pending transform state =
         map
             (fun panel ->
-                if matchesRequest pending id panel then
+                if matchesRequest pending panel then
                     transform panel
                 else
                     panel)
             state
-
-    let complete pending id state =
-        reply pending id (ClientPanel.withRequest None) state
 
     let applyFocus outcome (state: ClientSnapshot) =
         match outcome with
@@ -422,9 +437,9 @@ module internal PanelRouter =
                 state
         | None -> state
 
-    let replyWithFocus pending id accept (state: ClientSnapshot) =
+    let replyWithFocus pending accept (state: ClientSnapshot) =
         let update panel =
-            if matchesRequest pending id panel then
+            if matchesRequest pending panel then
                 accept panel
             else
                 panel, PanelOutcome.Stay
@@ -525,7 +540,7 @@ module internal PanelRouter =
                 }
 
             let next =
-                match panel.state, page, panel.request with
+                match panel.state, page, activeRequest next panel with
                 | PanelPage.Rewind before, PanelPage.Rewind after, Some id when
                     before.selectedPrompt <> after.selectedPrompt
                     ->
@@ -534,10 +549,6 @@ module internal PanelRouter =
                                context = RequestContext.PrepareRewind _
                            } as request) ->
                         { next with
-                            panelStack =
-                                PanelStack.create
-                                    (next.panel |> Option.map (ClientPanel.withRequest None))
-                                    next.coveredPanels
                             pending = next.pending.Add(id, { request with current = false })
                         }
                     | _ -> next
@@ -546,25 +557,21 @@ module internal PanelRouter =
             next, outcome
         | _ -> state, PanelOutcome.Stay
 
-    let acceptBtw pending id answer =
-        reply pending id (fun panel ->
+    let acceptBtw pending answer =
+        reply pending (fun panel ->
             let page, _ = updatePage (PanelMsg.Btw(BtwMsg.Answer answer)) panel.state
 
-            { panel with
-                state = page
-                request = None
-            })
+            { panel with state = page })
 
-    let acceptHostStatus pending id append (status: HostStatusSnapshot) (state: ClientSnapshot) =
+    let acceptHostStatus pending append (status: HostStatusSnapshot) (state: ClientSnapshot) =
         { state with
             sessions = state.sessions.recordParents status.sessions
         }
-        |> reply pending id (fun panel ->
+        |> reply pending (fun panel ->
             match panel.state with
             | PanelPage.Status local ->
                 { panel with
                     state = PanelPage.Status(StatusPanelState.accept append status local)
-                    request = None
                 }
             | _ -> panel)
 

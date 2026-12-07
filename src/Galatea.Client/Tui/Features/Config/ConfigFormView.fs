@@ -90,10 +90,10 @@ module internal ConfigFormView =
         }
 
     let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
-        match frame.panel.request with
-        | Some id ->
+        match frame.request with
+        | Some request ->
             PanelContent.build {
-                yield mutedNote frame (PanelWidgets.requestActivity frame.state id)
+                yield mutedNote frame (PanelWidgets.requestActivity request)
                 yield renderMenuHint frame ""
             }
         | None -> renderForm frame visible fields actions

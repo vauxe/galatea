@@ -112,7 +112,7 @@ module internal ConfigDetailPanel =
             settings
             |> Option.map (collection frame local.selected target)
             |> Option.defaultValue PanelContent.empty
-        | SettingsDetail.SessionProfile _ when frame.panel.request.IsSome ->
+        | SettingsDetail.SessionProfile _ when frame.request.IsSome ->
             PanelContent.build { yield mutedNote frame "Loading profiles…" }
         | SettingsDetail.SessionProfile [] when
             frame.panel.notice

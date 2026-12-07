@@ -144,7 +144,3 @@ module ProviderPresets =
         | ProviderKind.OpenAi
         | ProviderKind.ChatGpt -> Some "gpt"
         | ProviderKind.OpenAiCompat -> savedCompatible name endpoint |> Option.map _.name
-
-    let keyEnvironments = all |> List.choose _.keyEnvironment |> List.distinct
-
-    let chatGptAuthPreset = "CHATGPT_AUTH_FILE"

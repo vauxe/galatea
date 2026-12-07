@@ -244,7 +244,7 @@ let tests =
                                 ] do
                                 Expect.throws (fun () -> check cases |> ignore) "invalid suite cannot pass CI"
 
-                            Expect.equal (check ("<testcase/>" + skipped)) (1, 1, 0, 0) "only executed cases count"))
+                            Expect.equal (check ("<testcase/>" + skipped)) (1, 1) "only executed cases count"))
                     testCase "a missing test kind fails the target" (fun () ->
                         temporary (fun root ->
                             Expect.throwsC (fun () -> TestSuites.run root [] [ "e2e" ]) (fun error ->

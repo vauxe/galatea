@@ -46,8 +46,8 @@ module internal ClientSettings =
 
     let private readiness (provider: ProviderDefinition) =
         let present, status =
-            match provider.auth with
-            | ProviderAuth.ApiKeyEnv name ->
+            match provider with
+            | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) ->
                 let present = envPresent name
 
                 present,
@@ -56,11 +56,11 @@ module internal ClientSettings =
                  else
                      "! " + name + " not set")
                 + " · authentication not checked"
-            | ProviderAuth.ApiKeyFile path ->
+            | ProviderDefinition.ApiKey(_, _, CredentialSource.File path) ->
                 match ApiKeyStore.check path with
                 | Ok() -> true, "✓ API key file readable · authentication not checked"
                 | Error reason -> false, "! " + reason
-            | ProviderAuth.ChatGptAuthFile path ->
+            | ProviderDefinition.ChatGpt(_, path) ->
                 let local = chatGptReadiness path
 
                 local.can_query,
@@ -121,26 +121,6 @@ module internal ClientSettings =
             provider_models = providerModels
             provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
             default_chatgpt = Some defaultChatGpt
-            preset_env_present =
-                [
-                    for name in ProviderPresets.keyEnvironments do
-                        if envPresent name then
-                            yield name
-                    if File.Exists(AgentDirectory.chatGptAuthPath directory) then
-                        yield ProviderPresets.chatGptAuthPreset
-                ]
-            model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
-            reasoning_choices =
-                match project |> Option.map snd |> Option.orElse saved.model with
-                | Some model ->
-                    [
-                        match ModelReasoning.resolve None None model.kind (Some model.baseUrl) model.model with
-                        | ReasoningSupport.Supported(levels, _) -> yield! levels
-                        | _ -> ()
-                        yield! model.reasoningEffort |> Option.filter ModelReasoning.isEffort |> Option.toList
-                    ]
-                    |> List.distinct
-                | None -> []
             restart_required = Set.ofList saved.mcp <> Set.ofList loadedMcp
             notices = None
         }
@@ -243,9 +223,9 @@ module internal ClientSettings =
 
     let private currentIdentity =
         function
-        | ProviderAuth.ApiKeyEnv name -> ApiKeyStore.environmentKey name |> Result.toOption |> Option.map apiKeyIdentity
-        | ProviderAuth.ApiKeyFile path -> ApiKeyStore.read path |> Result.toOption |> Option.map apiKeyIdentity
-        | ProviderAuth.ChatGptAuthFile path ->
+        | ProviderDefinition.ApiKey(_, _, source) ->
+            ApiKeyStore.readSource source |> Result.toOption |> Option.map apiKeyIdentity
+        | ProviderDefinition.ChatGpt(_, path) ->
             ChatGptCredentials.tryRead path
             |> Result.toOption
             |> Option.flatten
@@ -274,7 +254,7 @@ module internal ClientSettings =
             match Galatea.Sync.withLock gate find with
             | None -> None
             | Some _ ->
-                let identity = currentIdentity definition.auth
+                let identity = currentIdentity definition
 
                 Galatea.Sync.withLock gate (fun () ->
                     find ()
@@ -377,7 +357,7 @@ module internal ClientSettings =
                     |> List.choose (fun model -> model.context_window |> Option.map (fun total -> model.slug, total))
                     |> Map.ofList
 
-                let observed = currentIdentity definition.auth
+                let observed = currentIdentity definition
 
                 Galatea.Sync.withLock gate (fun () ->
                     if revision = generation && observed = Some identity then

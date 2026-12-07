@@ -433,16 +433,11 @@ type Settings =
     member this.directory = Workspace.directory this.workspace
 
 [<RequireQualifiedAccess>]
-type GroupOrder =
-    | Parallel
-    | Serial
-
-[<RequireQualifiedAccess>]
 type GroupDispatch =
     | NoteOnly
     | Coordinator
-    | All of GroupOrder
-    | Handles of handles: string list * order: GroupOrder
+    | All
+    | Handles of handles: string list
 
 [<RequireQualifiedAccess>]
 type GroupActorKind =
@@ -501,7 +496,6 @@ type GroupMessageRecord =
 [<RequireQualifiedAccess>]
 type GroupWakeKind =
     | Parallel
-    | Serial of chain: string * step: int64
     | Continue
 
 [<RequireQualifiedAccess>]

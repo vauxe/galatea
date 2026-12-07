@@ -12,6 +12,13 @@ open Galatea.TestSupport
 
 let within = TimeSpan.FromSeconds 10.
 
+let permissionPrompt =
+    function
+    | Event.TaskChanged({
+                            state = TaskState.Active(ActiveTaskState.WaitingForPermission _)
+                        } as task) -> Some task
+    | _ -> None
+
 let settings mode =
     {
         providerProfile = None
@@ -277,8 +284,14 @@ let settle (f: Fixture) =
         Expect.isTrue idle "host became idle"
     }
 
+let isAttached (store: Store) session message =
+    store.Log session
+    |> List.exists (fun row -> row.message.id = message && not row.queued)
+
 let expectObservation (f: Fixture) id stage =
-    let summary, path = (f.store.ObserveActive id).Value
+    let summary = listedSession f.store id
+    let _, queued = f.store.PreviewInputs(id).Value
+    let path = f.store.Path id @ queued
     let cached = f.host.ObserveSession(id).Value
     let live = f.host.ObserveSession(id, liveInstructions = true).Value
 

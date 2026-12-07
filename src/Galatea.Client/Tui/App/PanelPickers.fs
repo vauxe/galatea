@@ -25,59 +25,27 @@ module internal PathPickerLaunch =
 
 
 module internal PanelPickers =
-    let private setPending field (panel: ClientPanel) =
-        let detail =
-            field
-            |> Option.bind (function
-                | scope, FormField.Detail id -> Some(scope, id)
-                | _ -> None)
-
-        let profile =
-            field
-            |> Option.bind (function
-                | scope, FormField.ProfileDirectory name -> Some(scope, name)
-                | _ -> None)
-
-        let page =
-            match panel.state with
-            | PanelPage.Settings local -> PanelPage.Settings { local with pendingPick = field }
-            | PanelPage.SettingsDetail local -> PanelPage.SettingsDetail { local with pendingPathField = detail }
-            | PanelPage.Profiles local -> PanelPage.Profiles { local with pendingPick = profile }
-            | PanelPage.ProfileDetail local -> PanelPage.ProfileDetail { local with pendingPick = profile }
-            | PanelPage.GroupEditor(GroupDetail.Edit local) ->
-                let pending =
-                    field
-                    |> Option.bind (function
-                        | scope, FormField.Group field -> Some(scope, field)
-                        | _ -> None)
-
-                PanelPage.GroupEditor(
-                    GroupDetail.Edit
-                        { local with
-                            pendingDirectory = pending
-                        }
-                )
-            | page -> page
-
-        { panel with state = page }
-
-    let private supportsDetail settings (panel: ClientPanel) =
+    let private supportsDetail (state: ClientSnapshot) (panel: ClientPanel) =
         function
-        | FormField.Detail field when panel.request.IsNone ->
+        | FormField.Detail field when (PanelRouter.activeRequest state panel).IsNone ->
             match panel.state with
             | PanelPage.SettingsDetail local ->
-                ConfigForms.fieldsFor settings (DetailForms.read panel) local.detail
+                ConfigForms.fieldsFor state.conversationDefaults (DetailForms.read panel) local.detail
                 |> List.exists (fun item ->
                     item.id = field
                     && ConfigForms.visible local.detail (DetailForms.read panel) item.id)
             | _ -> false
-        | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) when panel.request.IsNone ->
+        | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) when
+            (PanelRouter.activeRequest state panel).IsNone
+            ->
             match panel.state with
             | PanelPage.GroupEditor(GroupDetail.Edit {
                                                          mode = GroupEditorMode.Create creation
                                                      }) -> creation.selectedPreset.IsSome
             | _ -> false
-        | FormField.Group(GroupField.Member(index, GroupMemberField.Workdir)) when panel.request.IsNone ->
+        | FormField.Group(GroupField.Member(index, GroupMemberField.Workdir)) when
+            (PanelRouter.activeRequest state panel).IsNone
+            ->
             match panel.state with
             | PanelPage.GroupEditor(GroupDetail.Edit local) -> GroupEditorModel.supportsWorkdir index local
             | _ -> false
@@ -99,22 +67,14 @@ module internal PanelPickers =
     let openSetting field (state: ClientSnapshot) =
         let workdir = ((ClientState.conversation state).Workdir(state.sessions))
 
-        let openPicker options current state =
-            let picker = PathPicker.init options current workdir
-            let scope = PanelId(state.panelSequence + 1L)
+        let openPicker options current (state: ClientSnapshot) =
+            let destination =
+                match state.panel with
+                | Some panel -> PathPickerDestination.PanelField(panel.scope, field)
+                | None -> PathPickerDestination.FooterWorkdir
 
-            let next =
-                state
-                |> PanelRouter.update (setPending (Some(scope, field)))
-                |> PanelRouter.openPanel (PanelPage.PathPicker picker)
-
-            let next =
-                if state.panel.IsNone then
-                    { next with
-                        footerPathPicker = Some scope
-                    }
-                else
-                    next
+            let picker = PathPicker.init destination options current workdir
+            let next = PanelRouter.openPanel (PanelPage.PathPicker picker) state
 
             let next =
                 match field, next.coveredPanels with
@@ -149,10 +109,9 @@ module internal PanelPickers =
           FormField.ProfileDirectory name when List.contains name names -> openPicker target workdir state
         | Some({
                    state = PanelPage.SettingsDetail _ | PanelPage.GroupEditor(GroupDetail.Edit _)
-                   request = None
                } as origin),
           Some target,
-          (FormField.Detail _ | FormField.Group _) when supportsDetail state.conversationDefaults origin field ->
+          (FormField.Detail _ | FormField.Group _) when supportsDetail state origin field ->
             openPicker target (ClientEditors.pageText origin field "") state
         | None, Some target, FormField.Session SettingField.Workdir -> openPicker target workdir state
         | Some { state = PanelPage.Settings _ }, Some _, FormField.Avatar AvatarSettingField.Model when
@@ -191,15 +150,11 @@ module internal PanelPickers =
 
         let finish apply =
             let parent, cleanup = ClientState.closePanel state
-
-            let parent = PanelRouter.update (setPending None) parent
-
             let next, effects = apply parent
             next, cleanup @ effects
 
         match state.panel with
-        | None -> state, []
-        | Some active ->
+        | Some({ state = PanelPage.PathPicker picker } as active) ->
             match outcome with
             | PathPickerOutcome.Cancelled -> finish (fun next -> next, [])
             | _ ->
@@ -210,59 +165,56 @@ module internal PanelPickers =
 
                 let applySetting field =
                     let parent, cleanup = ClientState.closePanel state
-                    let parent = PanelRouter.update (setPending None) parent
                     let next, effects = SettingsActions.applyPickedPath field value parent
 
-                    if obj.ReferenceEquals(next, parent) && effects.IsEmpty then
+                    let refusal =
+                        next.feedback.actionOwner
+                        |> Option.bind (fun owner ->
+                            match next.feedback.conditions.TryFind owner with
+                            | Some current when parent.feedback.conditions.TryFind owner <> Some current ->
+                                Some current.text
+                            | _ -> None)
+
+                    match effects, refusal with
+                    | [], Some text -> rejected text
+                    | [], None when obj.ReferenceEquals(next, parent) ->
                         rejected "The setting cannot be updated right now."
-                    elif
-                        effects.IsEmpty
-                        && next.feedback.conditions <> parent.feedback.conditions
-                        && (next.feedback.actionOwner |> Option.exists next.feedback.conditions.ContainsKey)
-                    then
-                        let message =
-                            next.feedback.actionOwner
-                            |> Option.bind next.feedback.conditions.TryFind
-                            |> Option.map _.text
-                            |> Option.defaultValue "The setting rejected this path."
+                    | _ -> next, cleanup @ effects
 
-                        rejected message
-                    else
-                        next, cleanup @ effects
-
-                match state.coveredPanels with
-                | [] when state.selected = active.owner && state.footerPathPicker = Some active.scope ->
+                match picker.destination, state.coveredPanels with
+                | PathPickerDestination.FooterWorkdir, [] when state.selected = active.owner ->
                     applySetting (FormField.Session SettingField.Workdir)
-                | (parent, _) :: _ when parent.owner = active.owner && parent.owner = state.selected ->
+                | PathPickerDestination.PanelField(scope, field), (parent, _) :: _ when
+                    parent.scope = scope
+                    && parent.owner = active.owner
+                    && parent.owner = state.selected
+                    ->
                     let setDetail field =
-                        if supportsDetail state.conversationDefaults parent field then
+                        if supportsDetail state parent field then
                             finish (fun next ->
                                 ClientPanelUpdate.update (PanelAction.SetFieldText(field, value)) next, [])
                         else
                             rejected "The field is no longer available."
 
-                    match parent.state with
-                    | PanelPage.ProfileDetail {
-                                                  mode = ProfileDetail.Edit(name, _)
-                                                  pendingPick = Some(scope, profile)
-                                              } when scope = active.scope && name = profile ->
+                    match parent.state, field with
+                    | PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) }, FormField.ProfileDirectory profile when
+                        name = profile
+                        ->
                         finish (ClientState.startProfile profile value)
-                    | PanelPage.Profiles {
-                                             names = names
-                                             pendingPick = Some(scope, profile)
-                                         } when scope = active.scope && List.contains profile names ->
+                    | PanelPage.Profiles { names = names }, FormField.ProfileDirectory profile when
+                        List.contains profile names
+                        ->
                         finish (ClientState.startProfile profile value)
-                    | PanelPage.SettingsDetail {
-                                                   pendingPathField = Some(scope, field)
-                                               } when scope = active.scope -> setDetail (FormField.Detail field)
-                    | PanelPage.GroupEditor(GroupDetail.Edit {
-                                                                 pendingDirectory = Some(scope, field)
-                                                             }) when scope = active.scope ->
-                        setDetail (FormField.Group field)
-                    | PanelPage.Settings { pendingPick = Some(scope, field) } when scope = active.scope ->
-                        applySetting field
+                    | PanelPage.SettingsDetail _, FormField.Detail _
+                    | PanelPage.GroupEditor(GroupDetail.Edit _), FormField.Group _ -> setDetail field
+                    | PanelPage.Settings _, FormField.Avatar AvatarSettingField.Model when
+                        state.preferencesPending.IsSome
+                        ->
+                        rejected "Model path not applied. Retry after the current save."
+                    | PanelPage.Settings _, _ -> applySetting field
                     | _ -> rejected "The field is no longer available."
                 | _ -> rejected "The original destination is no longer available."
+        | _ -> state, []
 
     let private focus key (state: ClientSnapshot) =
         { state with

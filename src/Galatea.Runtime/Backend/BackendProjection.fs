@@ -682,7 +682,12 @@ module internal BackendProjection =
                 }
         }
 
-    let snapshot context state stepping (summary: SessionSummaryRecord) estimatedTokens =
+    let snapshot context (observation: SessionObservation) =
+        let summary = observation.summary
+
+        let state =
+            SessionState.derive summary.session summary.unfinishedTasks observation.stepping
+
         let row =
             snapshotSummary
                 context.instance
@@ -692,20 +697,20 @@ module internal BackendProjection =
                 (context.providerName summary.session.settings)
                 (summary.unfinishedTasks |> List.tryPick (question context summary.session))
                 state
-                stepping
+                observation.stepping
                 summary
 
         { row with
             context =
                 { row.context with
-                    estimated_tokens = Some estimatedTokens
+                    estimated_tokens = Some observation.estimatedTokens
                 }
         }
 
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
-    let activity (state: SessionState) (tasks: ActiveTaskRecord list) =
+    let private activity state (tasks: ActiveTaskRecord list) =
         match state with
-        | SessionState.WaitingForUser _ ->
+        | SessionRunState.Waiting ->
             let names =
                 tasks
                 |> List.filter (fun task -> ActiveTaskState.isWaiting task.state)
@@ -714,9 +719,19 @@ module internal BackendProjection =
                 |> String.concat ", "
 
             "waiting for approval: " + names, 0L
-        | SessionState.Running -> "running", 1L
-        | SessionState.Idle -> "idle", 2L
-        | SessionState.Closed -> "closed", 2L
+        | SessionRunState.Running -> "running", 1L
+        | SessionRunState.Idle -> "idle", 2L
+        | SessionRunState.Closed -> "closed", 2L
+
+    let listEntry (snapshot: SessionDetail) (summary: SessionSummaryRecord) =
+        let activity, priority = activity snapshot.state summary.unfinishedTasks
+
+        {
+            snapshot = SessionSummary.ofDetail snapshot
+            activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) activity
+            priority = priority
+            last_activity = summary.lastActivityAt.ToUnixTimeMilliseconds()
+        }
 
     type PageCursor =
         {

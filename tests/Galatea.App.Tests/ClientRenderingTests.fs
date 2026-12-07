@@ -80,8 +80,7 @@ let private makeState (session: SessionDetail) (items: ClientItem list) =
                 ({ conversation with
                     timeline = timeline
                  }
-                 |> ConversationState.bind (session.session)
-                 |> ConversationState.modelChoice (BindingChoice.Inherited(Some session.binding.model)))
+                 |> ConversationState.bind (session.session))
             )
     }
 
@@ -511,6 +510,7 @@ let tests =
                                 {
                                     state = state
                                     panel = state.panel.Value
+                                    request = None
                                     palette = palette
                                     width = 60
                                     height = 3
@@ -1508,9 +1508,9 @@ let tests =
                             ClientConversations.change
                                 "draft"
                                 (fun _ ->
-                                    ClientState.draft state "/project"
-                                    |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-4o")
-                                    |> ConversationState.effortChoice BindingChoice.Cleared)
+                                    ClientConversations.fresh "/project"
+                                    |> ConversationState.editDraft (fun draft -> { draft with model = Some "gpt-4o" })
+                                    |> ConversationState.editDraft (fun draft -> { draft with effort = Change.Clear }))
                                 state
 
                         let palette = TerminalTheme.createForBackground None
@@ -1540,8 +1540,11 @@ let tests =
                                     ClientState.create "/project" "draft"
                                     |> ClientConversations.change "draft" (fun view ->
                                         view
-                                        |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                                        |> ConversationState.effortChoice (BindingChoice.Explicit effort))
+                                        |> ConversationState.editDraft (fun draft -> { draft with model = Some model })
+                                        |> ConversationState.editDraft (fun draft ->
+                                            { draft with
+                                                effort = Change.Set effort
+                                            }))
 
                                 let buffer, _ =
                                     Galatea.App.ClientConfigTestFixture.drawFrame palette 100 36 ignore state

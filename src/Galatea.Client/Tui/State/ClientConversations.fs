@@ -12,12 +12,9 @@ module internal ClientConversations =
                     {
                         workdir = workdir
                         setup = DraftSetup.empty
-                        options =
-                            {
-                                provider = BindingChoice.Inherited None
-                                model = BindingChoice.Inherited None
-                                effort = BindingChoice.Inherited None
-                            }
+                        provider = None
+                        model = None
+                        effort = Change.Keep
                     }
             previousPermissionMode = None
             gitBranchCache = None
@@ -27,7 +24,6 @@ module internal ClientConversations =
             historyLoaded = false
             historyThrough = None
             historyRepair = None
-            historyRequest = None
             desiredHistoryTarget = None
             reveal = None
             expanded = Set.empty

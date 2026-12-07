@@ -39,8 +39,6 @@ module internal AvatarDirectorBridge =
                     && live snapshot item
                 then
                     yield item.id, ClientText.length item.textContent
-            if connected snapshot then
-                yield! Map.toList snapshot.groupStreams
         ]
         |> Map.ofList
 
@@ -468,10 +466,10 @@ type internal StagePerformance =
 
 type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
     let getTimestamp = defaultArg getTimestamp System.Diagnostics.Stopwatch.GetTimestamp
-    let clock = AnimationClock(getTimestamp = getTimestamp)
+    let timeline = AnimationTime.Start(getTimestamp ())
     let mutable identity = None
     let mutable director = AvatarDirector.initial
-    let mutable lastActive = clock.Snapshot.Anchor
+    let mutable lastActive = timeline.Anchor
     let mutable activeUi = false
     let mutable clickRevision = 0
     let mutable sleepAt = Double.PositiveInfinity
@@ -487,7 +485,6 @@ type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
 
     member _.Publish(snapshot: Galatea.Tui.DirectorInput) =
         let timestamp = getTimestamp ()
-        let timeline = clock.Snapshot
         let now = timeline.At timestamp
         let nextIdentity = snapshot.surface, snapshot.signals.session
         let changed = identity <> Some nextIdentity

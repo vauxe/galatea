@@ -87,17 +87,19 @@ module BottomChrome =
                 | None when value.tokens_charged > 0L -> Some($"{ClientChrome.formatTokens value.tokens_charged} tok")
                 | None -> None)
 
+        let _, model, effort = ClientState.conversationBinding state conversation
+
         let modelText =
-            match session with
-            | Some value -> Some value.binding.model
-            | None -> (conversation.Model(state.sessions))
+            session
+            |> Option.map _.binding.model
+            |> Option.orElse model
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
             |> Option.map (singleLine >> ClientChrome.abbreviate (max 8 (columns / 4)))
 
         let effort =
-            match session with
-            | Some value -> value.binding.reasoning_effort
-            | None -> (conversation.Effort(state.sessions))
+            (match session with
+             | Some snapshot -> snapshot.binding.reasoning_effort
+             | None -> effort)
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
         let sessionBadge =
@@ -824,11 +826,7 @@ module BottomChrome =
 
             let groupControls =
                 match snapshot.activeGroup with
-                | Some _ ->
-                    [
-                        button "group:order" "Order" (fun () -> dispatch ClientAction.ToggleGroupOrder)
-                        button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote)
-                    ]
+                | Some _ -> [ button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote) ]
                 | None -> []
 
             let ruleColumns =

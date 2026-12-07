@@ -35,7 +35,7 @@ let private withListener packet action =
             File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
             listener.Listen 4
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-            let attaching = SocketClientConnection.Attach(directory, path, stop.Token)
+            let attaching = SocketClientConnection.AttachRunning(directory, stop.Token)
             use! accepted = listener.AcceptAsync stop.Token
             use stream = new NetworkStream(accepted)
             do! stream.WriteAsync(Encoding.UTF8.GetBytes(packet: string).AsMemory(), stop.Token)
@@ -224,7 +224,10 @@ let tests =
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         let path = leaveStaleSocket directory
-                        let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
+
+                        let! outcome =
+                            SocketClientConnection.AttachRunning(directory, CancellationToken.None)
+
                         Expect.isError outcome "the socket must accept connections"
                         Expect.isTrue (File.Exists path) "only the host removes stale sockets"
                     }))
@@ -233,7 +236,7 @@ let tests =
                     for packet in
                         [
                             "{invalid}"
-                            Protocol.encode (ServerFrame.Reply(HostReply.Quitting "not-a-greeting"))
+                            Protocol.encode (ServerFrame.Reply("not-a-greeting", HostReply.Quitting))
                         ] do
                         do!
                             withListener (packet + "\n") (fun _ _ _ attaching _ ->
@@ -308,7 +311,7 @@ let tests =
                         use transport = SocketInput.create directory 2 ignore stop.Token
 
                         let handling request _ =
-                            Task.FromResult(ServerFrame.Reply(HostReply.Quitting(Request.id request)))
+                            Task.FromResult(ServerFrame.Reply(Request.id request, HostReply.Quitting))
 
                         let server =
                             transport.Run(
@@ -400,7 +403,7 @@ let tests =
                                                 (ClientProtocol.encode request)
                                                 "one request is written as one line"
 
-                                            let reply = ServerFrame.Reply(HostReply.Quitting "shutdown")
+                                            let reply = ServerFrame.Reply("shutdown", HostReply.Quitting)
 
                                             do!
                                                 stream.WriteAsync(
@@ -434,7 +437,10 @@ let tests =
                         )
 
                         listener.Listen 1
-                        let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
+
+                        let! outcome =
+                            SocketClientConnection.AttachRunning(directory, CancellationToken.None)
+
                         Expect.isError outcome "shared socket mode is refused before connecting"
                         Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "nothing connected"
                     }))

@@ -717,31 +717,31 @@ module internal PanelWidgets =
                     up |> Option.iter (fun run -> run ())
         )
 
-    let requestActivity (state: ClientSnapshot) (id: string) =
-        match state.pending.TryFind id |> Option.map _.request with
-        | Some(Request.Settings(_, SettingsRequest.Update _))
-        | Some(Request.Profile(_, ProfileRequest.Save _))
-        | Some(Request.GroupPreset(_, (GroupPresetRequest.Save _ | GroupPresetRequest.SaveGroup _)))
-        | Some(Request.Group(_, GroupRequest.CreateFromPreset _))
-        | Some(Request.Group(_, GroupRequest.Create _))
-        | Some(Request.Group(_, GroupRequest.Edit _))
-        | Some(Request.Control(_, ControlRequest.Bind _))
-        | Some(Request.Control(_, ControlRequest.Budget _))
-        | Some(Request.Rename _) -> "Saving…"
-        | Some(Request.Control(_, ControlRequest.Close _)) -> "Closing…"
-        | Some(Request.Worktree(_, WorktreeRequest.Apply _)) -> "Applying…"
-        | Some(Request.Worktree(_, WorktreeRequest.Reclaim _)) -> "Reclaiming…"
-        | Some(Request.GroupPreset(_, GroupPresetRequest.Delete _))
-        | Some(Request.DeleteSession _)
-        | Some(Request.Profile(_, ProfileRequest.Delete _))
-        | Some(Request.Group(_, GroupRequest.Delete _)) -> "Deleting…"
-        | Some(Request.ReadHistory(_,
-                                   {
-                                       view = HistoryReadView.Conversation { query = Some _ }
-                                   }))
-        | Some(Request.Sessions(_, { query = Some _ })) -> "Searching…"
-        | Some(Request.Settings(_, SettingsRequest.Capabilities query)) when query.query <> "" -> "Searching…"
-        | Some(Request.Settings(_, SettingsRequest.Reload)) -> "Reloading…"
+    let requestActivity request =
+        match request with
+        | Request.Settings(_, SettingsRequest.Update _)
+        | Request.Profile(_, ProfileRequest.Save _)
+        | Request.GroupPreset(_, (GroupPresetRequest.Save _ | GroupPresetRequest.SaveGroup _))
+        | Request.Group(_, GroupRequest.CreateFromPreset _)
+        | Request.Group(_, GroupRequest.Create _)
+        | Request.Group(_, GroupRequest.Edit _)
+        | Request.Control(_, ControlRequest.Bind _)
+        | Request.Control(_, ControlRequest.Budget _)
+        | Request.Rename _ -> "Saving…"
+        | Request.Control(_, ControlRequest.Close _) -> "Closing…"
+        | Request.Worktree(_, WorktreeRequest.Apply _) -> "Applying…"
+        | Request.Worktree(_, WorktreeRequest.Reclaim _) -> "Reclaiming…"
+        | Request.GroupPreset(_, GroupPresetRequest.Delete _)
+        | Request.DeleteSession _
+        | Request.Profile(_, ProfileRequest.Delete _)
+        | Request.Group(_, GroupRequest.Delete _) -> "Deleting…"
+        | Request.ReadHistory(_,
+                              {
+                                  view = HistoryReadView.Conversation { query = Some _ }
+                              })
+        | Request.Sessions(_, { query = Some _ }) -> "Searching…"
+        | Request.Settings(_, SettingsRequest.Capabilities query) when query.query <> "" -> "Searching…"
+        | Request.Settings(_, SettingsRequest.Reload) -> "Reloading…"
         | _ -> "Loading…"
 
     let separateStatus palette spans =

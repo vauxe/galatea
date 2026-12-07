@@ -77,7 +77,7 @@ let tests =
                                     .WaitAsync(TimeSpan.FromMilliseconds 225.)
 
                             Expect.isTrue capabilities.Sixel "the DA1 response is retained"
-                            Expect.isTrue capabilities.SynchronizedOutput "supported mode result is retained"
+                            Expect.isTrue capabilities.Output.SynchronizedOutput "supported mode result is retained"
                             Expect.isNone capabilities.ColorUpdateMode "unsupported queries do not delay startup"
                             Expect.equal originalModes.Count 1 "only reported modes are saved"
                             Expect.isFalse finished "the terminal session can start"
@@ -398,12 +398,15 @@ let tests =
 
                             let presentation = TerminalPresentation<string>()
 
-                            let prepare label =
-                                presentation.Prepare(
+                            let submit label =
+                                presentation.SubmitFrame(
+                                    writer,
                                     OutputOptions.Conservative,
                                     frame "same",
                                     label,
-                                    Stopwatch.GetTimestamp()
+                                    Stopwatch.GetTimestamp(),
+                                    CancellationToken.None,
+                                    ignore
                                 )
 
                             use _cleanup =
@@ -413,11 +416,7 @@ let tests =
                                         ValueTask(presentation.JoinPendingAsync())
                                 }
 
-                            let first = prepare "first layout"
-
-                            Expect.isNone
-                                (presentation.SubmitFrame(writer, first, CancellationToken.None, ignore))
-                                "frame is pending"
+                            Expect.isNone (submit "first layout") "frame is pending"
 
                             let! awaited4 =
                                 Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 2.)
@@ -426,7 +425,7 @@ let tests =
                             Expect.isNone presentation.Displayed "unwritten layout is not visible"
 
                             Expect.throwsT<InvalidOperationException>
-                                (fun () -> prepare "extra" |> ignore)
+                                (fun () -> submit "extra" |> ignore)
                                 "busy presentation refuses another frame"
 
                             presentation.Reset()
@@ -435,30 +434,14 @@ let tests =
                             awaited5 |> ignore
                             Expect.equal presentation.Displayed (Some "first layout") "matching layout commits"
 
-                            Expect.throwsT<InvalidOperationException>
-                                (fun () ->
-                                    presentation.SubmitFrame(writer, first, CancellationToken.None, ignore)
-                                    |> ignore)
-                                "an old prepared delta cannot be resubmitted against a newer baseline"
-
-                            let repaint = prepare "repaint layout"
-
-                            Expect.isGreaterThan
-                                repaint.Output.Length
-                                0
-                                "old completion cannot cancel a repaint request"
-
-                            presentation.SubmitFrame(writer, repaint, CancellationToken.None, ignore)
-                            |> ignore
+                            Expect.isNone (submit "repaint layout") "old completion cannot cancel a repaint request"
 
                             let! awaited6 = completed presentation
-                            awaited6 |> ignore
-                            let unchanged = prepare "new hit metadata"
-                            Expect.equal unchanged.Output.Length 0 "diff uses the last successful frame"
+                            Expect.isGreaterThan awaited6.OutputCharacters 0 "the repaint writes a frame"
 
-                            Expect.isSome
-                                (presentation.SubmitFrame(writer, unchanged, CancellationToken.None, ignore))
-                                "empty output commits without transport"
+                            let unchanged = submit "new hit metadata"
+                            Expect.isSome unchanged "empty output commits without transport"
+                            Expect.equal unchanged.Value.OutputCharacters 0 "diff uses the last successful frame"
 
                             Expect.equal
                                 presentation.Displayed
@@ -521,23 +504,24 @@ let tests =
 
                             let presentation = TerminalPresentation<string>()
 
-                            let prepare text =
-                                presentation.Prepare(
+                            let submit text =
+                                presentation.SubmitFrame(
+                                    writer,
                                     OutputOptions.Conservative,
                                     frame text,
                                     text,
-                                    Stopwatch.GetTimestamp()
+                                    Stopwatch.GetTimestamp(),
+                                    CancellationToken.None,
+                                    ignore
                                 )
 
-                            presentation.SubmitFrame(writer, prepare "first", CancellationToken.None, ignore)
-                            |> ignore
+                            Expect.isNone (submit "first") "first frame needs transport"
 
                             let! awaited7 = completed presentation
                             awaited7 |> ignore
                             fail <- true
 
-                            presentation.SubmitFrame(writer, prepare "failed", CancellationToken.None, ignore)
-                            |> ignore
+                            Expect.isNone (submit "failed") "new cells need transport"
 
                             do!
                                 (Galatea.TestSupport.throwsTask<IO.IOException>
@@ -550,10 +534,9 @@ let tests =
 
                             Expect.equal presentation.Displayed (Some "first") "failed metadata never commits"
 
-                            Expect.equal
-                                (prepare "first").Output.Length
-                                0
-                                "failed frame never changes the diff baseline"
+                            let unchanged = submit "first"
+                            Expect.isSome unchanged "failed frame never changes the diff baseline"
+                            Expect.equal unchanged.Value.OutputCharacters 0 "the last successful cells are unchanged"
                         }
                 ]
         ]

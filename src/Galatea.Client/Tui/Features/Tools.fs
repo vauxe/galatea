@@ -66,14 +66,14 @@ module internal Tools =
                 | Some session when session.state <> SessionRunState.Closed ->
                     let tools = toggle tool (allowedTools session state)
 
-                    sendControl
-                        (fun session ->
-                            ControlRequest.Bind(
-                                session,
-                                { BindingRequest.empty with
-                                    tools = Some tools
-                                }
-                            ))
+                    sendControlRequest
+                        (state.panel |> Option.map _.scope)
+                        (ControlRequest.Bind(
+                            id,
+                            { BindingRequest.empty with
+                                tools = Some tools
+                            }
+                        ))
                         state
                 | _ -> state, []
             | None ->

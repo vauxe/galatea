@@ -1,7 +1,6 @@
 namespace Galatea.App.Tools
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Text
 open Galatea.Agent
@@ -9,43 +8,9 @@ open Galatea.App.Common
 
 /// Lists available Skills and loads instructions for the calling Session.
 module SkillTool =
-    [<Literal>]
-    let private maximumInstructionBytes = 256 * 1024
-
     /// Catalog entries shown in the tool description; `skill` with no name lists all of them.
     [<Literal>]
     let private describedSkills = 64
-
-    /// Discovers Skills in order; the first Skill with a name wins. Returns Skills and notices.
-    let private discover (reserved: Set<string>) (directories: string list) =
-        let names = HashSet<string>(StringComparer.Ordinal)
-
-        let rec collect skills notices remaining =
-            match remaining with
-            | [] -> Ok(List.rev skills, List.rev notices)
-            | directory :: rest ->
-                Skills.discover maximumInstructionBytes directory
-                |> Result.mapError _.Message
-                |> Result.bind (fun (found, foundNotices) ->
-                    let notices =
-                        (notices, foundNotices)
-                        ||> List.fold (fun collected notice -> (notice.source + ": " + notice.reason) :: collected)
-
-                    let skills, notices =
-                        ((skills, notices), found)
-                        ||> List.fold (fun (skills, notices) skill ->
-                            let source = Path.Combine(directory, skill.name, "SKILL.md")
-
-                            if reserved.Contains skill.name then
-                                skills, $"%s{source}: built-in Skill '%s{skill.name}' takes precedence" :: notices
-                            elif names.Add skill.name then
-                                skill :: skills, notices
-                            else
-                                skills, $"%s{source}: duplicate Skill name '%s{skill.name}' was skipped" :: notices)
-
-                    collect skills notices rest)
-
-        collect [] [] directories
 
     let private catalog (skills: ActivatedSkill list) =
         skills
@@ -58,7 +23,7 @@ module SkillTool =
                 Error $"%s{path}: SKILL.md path must not contain links."
             else
                 let bytes =
-                    BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" path
+                    BoundedIO.readDirectFile Skills.maximumInstructionBytes "Skill instructions" path
 
                 let body = Utf8.decode bytes
 
@@ -131,11 +96,6 @@ module SkillTool =
                     |> ToolResult.fromTask
         }
 
-    /// Discovers installed Skills and returns a tool when at least one is available.
-    let create directories =
-        discover Set.empty directories
-        |> Result.map (fun (skills, notices) -> (if skills.IsEmpty then None else Some(adapter skills)), notices)
-
     let private bundledText (name: string) =
         lazy
             (use stream =
@@ -189,11 +149,23 @@ Apply the winner to the clean parent repository with agent_manage(action="apply"
 Identify each losing child Session and Worktree explicitly. Once cleanup is authorized, reclaim each losing checkout with galatea worktrees prune --id <id> to keep Session history."""
         ]
 
-    let internal withGuide providerName profileNames prefixes directories =
+    let internal create providerName (profileNames: unit -> Result<string list, string>) prefixes directory =
         let name = "galatea-guide"
 
-        discover (Set.ofList (name :: List.map (fun (skill: ActivatedSkill) -> skill.name) recipes)) directories
-        |> Result.map (fun (files, notices) ->
+        let reserved =
+            Set.ofList (name :: List.map (fun (skill: ActivatedSkill) -> skill.name) recipes)
+
+        Skills.discover directory
+        |> Result.map (fun (found, notices) ->
+            let files, conflicts =
+                found |> List.partition (fun skill -> not (reserved.Contains skill.name))
+
+            let conflictNotices =
+                conflicts
+                |> List.map (fun skill ->
+                    let source = Path.Combine(directory, skill.name, "SKILL.md")
+                    $"%s{source}: built-in Skill '%s{skill.name}' takes precedence")
+
             let names values =
                 match List.sort values with
                 | [] -> "(none)"
@@ -237,4 +209,4 @@ Identify each losing child Session and Worktree explicitly. Once cleanup is auth
                     content = SkillContent.BuiltIn render
                 }
 
-            adapter (guide :: recipes @ files), notices)
+            adapter (guide :: recipes @ files), notices @ conflictNotices)

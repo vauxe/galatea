@@ -41,7 +41,10 @@ module ClientPanelUpdate =
             match action with
             | PanelAction.ClearSelectedField -> ClientPanel.clearSettingEdit panel
             | PanelAction.SetField((FormField.Detail _ | FormField.Group _), _)
-            | PanelAction.SetFieldText((FormField.Detail _ | FormField.Group _), _) when panel.request.IsSome -> panel
+            | PanelAction.SetFieldText((FormField.Detail _ | FormField.Group _), _) when
+                (PanelRouter.activeRequest state panel).IsSome
+                ->
+                panel
             | PanelAction.SetField(field, editor) -> ClientPanel.withEditor field editor panel
             | PanelAction.SetFieldText(field, value) ->
                 let editor = ClientEditors.pageEditor panel field value

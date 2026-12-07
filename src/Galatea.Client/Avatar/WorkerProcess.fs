@@ -494,12 +494,6 @@ type internal IAvatarRenderer =
     abstract Render: FrameRequest * CancellationToken -> Task<RenderedViewport>
     abstract Pan: int * int * int * int * SceneState -> SceneState
 
-[<NoComparison>]
-type private WorkerConnection =
-    | Dormant
-    | Starting of Task<(NamedPipeServerStream * Process) option>
-    | Started of NamedPipeServerStream * Process
-
 /// Construction is pure; the render coordinator starts and initializes the child.
 /// The client process uses no native renderer, model loader, or GPU resource.
 type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
@@ -512,7 +506,9 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
     [<VolatileField>]
     let mutable metadata: WorkerCamera option = None
 
-    let mutable connectionState = Dormant
+    let mutable launchReceipt =
+        Task.FromResult<(NamedPipeServerStream * Process) option> None
+
     let mutable cleanup: Lazy<Task> option = None
     let mutable rendering = false
 
@@ -523,17 +519,13 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         match cleanup with
         | Some work -> work
         | None ->
-            let state = connectionState
+            let receipt = launchReceipt
             let graceful = not force && not rendering && metadata.IsSome
 
             let work =
                 lazy
                     (task {
-                        let! resources =
-                            match state with
-                            | Dormant -> Task.FromResult None
-                            | Starting started -> started
-                            | Started(pipe, child) -> Task.FromResult(Some(pipe, child))
+                        let! resources = receipt
 
                         match resources with
                         | None -> ()
@@ -615,7 +607,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
             Galatea.Sync.withLock lifecycle (fun () ->
                 requireOpen ()
                 token.ThrowIfCancellationRequested()
-                connectionState <- Starting started.Task)
+                launchReceipt <- started.Task)
 
             // Shutdown can claim the startup receipt before the OS returns the child.
             let mutable resources = None
@@ -648,10 +640,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                     child.StandardError.BaseStream.CopyToAsync(Stream.Null) |> WorkerProcess.observe
 
-                    Galatea.Sync.withLock lifecycle (fun () ->
-                        requireOpen ()
-                        connectionState <- Started(pipe, child))
-
+                    Galatea.Sync.withLock lifecycle requireOpen
                     pipe
                 finally
                     started.SetResult resources
@@ -712,13 +701,15 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     if metadata.IsNone then
                         do! start token
 
-                    let connection =
+                    let! resources =
                         Galatea.Sync.withLock lifecycle (fun () ->
                             requireOpen ()
+                            launchReceipt)
 
-                            match connectionState with
-                            | Started(pipe, _) -> pipe
-                            | _ -> invalidOp "Avatar worker has not started.")
+                    let connection =
+                        match resources with
+                        | Some(pipe, _) -> pipe
+                        | None -> invalidOp "Avatar worker has not started."
 
                     use timeout = CancellationTokenSource.CreateLinkedTokenSource token
                     timeout.CancelAfter deadlines.Frame

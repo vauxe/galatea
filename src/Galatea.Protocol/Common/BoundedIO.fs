@@ -124,10 +124,10 @@ module internal BoundedIO =
         InvalidDataException($"{label} exceeds the configured limit of {maxBytes} bytes")
 
     let private openDirectBelow directory parts =
-        SafeFs.withParent directory parts false SafeFs.openAt
+        SafeFs.withParent directory parts SafeFs.openAt
 
     let openDirectNoFollowPath path =
-        SafeFs.withFileParent path false SafeFs.openAt
+        SafeFs.withFileParent path SafeFs.openAt
 
     // Ancestors may be symlinks. Pin the direct parent directory without following it
     // and open the leaf relative to that descriptor, including during concurrent renames.

@@ -311,21 +311,21 @@ module internal ClientDrafts =
                 {
                     id = id
                     target =
-                        match view.session with
-                        | Some session -> MessageTarget.Session session
-                        | None ->
+                        match view.binding with
+                        | Conversation.Bound session -> MessageTarget.Session session
+                        | Conversation.Draft draft ->
                             MessageTarget.Selector(
                                 target,
                                 {
                                     workdir = workdir
-                                    provider = view.providerChoice.explicitValue
-                                    model = view.modelChoice.explicitValue
-                                    reasoning_effort = Change.ofOverride view.effortChoice.patch
-                                    profile = view.setup.profile
-                                    raw_prompt = view.setup.rawPrompt
-                                    tools = view.setup.tools
-                                    instructions = view.setup.instructions
-                                    permission_mode = view.setup.permissionMode
+                                    provider = draft.provider
+                                    model = draft.model
+                                    reasoning_effort = draft.effort
+                                    profile = draft.setup.profile
+                                    raw_prompt = draft.setup.rawPrompt
+                                    tools = draft.setup.tools
+                                    instructions = draft.setup.instructions
+                                    permission_mode = draft.setup.permissionMode
                                     max_budget = None
                                 }
                             )
@@ -398,21 +398,24 @@ module internal ClientDrafts =
                 effects
 
     let confirmAdmission id (pending: PendingRequest) (state: ClientSnapshot) =
-        let restored = admissionUnknown id state && not (state.drafts.ContainsKey id)
+        let restored =
+            not (state.drafts.ContainsKey id)
+            && match pending.request with
+               // A submitted prompt leaves this map when its contents return to an editor.
+               | Request.Message message -> not message.context_only
+               | _ -> false
 
-        let next = PanelRouter.complete pending id state
-
-        { next with
-            pending = next.pending.Remove id
-            messageOrder = next.messageOrder |> List.filter ((<>) id)
-            drafts = next.drafts.Remove id
+        { state with
+            pending = state.pending.Remove id
+            messageOrder = state.messageOrder |> List.filter ((<>) id)
+            drafts = state.drafts.Remove id
             feedback =
                 if restored then
                     ClientFeedback.progress
                         "Your message went through. Check the restored draft before sending it again."
-                        next.feedback
+                        state.feedback
                 else
-                    next.feedback
+                    state.feedback
         }
 
     let acceptedAttachments paths target (state: ClientSnapshot) =
@@ -481,9 +484,8 @@ module internal ClientDrafts =
 
     let retryPending id (state: ClientSnapshot) =
         match state.pending.TryFind id with
-        | Some pending when state.connected ->
+        | Some pending when state.connected && pending.unconfirmed ->
             match pending.request with
-            | Request.AnswerPayload _ when not pending.unconfirmed -> state, []
             | Request.Message _
             | Request.Group(_, GroupRequest.Post _)
             | Request.AnswerPayload _ ->
@@ -499,6 +501,7 @@ module internal ClientDrafts =
                 },
                 [ ClientEffect.Send pending.request ]
             | _ -> state, []
+        | Some _ when state.connected -> state, []
         | _ ->
             { state with
                 feedback =

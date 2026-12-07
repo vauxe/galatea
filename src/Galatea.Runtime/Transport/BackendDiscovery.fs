@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Net.Sockets
 open System.Text
+open Galatea.UnixFileStatus
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -11,20 +12,21 @@ module internal BackendDiscovery =
     let private fileMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
     let private directoryMode = fileMode ||| UnixFileMode.UserExecute
 
-    let private inspect path =
-        Galatea.UnixFileStatus.pathStatus path
-        |> Option.map (fun s -> s.owner, int s.mode &&& 0xf000, enum<UnixFileMode>(int s.mode &&& 0xfff), s.inode)
+    let private requireOwner (entry: FileStatus) =
+        check (entry.owner = HostFilePath.geteuid ()) "Backend discovery must belong to the current user."
 
-    let private requireOwner (owner, _, _, _) =
-        check (owner = HostFilePath.geteuid ()) "Backend discovery must belong to the current user."
-
-    let private requirePrivate expectedMode (_, _, mode, _ as entry) =
+    let private requirePrivate expectedMode entry =
         result {
             do! requireOwner entry
-            do! check (mode = expectedMode) "Backend discovery permissions must allow only the current user."
+
+            do!
+                check
+                    ((int entry.mode &&& 0xfff) = int (expectedMode: UnixFileMode))
+                    "Backend discovery permissions must allow only the current user."
         }
 
-    let private requireKind expectedKind detail (_, kind, _, _) = check (kind = expectedKind) detail
+    let private requireKind expectedKind detail (entry: FileStatus) =
+        check ((int entry.mode &&& 0xf000) = expectedKind) detail
 
     let private requireDirectory =
         requireKind 0x4000 "The application directory must be a directory and must not be a symbolic link."
@@ -63,39 +65,26 @@ module internal BackendDiscovery =
                     (Encoding.UTF8.GetByteCount path <= 104)
                     "The host socket path exceeds 104 UTF-8 bytes. Choose a shorter GALATEA_HOME."
 
-            match inspect directory with
+            match pathStatus directory with
             | Some entry -> do! requireDirectory entry
             | None -> ()
 
             return path
         }
 
-    let socketPath directory =
-        attempt (fun () ->
-            result {
-                let! directory = directoryPath directory
-                let! path = checkedPath directory
-
-                match inspect path with
-                | Some entry -> do! requireSocket entry
-                | None -> ()
-
-                return path
-            })
-
     let private secureDirectory path =
         result {
-            if (inspect path).IsNone then
+            if (pathStatus path).IsNone then
                 Directory.CreateDirectory(path, directoryMode) |> ignore
 
-            let! entry = inspect path |> ofOption "The application directory does not exist."
+            let! entry = pathStatus path |> ofOption "The application directory does not exist."
             do! requireDirectory entry
             do! requireOwner entry
 
             File.SetUnixFileMode(path, directoryMode)
 
             return!
-                inspect path
+                pathStatus path
                 |> ofOption "The application directory does not exist."
                 |> Result.bind (requirePrivate directoryMode)
         }
@@ -110,7 +99,7 @@ module internal BackendDiscovery =
                 do! secureDirectory directory
                 let path = Path.Combine(directory, "supervisor.lock")
 
-                match inspect path with
+                match pathStatus path with
                 | Some entry ->
                     do! requireKind 0x8000 "The supervisor lock must be a regular file." entry
                     do! requirePrivate fileMode entry
@@ -142,7 +131,7 @@ module internal BackendDiscovery =
                 let! path = checkedPath directory
                 do! secureDirectory directory
 
-                match inspect path with
+                match pathStatus path with
                 | Some entry ->
                     do! requireSocket entry
                     do! requireOwner entry
@@ -157,7 +146,7 @@ module internal BackendDiscovery =
                 // The staging name fits wherever host.sock fits.
                 let staging = Path.Combine(Path.GetDirectoryName path |> nonNull, ".host.tmp")
 
-                match inspect staging with
+                match pathStatus staging with
                 | Some entry ->
                     do! requireSocket entry
                     do! requireOwner entry
@@ -167,29 +156,36 @@ module internal BackendDiscovery =
                 return staging
             })
 
-    let private privateSocket directory entry =
+    let private socketEntry directory =
         result {
-            let! parent =
-                inspect directory |> ofOption "The application directory does not exist."
+            let! directory = directoryPath directory
+            let! path = checkedPath directory
 
-            do! requireDirectory parent
-            do! requirePrivate directoryMode parent
-            return! requirePrivate fileMode entry
+            match pathStatus path with
+            | None -> return directory, path, None
+            | Some entry ->
+                do! requireSocket entry
+                return directory, path, Some entry
         }
 
-    let verifySocket directory path =
+    let validateAttachmentPath directory =
+        attempt (fun () -> socketEntry directory |> Result.map ignore)
+
+    let attachmentPath directory =
         attempt (fun () ->
             result {
-                let! directory = directoryPath directory
-                let! expected = checkedPath directory
-                do! check (path = expected) "The host socket must be inside the application directory."
+                let! directory, path, socket = socketEntry directory
 
-                match inspect path with
+                match socket with
                 | None -> return None
-                | Some((_, _, _, inode) as entry) ->
-                    do! requireSocket entry
-                    do! privateSocket directory entry
-                    return Some(struct (inode, File.GetLastWriteTimeUtc path))
+                | Some entry ->
+                    let! parent =
+                        pathStatus directory |> ofOption "The application directory does not exist."
+
+                    do! requireDirectory parent
+                    do! requirePrivate directoryMode parent
+                    do! requirePrivate fileMode entry
+                    return Some path
             })
 
     let listenerAbsent (error: SocketException) =
@@ -203,14 +199,14 @@ module internal BackendDiscovery =
                 let! directory = directoryPath directory
                 let! path = checkedPath directory
 
-                match inspect path with
+                match pathStatus path with
                 | None -> return None
                 | Some entry ->
                     do! requireSocket entry
                     do! requireOwner entry
 
                     let! parent =
-                        inspect directory |> ofOption "The application directory does not exist."
+                        pathStatus directory |> ofOption "The application directory does not exist."
 
                     do! requirePrivate directoryMode parent
 
@@ -226,7 +222,7 @@ module internal BackendDiscovery =
 
                             socket.Connect(UnixDomainSocketEndPoint path)
 
-                        match inspect path with
+                        match pathStatus path with
                         | None -> return None
                         | Some current ->
                             do! requireSocket current

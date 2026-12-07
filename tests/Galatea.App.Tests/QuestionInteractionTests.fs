@@ -247,7 +247,8 @@ let tests =
                             update
                                 (ClientEvent.Received(
                                     ServerFrame.Reply(
-                                        HostReply.Accepted(AdmissionKind.Answer, id, "session", question.id, 2L)
+                                        id,
+                                        HostReply.Accepted(AdmissionKind.Answer, "session", question.id, 2L)
                                     )
                                 ))
                                 other
@@ -321,9 +322,9 @@ let tests =
                                                 update
                                                     (ClientEvent.Received(
                                                         ServerFrame.Reply(
+                                                            id,
                                                             HostReply.Accepted(
                                                                 AdmissionKind.Answer,
-                                                                id,
                                                                 "session",
                                                                 question.id,
                                                                 2L

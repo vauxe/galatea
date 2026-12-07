@@ -362,9 +362,9 @@ let private existingTests =
                         |> fst
                         |> event (
                             ServerFrame.Reply(
+                                "first",
                                 HostReply.Accepted(
                                     AdmissionKind.Message,
-                                    "first",
                                     (SessionTarget.ofSelector "main"),
                                     "input-real",
                                     1L
@@ -389,7 +389,7 @@ let private existingTests =
 
                     let renamed =
                         requested
-                        |> event (ServerFrame.Reply(HostReply.Renamed(id, (SessionTarget.ofSelector "main"))))
+                        |> event (ServerFrame.Reply(id, HostReply.Renamed((SessionTarget.ofSelector "main"))))
 
                     Expect.isFalse
                         ((ClientState.noticeDetails renamed).Contains "Enter a Session title")

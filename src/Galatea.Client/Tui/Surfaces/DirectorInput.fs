@@ -14,7 +14,6 @@ type internal DirectorInput =
         transportConnected: bool
         calls: CallSnapshot list
         items: DirectorItems
-        groupStreams: Map<string, int>
         historyRequest: string option
         shellRunning: bool
         sending: bool
@@ -36,18 +35,15 @@ module internal DirectorInput =
         | Some group ->
             group.snapshot.members
             |> List.sortBy (fun member_ ->
-                if group.streams.ContainsKey member_.session_id then
+                if member_.state = Some SessionRunState.Running then
                     0
-                elif member_.state = Some SessionRunState.Running then
-                    1
                 elif member_.question.IsSome || member_.state = Some SessionRunState.Waiting then
-                    2
+                    1
                 else
-                    3)
+                    2)
             |> List.tryPick (fun member_ ->
                 if
-                    group.streams.ContainsKey member_.session_id
-                    || member_.state = Some SessionRunState.Running
+                    member_.state = Some SessionRunState.Running
                     || member_.state = Some SessionRunState.Waiting
                     || member_.question.IsSome
                 then
@@ -57,14 +53,12 @@ module internal DirectorInput =
         | None -> ClientState.selectedSession snapshot
 
     let activeCharacterHint snapshot =
-        let conversation = ClientState.conversation snapshot
+        let provider, model, _ =
+            ClientState.conversationBinding snapshot (ClientState.conversation snapshot)
 
         match snapshot.activeGroup, activeSession snapshot with
-        | Some _, Some session ->
-            Some session.binding.model,
-            session.binding.provider
-            |> Option.orElse (conversation.Provider(snapshot.sessions))
-        | _ -> (conversation.Model(snapshot.sessions)), (conversation.Provider(snapshot.sessions))
+        | Some _, Some session -> Some session.binding.model, session.binding.provider |> Option.orElse provider
+        | _ -> model, provider
 
     let resolveCompanion (snapshot: ClientSnapshot) =
         let model, provider = activeCharacterHint snapshot
@@ -97,12 +91,12 @@ module internal DirectorInput =
     let private conversationFor session (snapshot: ClientSnapshot) =
         session
         |> Option.map (fun id -> ClientConversations.keyFor id snapshot)
-        |> Option.bind snapshot.conversations.TryFind
+        |> Option.bind (fun key -> snapshot.conversations.TryFind key |> Option.map (fun view -> Some key, view))
         |> Option.defaultWith (fun () ->
             if snapshot.activeGroup.IsSome then
-                ClientConversations.fresh snapshot.workdir
+                None, ClientConversations.fresh snapshot.workdir
             else
-                ClientState.conversation snapshot)
+                Some snapshot.selected, ClientState.conversation snapshot)
 
     let private sending (session: SessionDetail option) (snapshot: ClientSnapshot) =
         snapshot.pending
@@ -131,7 +125,7 @@ module internal DirectorInput =
     let project (snapshot: ClientSnapshot) =
         let session = sessionFor snapshot
         let sessionId = session |> Option.map _.session
-        let conversation = conversationFor sessionId snapshot
+        let conversationKey, conversation = conversationFor sessionId snapshot
 
         let panel =
             ComposerTray.visiblePanel snapshot
@@ -153,15 +147,10 @@ module internal DirectorInput =
                 |> Option.map (fun id -> ClientState.activeCalls id snapshot)
                 |> Option.defaultValue []
             items = DirectorItems.observe conversation.items conversation.timeline.PreviousEdit snapshot.director.items
-            groupStreams =
-                snapshot.activeGroup
-                |> Option.map (fun group ->
-                    group.streams
-                    |> Map.toSeq
-                    |> Seq.map (fun (id, stream) -> "channel:" + id, ClientText.length stream.text)
-                    |> Map.ofSeq)
-                |> Option.defaultValue Map.empty
-            historyRequest = conversation.historyRequest |> Option.map fst
+            historyRequest =
+                conversationKey
+                |> Option.bind (fun key -> ClientRequests.historyRead key snapshot)
+                |> Option.map fst
             shellRunning = conversation.shellRunning.IsSome
             sending = sending session snapshot
             compactRequest = compactRequest sessionId snapshot

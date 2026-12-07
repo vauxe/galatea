@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 2L
+    let schemaVersion = 3L
 
     let auxiliaryIndexes =
         """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
@@ -43,6 +43,9 @@ module internal StoreSchema =
         CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
         CREATE INDEX sessions_activity ON sessions(closed, last_activity_at DESC);
         CREATE INDEX sessions_open_roots ON sessions(created_at) WHERE closed = 0 AND parent_id IS NULL;
+        CREATE TABLE session_cleanup (
+            id TEXT PRIMARY KEY NOT NULL
+        ) STRICT;
         CREATE TABLE messages (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
@@ -148,20 +151,14 @@ module internal StoreSchema =
             input_id TEXT PRIMARY KEY NOT NULL,
             group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL CHECK(kind IN ('parallel', 'serial', 'continue')),
-            chain_id TEXT,
-            step_no INTEGER,
+            kind TEXT NOT NULL CHECK(kind IN ('parallel', 'continue')),
             trigger_seq INTEGER NOT NULL DEFAULT 0 CHECK(trigger_seq >= 0),
             attached_seq INTEGER CHECK(attached_seq >= 0),
             created_at INTEGER NOT NULL,
-            CHECK((kind = 'serial') = (chain_id IS NOT NULL)),
-            CHECK((chain_id IS NULL) = (step_no IS NULL)),
-            CHECK(step_no IS NULL OR step_no >= 1),
             FOREIGN KEY (group_id, session_id) REFERENCES group_members(group_id, session_id) ON DELETE CASCADE
         ) STRICT;
-        CREATE UNIQUE INDEX group_wakes_chain_step ON group_wakes(chain_id, step_no) WHERE chain_id IS NOT NULL;
         CREATE INDEX group_wakes_session ON group_wakes(session_id, created_at);
-        CREATE INDEX group_wakes_group ON group_wakes(group_id, chain_id, step_no);
+        CREATE INDEX group_wakes_by_group ON group_wakes(group_id);
 
         CREATE INDEX group_timeline ON group_messages(group_id, seq);
         """

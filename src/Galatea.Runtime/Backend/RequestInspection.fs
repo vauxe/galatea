@@ -18,16 +18,7 @@ let private redact (bytes: byte array) =
 let private redactText = Utf8.encode >> redact
 
 let private builtins =
-    [
-        "read"
-        "edit"
-        "write"
-        "shell"
-        "skill"
-        "web_fetch"
-        "group_post"
-        "group_read"
-    ]
+    [ "read"; "shell"; "skill"; "web_fetch"; "group_post"; "group_read" ]
     @ (Host.BuiltInTools |> List.map _.name)
     |> Set.ofList
 

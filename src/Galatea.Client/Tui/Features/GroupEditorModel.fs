@@ -68,7 +68,6 @@ type GroupEditorModel =
         existing: string list
         profiles: string list option
         candidates: GroupCandidates
-        pendingDirectory: (PanelId * GroupField) option
     }
 
     static member Empty mode =
@@ -81,7 +80,6 @@ type GroupEditorModel =
             existing = []
             profiles = None
             candidates = GroupCandidates.Unloaded
-            pendingDirectory = None
         }
 
 [<RequireQualifiedAccess>]

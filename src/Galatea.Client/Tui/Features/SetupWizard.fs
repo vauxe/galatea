@@ -42,14 +42,12 @@ module SetupWizard =
     [<RequireQualifiedAccess>]
     type ApiDiscoveryCredential =
         | Pasted of string
-        | KeyFile of string
-        | Environment of string
+        | Stored of CredentialSource
 
     type ModelDiscoverySource =
         | HostRegistration of provider: string option
         | LocalRegistration of path: string option
-        | AnthropicApi of baseUrl: string * credential: ApiDiscoveryCredential
-        | OpenAiApi of kind: ProviderKind * baseUrl: string * credential: ApiDiscoveryCredential
+        | LocalApiKey of dialect: ApiKeyDialect * baseUrl: string * credential: ApiDiscoveryCredential
 
     [<RequireQualifiedAccess>]
     type SaveFailure =
@@ -639,17 +637,14 @@ module SetupWizard =
             | _ ->
                 let credential =
                     match key with
-                    | ExistingEnv(name, _) -> ApiDiscoveryCredential.Environment name
-                    | File(path, _) -> ApiDiscoveryCredential.KeyFile path
+                    | ExistingEnv(name, _) -> ApiDiscoveryCredential.Stored(CredentialSource.Environment name)
+                    | File(path, _) -> ApiDiscoveryCredential.Stored(CredentialSource.File path)
                     | Paste editor -> ApiDiscoveryCredential.Pasted(text editor)
 
                 let endpoint = defaultArg provider.endpoint provider.kind.defaultBaseUrl
 
-                match provider.kind with
-                | ProviderKind.Anthropic -> Some(AnthropicApi(endpoint, credential))
-                | ProviderKind.OpenAi
-                | ProviderKind.OpenAiCompat -> Some(OpenAiApi(provider.kind, endpoint, credential))
-                | ProviderKind.ChatGpt -> None
+                ApiKeyDialect.tryOfKind provider.kind
+                |> Option.map (fun dialect -> LocalApiKey(dialect, endpoint, credential))
 
     let private discover state form =
         match discoverySource state form.credential with

@@ -365,7 +365,7 @@ let private writers =
                             )
 
                         match reply with
-                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation records)) ->
+                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.Conversation records)) ->
                             return records.tasks
                         | other -> return failtestf "unexpected history %O" other
                     }
@@ -379,7 +379,7 @@ let private writers =
                 let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match listed with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(trees, None))) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(trees, None))) ->
                     let wt = trees |> List.find (fun wt -> wt.id = aid)
 
                     Expect.equal
@@ -439,7 +439,7 @@ let private writers =
                     request (Request.Worktree("reclaim", WorktreeRequest.Reclaim(WorktreeId.create aid)))
 
                 match reclaimed with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt)) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Reclaimed wt)) ->
                     Expect.equal wt.status WorktreeStatus.Reclaimed "removed checkout"
                     Expect.equal wt.diff_summary (Some diff) "retained diff"
                 | other -> failtestf "unexpected reclaim %O" other
@@ -450,13 +450,13 @@ let private writers =
 
 let private groupReceipt =
     function
-    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id)) -> id
+    | ServerFrame.Reply(_, HostReply.Group(GroupReply.Saved id)) -> id
     | other -> failtestf "Expected a saved Group, got %O" other
 
 let private readGroup request id =
     task {
         match! request (Request.Group("read-" + id, GroupRequest.Subscribe(Some id))) with
-        | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some group))) -> return group
+        | ServerFrame.Reply(_, HostReply.Group(GroupReply.Subscribed(Some group))) -> return group
         | other -> return failtestf "Expected a Group subscription, got %O" other
     }
 
@@ -630,7 +630,7 @@ let private team =
 
                 Expect.equal
                     saved
-                    (ServerFrame.Reply(HostReply.GroupPreset("save", GroupPresetReply.Saved preset)))
+                    (ServerFrame.Reply("save", HostReply.GroupPreset(GroupPresetReply.Saved preset)))
                     "preset saved"
 
                 Expect.isTrue (File.Exists(Path.Combine(data, "groups", "team.json"))) "plain JSON preset on disk"
@@ -640,7 +640,7 @@ let private team =
 
                 Expect.equal
                     loaded
-                    (ServerFrame.Reply(HostReply.GroupPreset("get", GroupPresetReply.Found preset)))
+                    (ServerFrame.Reply("get", HostReply.GroupPreset(GroupPresetReply.Found preset)))
                     "preset roundtrip"
 
                 let! created =
@@ -662,7 +662,7 @@ let private team =
                     )
 
                 match copied with
-                | ServerFrame.Reply(HostReply.GroupPreset("copy", GroupPresetReply.Saved snapshot)) ->
+                | ServerFrame.Reply("copy", HostReply.GroupPreset(GroupPresetReply.Saved snapshot)) ->
                     Expect.equal snapshot { preset with name = "from-team" } "saving the live Group preserves its team"
                 | other -> failtestf "Could not save the live Group: %O" other
 
@@ -705,7 +705,7 @@ let private team =
                         )
 
                     match capabilities with
-                    | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                    | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
                         Expect.isFalse
                             (page.entries
                              |> List.exists (fun entry -> Host.AutomaticToolNames.Contains entry.name))
@@ -722,7 +722,7 @@ let private team =
                     service.Host.PostGroupMessage(
                         GroupId group.group_id,
                         "delegate",
-                        Galatea.Agent.GroupDispatch.Handles([ member_.handle ], Galatea.Agent.GroupOrder.Parallel)
+                        Galatea.Agent.GroupDispatch.Handles [ member_.handle ]
                     )
                     |> ok
                     |> ignore
@@ -802,10 +802,7 @@ let private peerRelay =
                             GroupRequest.Post(
                                 groupId,
                                 "@alpha start",
-                                Galatea.Protocol.GroupDispatch.Handles(
-                                    [ "alpha" ],
-                                    Galatea.Protocol.GroupOrder.Parallel
-                                )
+                                Galatea.Protocol.GroupDispatch.Handles [ "alpha" ]
                             )
                         )
                     )
@@ -885,6 +882,82 @@ let private creating =
                 Expect.isError result "non-Git directory"
             })
 
+let private backupPublication =
+    testCase "maintenance publishes the database and Session files together and retries into the same destination"
+    <| fun () ->
+        withDirectorySync "backup-publication-" (fun root ->
+            let source = Path.Combine(root, "source")
+            let sourceStore = Config.storeDirectory source
+            let archive = Path.Combine(root, "archive")
+            let target = Path.Combine(root, "target")
+            let targetStore = Config.storeDirectory target
+
+            do
+                use _store = Store.Open sourceStore
+                Expect.isError (Maintenance.restore target sourceStore) "restore refuses an active source"
+                Expect.isFalse (Directory.Exists target) "a source lock refusal leaves the target untouched"
+
+            let sessions = Path.Combine(sourceStore, "sessions")
+            File.WriteAllText(Path.Combine(sessions, "note"), "retained")
+            let obstruction = Path.Combine(archive, "sessions")
+
+            let publish staged =
+                Expect.isTrue (File.Exists(Path.Combine(staged, "galatea.sqlite"))) "the database was staged"
+                Expect.isTrue (File.Exists(Path.Combine(staged, "sessions", "note"))) "Session files were staged"
+                Directory.CreateDirectory archive |> ignore
+                File.WriteAllText(obstruction, "occupied")
+                Directory.Move(staged, archive)
+                Ok()
+
+            Expect.throwsT<IOException>
+                (fun () -> Maintenance.copyStore (Backup.stage ignore) sourceStore root publish |> ignore)
+                "an archive occupied during staging prevents publication"
+
+            Expect.equal (Directory.GetFileSystemEntries archive) [| obstruction |] "no partial archive was published"
+            Expect.isError (Maintenance.restore target archive) "unpublished backup cannot be restored"
+            Expect.isEmpty (Directory.GetDirectories(root, ".galatea-copy-*")) "the failed stage was removed"
+
+            File.Delete obstruction
+            Maintenance.backup source archive |> ok
+
+            Directory.CreateDirectory targetStore |> ignore
+            let lockPath = Path.Combine(targetStore, "store.lock")
+            let victim = Path.Combine(root, "victim")
+
+            for exists in [ false; true ] do
+                if exists then
+                    File.WriteAllText(victim, "unchanged")
+
+                File.CreateSymbolicLink(lockPath, victim) |> ignore
+                Expect.isError (Maintenance.restore target archive) "a linked target lock blocks publication"
+                Expect.equal (FileInfo(lockPath).LinkTarget) victim "the existing link survives"
+                Expect.equal (File.Exists victim) exists "the link target was not created"
+                File.Delete lockPath
+
+            Expect.equal (File.ReadAllText victim) "unchanged" "the external file survives"
+
+            let existing = Path.Combine(targetStore, "user-file")
+            File.WriteAllText(existing, "keep")
+            Expect.isError (Maintenance.restore target archive) "restore refuses occupied targets"
+            Expect.equal (File.ReadAllText existing) "keep" "existing contents survive"
+            Expect.isFalse (File.Exists lockPath) "refusal does not create a store lock"
+            File.Delete existing
+            let fileTarget = Path.Combine(root, "file-target")
+            Directory.CreateDirectory fileTarget |> ignore
+            File.WriteAllText(Config.storeDirectory fileTarget, "keep")
+            Expect.isError (Maintenance.restore fileTarget archive) "restore refuses a file at the store path"
+            Expect.equal (File.ReadAllText(Config.storeDirectory fileTarget)) "keep" "the file survives"
+
+            for destination in [ target; Path.Combine(root, "fresh") ] do
+                Maintenance.restore destination archive |> ok
+                let restored = Config.storeDirectory destination
+                Store.Validate restored
+
+                Expect.equal
+                    (File.ReadAllText(Path.Combine(restored, "sessions", "note")))
+                    "retained"
+                    "the archive publishes both parts")
+
 let private restored =
     testCaseTask "restoring into another data directory seals foreign Active and Creating worktrees"
     <| fun () ->
@@ -938,8 +1011,8 @@ let private restored =
                     |> ignore
 
                 let archive = Path.Combine(root, "backup")
-                Backup.create (Config.storeDirectory data) archive |> ok
-                Backup.restore archive (Config.storeDirectory other) |> ok
+                Maintenance.backup data archive |> ok
+                Maintenance.restore other archive |> ok
                 use restored = Store.Open(Config.storeDirectory other)
                 let! notices = WorktreeHost.reconcileStartup other restored CancellationToken.None
 
@@ -1058,9 +1131,8 @@ let private peerFiles =
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("edit peer", StringComparison.Ordinal)
                 ->
-                [
-                    call "edit-peer" "write" (TestJson.objectValue [ "path", box (file); "content", box ("changed") ])
-                ]
+                let path = file.Replace("'", "'\"'\"'", StringComparison.Ordinal)
+                [ shell "edit-peer" $"test -r '{path}' && ! (printf changed > '{path}')" ]
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("mount foreign", StringComparison.Ordinal)
                 ->
@@ -1167,11 +1239,7 @@ let private peerFiles =
                 |> ignore
 
                 let wake name text =
-                    host.PostGroupMessage(
-                        gid,
-                        text,
-                        Galatea.Agent.GroupDispatch.Handles([ name ], Galatea.Agent.GroupOrder.Parallel)
-                    )
+                    host.PostGroupMessage(gid, text, Galatea.Agent.GroupDispatch.Handles [ name ])
                     |> ok
                     |> ignore
 
@@ -1249,8 +1317,14 @@ let private peerFiles =
                 do! finish ()
 
                 match outcome root "edit-peer" with
-                | TaskState.Done(Outcome.Denied _) -> ()
-                | other -> failtestf "Bypass wrote another checkout: %O" other
+                | TaskState.Done(Outcome.Returned _) ->
+                    let probe = store.Tasks root.id |> List.find (fun task -> task.callId = "edit-peer")
+
+                    Expect.equal
+                        probe.facts
+                        (Some(TaskFacts.Shell(Some 0, false)))
+                        "peer checkout is readable and rejects writes"
+                | other -> failtestf "Expected the sandbox probe to run: %O" other
 
                 Expect.equal (File.ReadAllText file) "shared" "owner bytes preserved"
                 wake "other" "read peer"
@@ -1431,7 +1505,7 @@ let private damagedPeer =
                     service.Host.PostGroupMessage(
                         group,
                         "read healthy peer",
-                        Galatea.Agent.GroupDispatch.Handles([ "reader" ], Galatea.Agent.GroupOrder.Parallel)
+                        Galatea.Agent.GroupDispatch.Handles [ "reader" ]
                     )
                     |> ok
                     |> ignore
@@ -1614,7 +1688,7 @@ let private pruneMatrix =
                 let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match listed with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(rows, None))) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, None))) ->
                     Expect.equal rows (rows |> List.sortBy (fun row -> -row.updated_at, row.id)) "stable list order"
 
                     for id, status, ahead, borrowers in
@@ -1638,7 +1712,7 @@ let private pruneMatrix =
                         let! reply = request (Request.Worktree("prune", WorktreeRequest.Prune all))
 
                         match reply with
-                        | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned(removed, kept, []))) ->
+                        | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Pruned(removed, kept, []))) ->
                             Expect.equal
                                 (Set.ofList removed, Set.ofList kept)
                                 (Set.ofList reclaimed, Set.ofList skipped)
@@ -1802,7 +1876,7 @@ let private unchangedChild =
                 let! reply = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match reply with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed([ row ], None))) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed([ row ], None))) ->
                     Expect.equal
                         (row.state, row.status, row.owner_session)
                         (SnapshotWorktreeState.Reclaimed, WorktreeStatus.Reclaimed, Some sid)
@@ -1898,7 +1972,7 @@ let private reclaimBoundaries =
                 let! pruned = request (Request.Worktree("prune", WorktreeRequest.Prune false))
 
                 match pruned with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned([], skipped, [ failure ]))) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Pruned([], skipped, [ failure ]))) ->
                     Expect.equal skipped [ wt.id ] "foreign skipped"
                     Expect.equal failure.worktree_id locked.id "Git failure retained"
                     Expect.stringContains failure.reason "locked" "physical failure reason"
@@ -2020,7 +2094,7 @@ let private worktreePages =
                     let! page = request (Request.Worktree("page", WorktreeRequest.List(cursor, None)))
 
                     match page with
-                    | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(items, next))) ->
+                    | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(items, next))) ->
                         Expect.hasLength items size "default page size"
 
                         for row in items do
@@ -2190,7 +2264,7 @@ let private controlledApply =
                     )
 
                 match applied with
-                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(row, dir, stat))) ->
+                | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Applied(row, dir, stat))) ->
                     Expect.equal (dir, row.state) (repo, SnapshotWorktreeState.Sealed) "checkout retained"
 
                     for name in [ "committed"; "baseline"; "binary" ] do
@@ -2493,12 +2567,10 @@ let private oneShotApply =
                         "agent_spawn"
                         (JsonElement.Parse """{"prompt":"write","workspace":"worktree","auto_close":true,"wait":true}""")
                 ]
-            | Some "write" ->
-                [
-                    call "edit" "write" (TestJson.objectValue [ "path", box ("candidate"); "content", box ("winner") ])
-                ]
+            | Some "write" -> [ shell "edit" "printf winner > candidate" ]
             | Some "blind review" ->
                 Expect.hasLength req.messages 1 "fresh review"
+                Expect.equal (req.tools |> List.map _.name) [ "read" ] "the reviewer can read without shell access"
                 [ call "inspect" "read" (TestJson.objectValue [ "path", box ("candidate") ]) ]
             | Some "reply" ->
                 match spawnReceipt "writer", spawnReceipt "reviewer" with
@@ -2510,6 +2582,7 @@ let private oneShotApply =
                             (TestJson.objectValue
                                 [
                                     "prompt", box ("blind review")
+                                    "tools", box [ "read" ]
                                     "workspace", box ("readonly_worktree")
                                     "context", box ("fresh")
                                     "worktree_id", box (writer.GetProperty("worktree_id").GetString())
@@ -2582,6 +2655,7 @@ let tests =
                     worktreePages
                     pruneMatrix
                     creating
+                    backupPublication
                     restored
                     siblingWorktrees
                     peerFiles

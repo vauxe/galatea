@@ -126,7 +126,7 @@ let private activePath (view: SessionView) =
     Context.path messages view.session.head
     @ (view.chain |> List.filter _.queued |> List.map _.message)
 
-let private observe state (view: SessionView) =
+let private observe stepping (view: SessionView) =
     {
         summary =
             {
@@ -142,8 +142,7 @@ let private observe state (view: SessionView) =
                 todos = None
             }
         estimatedTokens = Context.estimate None (Context.build view.session.settings "" [] (activePath view))
-        state = state
-        stepping = false
+        stepping = stepping
     }
 
 let private user text =
@@ -1133,15 +1132,15 @@ let private projectionTests =
                     { linear [] with
                         tasks = [ TaskRecord.toTask task ]
                     }
-                    |> observe (SessionState.WaitingForUser [ task.id ])
+                    |> observe false
 
-                let attached = (observed.Snapshot projection).question.Value
+                let attached = (BackendProjection.snapshot projection observed).question.Value
 
                 let live, _ =
                     Presentation.event
                         projection
                         (fun _ -> None)
-                        (Event.PermissionRequested(TaskRecord.toTask task))
+                        (Event.TaskChanged(TaskRecord.toTask task))
                         (Some observed)
                         Presentation.empty
 
@@ -1208,8 +1207,7 @@ let private projectionTests =
                             fun (_, directory) _ _ -> Some [ "run(" + defaultArg directory "" + " " + arguments + ")" ]
                     }
 
-                let snapshot =
-                    (observe (SessionState.WaitingForUser [ task.id ]) view).Snapshot projection
+                let snapshot = view |> observe false |> BackendProjection.snapshot projection
 
                 let question = snapshot.question.Value
 
@@ -1314,7 +1312,7 @@ let private projectionTests =
                         session = { view.session with settings = changed }
                     }
 
-                let snapshot = (observe SessionState.Idle bound).Snapshot context
+                let snapshot = bound |> observe false |> BackendProjection.snapshot context
 
                 Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Ask "snapshot mode"
 
@@ -1580,13 +1578,7 @@ let private projectionTests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        store.PostGroupMessage(
-                            gid,
-                            None,
-                            "wake",
-                            Galatea.Agent.GroupDispatch.All Galatea.Agent.GroupOrder.Parallel,
-                            at
-                        )
+                        store.PostGroupMessage(gid, None, "wake", Galatea.Agent.GroupDispatch.All, at)
                         |> Result.defaultWith failtest
                         |> ignore
 
@@ -1874,11 +1866,11 @@ let private projectionTests =
                         Expect.isNone second.cursor "the continuation finished"
                     })
 
-            testCase "a streaming step names the message it follows until its turn is stored"
+            testCase "stream publications forward the core anchor and the committed turn"
             <| fun () ->
                 let view = linear [ user "hi" ]
 
-                let observed = Some(observe SessionState.Running view)
+                let observed = Some(observe true view)
 
                 let first, state =
                     Presentation.event
@@ -1926,7 +1918,7 @@ let private projectionTests =
                         message = message
                     }
 
-                let stored, state =
+                let stored, _ =
                     Presentation.event context (fun _ -> None) (Event.MessageAppended entry) observed state
 
                 Expect.isTrue
@@ -1941,11 +1933,9 @@ let private projectionTests =
                          | _ -> false))
                     "the stored turn is sent as a record"
 
-                Expect.isTrue state.steps.IsEmpty "no step stays open"
-
             testCase "unchanged snapshots are not published twice"
             <| fun () ->
-                let observed = linear [ user "hi" ] |> observe SessionState.Idle
+                let observed = linear [ user "hi" ] |> observe false
 
                 let first, state = Presentation.session context observed Presentation.empty
                 let second, _ = Presentation.session context observed state
@@ -2097,7 +2087,7 @@ type private Client(connection: IClientConnection) =
             let! reply = this.Ask(Request.Subscribe(Guid.NewGuid().ToString("N"), target))
 
             match reply with
-            | ServerFrame.Reply(HostReply.Subscribed(_, session)) -> return session
+            | ServerFrame.Reply(_, HostReply.Subscribed(session)) -> return session
             | _ -> return failtestf "expected subscription acknowledgement, got %O" reply
         }
 
@@ -2147,7 +2137,7 @@ let private toSession id session text =
 
 let private acceptedOf =
     function
-    | ServerFrame.Reply(HostReply.Accepted(_, _, session, input, sequence)) -> session, input, sequence
+    | ServerFrame.Reply(_, HostReply.Accepted(_, session, input, sequence)) -> session, input, sequence
     | other -> failtestf "expected accepted, got %O" other
 
 let private problemOf =
@@ -2169,7 +2159,7 @@ let private readHistory (client: Client) id session token =
                 cancellation = token
             )
         with
-        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation page)) ->
+        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.Conversation page)) ->
             return Galatea.Tui.RecordProjection.items page.messages page.tasks
         | other -> return failtestf "expected history, got %O" other
     }
@@ -2693,7 +2683,7 @@ let private e2eTests =
                                     )
 
                                 match response with
-                                | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
+                                | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice)) ->
                                     Expect.isGreaterThan slice.range_end offset "each byte window advances"
                                     assembled.Append(slice.text) |> ignore
                                     offset <- slice.range_end
@@ -2709,17 +2699,31 @@ let private e2eTests =
             testCaseTask "saved diff survives SQLite projection and pages through RecordText"
             <| fun () ->
                 let model = FakeModel()
-                let content = String.replicate 1_200 "😀 new line\n"
+                let header = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1200 @@\n"
+                let expected = header + String.replicate 1_200 "+😀 new line\n"
 
-                let write =
-                    {
-                        id = "write-diff"
-                        name = "write"
-                        arguments =
-                            TestJson.text ((TestJson.objectValue [ "path", box ("new.txt"); "content", box (content) ]))
+                let adapter =
+                    { tool "fixture_diff" ToolKind.Harness (fun _ -> Target.Nothing) with
+                        run =
+                            fun context _ _ ->
+                                let saved = context.save "diff.patch" (Text.Encoding.UTF8.GetBytes expected)
+
+                                Task.FromResult(
+                                    ToolResult.ofOutcome (Outcome.Returned [ Part.Diff(header, Some saved) ])
+                                )
                     }
 
-                model.Reply("", [ write ])
+                model.Reply(
+                    "",
+                    [
+                        {
+                            id = "diff"
+                            name = adapter.spec.name
+                            arguments = "{}"
+                        }
+                    ]
+                )
+
                 model.Reply("done", [])
 
                 Fixtures.withDirectory "agent-diff" (fun directory ->
@@ -2730,9 +2734,7 @@ let private e2eTests =
                                     tools =
                                         Fixtures.fixedToolCatalog
                                             { services.tools.snapshot () with
-                                                adapters =
-                                                    FileTools.write (FileTracker())
-                                                    :: (services.tools.snapshot ()).adapters
+                                                adapters = adapter :: (services.tools.snapshot ()).adapters
                                             }
                                 })
                             directory
@@ -2748,7 +2750,7 @@ let private e2eTests =
                                     let item =
                                         entries
                                         |> List.find (fun entry ->
-                                            entry.toolIdentity = Some(ToolIdentity.ofName "write"))
+                                            entry.toolIdentity = Some(ToolIdentity.ofName adapter.spec.name))
 
                                     let preview =
                                         item.diff
@@ -2781,7 +2783,7 @@ let private e2eTests =
 
                                     while not complete do
                                         match! read offset with
-                                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
+                                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice)) ->
                                             Expect.equal slice.field RecordField.Diff "wire field resolves the patch"
 
                                             Expect.isGreaterThan
@@ -2803,10 +2805,7 @@ let private e2eTests =
 
                                     Expect.stringEnds patch "+😀 new line\n" "patch leads through file end"
 
-                                    Expect.equal
-                                        patch
-                                        (UnifiedDiff.create "new.txt" "" content)
-                                        "all UTF-8 bytes survive paging"
+                                    Expect.equal patch expected "all UTF-8 bytes survive paging"
                                 })))
 
             testCaseTask "saved record text reads a UTF-8 window and advances over a wide scalar"
@@ -2853,7 +2852,7 @@ let private e2eTests =
                         let! first = read at 4
 
                         match first with
-                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
+                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "é" "page ends before the four-byte scalar"
                             Expect.equal slice.range_end (at + 2L) "UTF-8 byte offset"
                             Expect.equal slice.total_bytes (int64 (utf8.GetByteCount text)) "total is the file size"
@@ -2863,7 +2862,7 @@ let private e2eTests =
                         let! second = read (at + 2L) 4
 
                         match second with
-                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
+                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "😀" "the minimum window fits one whole scalar"
                             Expect.equal slice.range_end (at + 6L) "four bytes were consumed"
                         | other -> failtestf "Expected saved text slice, got %O" other
@@ -2874,7 +2873,7 @@ let private e2eTests =
                         let! last = read (at + 6L) 16
 
                         match last with
-                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
+                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "界end" "last page"
                             Expect.isTrue slice.complete "last page reaches EOF"
                         | other -> failtestf "Expected saved text slice, got %O" other
@@ -2920,7 +2919,7 @@ let private e2eTests =
                         let! loaded = act (ClientAction.OpenPanel PanelKind.Settings) |> roundTrip
 
                         match loaded with
-                        | ServerFrame.Reply(HostReply.Settings _) -> ()
+                        | ServerFrame.Reply(_, HostReply.Settings _) -> ()
                         | other -> failtestf "Expected settings snapshot, got %O" other
 
                         Expect.isEmpty (detail (DetailAction.Open SettingsDetail.Shell)) "shell form opens locally"
@@ -2942,7 +2941,7 @@ let private e2eTests =
                         let! saved = detail DetailAction.Save |> roundTrip
 
                         match saved with
-                        | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
+                        | ServerFrame.Reply(_, HostReply.Settings(settings)) ->
                             Expect.equal
                                 (settings.config.shell |> Option.bind _.pass_env)
                                 (Some [ "VALID_NAME" ])
@@ -2954,7 +2953,7 @@ let private e2eTests =
                         let! listed = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
 
                         match listed with
-                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Listed [])) -> ()
+                        | ServerFrame.Reply(_, HostReply.Profile(ProfileReply.Listed [])) -> ()
                         | other -> failtestf "Expected empty profiles, got %O" other
 
                         Expect.isEmpty (detail DetailAction.NewProfile) "new form opens locally"
@@ -2976,7 +2975,7 @@ let private e2eTests =
 
                         let profile =
                             match saved with
-                            | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Saved profile)) -> profile
+                            | ServerFrame.Reply(_, HostReply.Profile(ProfileReply.Saved profile)) -> profile
                             | other -> failtestf "Expected saved profile, got %O" other
 
                         Expect.equal
@@ -2990,7 +2989,7 @@ let private e2eTests =
                         let! loaded = detail (DetailAction.OpenProfile "reviewer") |> roundTrip
 
                         match loaded with
-                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Found existing)) ->
+                        | ServerFrame.Reply(_, HostReply.Profile(ProfileReply.Found existing)) ->
                             Expect.equal existing profile "Get reloads the saved profile"
                         | other -> failtestf "Expected profile Get, got %O" other
 
@@ -3022,7 +3021,7 @@ let private e2eTests =
                         let! status = act (ClientAction.OpenPanel PanelKind.Status) |> roundTrip
 
                         match status with
-                        | ServerFrame.Reply(HostReply.HostStatus(_, status)) ->
+                        | ServerFrame.Reply(_, HostReply.HostStatus(status)) ->
                             Expect.exists
                                 status.sessions
                                 (fun row -> row.session = session)
@@ -3040,7 +3039,7 @@ let private e2eTests =
                         let! deleted = detail DetailAction.DeleteProfile |> roundTrip
 
                         match deleted with
-                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Deleted "reviewer")) ->
+                        | ServerFrame.Reply(_, HostReply.Profile(ProfileReply.Deleted "reviewer")) ->
                             Expect.equal
                                 state.panel.Value.state
                                 (PanelPage.Profiles(ProfilesModel.Create []))
@@ -3061,7 +3060,7 @@ let private e2eTests =
                         let! deleted = detail DetailAction.AcceptHubConfirmation |> roundTrip
 
                         match deleted with
-                        | ServerFrame.Reply(HostReply.Deleted(_, id, 1)) ->
+                        | ServerFrame.Reply(_, HostReply.Deleted(id, 1)) ->
                             Expect.equal id session "host deleted the selected Session"
                         | other -> failtestf "Expected Session deletion, got %O" other
 
@@ -3231,7 +3230,7 @@ let private e2eTests =
 
                         let getSettings =
                             function
-                            | ServerFrame.Reply(HostReply.Settings(_, snapshot)) -> snapshot
+                            | ServerFrame.Reply(_, HostReply.Settings(snapshot)) -> snapshot
                             | other -> failtestf "Expected settings, got %O" other
 
                         do!
@@ -3789,7 +3788,7 @@ let private e2eTests =
                             )
 
                         match page with
-                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation history)) ->
+                        | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.Conversation history)) ->
                             let stored = List.exactlyOne history.messages
 
                             Expect.equal
@@ -3929,7 +3928,7 @@ let private e2eTests =
 
                             let page =
                                 function
-                                | ServerFrame.Reply(HostReply.Capabilities(_, page)) -> page
+                                | ServerFrame.Reply(_, HostReply.Capabilities(page)) -> page
                                 | other -> failtestf "expected catalog page: %O" other
 
                             let! first = client.Ask(request "catalog" query)
@@ -3964,7 +3963,7 @@ let private e2eTests =
 
                             Expect.equal
                                 saved
-                                (ServerFrame.Reply(HostReply.Profile("save", ProfileReply.Saved profile)))
+                                (ServerFrame.Reply("save", HostReply.Profile(ProfileReply.Saved profile)))
                                 "profile is saved"
 
                             let! reply =
@@ -4049,7 +4048,7 @@ let private e2eTests =
                             )
 
                         match reply with
-                        | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                        | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
                             let tool name =
                                 page.entries |> List.find (fun entry -> entry.name = name)
 
@@ -4240,7 +4239,7 @@ let private e2eTests =
                                                     )
                                                 )
                                             with
-                                            | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                                            | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
                                                 return page.entries
                                             | other -> return failtestf "Expected capabilities, got %O" other
                                         }
@@ -4779,7 +4778,7 @@ let private e2eTests =
                                 )
                             )
 
-                        Expect.equal renamed (ServerFrame.Reply(HostReply.Renamed("r1", session))) "renamed"
+                        Expect.equal renamed (ServerFrame.Reply("r1", HostReply.Renamed(session))) "renamed"
 
                         let! _ =
                             client.WaitFor(
@@ -5158,7 +5157,7 @@ let private e2eTests =
                         let querySession id query =
                             task {
                                 match! client.Ask(Request.Sessions(id, query)) with
-                                | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                                | ServerFrame.Reply(_, HostReply.Sessions(page)) ->
                                     return (List.exactlyOne page.entries).snapshot
                                 | other -> return failtestf "Expected a Session page, received %O" other
                             }
@@ -5173,7 +5172,7 @@ let private e2eTests =
 
                         let opened =
                             match detail with
-                            | ServerFrame.Reply(HostReply.SessionDetail(_, value)) -> value
+                            | ServerFrame.Reply(_, HostReply.SessionDetail(value)) -> value
                             | other -> failtestf "Expected detail, received %O" other
 
                         Expect.isSome opened.context.estimated_tokens "opening a Session estimates context"
@@ -5237,8 +5236,8 @@ let private e2eTests =
                     [
                         {
                             id = "write"
-                            name = "write"
-                            arguments = """{"path":"rewind.txt","content":"kept"}"""
+                            name = "shell"
+                            arguments = """{"command":"printf kept > rewind.txt"}"""
                         }
                     ]
                 )
@@ -5246,18 +5245,25 @@ let private e2eTests =
                 model.Reply("second answer", [])
 
                 Fixtures.withDirectory "agent-rewind" (fun directory ->
+                    let state = Path.Combine(directory, "state")
+                    let sandbox = Sandbox.require state |> Result.defaultWith failtest
+
                     backendWithWorkspace
                         (fun services ->
                             { services with
                                 tools =
                                     Fixtures.fixedToolCatalog
                                         { services.tools.snapshot () with
-                                            adapters =
-                                                FileTools.write services.tools.fileTracker
-                                                :: (services.tools.snapshot ()).adapters
+                                            shell =
+                                                Some(
+                                                    ShellTool.forSession
+                                                        sandbox
+                                                        (fun _ -> Set.empty, Set.empty)
+                                                        (fun () -> false)
+                                                )
                                         }
                             })
-                        (Path.Combine(directory, "state"))
+                        state
                         (Path.Combine(directory, "work"))
                         model
                         (fun client workdir ->
@@ -5625,7 +5631,7 @@ let private summaryTests =
                                     .GetAwaiter()
                                     .GetResult()
                             with
-                            | Ok(ServerFrame.Reply(HostReply.Sessions("batch", page))) -> page
+                            | Ok(ServerFrame.Reply("batch", HostReply.Sessions(page))) -> page
                             | other -> failtestf "Expected Session page, got %O" other
 
                         try
@@ -5684,10 +5690,10 @@ let private summaryTests =
 
                             queries
                         finally
-                            store.DeleteGroup(group, at) |> Result.defaultWith failtest
+                            store.DeleteGroup group |> Result.defaultWith failtest
 
                             for id in worker.id :: others do
-                                store.DeleteRows(id, at) |> ignore
+                                store.DeleteRows(id) |> ignore
 
                     let thirty = checkPage 30
                     let threeHundred = checkPage 300
@@ -5775,7 +5781,7 @@ let private summaryTests =
                         "idle streams retain index order"
 
                     for key in keys do
-                        store.DeleteRows(SessionId key, at) |> ignore
+                        store.DeleteRows(SessionId key) |> ignore
 
                     let unicode = [ "tie-𐀀"; "tie-"; "tie-z" ]
 
@@ -5802,7 +5808,7 @@ let private summaryTests =
                     Expect.equal (unicodePages None) sorted "seek follows UTF-16 ordinal order"
 
                     for key in unicode do
-                        store.DeleteRows(SessionId key, at) |> ignore
+                        store.DeleteRows(SessionId key) |> ignore
 
                     let observed =
                         store.CreateSession(settings, SessionLineage.Root None, Some "observation", at)
@@ -5834,7 +5840,7 @@ let private summaryTests =
 
                     Expect.equal counts [ (0, 0); (1, 0); (1, 0) ] "one query for each nonempty batch"
 
-                    store.DeleteRows(observed.id, at) |> ignore
+                    store.DeleteRows(observed.id) |> ignore
 
                     let list query =
                         service.SessionPage query |> Result.defaultWith failtest
@@ -5873,7 +5879,8 @@ let private summaryTests =
                     |> ignore
 
                     Expect.equal (rest ()) tail "closing an earlier row preserves the cursor"
-                    store.DeleteRows(seeded.Head.id, at) |> ignore
+                    store.DeleteRows(seeded.Head.id) |> ignore
+                    store.ReclaimDeletedDirectories()
                     Expect.equal (rest ()) tail "deleting an earlier row preserves the cursor"
 
                     store.CreateSession(
@@ -5892,7 +5899,7 @@ let private summaryTests =
                         Expect.isError (service.SessionPage { query with cursor = Some bad }) ("reject " + bad)
 
                     for session in seeded do
-                        store.DeleteRows(session.id, at) |> ignore
+                        store.DeleteRows(session.id) |> ignore
 
                     let probe =
                         store.CreateSession(
@@ -5953,7 +5960,7 @@ let private summaryTests =
 
                         Expect.isNone page.cursor "unmatched rows do not count toward paging"
 
-                    store.DeleteRows(probe.id, at) |> ignore
+                    store.DeleteRows(probe.id) |> ignore
 
                     let rows =
                         (list
@@ -5986,10 +5993,10 @@ let private summaryTests =
                         let id = SessionId row.snapshot.session
                         let session, log, tasks = store.Observe id |> Option.get
                         let view = BackendProjection.ofLog session log tasks
-                        let opened = service.ObserveSession id |> Option.get
+                        let opened = service.ReadDetail id |> Option.get
                         let estimate = Some(service.Host.EstimateContext(session, activePath view))
-                        Expect.equal opened.snapshot.context.estimated_tokens estimate "opening loads the active path"
-                        Expect.equal row.snapshot (SessionSummary.ofDetail opened.snapshot) "list and detail agree"
+                        Expect.equal opened.context.estimated_tokens estimate "opening loads the active path"
+                        Expect.equal row.snapshot (SessionSummary.ofDetail opened) "list and detail agree"
 
                     let row (session: Session) =
                         rows
@@ -6223,16 +6230,9 @@ let private configTests =
                         "configured choices"
 
                     Expect.equal
-                        snapshot.model_choices
-                        [ "saved-model"; "project-model" ]
-                        "image capability catalog never becomes a model menu"
-
-                    Expect.equal snapshot.model_choices (List.distinct snapshot.model_choices) "unique models"
-
-                    Expect.equal
-                        snapshot.reasoning_choices
-                        [ "custom" ]
-                        "unknown project model offers only its configured effort")
+                        (snapshot.project |> Option.bind _.reasoning_effort)
+                        (Some "custom")
+                        "project model retains its configured effort")
 
             testCase "attachment reads classify signatures and preserve strict UTF-8 text"
             <| fun () ->
@@ -6322,7 +6322,7 @@ let private instructionTests =
     testList
         "workspace instructions/unit"
         [
-            testCase "write and todo instructions work with either tool selected alone"
+            testCase "shell and todo instructions work with either tool selected alone"
             <| fun () ->
                 Fixtures.withDirectorySync "tool-instructions" (fun root ->
                     let data = Path.Combine(root, "data")
@@ -6330,17 +6330,15 @@ let private instructionTests =
                     let build tool =
                         instructionsFor data root (Set.singleton tool) false None
 
-                    let write = build "write"
-                    Expect.stringContains write "temporary scratch" "write retains scratch-file guidance"
-                    Expect.stringContains write "MEMORY.md" "write retains memory guidance"
-                    Expect.isFalse (write.Contains("`todo`", StringComparison.Ordinal)) "write does not refer to todo"
+                    let shell = build "shell"
+                    Expect.stringContains shell "workspace changes" "shell covers workspace changes"
 
                     let todo = build BuiltInTool.Todo
                     Expect.stringContains todo "Use `todo`" "todo retains checklist guidance"
 
                     Expect.isFalse
-                        (todo.Contains("scratch file", StringComparison.Ordinal))
-                        "todo does not ask for a scratch file")
+                        (todo.Contains("git apply", StringComparison.Ordinal))
+                        "todo does not include shell guidance")
 
             testCase "query reference stays in the Skill and discovery instructions follow the offered tool"
             <| fun () ->
@@ -6640,7 +6638,7 @@ let private instructionTests =
 
                     Expect.stringContains
                         (instructionsFor data workdir Set.empty false None)
-                        ("Project memory file (optional persistent notes across sessions): " + path)
+                        ("Project memory file (user-maintained, read-only for the assistant): " + path)
                         "the path is visible before creation")
 
             testCase "workspace memory is limited to 200 lines and 16 KiB of whole UTF-8 characters"
@@ -6699,7 +6697,7 @@ let private instructionTests =
                         (AgentInstructions.resolveMemoryDirectory data root)
                         "a link cannot extend the read scope")
 
-            testCase "project memory reads are automatic and edits follow normal permission rules"
+            testCase "project memory has an explicit read scope"
             <| fun () ->
                 Fixtures.withDirectorySync "galatea-memory-permission-" (fun root ->
                     let data = Path.Combine(root, "user-data")
@@ -6731,11 +6729,6 @@ let private instructionTests =
                                 target = Target.Path path
                             }
 
-                    Expect.equal
-                        (decide scope "edit" ToolKind.Edit)
-                        Decision.Ask
-                        "protected even under the working directory"
-
                     let outside =
                         { scope with
                             directory = Some(Path.Combine(root, "workspace"))
@@ -6747,9 +6740,9 @@ let private instructionTests =
                         "explicit workspace memory read scope"
 
                     Expect.equal
-                        (decide outside "write" ToolKind.Edit)
+                        (decide scope "agent_manage" ToolKind.Edit)
                         Decision.Ask
-                        "the read scope cannot grant writes")
+                        "the memory read scope does not grant edit permission")
         ]
 
 let private hostStatusTests =
@@ -6762,9 +6755,6 @@ let private hostStatusTests =
                     task {
                         Galatea.App.Common.AgentDirectory.initialize directory
                         let storeDirectory = Config.storeDirectory directory
-                        let tracker = FileTracker()
-                        let workspaceFile = Path.Combine(directory, "observed")
-                        File.WriteAllText(workspaceFile, "old")
 
                         let closedRoot, closedChild =
                             use store = Store.Open storeDirectory
@@ -6792,11 +6782,8 @@ let private hostStatusTests =
                                 let files = store.SessionDirectory session.id
                                 Directory.CreateDirectory files |> ignore
                                 File.WriteAllText(Path.Combine(files, "saved"), content)
-                                tracker.PrepareRecord (session.id, workspaceFile, File.ReadAllBytes workspaceFile) ()
 
                             root.id, child.id
-
-                        File.WriteAllText(workspaceFile, "changed")
 
                         let entered =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -6898,10 +6885,7 @@ let private hostStatusTests =
 
                             { services with
                                 model = fun _ _ -> model
-                                tools =
-                                    { Fixtures.fixedToolCatalog (ToolSnapshot.defaults [ probe ]) with
-                                        fileTracker = tracker
-                                    }
+                                tools = Fixtures.fixedToolCatalog (ToolSnapshot.defaults [ probe ])
                             }
 
                         do!
@@ -6913,7 +6897,7 @@ let private hostStatusTests =
                                     let readStatus id =
                                         task {
                                             match! client.Ask(Request.HostStatus(id, None, None)) with
-                                            | ServerFrame.Reply(HostReply.HostStatus(_, status)) -> return status
+                                            | ServerFrame.Reply(_, HostReply.HostStatus(status)) -> return status
                                             | reply -> return failtestf "Expected status, got %O" reply
                                         }
 
@@ -7005,15 +6989,6 @@ let private hostStatusTests =
 
                                     Expect.isFalse stopped.Task.IsCompleted "refusal preserves the running task"
 
-                                    Expect.isError
-                                        (tracker.WithWriteFile(
-                                            closedChild,
-                                            workspaceFile,
-                                            false,
-                                            fun _ _ _ bytes -> Ok bytes
-                                        ))
-                                        "archive observation exists"
-
                                     let! archived =
                                         client.Ask(
                                             Request.DeleteSession(
@@ -7026,20 +7001,12 @@ let private hostStatusTests =
                                     Expect.equal
                                         archived
                                         (ServerFrame.Reply(
-                                            HostReply.Deleted("archive", BackendProjection.sessionText closedRoot, 2)
+                                            "archive",
+                                            HostReply.Deleted(BackendProjection.sessionText closedRoot, 2)
                                         ))
                                         "closed subtree deletion"
 
                                     for closed in [ closedRoot; closedChild ] do
-                                        Expect.isOk
-                                            (tracker.WithWriteFile(
-                                                closed,
-                                                workspaceFile,
-                                                false,
-                                                fun _ _ _ bytes -> Ok bytes
-                                            ))
-                                            "FileTracker cleared"
-
                                         let files =
                                             Path.Combine(
                                                 storeDirectory,
@@ -7053,7 +7020,7 @@ let private hostStatusTests =
 
                                     Expect.equal
                                         forced
-                                        (ServerFrame.Reply(HostReply.Deleted("force", root, 2)))
+                                        (ServerFrame.Reply("force", HostReply.Deleted(root, 2)))
                                         "the active subtree is deleted"
 
                                     Expect.isTrue
@@ -7185,7 +7152,7 @@ let private asyncDeletionTests =
                                                 ))
 
                                         match created with
-                                        | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id))) ->
+                                        | Ok(ServerFrame.Reply(_, HostReply.Group(GroupReply.Saved id))) ->
                                             Expect.equal (store.GroupOf deleting.id) (Some(GroupId id)) "worker joined"
                                             return Some id
                                         | other -> return failtestf "Expected created Group, got %O" other
@@ -7197,7 +7164,7 @@ let private asyncDeletionTests =
                                 task {
                                     for group in Option.toList group do
                                         match! request id (GroupRequest.Subscribe(Some group)) with
-                                        | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some snapshot)))) ->
+                                        | Ok(ServerFrame.Reply(_, HostReply.Group(GroupReply.Subscribed(Some snapshot)))) ->
                                             Expect.exists
                                                 snapshot.members
                                                 (fun m ->
@@ -7219,11 +7186,7 @@ let private asyncDeletionTests =
 
                             match group with
                             | Some id ->
-                                service.Host.PostGroupMessage(
-                                    GroupId id,
-                                    "start",
-                                    Galatea.Agent.GroupDispatch.All Galatea.Agent.GroupOrder.Parallel
-                                )
+                                service.Host.PostGroupMessage(GroupId id, "start", Galatea.Agent.GroupDispatch.All)
                                 |> Result.defaultWith failtest
                                 |> ignore
                             | None ->
@@ -7417,8 +7380,11 @@ let private sideQuestionTransportTests =
             : Task<Result<AvailableModel list, string>> =
             task {
                 Expect.equal
-                    provider.auth
-                    (Providers.ProviderAuth.ChatGptAuthFile(Path.Combine(root, "host", "chatgpt", "default.json")))
+                    provider
+                    (Providers.ProviderDefinition.ChatGpt(
+                        ProviderKind.ChatGpt.defaultBaseUrl,
+                        Path.Combine(root, "host", "chatgpt", "default.json")
+                    ))
                     "host owns default auth path"
 
                 entered.SetResult()
@@ -7493,13 +7459,13 @@ let private sideQuestionTransportTests =
             do! wait entered "model discovery reached the provider"
 
             match! send (Request.Settings("read-during-discovery", SettingsRequest.Get None)) with
-            | ServerFrame.Reply(HostReply.Settings("read-during-discovery", _)) -> ()
+            | ServerFrame.Reply("read-during-discovery", HostReply.Settings(_)) -> ()
             | other -> failtestf "Expected settings request to finish before model discovery, got %O" other
 
             release.SetResult()
 
             match! discovery with
-            | ServerFrame.Reply(HostReply.AvailableModels("model-list", reply)) ->
+            | ServerFrame.Reply("model-list", HostReply.AvailableModels(reply)) ->
                 Expect.equal
                     reply.models
                     [
@@ -7530,7 +7496,7 @@ let private sideQuestionTransportTests =
             let! status = send (Request.HostStatus("while-held", None, None))
 
             match status with
-            | ServerFrame.Reply(HostReply.HostStatus _) -> ()
+            | ServerFrame.Reply(_, HostReply.HostStatus _) -> ()
             | other -> failtestf "expected status while the side question is held, got %O" other
 
             let! stopped = send (Request.Control("stop", ControlRequest.Cancel(session, None)))
@@ -7556,7 +7522,7 @@ let private sideQuestionTransportTests =
 
             Expect.equal
                 reply
-                (ServerFrame.Reply(HostReply.Btw("queued-side", session, "private answer")))
+                (ServerFrame.Reply("queued-side", HostReply.Btw(session, "private answer")))
                 "correlated side reply"
 
             let! _ =
@@ -7593,11 +7559,11 @@ let private sideQuestionTransportTests =
 
             let group =
                 match created with
-                | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group
+                | ServerFrame.Reply(_, HostReply.Group(GroupReply.Saved group)) -> group
                 | other -> failtestf "expected a Group, got %O" other
 
             match! send (Request.Group("Group-details", GroupRequest.Subscribe(Some group))) with
-            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some _))) -> ()
+            | ServerFrame.Reply(_, HostReply.Group(GroupReply.Subscribed(Some _))) -> ()
             | other -> failtestf "expected a Group subscription, got %O" other
 
             let! refused =
@@ -7614,23 +7580,21 @@ let private sideQuestionTransportTests =
                 send (
                     Request.Group(
                         "post",
-                        GroupRequest.Post(
-                            group,
-                            "@worker please reply",
-                            Galatea.Protocol.GroupDispatch.All Galatea.Protocol.GroupOrder.Parallel
-                        )
+                        GroupRequest.Post(group, "@worker please reply", Galatea.Protocol.GroupDispatch.All)
                     )
                 )
 
             match posted with
-            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Posted _)) -> ()
+            | ServerFrame.Reply(_, HostReply.Group(GroupReply.Posted _)) -> ()
             | other -> failtestf "expected a correlated post receipt, got %O" other
 
             let! _ =
                 client.WaitFor(
                     (function
-                    | ServerFrame.Event(HostEvent.GroupMessage(id, Some target, _, message)) when
-                        id = group && target = session && message.content = "Group answer"
+                    | ServerFrame.Event(HostEvent.GroupMessage message) when
+                        message.group_id = group
+                        && message.sender.sessionId = Some session
+                        && message.content = "Group answer"
                         ->
                         Some message
                     | _ -> None),
@@ -7855,7 +7819,7 @@ let private subscriptionTests =
                                                             a.Ask(Request.Sessions("baseline", SessionsQuery.empty))
 
                                                         match baseline with
-                                                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                                                        | ServerFrame.Reply(_, HostReply.Sessions(page)) ->
                                                             Expect.equal
                                                                 (page.entries |> List.map _.snapshot.session)
                                                                 [ BackendProjection.sessionText other.id ]
@@ -7887,11 +7851,8 @@ let private subscriptionTests =
                                                         Expect.equal
                                                             side
                                                             (ServerFrame.Reply(
-                                                                HostReply.Btw(
-                                                                    "side",
-                                                                    session,
-                                                                    "private socket answer"
-                                                                )
+                                                                "side",
+                                                                HostReply.Btw(session, "private socket answer")
                                                             ))
                                                             "socket reply belongs to caller"
 
@@ -7954,7 +7915,7 @@ let private subscriptionTests =
                                                             )
 
                                                         match listing with
-                                                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                                                        | ServerFrame.Reply(_, HostReply.Sessions(page)) ->
                                                             Expect.contains
                                                                 (page.entries |> List.map _.snapshot.session)
                                                                 (BackendProjection.sessionText retired.id)
@@ -8008,7 +7969,7 @@ let private subscriptionTests =
 
                                                         Expect.equal
                                                             stopped
-                                                            (ServerFrame.Reply(HostReply.Quitting "quit"))
+                                                            (ServerFrame.Reply("quit", HostReply.Quitting))
                                                             "A confirms shutdown"
 
                                                         let! _ =
@@ -8074,7 +8035,7 @@ let private withShellHost (model: FakeModel) (config: string) body =
 let private shellHostSettings (client: Client) operation =
     task {
         match! client.Ask(Request.Settings(Guid.NewGuid().ToString("N"), operation)) with
-        | ServerFrame.Reply(HostReply.Settings(_, view)) -> return view
+        | ServerFrame.Reply(_, HostReply.Settings(view)) -> return view
         | other -> return failtestf "Expected settings, got %O" other
     }
 
@@ -8147,7 +8108,7 @@ let private shellHostTests =
                                             )
                                         )
                                     with
-                                    | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RequestPreview page)) ->
+                                    | ServerFrame.Reply(_, HostReply.History(_, HistoryReply.RequestPreview page)) ->
                                         return page
                                     | other -> return failtestf "expected preview, got %O" other
                                 }
@@ -8200,7 +8161,7 @@ let private shellHostTests =
                                             Request.Settings("pending-" + string enabled, SettingsRequest.Get None)
                                         )
                                     with
-                                    | ServerFrame.Reply(HostReply.Settings(_, view)) ->
+                                    | ServerFrame.Reply(_, HostReply.Settings(view)) ->
                                         Expect.isTrue view.restart_required "unloaded MCP edit remains pending"
                                     | other -> failtestf "expected settings, received %O" other
                                 else
@@ -8275,7 +8236,7 @@ let private shellHostTests =
                                         )
                                     )
                                 with
-                                | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                                | ServerFrame.Reply(_, HostReply.Capabilities(page)) ->
                                     let tool = page.entries |> List.find (fun entry -> entry.name = "shell")
 
                                     Expect.equal
@@ -8659,6 +8620,7 @@ let private planModeTests =
                         let data = Path.Combine(directory, "state")
                         let workdir = Directory.CreateDirectory(Path.Combine(directory, "work")).FullName
                         Directory.CreateDirectory(Path.Combine(workdir, "child")) |> ignore
+                        File.WriteAllText(Path.Combine(workdir, "fixture.txt"), "direct-read")
 
                         let call id name args : ToolCall =
                             {
@@ -8686,10 +8648,7 @@ let private planModeTests =
                                     "shell"
                                     (TestJson.objectValue
                                         [ "command", box ("test -d child && ! touch forbidden && printf readable") ])
-                                call
-                                    "plan-write"
-                                    "write"
-                                    (TestJson.objectValue [ "path", box ("forbidden"); "content", box ("no") ])
+                                call "plan-read" "read" (TestJson.objectValue [ "path", box "fixture.txt" ])
                                 call
                                     "plan-agent"
                                     "agent_spawn"
@@ -8762,7 +8721,7 @@ let private planModeTests =
 
                                         Expect.isFalse
                                             (List.contains "edit" names || List.contains "write" names)
-                                            "edits are hidden"
+                                            "removed file tools are absent"
 
                                         let shell = request.tools |> List.find (fun tool -> tool.name = "shell")
 
@@ -8778,6 +8737,7 @@ let private planModeTests =
                                         let! entries = historyOf client "plan-history" session
                                         let history = entries |> List.map _.text |> String.concat "\n"
                                         Expect.stringContains history "readable" "offline shell can explore"
+                                        Expect.stringContains history "direct-read" "the read adapter can explore"
 
                                         Expect.stringContains
                                             history
@@ -8791,14 +8751,26 @@ let private planModeTests =
 
                                         Expect.isFalse
                                             (File.Exists(Path.Combine(workdir, "forbidden")))
-                                            "neither shell nor write adapter can create the file"
+                                            "the Plan shell cannot create the file"
 
                                         let! rebound = bind "auto" SessionPermissionMode.Auto
                                         acceptedOf rebound |> ignore
+
+                                        model.Reply(
+                                            "",
+                                            [
+                                                call
+                                                    "write-after-plan"
+                                                    "shell"
+                                                    (TestJson.objectValue
+                                                        [ "command", box "printf writable > allowed" ])
+                                            ]
+                                        )
+
                                         model.Reply("back to normal", [])
                                         let! last = client.Ask(toSession "last" session "normal again")
                                         let _, _, sequence = acceptedOf last
-                                        let! _ = client.Idle(session, sequence + 1L)
+                                        let! _ = client.Idle(session, sequence + 3L)
 
                                         let lastRequest =
                                             model.Requests
@@ -8812,10 +8784,16 @@ let private planModeTests =
                                             (lastRequest.instructions.Contains "## plan_mode")
                                             "leaving Plan refreshes the prefix"
 
-                                        Expect.contains
-                                            (lastRequest.tools |> List.map _.name)
-                                            "write"
-                                            "write is available again"
+                                        let names = lastRequest.tools |> List.map _.name
+
+                                        Expect.isFalse
+                                            (List.contains "edit" names || List.contains "write" names)
+                                            "writable Sessions use shell"
+
+                                        Expect.equal
+                                            (File.ReadAllText(Path.Combine(workdir, "allowed")))
+                                            "writable"
+                                            "writable shell restored"
 
                                         return Ok()
                                     })
@@ -8905,7 +8883,7 @@ let private batchStorageTests =
                         let! reply = send (Request.ContinueSession("continue", AbsolutePath.create work))
 
                         match reply with
-                        | ServerFrame.Reply(HostReply.SessionDetail("continue", detail)) ->
+                        | ServerFrame.Reply("continue", HostReply.SessionDetail(detail)) ->
                             Expect.equal
                                 detail.session
                                 (BackendProjection.sessionText expected.id)
@@ -8959,7 +8937,7 @@ let private batchStorageTests =
                             )
 
                         match initial with
-                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                        | ServerFrame.Reply(_, HostReply.Sessions(page)) ->
                             let entry = List.exactlyOne page.entries
 
                             Expect.equal
@@ -9248,7 +9226,7 @@ let private batchStorageTests =
                         | other -> failtestf "Expected invalid cursor, got %O" other
                     })
 
-            testCaseTask "a partial subtree directory deletion keeps every row and the same request can retry"
+            testCaseTask "a blocked subtree directory is reclaimed later without keeping deleted Sessions"
             <| fun () ->
                 withService "retry-delete" (fun _ store _ send ->
                     task {
@@ -9278,35 +9256,34 @@ let private batchStorageTests =
                         try
                             let! first = send request
 
-                            match first with
-                            | ServerFrame.Problem problem ->
-                                Expect.equal problem.code ProblemCode.Unavailable "retryable storage error"
+                            Expect.equal
+                                first
+                                (ServerFrame.Reply(
+                                    "retry-delete",
+                                    HostReply.Deleted(BackendProjection.sessionText root.id, 3)
+                                ))
+                                "the subtree deletion commits"
 
-                                Expect.stringContains
-                                    problem.text
-                                    "storage cleanup failed"
-                                    "storage failure is identified"
-                            | other -> failtestf "Expected a storage failure, got %O" other
-
-                            for session in [ root; busy; sibling ] do
-                                Expect.isTrue (store.Session session.id).Value.closed "closed DB rows remain for retry"
-
+                            Expect.isEmpty (store.Sessions()) "all subtree rows are gone"
                             Expect.isTrue (Directory.Exists blocked) "failed directory remains"
                             Expect.isFalse (Directory.Exists removable) "sibling cleanup continued"
                         finally
                             if Directory.Exists blocked then
                                 File.SetUnixFileMode(blocked, original)
 
-                        let! repeated = send request
+                        let trigger =
+                            store.CreateSession(settings, SessionLineage.Root None, None, at)
+                            |> Result.defaultWith failtest
+
+                        let target = BackendProjection.sessionText trigger.id
+                        let! second = send (Request.DeleteSession("next-delete", target, true))
 
                         Expect.equal
-                            repeated
-                            (ServerFrame.Reply(
-                                HostReply.Deleted("retry-delete", BackendProjection.sessionText root.id, 3)
-                            ))
-                            "same request completes"
+                            second
+                            (ServerFrame.Reply("next-delete", HostReply.Deleted(target, 1)))
+                            "the next deletion also retries cleanup"
 
-                        Expect.isEmpty (store.Sessions()) "subtree rows removed"
+                        Expect.isEmpty (store.Sessions()) "the trigger Session is also removed"
 
                         Expect.isEmpty
                             (Directory.GetDirectories(Path.Combine(store.Directory, "sessions")))
@@ -9334,8 +9311,7 @@ let private batchStorageTests =
                             )
                             |> Result.defaultWith failtest
 
-                        let preview id =
-                            (service.ObserveSession id).Value.snapshot.preview
+                        let preview id = (service.ReadDetail id).Value.preview
 
                         Expect.equal (preview child.id) "inspect the file" "queued prompt preview"
                         let prompt = store.AttachQueued child.id |> List.exactlyOne
@@ -9385,7 +9361,7 @@ let private batchStorageTests =
                             let! retried = send (request [ "valid.txt" ])
 
                             match retried with
-                            | ServerFrame.Reply(HostReply.Accepted(_, _, id, _, _)) ->
+                            | ServerFrame.Reply(_, HostReply.Accepted(_, id, _, _)) ->
                                 Expect.equal
                                     id
                                     (BackendProjection.sessionText (Selectors.session selector))

@@ -1021,19 +1021,7 @@ let availableModelsReply: J.Codec<AvailableModelsReply> =
 
 let settingsSnapshot: J.Codec<SettingsSnapshot> =
     J.record
-        (fun
-            version
-            saved
-            config
-            provider_models
-            provider_readiness
-            default_chatgpt
-            preset_env_present
-            project
-            model_choices
-            reasoning_choices
-            restart_required
-            notices ->
+        (fun version saved config provider_models provider_readiness default_chatgpt project restart_required notices ->
             {
                 version = version
                 saved = saved
@@ -1041,10 +1029,7 @@ let settingsSnapshot: J.Codec<SettingsSnapshot> =
                 provider_models = provider_models
                 provider_readiness = provider_readiness
                 default_chatgpt = default_chatgpt
-                preset_env_present = preset_env_present
                 project = project
-                model_choices = model_choices
-                reasoning_choices = reasoning_choices
                 restart_required = restart_required
                 notices = notices
             })
@@ -1054,10 +1039,7 @@ let settingsSnapshot: J.Codec<SettingsSnapshot> =
     |> J.req "provider_models" (J.map (J.list J.string)) _.provider_models
     |> J.req "provider_readiness" (J.map providerReadiness) _.provider_readiness
     |> J.opt "default_chatgpt" chatGptReadiness _.default_chatgpt
-    |> J.req "preset_env_present" (J.list J.string) _.preset_env_present
     |> J.opt "project" projectSettings _.project
-    |> J.req "model_choices" (J.list J.string) _.model_choices
-    |> J.req "reasoning_choices" (J.list J.string) _.reasoning_choices
     |> J.req "restart_required" J.bool _.restart_required
     |> J.opt "notices" (J.list J.string) _.notices
     |> J.objectCodec
@@ -1779,11 +1761,6 @@ let profileReply: J.Codec<ProfileReply> =
         | ProfileReply.Deleted name -> writeDeleted name)
     |> J.named "ProfileReply"
 
-let groupOrder =
-    [ GroupOrder.Parallel; GroupOrder.Serial ]
-    |> List.map (fun value -> value, value.key)
-    |> J.enumeration
-
 let groupWorkspace =
     [
         GroupWorkspace.None
@@ -2042,27 +2019,23 @@ let groupDispatch: J.Codec<GroupDispatch> =
     let coordinatorCase, writeCoordinator =
         J.record () |> J.case "coordinator" (fun () -> GroupDispatch.Coordinator)
 
-    let allCase, writeAll =
-        J.record (fun order -> order)
-        |> J.req "order" groupOrder id
-        |> J.case "all" GroupDispatch.All
+    let allCase, writeAll = J.record () |> J.case "all" (fun () -> GroupDispatch.All)
 
     let handlesCase, writeHandles =
-        J.record (fun handles order -> (handles, order))
+        J.record id
         |> J.req
             "handles"
             (J.arrayLength 1 System.Int32.MaxValue handleName
              |> J.refine
              |> J.imap Array.toList List.toArray)
-            (fun (handles, _) -> handles)
-        |> J.req "order" groupOrder (fun (_, order) -> order)
+            id
         |> J.case "handles" GroupDispatch.Handles
 
     J.tagged "kind" [ noteOnlyCase; coordinatorCase; allCase; handlesCase ] (function
         | GroupDispatch.NoteOnly -> writeNoteOnly ()
         | GroupDispatch.Coordinator -> writeCoordinator ()
-        | GroupDispatch.All order -> writeAll order
-        | GroupDispatch.Handles(handles, order) -> writeHandles (handles, order))
+        | GroupDispatch.All -> writeAll ()
+        | GroupDispatch.Handles handles -> writeHandles handles)
     |> J.named "GroupDispatch"
 
 let groupMessage: J.Codec<GroupMessage> =

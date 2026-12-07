@@ -141,7 +141,6 @@ let tryRunSandboxProbe (argv: string array) =
 type private Harness =
     {
         context: ToolContext
-        tracker: FileTracker
         directory: string
         sessionDirectory: string
         output: unit -> string
@@ -202,7 +201,6 @@ let private harness (root: string) =
 
     {
         context = context
-        tracker = FileTracker()
         directory = directory
         sessionDirectory = sessionDirectory
         output = fun () -> lock buffer (fun () -> buffer.ToString())
@@ -248,93 +246,17 @@ let private png () = solidPng 8 4 Colors.coral
 let private quote (text: string) =
     "'" + text.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'"
 
-let private diffSaveTests =
-    [
-        for operation in [ "edit"; "write" ] do
-            for error in
-                [
-                    IOException("disk unavailable") :> exn
-                    UnauthorizedAccessException("diff access denied")
-                ] do
-                fileCase (operation + " succeeds when saving a large diff hits " + error.GetType().Name)
-                <| fun h ->
-                    task {
-                        let path = Path.Combine(h.directory, "file.txt")
-                        let replacement = String.replicate 800 "new line\n"
-                        File.WriteAllText(path, "before\n")
-
-                        let context =
-                            { h.context with
-                                save =
-                                    fun name _ ->
-                                        Expect.equal name "diff.patch" "full diff save"
-                                        raise error
-                            }
-
-                        let adapter, arguments =
-                            if operation = "edit" then
-                                FileTools.edit h.tracker,
-                                args (
-                                    TestJson.objectValue
-                                        [
-                                            "path", box (path)
-                                            "old_string", box ("before\n")
-                                            "new_string", box (replacement)
-                                        ]
-                                )
-                            else
-                                FileTools.write h.tracker,
-                                args (TestJson.objectValue [ "path", box (path); "content", box (replacement) ])
-
-                        let! read =
-                            run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (path) ])
-
-                        returnedText read |> ignore
-                        let! outcome = adapter.run context arguments CancellationToken.None |> outcomeOf
-                        Expect.equal (File.ReadAllText path) replacement "workspace write committed"
-                        Expect.stringContains (returnedText outcome) "Full diff could not be saved." "success note"
-
-                        match outcome with
-                        | Outcome.Returned parts ->
-                            match
-                                parts
-                                |> List.tryPick (function
-                                    | Part.Diff(preview, None) -> Some preview
-                                    | _ -> None)
-                            with
-                            | Some preview ->
-                                Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount preview) 4096 "bounded preview"
-                                Expect.isTrue (preview.EndsWith '\n') "line-aligned preview"
-                                Expect.stringContains preview "+new line" "preview retains edits"
-                            | None -> failtest "the preview was omitted"
-                        | other -> failtestf "expected successful file write, got %O" other
-                    }
-    ]
-
 [<DllImport("libc")>]
 extern uint32 private umask(uint32 mask)
 
 let private atomicWriteTests =
     [
         testSequenced (
-            fileCase "new workspace files honor umask and private files stay owner only" (fun h ->
+            fileCase "private files stay owner only with a permissive umask" (fun h ->
                 task {
                     let original = umask 0o022u
 
                     try
-                        for mask, expected in [ 0o022u, 0o644; 0o077u, 0o600 ] do
-                            umask mask |> ignore
-                            let path = Path.Combine(h.directory, string mask)
-
-                            let! result =
-                                run
-                                    (FileTools.write h.tracker)
-                                    h
-                                    (TestJson.objectValue [ "path", box (path); "content", box ("new") ])
-
-                            returnedText result |> ignore
-                            Expect.equal (int (File.GetUnixFileMode path)) expected "mode after publication"
-
                         let privatePath = Path.Combine(h.directory, "private")
                         umask 0u |> ignore
                         SafeFs.writePrivate privatePath [| 1uy |]
@@ -437,201 +359,9 @@ let private atomicWriteTests =
                 else
                     Expect.equal (applied &&& 0o4000) 0o4000 "fixture applied set-UID"
 
-                let! result =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (path); "content", box ("short") ])
-
-                returnedText result |> ignore
+                SafeFs.replaceFile path "short"B (enum applied) (fun publish -> publish ())
                 Expect.equal (File.ReadAllText path) "short" "small buffered replacement"
                 Expect.equal (int (File.GetUnixFileMode path)) applied "full applied mode survived flush"
-            }
-
-        fileCase "workspace writes publish and track files in a search-write-only parent"
-        <| fun h ->
-            task {
-                let directory =
-                    Directory.CreateDirectory(Path.Combine(h.directory, "drop")).FullName
-
-                let path = Path.Combine(directory, "target")
-                File.SetUnixFileMode(directory, enum 0o300)
-
-                try
-                    for value in [ "first"; "second" ] do
-                        let! result =
-                            run
-                                (FileTools.write h.tracker)
-                                h
-                                (TestJson.objectValue [ "path", box (path); "content", box (value) ])
-
-                        returnedText result |> ignore
-                        Expect.equal (File.ReadAllText path) value "published via search descriptor"
-
-                    File.WriteAllText(path, "external")
-
-                    Expect.isError
-                        (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
-                        "recorded published bytes"
-                finally
-                    File.SetUnixFileMode(directory, enum 0o700)
-            }
-
-        fileCase "directory sync failure follows publication and the fingerprint commit"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "synced")
-                let bytes = Encoding.UTF8.GetBytes "new"
-                File.WriteAllText(path, "old")
-                h.tracker.PrepareRecord (h.context.session, path, Encoding.UTF8.GetBytes "old") ()
-                let mutable inGate = false
-
-                let sync _ =
-                    Expect.isFalse inGate "directory sync is outside the host commit gate"
-                    raise (IOException "directory sync failed")
-
-                let commit publish =
-                    inGate <- true
-
-                    try
-                        publish ()
-
-                        Expect.equal
-                            (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
-                            (Ok(Some bytes))
-                            "fingerprint inside gate"
-                    finally
-                        inGate <- false
-
-                let publication =
-                    SafeFs.withFileParent path false (fun parent name ->
-                        let entry = Galatea.UnixFileStatus.revisionAt parent name
-
-                        let context =
-                            { h.context with
-                                commitObservation = commit
-                            }
-
-                        FileTools.writeAtomic
-                            sync
-                            context
-                            h.tracker
-                            path
-                            parent
-                            name
-                            entry
-                            (Some(Encoding.UTF8.GetBytes "old"))
-                            bytes
-                            CancellationToken.None)
-
-                Expect.equal
-                    publication
-                    (Ok(WorkspacePublication.SyncFailed "directory sync failed"))
-                    "the already committed write preserves its distinct outcome"
-
-                Expect.equal (File.ReadAllBytes path) bytes "rename succeeded"
-
-                Expect.equal
-                    (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
-                    (Ok(Some bytes))
-                    "new fingerprint"
-            }
-
-        fileCase "an external save before publication is preserved"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "external.txt")
-                File.WriteAllText(path, "initial text")
-                h.tracker.PrepareRecord (h.context.session, path, Encoding.UTF8.GetBytes "initial text") ()
-
-                let editorText = "external txt"
-
-                let context =
-                    { h.context with
-                        commitObservation =
-                            fun commit ->
-                                File.WriteAllText(path, editorText)
-                                File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch)
-                                commit ()
-                    }
-
-                let! result =
-                    (FileTools.edit h.tracker).run
-                        context
-                        (args (
-                            TestJson.objectValue
-                                [
-                                    "path", box "external.txt"
-                                    "old_string", box "initial text"
-                                    "new_string", box "replacement"
-                                ]
-                        ))
-                        CancellationToken.None
-
-                Expect.stringContains
-                    (failedText result.outcome)
-                    "changed before publication"
-                    "reject stale prepared edit"
-
-                Expect.equal (File.ReadAllText path) editorText "same-size external save remains intact"
-            }
-
-        fileCase "a replaced ancestor cannot redirect a prepared file or its cleanup"
-        <| fun h ->
-            task {
-                for active in [ true; false ] do
-                    let name = if active then "commit" else "discard"
-                    let parent = Directory.CreateDirectory(Path.Combine(h.directory, name)).FullName
-                    let pinned = parent + ".original"
-
-                    let other =
-                        Directory.CreateDirectory(Path.Combine(h.sessionDirectory, name)).FullName
-
-                    let target = "target"
-                    File.WriteAllText(Path.Combine(other, target), "untouched")
-
-                    let onCommit commit =
-                        Directory.Move(parent, pinned)
-                        Directory.CreateSymbolicLink(parent, other) |> ignore
-
-                        if active then
-                            commit ()
-
-                    let context =
-                        { h.context with
-                            commitObservation = onCommit
-                        }
-
-                    let! result =
-                        (FileTools.write h.tracker).run
-                            context
-                            (args (
-                                TestJson.objectValue
-                                    [ "path", box (Path.Combine(parent, target)); "content", box ("prepared") ]
-                            ))
-                            CancellationToken.None
-
-                    if active then
-                        returnedText result.outcome |> ignore
-
-                        Expect.equal
-                            (File.ReadAllText(Path.Combine(pinned, target)))
-                            "prepared"
-                            "pinned directory receives replacement"
-                    else
-                        failedText result.outcome |> ignore
-                        Expect.isEmpty (Directory.GetFiles pinned) "failed write removes the pinned temporary"
-
-                    Expect.equal
-                        (File.ReadAllText(Path.Combine(other, target)))
-                        "untouched"
-                        "replacement directory untouched"
-
-                    Expect.throwsT<IOException>
-                        (fun () -> SafeFs.withFileParent (Path.Combine(parent, "missing", target)) true (fun _ _ -> ()))
-                        "no traversal through the new link"
-
-                    Expect.isFalse (Directory.Exists(Path.Combine(other, "missing"))) "mkdir stayed confined"
             }
 
         fileCase "a replaced temporary inode is refused and cleanup preserves the external entry"
@@ -643,24 +373,13 @@ let private atomicWriteTests =
                     File.WriteAllText(temporary, "substitute")
                     publish ()
 
-                let context =
-                    { h.context with
-                        commitObservation = swap
-                    }
+                let target = Path.Combine(h.directory, "target")
 
-                let attempt () =
-                    task {
-                        let! _ =
-                            (FileTools.write h.tracker).run
-                                context
-                                (args (TestJson.objectValue [ "path", box ("target"); "content", box ("original") ]))
-                                CancellationToken.None
+                Expect.throwsT<IOException>
+                    (fun () -> SafeFs.replaceFile target "original"B (enum 0o600) swap)
+                    "refuse changed temporary file"
 
-                        ()
-                    }
-
-                do! Galatea.TestSupport.throwsTask<IOException> attempt "refuse changed temporary file"
-                Expect.isFalse (File.Exists(Path.Combine(h.directory, "target"))) "target was never published"
+                Expect.isFalse (File.Exists target) "target was never published"
                 let replacement = Directory.GetFiles h.directory |> Array.exactlyOne
                 Expect.equal (File.ReadAllText replacement) "substitute" "external inode survives cleanup"
             }
@@ -676,23 +395,10 @@ let private atomicWriteTests =
                     File.CreateSymbolicLink(path, victim) |> ignore
                     commit ()
 
-                let context =
-                    { h.context with
-                        commitObservation = onCommit
-                    }
+                Expect.throwsT<IOException>
+                    (fun () -> SafeFs.replaceFile path "updated"B (enum 0o600) onCommit)
+                    "late symlink refused"
 
-                let attempt () =
-                    task {
-                        let! _ =
-                            (FileTools.write h.tracker).run
-                                context
-                                (args (TestJson.objectValue [ "path", box (path); "content", box ("updated") ]))
-                                CancellationToken.None
-
-                        ()
-                    }
-
-                do! Galatea.TestSupport.throwsTask<IOException> attempt "late symlink refused"
                 Expect.equal (File.ReadAllText victim) "original" "target preserved"
                 Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "temporary removed"
             }
@@ -710,61 +416,6 @@ let private atomicWriteTests =
                         "bytes at offset"
             }
 
-        fileCase "atomic write prepares its temporary file before acquiring the commit gate"
-        <| fun h ->
-            task {
-                File.WriteAllText(Path.Combine(h.directory, "a.txt"), String('x', 2_000_000))
-                let mutable prepared = false
-
-                let context =
-                    { h.context with
-                        commitObservation =
-                            fun commit ->
-                                let temporary = Directory.GetFiles(h.directory, "*.galatea.tmp") |> Array.exactlyOne
-
-                                Expect.equal
-                                    (File.ReadAllText temporary)
-                                    "prepared"
-                                    "the complete file exists before commit"
-
-                                let allocated = GC.GetAllocatedBytesForCurrentThread()
-                                commit ()
-
-                                Expect.isLessThan
-                                    (GC.GetAllocatedBytesForCurrentThread() - allocated)
-                                    65536L
-                                    "publication does not buffer source bytes under the commit gate"
-
-                                prepared <- true
-                    }
-
-                let! result =
-                    (FileTools.write h.tracker).run
-                        context
-                        (args (TestJson.objectValue [ "path", box ("a.txt"); "content", box ("prepared") ]))
-                        CancellationToken.None
-
-                returnedText result.outcome |> ignore
-                Expect.isTrue prepared "commit was called"
-                Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "rename consumed the temporary file"
-            }
-        fileCase "an inactive atomic write discards its prepared temporary file"
-        <| fun h ->
-            task {
-                let context =
-                    { h.context with
-                        commitObservation = ignore
-                    }
-
-                let! result =
-                    (FileTools.write h.tracker).run
-                        context
-                        (args (TestJson.objectValue [ "path", box ("a.txt"); "content", box ("discard") ]))
-                        CancellationToken.None
-
-                Expect.stringContains (failedText result.outcome) "no longer active" "inactive turn is refused"
-                Expect.isEmpty (Directory.GetFiles h.directory) "neither destination nor temporary file survives"
-            }
     ]
 
 let private readTests =
@@ -775,13 +426,13 @@ let private readTests =
                 File.WriteAllText(Path.Combine(h.directory, "a.txt"), "one\ntwo\nthree\nfour\n")
 
                 let! all =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("a.txt") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("a.txt") ])
 
                 Expect.equal (returnedText all) "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n" "all lines"
 
                 let! window =
                     run
-                        (Composition.readFile h.tracker)
+                        Composition.readFile
                         h
                         (TestJson.objectValue [ "path", box ("a.txt"); "offset", box (2); "limit", box (2) ])
 
@@ -791,10 +442,7 @@ let private readTests =
                     "a window names the next offset"
 
                 let! past =
-                    run
-                        (Composition.readFile h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box ("a.txt"); "offset", box (9) ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("a.txt"); "offset", box (9) ])
 
                 Expect.stringContains (failedText past) "past the end" "an offset past the end is refused"
             }
@@ -807,7 +455,7 @@ let private readTests =
 
                 let read offset =
                     run
-                        (Composition.readFile h.tracker)
+                        Composition.readFile
                         h
                         (TestJson.objectValue
                             [ "path", box "large.txt"; "offset", box offset; "limit", box Int32.MaxValue ])
@@ -827,7 +475,7 @@ let private readTests =
                 Expect.stringStarts (returnedText second) $"%6d{next}\t\n" "no skipped row"
             }
 
-        fileCase "text read preserves UTF-8 and the fingerprint across the sample boundary"
+        fileCase "text read preserves UTF-8 across the sample boundary"
         <| fun h ->
             task {
                 let path = Path.Combine(h.directory, "sample.txt")
@@ -835,17 +483,10 @@ let private readTests =
                 File.WriteAllBytes(path, bytes)
 
                 let! window =
-                    run
-                        (Composition.readFile h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box ("sample.txt"); "offset", box (2) ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("sample.txt"); "offset", box (2) ])
 
                 Expect.equal (returnedText window) "     2\t界end\n" "the sampled byte and remaining UTF-8 bytes join"
 
-                Expect.equal
-                    (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
-                    (Ok(Some bytes))
-                    "full content observed"
             }
 
         fileCase "read resolves Session files under the Session directory"
@@ -855,12 +496,12 @@ let private readTests =
                 File.WriteAllText(Path.Combine(h.sessionDirectory, "tasks", "t1.out"), "task output\n")
 
                 let! outcome =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("tasks/t1.out") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("tasks/t1.out") ])
 
                 Expect.equal (returnedText outcome) "     1\ttask output\n" "the task output file is read"
 
                 let! missing =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("tasks/none.out") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("tasks/none.out") ])
 
                 Expect.stringContains
                     (failedText missing)
@@ -928,7 +569,7 @@ let private readTests =
                 | other -> failtestf "unexpected image outcome: %O" other
             }
 
-        fileCase "read and edit reject invalid UTF-8 beyond the requested window"
+        fileCase "read rejects invalid UTF-8 beyond the requested window"
         <| fun h ->
             task {
                 let path = Path.Combine(h.directory, "text.txt")
@@ -936,26 +577,10 @@ let private readTests =
                 File.WriteAllBytes(path, bytes)
 
                 let! reading =
-                    run
-                        (Composition.readFile h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (path); "limit", box (1) ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box (path); "limit", box (1) ])
 
                 Expect.stringContains (failedText reading) "not UTF-8 text" "read validates the entire input"
 
-                let! editing =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [
-                                "path", box (path)
-                                "old_string", box ("first")
-                                "new_string", box ("second")
-                            ])
-
-                Expect.stringContains (failedText editing) "not UTF-8 text" "edit uses the same validation"
-                Expect.equal (File.ReadAllBytes path) bytes "invalid bytes survive refusal"
             }
 
         fileCase "read refuses directories, missing files, and binary files"
@@ -964,13 +589,13 @@ let private readTests =
                 File.WriteAllBytes(Path.Combine(h.directory, "blob.bin"), [| 1uy; 0uy; 2uy |])
 
                 let! directory =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (".") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box (".") ])
 
                 let! missing =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("none.txt") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("none.txt") ])
 
                 let! binary =
-                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("blob.bin") ])
+                    run Composition.readFile h (TestJson.objectValue [ "path", box ("blob.bin") ])
 
                 Expect.stringContains (failedText directory) "directory" "directories are refused"
                 Expect.stringContains (failedText missing) "not found" "missing files are refused"
@@ -984,7 +609,7 @@ module private Fifo =
 
 let private fifoTests =
     [
-        fileCase "read and edit promptly refuse a FIFO without a writer"
+        fileCase "read promptly refuses a FIFO without a writer"
         <| fun h ->
             task {
                 if not (OperatingSystem.IsLinux()) then
@@ -996,443 +621,11 @@ let private fifoTests =
                 let! reading =
                     Task
                         .Run<Outcome>(fun () ->
-                            run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (path) ]))
+                            run Composition.readFile h (TestJson.objectValue [ "path", box (path) ]))
                         .WaitAsync(TimeSpan.FromSeconds 2.)
 
                 Expect.stringContains (failedText reading) "seekable" "read refuses nonseekable input"
 
-                let! editing =
-                    Task
-                        .Run<Outcome>(fun () ->
-                            run
-                                (FileTools.edit h.tracker)
-                                h
-                                (TestJson.objectValue
-                                    [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ]))
-                        .WaitAsync(TimeSpan.FromSeconds 2.)
-
-                Expect.stringContains (failedText editing) "seekable" "edit refuses nonseekable input"
-            }
-    ]
-
-let private editTests =
-    [
-        fileCase "edit replaces a unique occurrence and preserves the rest"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "code.txt")
-                File.WriteAllText(path, "let a = 1\nlet b = 2\n")
-
-                let! outcome =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (JsonElement.Parse """{"path":"code.txt","old_string":"b = 2","new_string":"b = 3"}""")
-
-                Expect.stringContains (returnedText outcome) "replaced 1 occurrence" "one replacement"
-                Expect.equal (File.ReadAllText path) "let a = 1\nlet b = 3\n" "the file changed exactly"
-            }
-
-        fileCase "edit refuses missing and ambiguous text unless replace_all"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "code.txt")
-                File.WriteAllText(path, "x x x")
-
-                let! missing =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [ "path", box ("code.txt"); "old_string", box ("y"); "new_string", box ("z") ])
-
-                let! ambiguous =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [ "path", box ("code.txt"); "old_string", box ("x"); "new_string", box ("z") ])
-
-                Expect.stringContains (failedText missing) "not found" "absent text is refused"
-                Expect.stringContains (failedText ambiguous) "occurs 3 times" "ambiguous text is refused"
-                Expect.equal (File.ReadAllText path) "x x x" "refusals leave the file unchanged"
-
-                let! all =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (JsonElement.Parse
-                            """{"path":"code.txt","old_string":"x","new_string":"z","replace_all":true}""")
-
-                Expect.stringContains (returnedText all) "replaced 3 occurrences" "every occurrence is replaced"
-                Expect.equal (File.ReadAllText path) "z z z" "replace_all edits every occurrence"
-            }
-
-        fileCase "replace_all refuses expansion beyond 20 MiB before writing"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "expansion.txt")
-                let original = String('x', 32 * 1024)
-                File.WriteAllText(path, original)
-
-                let! outcome =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [
-                                "path", box (path)
-                                "old_string", box ("x")
-                                "new_string", box (String('y', 1024))
-                                "replace_all", box (true)
-                            ])
-
-                Expect.stringContains (failedText outcome) "20 MiB" "expansion refuses through the tool result"
-                Expect.equal (File.ReadAllText path) original "refusal never writes the expanded file"
-            }
-
-        fileCase "edit refuses an oversized file before decoding it"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "large.txt")
-                let length = 20L * 1024L * 1024L + 1L
-
-                do
-                    use file = File.Create path
-                    file.SetLength length
-
-                let! editing =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ])
-
-                Expect.stringContains (failedText editing) "exceeds the configured limit" "edit is bounded"
-                Expect.equal (FileInfo(path).Length) length "the refusal leaves the file intact"
-            }
-
-        fileCase "atomic edit and write preserve executable permissions and remove their temporary files"
-        <| fun h ->
-            task {
-                let path = Path.Combine(h.directory, "script.sh")
-                let mode = enum<UnixFileMode> 0o755
-                File.WriteAllText(path, "#!/bin/sh\necho before\n")
-
-                if not (OperatingSystem.IsWindows()) then
-                    File.SetUnixFileMode(path, mode)
-
-                let verify text =
-                    Expect.equal (File.ReadAllText path) text "complete replacement"
-                    Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "no temporary files"
-
-                    if not (OperatingSystem.IsWindows()) then
-                        Expect.equal (File.GetUnixFileMode path) mode "executable mode is retained"
-
-                let! edited =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [
-                                "path", box (path)
-                                "old_string", box ("before")
-                                "new_string", box ("edited")
-                            ])
-
-                returnedText edited |> ignore
-                verify "#!/bin/sh\necho edited\n"
-
-                let! written =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (path); "content", box ("#!/bin/sh\necho written\n") ])
-
-                returnedText written |> ignore
-                verify "#!/bin/sh\necho written\n"
-            }
-
-        fileCase "write creates parent directories and overwrites"
-        <| fun h ->
-            task {
-                let! created =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box ("nested/dir/new.txt"); "content", box ("first") ])
-
-                let path = Path.Combine(h.directory, "nested", "dir", "new.txt")
-                Expect.stringContains (returnedText created) "Created" "a new file is created"
-                Expect.equal (File.ReadAllText path) "first" "the content is written"
-
-                let! replaced =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (path); "content", box ("second") ])
-
-                Expect.stringContains (returnedText replaced) "Overwrote" "an existing file is overwritten"
-                Expect.equal (File.ReadAllText path) "second" "the new content replaces the old"
-            }
-    ]
-
-let private fileTrackingTests =
-    let pathOf (h: Harness) =
-        Path.Combine(h.directory, "tracked.txt")
-
-    let read h =
-        run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (pathOf h) ])
-
-    let write h text =
-        run (FileTools.write h.tracker) h (TestJson.objectValue [ "path", box (pathOf h); "content", box (text) ])
-
-    let edit h oldText newText =
-        run
-            (FileTools.edit h.tracker)
-            h
-            (TestJson.objectValue
-                [
-                    "path", box (pathOf h)
-                    "old_string", box (oldText)
-                    "new_string", box (newText)
-                ])
-
-    let otherSession (h: Harness) =
-        { h with
-            context =
-                { h.context with
-                    session = SessionId "other"
-                }
-        }
-
-    let observed h =
-        task {
-            let! result = read h
-            returnedText result |> ignore
-        }
-
-    let expectChanged outcome =
-        Expect.stringContains
-            (failedText outcome)
-            "modified externally or by another Session"
-            "the result explains why the Session must read again"
-
-    [
-        for maximumSessions, maximumPaths, label in [ 2, 1, "path"; 1, 2, "Session" ] do
-            fileCase $"a queued write keeps its fingerprint through {label} eviction"
-            <| fun original ->
-                task {
-                    let tracker = FileTracker(maximumSessions, maximumPaths)
-                    let h = { original with tracker = tracker }
-                    let path = pathOf h
-
-                    let entered =
-                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    use release = new ManualResetEventSlim()
-                    let timeout = TimeSpan.FromSeconds 8.
-                    File.WriteAllText(path, "original")
-                    do! observed h
-
-                    let holder =
-                        Task.Run<unit>(fun () ->
-                            tracker.WithPathLock(
-                                (otherSession h).context.session,
-                                path,
-                                fun () ->
-                                    entered.SetResult()
-                                    Expect.isTrue (release.Wait timeout) "the write holder was released"
-                            ))
-
-                    let! queued =
-                        task {
-                            try
-                                do! entered.Task.WaitAsync timeout
-                                let queued = write h "unexpected replacement"
-                                Expect.isFalse queued.IsCompleted "the write is queued behind the existing holder"
-                                let otherPath = Path.Combine(h.directory, "other.txt")
-                                let otherTracker = if maximumPaths = 1 then h else otherSession h
-                                tracker.PrepareRecord (otherTracker.context.session, otherPath, [| 0uy |]) ()
-                                File.WriteAllText(path, "external replacement")
-                                return queued
-                            finally
-                                release.Set()
-                        }
-
-                    do! holder.WaitAsync timeout
-                    let! outcome = queued.WaitAsync timeout
-                    expectChanged outcome
-
-                    Expect.equal
-                        (File.ReadAllText path)
-                        "external replacement"
-                        "the queued writer refused stale content"
-                }
-
-        fileCase "edit and write detect an external replacement with the same size and timestamp"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "keep a")
-                let timestamp = File.GetLastWriteTimeUtc path
-                do! observed h
-                File.WriteAllText(path, "keep b")
-                File.SetLastWriteTimeUtc(path, timestamp)
-
-                let! edited = edit h "keep" "lose"
-                expectChanged edited
-                let! written = write h "replacement"
-                expectChanged written
-                Expect.equal (File.ReadAllText path) "keep b" "the external contents survive"
-            }
-
-        fileCase "write refuses to recreate a tracked file deleted externally"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "original")
-                do! observed h
-                File.Delete path
-                let! outcome = write h "replacement"
-                Expect.stringContains (failedText outcome) "deleted on disk" "the missing file is reported"
-                Expect.isFalse (File.Exists path) "the file stays deleted"
-            }
-
-        fileCase "first writes and edits can modify files a Session never observed"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "original")
-                let! overwritten = write h "written"
-                returnedText overwritten |> ignore
-                let other = otherSession h
-                let! edited = edit other "written" "edited"
-                returnedText edited |> ignore
-                Expect.equal (File.ReadAllText path) "edited" "both first modifications succeed"
-
-                File.Delete path
-
-                let fresh =
-                    { h with
-                        context =
-                            { h.context with
-                                session = SessionId "fresh"
-                            }
-                    }
-
-                let! created = write fresh "created"
-                returnedText created |> ignore
-                Expect.equal (File.ReadAllText path) "created" "an unobserved path can be created"
-            }
-
-        fileCase "own edits refresh the fingerprint and a metadata-only touch is accepted"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "first")
-                do! observed h
-                let! first = edit h "first" "second"
-                returnedText first |> ignore
-                File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch)
-                let! second = edit h "second" "third"
-                returnedText second |> ignore
-                Expect.equal (File.ReadAllText path) "third" "both edits take effect"
-            }
-
-        fileCase "an edit by another Session is visible to the first Session's fingerprint check"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "keep first")
-                do! observed h
-                let! other = edit (otherSession h) "first" "second"
-                returnedText other |> ignore
-                let! stale = edit h "keep" "lose"
-                expectChanged stale
-                Expect.equal (File.ReadAllText path) "keep second" "only the other Session's edit takes effect"
-            }
-
-        fileCase "rereading refreshes the fingerprint after an external change"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "first")
-                do! observed h
-                File.WriteAllText(path, "external")
-                do! observed h
-                let! result = edit h "external" "edited"
-                returnedText result |> ignore
-                Expect.equal (File.ReadAllText path) "edited" "the newer observation allows the edit"
-            }
-
-        fileCase "the observation limit evicts the oldest path without clearing another Session"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "before")
-                do! observed h
-                let other = otherSession h
-                do! observed other
-
-                for number in 1..256 do
-                    h.tracker.PrepareRecord (h.context.session, Path.Combine(h.directory, string number), [| 1uy |]) ()
-
-                File.WriteAllText(path, "after")
-
-                let check session =
-                    h.tracker.WithWriteFile(session, path, false, fun _ _ _ verified -> Ok verified)
-
-                Expect.equal (check h.context.session) (Ok None) "the oldest path was evicted"
-                Expect.isError (check other.context.session) "the other Session still detects the external edit"
-            }
-
-        fileCase "clearing one Session discards only its fingerprints"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "first")
-                do! observed h
-                let other = otherSession h
-                do! observed other
-                File.WriteAllText(path, "external")
-                h.tracker.ClearSession h.context.session
-                let! edited = edit h "external" "edited"
-                returnedText edited |> ignore
-                let! stale = write other "overwrite"
-                expectChanged stale
-                Expect.equal (File.ReadAllText path) "edited" "the other Session retains its fingerprint"
-            }
-
-        fileCase "parallel writes to the same observed file allow exactly one replacement"
-        <| fun h ->
-            task {
-                let path = pathOf h
-                File.WriteAllText(path, "first")
-                do! observed h
-                let other = otherSession h
-                do! observed other
-
-                let start =
-                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                let replace session content =
-                    task {
-                        do! start.Task
-                        return! write session content
-                    }
-
-                let writes = Task.WhenAll [ replace h "left"; replace other "right" ]
-                start.SetResult()
-                let! outcomes = writes
-
-                match outcomes with
-                | [| Outcome.Returned _; stale |] ->
-                    expectChanged stale
-                    Expect.equal (File.ReadAllText path) "left" "the first Session won"
-                | [| stale; Outcome.Returned _ |] ->
-                    expectChanged stale
-                    Expect.equal (File.ReadAllText path) "right" "the second Session won"
-                | _ -> failtestf "Expected exactly one successful write, got %O" outcomes
             }
     ]
 
@@ -1446,32 +639,14 @@ let private targetTests =
                 File.WriteAllText(Path.Combine(h.sessionDirectory, "results", "r.txt"), "saved")
 
                 Expect.equal
-                    ((Composition.readFile h.tracker).target
-                        s
-                        (args (TestJson.objectValue [ "path", box ("src/a.fs") ])))
+                    (Composition.readFile.target s (args (TestJson.objectValue [ "path", box ("src/a.fs") ])))
                     (Ok(Target.Path(Path.Combine(h.directory, "src", "a.fs"))))
                     "relative reads resolve in the working directory"
 
                 Expect.equal
-                    ((Composition.readFile h.tracker).target
-                        s
-                        (args (TestJson.objectValue [ "path", box ("results/r.txt") ])))
+                    (Composition.readFile.target s (args (TestJson.objectValue [ "path", box ("results/r.txt") ])))
                     (Ok(Target.Path(Path.Combine(h.sessionDirectory, "results", "r.txt"))))
                     "Session files resolve in the Session directory"
-
-                Expect.equal
-                    ((FileTools.edit h.tracker).target
-                        s
-                        (args (JsonElement.Parse """{"path":"../outside.txt","old_string":"a","new_string":"b"}""")))
-                    (Ok(Target.Path(Path.GetFullPath(Path.Combine(h.directory, "..", "outside.txt")))))
-                    "edit targets are normalized"
-
-                Expect.equal
-                    ((FileTools.write h.tracker).target
-                        s
-                        (args (TestJson.objectValue [ "path", box ("tasks/t.out"); "content", box ("") ])))
-                    (Ok(Target.Path(Path.Combine(h.directory, "tasks", "t.out"))))
-                    "writes never resolve to Session files"
 
                 Expect.equal
                     (ShellTool.target
@@ -1482,7 +657,7 @@ let private targetTests =
                     "shell targets the command"
 
                 Expect.isError
-                    ((Composition.readFile h.tracker).target s """{"path":"a","extra":1}""")
+                    (Composition.readFile.target s """{"path":"a","extra":1}""")
                     "unknown arguments are refused"
 
                 Expect.isError
@@ -1492,7 +667,7 @@ let private targetTests =
                         (args (TestJson.objectValue [ "command", box ("ls"); "timeout_ms", box (0) ])))
                     "timeouts are positive"
 
-                Expect.isError ((FileTools.edit h.tracker).target s "[]") "arguments must be an object"
+                Expect.isError (Composition.readFile.target s "[]") "arguments must be an object"
             }
     ]
 
@@ -1869,7 +1044,7 @@ let private sandboxTests =
 
 let private pathPermissionTests =
     [
-        testCase "worktree overlap and Git metadata segments use the volume case policy"
+        testCase "worktree overlap uses the volume case policy"
         <| fun () ->
             let temp = Directory.CreateTempSubdirectory()
 
@@ -1880,27 +1055,9 @@ let private pathPermissionTests =
                 let aliases = Directory.Exists alias
                 Expect.equal (Galatea.HostPaths.within root (Path.Combine(alias, "sub"))) aliases "worktree prefix"
                 Expect.isFalse (Galatea.HostPaths.within root (root + "s")) "directory boundary"
-                Directory.CreateDirectory(Path.Combine(root, "sub", ".git")) |> ignore
-
-                Expect.isFalse
-                    (ToolPaths.outsideGitMetadata root (Path.Combine(root, "sub", ".git", "config")))
-                    "exact metadata"
-
-                Expect.equal
-                    (ToolPaths.outsideGitMetadata root (Path.Combine(root, "sub", ".GIT", "config")))
-                    (not aliases)
-                    "nested metadata alias"
-
-                Expect.isTrue
-                    (ToolPaths.outsideGitMetadata root (Path.Combine(root, ".github", "config")))
-                    "ordinary path"
-
-                Expect.isFalse
-                    (ToolPaths.outsideGitMetadata root (Path.Combine(root, "missing", ".GIT", "config")))
-                    "unverified new metadata alias"
             finally
                 temp.Delete true
-        fileCase "read, edit and write resolve symlinks before deciding workspace permissions"
+        fileCase "read resolves symlinks before deciding workspace permissions"
         <| fun h ->
             task {
                 let root = (Directory.GetParent h.directory |> nonNull).FullName
@@ -1909,9 +1066,6 @@ let private pathPermissionTests =
                 let data = Path.Combine(h.directory, "state")
                 File.WriteAllText(outside, "content")
                 File.CreateSymbolicLink(link, "../outside.txt") |> ignore
-
-                Directory.CreateSymbolicLink(Path.Combine(h.directory, "linked-dir"), "..")
-                |> ignore
 
                 let permissions =
                     {
@@ -1942,56 +1096,35 @@ let private pathPermissionTests =
                         decision
                         adapter.spec.name
 
-                let checkEdit path expected decision =
-                    check
-                        PermissionMode.Ask
-                        (FileTools.edit h.tracker)
-                        (TestJson.objectValue [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ])
-                        expected
-                        decision
-
-                checkEdit "inside.txt" (Path.Combine(h.directory, "inside.txt")) Decision.Allow
-                checkEdit "../outside.txt" outside Decision.Ask
-                checkEdit "linked-file" outside Decision.Ask
-                checkEdit ".git/hooks/pre-commit" (Path.Combine(h.directory, ".git/hooks/pre-commit")) Decision.Ask
-                checkEdit "state/config.json" (Path.Combine(data, "config.json")) Decision.Ask
-
                 check
                     PermissionMode.Ask
-                    (FileTools.write h.tracker)
-                    (TestJson.objectValue [ "path", box ("linked-dir/new/sub/file"); "content", box ("") ])
-                    (Path.Combine(root, "new/sub/file"))
-                    Decision.Ask
-
-                check
-                    PermissionMode.Ask
-                    (Composition.readFile h.tracker)
+                    Composition.readFile
                     (TestJson.objectValue [ "path", box ("linked-file") ])
                     outside
                     Decision.Ask
             }
 
-        fileCase "a queued file write refuses a target changed by a symlink"
+        fileCase "a queued read refuses a target changed by a symlink"
         <| fun h ->
             task {
                 let root = (Directory.GetParent h.directory |> nonNull).FullName
                 let outside = Path.Combine(root, "outside.txt")
                 let destination = Path.Combine(h.directory, "destination.txt")
-                File.WriteAllText(outside, "unchanged")
+                File.WriteAllText(outside, "outside bytes")
+                File.WriteAllText(destination, "approved bytes")
 
-                let arguments =
-                    args (TestJson.objectValue [ "path", box ("destination.txt"); "content", box ("updated") ])
+                let arguments = args (TestJson.objectValue [ "path", box "destination.txt" ])
 
                 let target =
-                    (FileTools.write h.tracker).target (scope h) arguments
-                    |> requireOk "write target"
+                    Composition.readFile.target (scope h) arguments |> requireOk "read target"
 
-                Expect.equal target (Target.Path destination) "the new file was reviewed inside the workspace"
+                Expect.equal target (Target.Path destination) "the file was reviewed inside the workspace"
 
+                File.Delete destination
                 File.CreateSymbolicLink(destination, outside) |> ignore
 
                 let! outcome =
-                    (FileTools.write h.tracker).run
+                    Composition.readFile.run
                         { h.context with
                             reviewedPath = Some destination
                         }
@@ -2003,12 +1136,26 @@ let private pathPermissionTests =
                     "resolved path changed"
                     "a changed destination requires a new call"
 
-                Expect.equal (File.ReadAllText outside) "unchanged" "the external file is untouched"
             }
     ]
 
+let private createSkill directory =
+    SkillTool.create (fun _ -> None) (fun () -> Ok []) [] directory
+
 let private skillTests =
     [
+        fileCase "invalid Skill discovery names the source once"
+        <| fun h ->
+            task {
+                let skills = Path.Combine(h.directory, "skills")
+                let directory = Directory.CreateDirectory(Path.Combine(skills, "demo")).FullName
+                let file = Path.Combine(directory, "SKILL.md")
+                File.WriteAllText(file, "Missing frontmatter")
+
+                let _, notices = createSkill skills |> ok
+                Expect.equal notices [ file + ": SKILL.md must start with YAML frontmatter" ] "one source prefix"
+            }
+
         fileCase "BOM Skills load and removed Skill files return the intended refusal"
         <| fun h ->
             task {
@@ -2018,10 +1165,9 @@ let private skillTests =
                 File.WriteAllText(file, "\uFEFF---\nname: demo\ndescription: A demo Skill.\n---\nInstructions.")
 
                 let adapter, notices =
-                    SkillTool.create [ Path.GetDirectoryName directory |> nonNull ] |> ok
+                    createSkill (Path.GetDirectoryName directory |> nonNull) |> ok
 
                 Expect.isEmpty notices "BOM is accepted"
-                let adapter = adapter.Value
                 let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
                 Expect.stringContains (returnedText loaded) "Instructions." "skill loads"
                 File.Delete file
@@ -2040,36 +1186,30 @@ let private skillTests =
                     "---\nname: demo\ndescription: Demonstrates Skills.\n---\nFollow the demo steps.\n"
                 )
 
-                match SkillTool.create [ skills ] with
-                | Error reason -> failtestf "Skill activation failed: %s" reason
-                | Ok(None, _) -> failtest "the Skill tool was not created"
-                | Ok(Some adapter, notices) ->
-                    Expect.isEmpty notices "no notices"
-                    Expect.equal adapter.kind ToolKind.Harness "skill is a harness tool"
+                let adapter, notices = createSkill skills |> requireOk "Skill activation"
+                Expect.isEmpty notices "no notices"
+                Expect.equal adapter.kind ToolKind.Harness "skill is a harness tool"
 
-                    Expect.stringContains
-                        adapter.spec.description
-                        "demo: Demonstrates Skills."
-                        "the catalog is described"
+                Expect.stringContains adapter.spec.description "demo: Demonstrates Skills." "the catalog is described"
 
-                    let! listed = run adapter h JsonFixture.empty
-                    Expect.stringContains (returnedText listed) "- demo: Demonstrates Skills." "the catalog is listed"
-                    let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
-                    Expect.stringContains (returnedText loaded) "Follow the demo steps." "the instructions are loaded"
-                    Expect.stringContains (returnedText loaded) demo "the Skill directory is named"
-                    let! unknown = run adapter h (TestJson.objectValue [ "name", box ("other") ])
-                    Expect.stringContains (failedText unknown) "Unknown Skill" "unknown Skills are refused"
+                let! listed = run adapter h JsonFixture.empty
+                Expect.stringContains (returnedText listed) "- demo: Demonstrates Skills." "the catalog is listed"
+                let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
+                Expect.stringContains (returnedText loaded) "Follow the demo steps." "the instructions are loaded"
+                Expect.stringContains (returnedText loaded) demo "the Skill directory is named"
+                let! unknown = run adapter h (TestJson.objectValue [ "name", box ("other") ])
+                Expect.stringContains (failedText unknown) "Unknown Skill" "unknown Skills are refused"
 
-                    do
-                        use file = File.OpenWrite(Path.Combine(demo, "SKILL.md"))
-                        file.SetLength(256L * 1024L + 1L)
+                do
+                    use file = File.OpenWrite(Path.Combine(demo, "SKILL.md"))
+                    file.SetLength(256L * 1024L + 1L)
 
-                    let! oversized = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
+                let! oversized = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
 
-                    Expect.stringContains
-                        (failedText oversized)
-                        "exceeds the configured limit"
-                        "load bounds files after discovery"
+                Expect.stringContains
+                    (failedText oversized)
+                    "exceeds the configured limit"
+                    "load bounds files after discovery"
             }
 
         fileCase "built-in guide keeps precedence and renders each invocation from the calling context"
@@ -2089,7 +1229,7 @@ let private skillTests =
                 let mutable profiles = []
 
                 let adapter, notices =
-                    SkillTool.withGuide (fun _ -> None) (fun () -> (Ok profiles: Result<_, string>)) [] [ h.directory ]
+                    SkillTool.create (fun _ -> None) (fun () -> (Ok profiles: Result<_, string>)) [] h.directory
                     |> requireOk "guide catalog"
 
                 Expect.hasLength notices builtins.Length "one notice per reserved name"
@@ -2214,12 +1354,13 @@ let private skillTests =
                 Expect.isFalse (text.Contains "private-instructions") "Session instructions stay private"
             }
 
-        fileCase "no skill tool is created without installed Skills"
+        fileCase "bundled Skills load without an installed Skills directory"
         <| fun h ->
             task {
-                match SkillTool.create [ Path.Combine(h.directory, "none") ] with
-                | Ok(None, []) -> ()
-                | other -> failtestf "unexpected activation: %O" other
+                let adapter, notices = createSkill (Path.Combine(h.directory, "none")) |> ok
+                Expect.isEmpty notices "a missing directory is accepted"
+                let! listed = run adapter h JsonFixture.empty
+                Expect.stringContains (returnedText listed) "- galatea-guide:" "bundled Skills are listed"
             }
     ]
 
@@ -2258,7 +1399,6 @@ let private mountPolicyTests =
                             >> Option.flatten
                             >> Option.map _.provider
                         profileNames = fun () -> Ok []
-                        skillDirectories = []
                     }
 
                 let! optional = ToolSet.create options CancellationToken.None
@@ -2266,7 +1406,7 @@ let private mountPolicyTests =
 
                 Expect.equal
                     (selected available false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                    [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
+                    [ "read"; "shell"; "skill"; "web_fetch" ]
                     "local tools remain available"
 
                 Expect.stringStarts (List.exactlyOne available.notices) "MCP fixture:" "optional startup notice"
@@ -2342,7 +1482,7 @@ let private optionalToolTests =
                 Expect.stringContains (returnedText unsupported) "could not be prepared" "invalid images become notes"
             }
 
-        fileCase "a tool set without optional tools has the file tools and sandboxed shell"
+        fileCase "a tool set without optional tools offers read and sandboxed shell"
         <| fun h ->
             task {
                 let sandbox =
@@ -2366,7 +1506,6 @@ let private optionalToolTests =
                             >> Option.flatten
                             >> Option.map _.provider
                         profileNames = fun () -> Ok []
-                        skillDirectories = [ Path.Combine(h.directory, "skills") ]
                     }
 
                 match! ToolSet.create options CancellationToken.None with
@@ -2380,18 +1519,16 @@ let private optionalToolTests =
 
                     Expect.equal
                         (selected tools false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                        [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
+                        [ "read"; "shell"; "skill"; "web_fetch" ]
                         "required tools"
 
                     Expect.equal
                         (selected tools false WorkspaceAccess.ReadWrite |> List.map _.kind)
                         [
-                            ToolKind.Edit
                             ToolKind.Read
                             ToolKind.Shell
                             ToolKind.Harness
                             ToolKind.ReadWithoutWorkspace
-                            ToolKind.Edit
                         ]
                         "required tool kinds"
 
@@ -2402,7 +1539,7 @@ let private optionalToolTests =
 
                     Expect.equal
                         (selected tools true WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                        [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
+                        [ "read"; "shell"; "skill"; "web_fetch" ]
                         "writable child tools include web fetch"
             }
     ]
@@ -2704,7 +1841,7 @@ let private shellTests =
                         member _.Dispose() = owner.Complete()
                     }
 
-                use runner =
+                let runner =
                     new HostTaskRunner(store, { config with maxTasks = 1 }, CancellationToken.None, owner)
 
                 let failure = IOException "injected task log I/O error"
@@ -2740,7 +1877,7 @@ let private shellTests =
                             true),
                         (fun _ release ->
                             release ()
-                            Report.None),
+                            None),
                         ignore
                     )
 
@@ -2950,10 +2087,11 @@ let private shellTests =
                         postToolUse = [ hook "echo inspected" ]
                     }
 
-                let! passed = run (HookRunner.decorate feedback adapter) h host
+                let! passed =
+                    HookRunner.runTool feedback adapter h.context (args host) CancellationToken.None
 
                 Expect.equal
-                    passed
+                    passed.outcome
                     (Outcome.Returned
                         [
                             Part.Text "host sentinel\nExit code: 0"
@@ -2961,17 +2099,21 @@ let private shellTests =
                         ])
                     "host output and post hook"
 
-                let guarded =
-                    HookRunner.decorate
-                        { feedback with
-                            preToolUse = [ hook "echo blocked; exit 2" ]
-                        }
-                        adapter
+                let guard =
+                    { feedback with
+                        preToolUse = [ hook "echo blocked; exit 2" ]
+                    }
 
                 let! denied =
-                    run guarded h (TestJson.overlay host [ "command", box ("touch denied") ])
+                    HookRunner.runTool
+                        guard
+                        adapter
+                        h.context
+                        (args (TestJson.overlay host [ "command", box ("touch denied") ]))
+                        CancellationToken.None
 
-                Expect.equal denied (Outcome.Denied "blocked") "pre hook denied"
+                Expect.equal denied.outcome (Outcome.Denied "blocked") "pre hook denied"
+                Expect.equal denied.facts (Some(TaskFacts.Shell(None, false))) "no exit code for an unstarted shell"
                 Expect.isFalse (File.Exists(Path.Combine(h.directory, "denied"))) "no command ran"
             }
 
@@ -3342,38 +2484,6 @@ let private pathOf (components: string list) =
 
 let private propertyTests =
     [
-        testCase "replace_all replaces every occurrence and a unique replace needs exactly one"
-        <| fun () ->
-            Check.One(
-                config,
-                Prop.forAll replaceCase (fun (source, oldText, newText) ->
-                    let parts = source.Split(oldText, StringSplitOptions.None)
-                    let count = parts.Length - 1
-                    let edited = String.Join(newText, parts)
-
-                    let all =
-                        if count = 0 then
-                            Error EditRefusal.NotFound
-                        else
-                            Ok(edited, count)
-
-                    let unique =
-                        match count with
-                        | 0 -> Error EditRefusal.NotFound
-                        | 1 -> Ok(edited, 1)
-                        | _ -> Error(EditRefusal.Ambiguous count)
-
-                    Expect.equal
-                        (FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.All)
-                        all
-                        "replace_all returns the reference output and count, or refuses a missing needle"
-
-                    Expect.equal
-                        (FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.Unique)
-                        unique
-                        "unique replace returns the reference output and count, or refuses a missing or ambiguous needle")
-            )
-
         testCase "a read window selects lines offset through offset plus limit minus one"
         <| fun () ->
             Check.One(
@@ -3683,225 +2793,12 @@ let private propertyTests =
                     """{"command":"ls","command":"pwd"}""")
                 "duplicate members"
 
-            Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"x","new_string":"x"}""") "identical edits"
-            Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"","new_string":"x"}""") "empty old_string"
             Expect.isError (FileTools.parseRead """{"path":"a","offset":0}""") "offsets start at 1"
             Expect.isError (FileTools.parseRead """{"path":"a","offset":"2"}""") "wrong JSON types are refused"
-            Expect.isError (FileTools.parseWrite """{"path":"a"}""") "content is required"
 
             match FileTools.parseRead """{"path":"a"}""" with
             | Ok request -> Expect.equal (request.offset, request.limit) (1, 2000) "read defaults"
             | Error reason -> failtest reason
-    ]
-
-let private patchOf =
-    function
-    | Outcome.Returned [ Part.Text _; Part.Diff(preview, file) ] -> preview, file
-    | result -> failtestf "Expected a diff after a text summary, got %O" result
-
-let private diffTests =
-    [
-        testCase "Myers emits separate three-context hunks and bounds high edit distances"
-        <| fun () ->
-            let baseLines = Array.init 40 (fun index -> $"line %d{index + 1}\n")
-            let edited = Array.copy baseLines
-            edited[4] <- "first change\n"
-            edited[36] <- "second change\n"
-
-            let diff =
-                UnifiedDiff.create "src/a.fs" (String.concat "" baseLines) (String.concat "" edited)
-
-            Expect.stringContains diff "--- a/src/a.fs\n+++ b/src/a.fs\n@@ -2,7 +2,7 @@\n" "first hunk"
-            Expect.stringContains diff "@@ -34,7 +34,7 @@\n" "second hunk"
-            Expect.isFalse (diff.Contains("line 20", StringComparison.Ordinal)) "unrelated text is omitted"
-
-            let replaced =
-                UnifiedDiff.create "a" (String.replicate 50_000 "old\n") (String.replicate 50_000 "new\n")
-
-            Expect.stringContains replaced "@@ -1,50000 +1,50000 @@\n-old\n" "one bounded fallback hunk"
-            Expect.stringEnds replaced "+new\n" "full patch through EOF"
-
-            let highDistance =
-                UnifiedDiff.create "a" (String.replicate 1_001 "old\n") (String.replicate 1_001 "new\n")
-
-            Expect.stringContains highDistance "@@ -1,1001 +1,1001 @@" "the edit-distance cap also uses the fallback"
-
-        fileCase "write and edit return diff parts and save complete oversized previews"
-        <| fun h ->
-            task {
-                let file = Path.Combine(h.directory, "new.txt")
-
-                let! created =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box ("new.txt"); "content", box ("plain\n") ])
-
-                let patch, saved = patchOf created
-                Expect.equal saved None "small patch is inline"
-                Expect.stringContains patch "@@ -0,0 +1,1 @@\n+plain\n" "new file has only added lines"
-
-                let! overwritten =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box ("new.txt"); "content", box ("second\n") ])
-
-                Expect.stringContains (fst (patchOf overwritten)) "-plain\n+second\n" "overwrite includes old text"
-
-                let lines = String.replicate 900 "😀 some new content\n"
-
-                let! edited =
-                    run
-                        (FileTools.edit h.tracker)
-                        h
-                        (TestJson.objectValue
-                            [
-                                "path", box ("new.txt")
-                                "old_string", box ("second\n")
-                                "new_string", box (lines)
-                            ])
-
-                let preview, saved = patchOf edited
-
-                let (FileRef reference) =
-                    saved |> Option.defaultWith (fun () -> failtest "expected a saved patch")
-
-                let full = File.ReadAllText(Path.Combine(h.sessionDirectory, reference))
-                Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount preview) 4_096 "preview byte bound"
-                Expect.stringEnds preview "\n" "preview ends at a line boundary"
-                Expect.stringStarts full preview "the stored patch continues the preview"
-                Expect.stringEnds full "+😀 some new content\n" "full text is saved"
-                Expect.equal (File.ReadAllText file) lines "the edit reaches the workspace"
-
-                let binary = Path.Combine(h.directory, "binary.txt")
-                File.WriteAllBytes(binary, [| 0uy; 45uy |])
-
-                let! replaced =
-                    run
-                        (FileTools.write h.tracker)
-                        h
-                        (TestJson.objectValue [ "path", box (binary); "content", box ("text") ])
-
-                match replaced with
-                | Outcome.Returned [ Part.Text _ ] -> ()
-                | result -> failtestf "Binary predecessor must not be shown in a diff: %O" result
-            }
-
-        for operation in [ "edit"; "write" ] do
-            fileCase (operation + " cancellation after staging prevents commit")
-            <| fun h ->
-                task {
-                    let path = Path.Combine(h.directory, "target.txt")
-                    File.WriteAllText(path, "before")
-                    use cancellation = new CancellationTokenSource()
-                    let mutable staged = false
-
-                    let context =
-                        { h.context with
-                            commitObservation =
-                                fun commit ->
-                                    staged <- Directory.GetFiles(h.directory, "*.galatea.tmp").Length = 1
-                                    cancellation.Cancel()
-                                    commit ()
-                        }
-
-                    let adapter, arguments =
-                        if operation = "edit" then
-                            FileTools.edit h.tracker,
-                            args (
-                                TestJson.objectValue
-                                    [
-                                        "path", box (path)
-                                        "old_string", box ("before")
-                                        "new_string", box ("after")
-                                    ]
-                            )
-                        else
-                            FileTools.write h.tracker,
-                            args (TestJson.objectValue [ "path", box (path); "content", box ("after") ])
-
-                    do!
-                        Galatea.TestSupport.throwsTask<OperationCanceledException>
-                            (fun () ->
-                                task {
-                                    let! _ = adapter.run context arguments cancellation.Token
-                                    return ()
-                                })
-                            "cancellation inside the commit gate reaches the caller"
-
-                    Expect.isTrue staged "temporary file was staged before cancellation"
-                    Expect.equal (File.ReadAllText path) "before" "the destination is unchanged"
-                    Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "temporary file is removed"
-
-                    Expect.isEmpty
-                        (Directory.GetFiles(h.sessionDirectory, "*diff.patch", SearchOption.AllDirectories))
-                        "no patch was saved"
-
-                    Expect.equal
-                        (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
-                        (Ok None)
-                        "tracker has no committed observation"
-                }
-
-        fileCase "cancelled or failed writes and edits leave no saved patch"
-        <| fun h ->
-            task {
-                let parent = Directory.CreateDirectory(Path.Combine(h.directory, "nested")).FullName
-                let path = Path.Combine(parent, "target.txt")
-                let before = "before\n"
-                let after = String.replicate 1_000 "replacement\n"
-                File.WriteAllText(path, before)
-
-                let operations =
-                    [
-                        FileTools.edit h.tracker,
-                        args (
-                            TestJson.objectValue
-                                [ "path", box (path); "old_string", box (before); "new_string", box (after) ]
-                        )
-                        FileTools.write h.tracker,
-                        args (TestJson.objectValue [ "path", box (path); "content", box (after) ])
-                    ]
-
-                let saved () =
-                    Directory.GetFiles(h.sessionDirectory, "*diff.patch", SearchOption.AllDirectories)
-
-                use cancelled = new CancellationTokenSource()
-                cancelled.Cancel()
-
-                for adapter, arguments in operations do
-                    do!
-                        Galatea.TestSupport.throwsTask<OperationCanceledException>
-                            (fun () ->
-                                task {
-                                    let! _ = adapter.run h.context arguments cancelled.Token
-                                    return ()
-                                })
-                            "cancellation reaches the caller"
-
-                    Expect.isEmpty (saved ()) "cancellation leaves no patch"
-                    Expect.equal (File.ReadAllText path) before "cancelled operation leaves the file intact"
-
-                let mode = File.GetUnixFileMode parent
-                File.SetUnixFileMode(parent, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
-
-                try
-                    for adapter, arguments in operations do
-                        do!
-                            Galatea.TestSupport.throwsTask<UnauthorizedAccessException>
-                                (fun () ->
-                                    task {
-                                        let! _ = adapter.run h.context arguments CancellationToken.None |> outcomeOf
-                                        return ()
-                                    })
-                                "the atomic write fails in a read-only directory"
-
-                        Expect.isEmpty (saved ()) "a failed write leaves no patch"
-                        Expect.equal (File.ReadAllText path) before "failed operation leaves the file intact"
-                finally
-                    File.SetUnixFileMode(parent, mode)
-            }
     ]
 
 type private NoLengthStream(bytes: byte array) =
@@ -4707,17 +3604,13 @@ let tests =
                 "unit"
                 (propertyTests
                  @ atomicWriteTests
-                 @ diffSaveTests
                  @ readTests
-                 @ editTests
-                 @ fileTrackingTests
                  @ targetTests
                  @ sandboxTests
                  @ pathPermissionTests
                  @ skillTests
                  @ optionalToolTests)
             testList "integration" (fifoTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests)
-            testList "diff/unit" diffTests
             testList "fetch/integration" proxyTests
             testList "fetch/unit" webTests
         ]

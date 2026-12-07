@@ -19,7 +19,7 @@ module internal Profiles =
         let names = ClientState.filteredProfiles frame.panel local.names
 
         let empty =
-            if frame.panel.request.IsSome then
+            if frame.request.IsSome then
                 "Loading profiles…"
             elif frame.panel.notice.IsSome then
                 ""
@@ -34,7 +34,7 @@ module internal Profiles =
             renderFilterHeading
                 { frame with width = width }
                 "Profiles"
-                (if frame.panel.request.IsSome || not frame.state.connected then
+                (if frame.request.IsSome || not frame.state.connected then
                      None
                  else
                      Some($"{local.names.Length} items"))
@@ -87,7 +87,7 @@ module internal Profiles =
                 if frame.panel.notice.IsNone then
                     yield mutedNote frame "Loading profile…"
             }
-        | ProfileDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
+        | ProfileDetail.ConfirmDelete _ when frame.request.IsSome ->
             PanelContent.build { yield mutedNote frame "Deleting…" }
         | ProfileDetail.ConfirmDelete name ->
             PanelContent.build {

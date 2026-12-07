@@ -787,7 +787,7 @@ let tests =
                         active = ActiveSurface.Group "g"
                     }
                     |> ClientRequests.registerSubscription (Request.Group("runtime", GroupRequest.Subscribe(Some "g")))
-                    |> receive (ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some snapshot))))
+                    |> receive (ServerFrame.Reply("runtime", HostReply.Group(GroupReply.Subscribed(Some snapshot))))
 
                 Expect.isSome group.activeGroup "group composer is active"
 
@@ -870,6 +870,12 @@ let tests =
 
                 let pending, effects = pick (ChoicePickerAction.Confirm "light") same
                 Expect.equal pending.panel.Value.scope config.panel.Value.scope "restore Config during save"
+
+                Expect.equal
+                    pending.preferencesPending.Value.origin
+                    (PreferenceSaveOrigin.Config None)
+                    "shortcut is unscoped"
+
                 Expect.isNone pending.themePicker "scope pruned before save completes"
                 let reopened, _ = act openTheme pending
                 Expect.equal (picker reopened).selected (Some "light") "reopening highlights pending theme"
@@ -927,6 +933,34 @@ let tests =
                 Expect.isNone closed.themePicker "old preview removed"
                 Expect.equal (ClientState.displayedTheme closed) ClientTheme.Light "Light remains visible"
 
+            testCase "a Config choice belongs to the exact covered Settings panel"
+            <| fun () ->
+                let config, _ =
+                    ClientState.create "" "main" |> act (ClientAction.OpenPanel PanelKind.Settings)
+
+                let nested, _ = act (ClientAction.OpenSettingChoice FormField.Theme) config
+                let parent, focus = List.exactlyOne nested.coveredPanels
+
+                let replacement =
+                    { parent with
+                        scope = PanelId(nested.panelSequence + 1L)
+                    }
+
+                let orphan =
+                    { nested with
+                        panelStack = PanelStack.create nested.panel [ replacement, focus ]
+                    }
+
+                let rejected, effects = pick (ChoicePickerAction.Confirm "light") orphan
+
+                Expect.isEmpty effects "a different Settings instance cannot receive the choice"
+                Expect.equal rejected.panel.Value.scope nested.panel.Value.scope "rejection stays in the picker"
+
+                Expect.equal
+                    rejected.panel.Value.notice
+                    (Some(PanelNotice.Attention "This setting is no longer available."))
+                    "the stale destination is reported"
+
             testCase "direct theme arguments normalize, validate and respect the pending writer"
             <| fun () ->
                 let state = ClientState.create "" "main"
@@ -965,7 +999,18 @@ let tests =
                     let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) state
                     let standalone, _ = act (ClientAction.OpenThemePicker None) state
                     let nested, _ = act (ClientAction.OpenSettingChoice FormField.Theme) config
-                    Expect.equal (picker nested) (picker standalone) "both entries present the same picker"
+
+                    let appearance state =
+                        let choice = picker state
+                        choice.title, choice.options, choice.selected, choice.colorEffortLevels
+
+                    Expect.equal (appearance nested) (appearance standalone) "both entries present the same picker"
+                    Expect.equal (picker standalone).destination ChoiceDestination.ThemeShortcut "shortcut destination"
+
+                    Expect.equal
+                        (picker nested).destination
+                        (ChoiceDestination.Settings(config.panel.Value.scope, FormField.Theme))
+                        "Settings field destination"
 
                     use fixture = new CompanionPackFixture.PackFixture()
                     let pack = stagePack fixture
