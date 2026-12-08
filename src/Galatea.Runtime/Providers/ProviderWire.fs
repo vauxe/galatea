@@ -7,15 +7,26 @@ open System.Text.Json.Nodes
 open Galatea.Agent
 open Galatea.App.Common
 
+/// The tool definitions introduced on this request and the prefix to which its thinking is bound.
+[<NoComparison>]
+type internal MessagesContext =
+    {
+        prefix: string
+        added: JsonElement list
+        removed: string list
+    }
+
 /// The model and limits one request uses, resolved from the provider configuration and Session settings.
+[<NoComparison>]
 type internal RequestModel =
     {
         configuration: ProviderConfiguration
         model: string
         scope: string
-        effort: string option
+        messagesContext: MessagesContext option
+        reasoning: RequestReasoning
         suppressThinking: bool
-        imageDetail: string option
+        imageInput: ImageInput
         /// Bound on one SSE event.
         maxEventBytes: int
         /// Bound on the whole response; it grows with the output token limit.
@@ -38,9 +49,7 @@ module internal RequestModel =
         else
             settings.model
 
-    let resolve (configuration: ProviderConfiguration) (settings: Settings) scope =
-        let model = effectiveModel configuration settings
-
+    let resolve (imageInput, reasoning) (configuration: ProviderConfiguration) model scope =
         let eventBytes, totalBytes =
             bounds configuration.maxResponseBytes configuration.maxOutputTokens
 
@@ -48,9 +57,10 @@ module internal RequestModel =
             configuration = configuration
             model = model
             scope = scope
-            effort = settings.effort
+            messagesContext = None
+            reasoning = reasoning
             suppressThinking = false
-            imageDetail = ModelRegistry.imageDetail configuration.kind configuration.baseUrl model
+            imageInput = imageInput
             maxEventBytes = eventBytes
             maxResponseBytes = totalBytes
         }
@@ -211,6 +221,7 @@ type internal NativeEnvelope =
         kind: string
         model: string
         scope: string
+        messagesContext: MessagesContext option
         data: NativeData
     }
 
@@ -249,6 +260,20 @@ module internal Native =
                 "dialect", ProviderJson.text (ProviderDialect.key data.Dialect)
                 "scope", ProviderJson.text model.scope
                 "data", content
+                match model.messagesContext with
+                | Some context ->
+                    "prefix", ProviderJson.text context.prefix
+
+                    if not context.added.IsEmpty then
+                        "added_tools", rawArray context.added
+
+                    if not context.removed.IsEmpty then
+                        "removed_tools",
+                        rawArray (
+                            context.removed
+                            |> List.map (fun name -> JsonCodec.writeElement (fun w -> w.WriteStringValue(name: string)))
+                        )
+                | None -> ()
                 yield! extras
             ])
             .ToJsonString()
@@ -306,12 +331,27 @@ module internal Native =
                         kind = kind
                         model = model
                         scope = scope
+                        messagesContext =
+                            Json.peekText "prefix" root
+                            |> Option.bind (fun prefix ->
+                                match Json.optItems "added_tools" root, Json.optItems "removed_tools" root with
+                                | Ok added, Ok removed when
+                                    added |> List.forall (fun tool -> (Json.peekText "name" tool).IsSome)
+                                    && removed |> List.forall (fun name -> (StrictJson.text name).IsSome)
+                                    ->
+                                    Some
+                                        {
+                                            prefix = prefix
+                                            added = added
+                                            removed = List.choose StrictJson.text removed
+                                        }
+                                | _ -> None)
                         data = data
                     }
             | _ -> None
 
     /// The replay data when the turn came from the same provider kind and model.
-    let matching (model: RequestModel) (native: string option) =
+    let matchingEnvelope (model: RequestModel) (native: string option) =
         native
         |> Option.bind decode
         |> Option.filter (fun envelope ->
@@ -319,7 +359,9 @@ module internal Native =
             && envelope.model = model.model
             && envelope.data.Dialect = ProviderKinds.dialect model.configuration.kind
             && envelope.scope = model.scope)
-        |> Option.map _.data
+
+    let matching model native =
+        matchingEnvelope model native |> Option.map _.data
 
 /// Model-visible text shared by the dialects.
 module internal Presentation =
@@ -410,7 +452,7 @@ type internal Block =
     | Image of mediaType: string * data: byte array * detail: string
 
 module internal Blocks =
-    let private ofParts imageDetail (images: Images) (session: SessionId) (parts: Part list) =
+    let private ofParts imageInput (images: Images) (session: SessionId) (parts: Part list) =
         parts
         |> List.choose (function
             | Part.Diff _ -> None
@@ -420,9 +462,9 @@ module internal Blocks =
             | Part.Image(file, mediaType) when not (Presentation.isImageType mediaType) ->
                 Some(Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented"))
             | Part.Image(file, mediaType) ->
-                match imageDetail with
-                | None -> Some(Block.Text "[Image omitted: this model does not support images.]")
-                | Some detail ->
+                match imageInput with
+                | ImageInput.TextOnly -> Some(Block.Text "[Image omitted: image input is unavailable for this model.]")
+                | ImageInput.Supported detail ->
                     match Map.tryFind (session, file) images with
                     | Some(Ok data) -> Some(Block.Image(mediaType.ToLowerInvariant(), data, detail))
                     | Some(Error reason) ->
@@ -452,20 +494,20 @@ module internal Blocks =
         RequestPayload.Image($"data:%s{mediaType};base64,", data)
 
     /// Blocks of an input-like message: user input, summary, or notice.
-    let ofInput imageDetail images session body =
+    let ofInput imageInput images session body =
         match body with
-        | MessageBody.Input(source, parts) -> Some(ofParts imageDetail images session parts |> withHeader source)
+        | MessageBody.Input(source, parts) -> Some(ofParts imageInput images session parts |> withHeader source)
         | MessageBody.Summary value -> Some [ Block.Text(Presentation.summary value) ]
         | MessageBody.Notice value -> Some(withHeader Presentation.noticeSource [ Block.Text value ])
         | MessageBody.Assistant _
         | MessageBody.Result _ -> None
 
     /// Tool result blocks for a call reply.
-    let ofReply imageDetail images session reply =
+    let ofReply imageInput images session reply =
         match reply with
         | TaskReply.Started(task, output) -> [ Block.Text(Presentation.started task output) ]
         | TaskReply.Finished(Outcome.Returned parts) ->
-            match ofParts imageDetail images session parts with
+            match ofParts imageInput images session parts with
             | [] -> [ Block.Text Presentation.emptyResult ]
             | blocks -> blocks
         | TaskReply.Finished outcome ->

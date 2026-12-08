@@ -213,6 +213,7 @@ module Config =
 
     let private validateLimits path (model: ProviderConfiguration) =
         result {
+            do! ModelRegistry.validateBinding model.kind model.baseUrl model.model
             do! require (path + ".context_window") "must be a positive integer." (model.contextWindow > 0L)
             do! require (path + ".max_tokens") "must be a positive integer." (model.maxOutputTokens > 0L)
 
@@ -685,12 +686,11 @@ module Config =
                    name = current.provider
                    && config.providers.TryFind name = Some current.definition)
             ->
-            Ok(
-                Some
-                    { current with
-                        reasoningEffort = requested
-                    }
-            )
+            { current with
+                reasoningEffort = requested
+            }
+            |> validateLimits "$.model"
+            |> Result.map Some
         | _ -> selectModel lookup config frozen provider model effort
 
     let projectModel (applicationDirectory: string) (workingDirectory: string) (config: HostConfiguration) =

@@ -156,7 +156,9 @@ module internal SettingsPanel =
                 let field = session SettingField.ReasoningEffort
 
                 match SettingsActions.conversationReasoning state with
-                | ReasoningSupport.Supported(levels, _), Some effort when not (List.contains effort levels) ->
+                | ReasoningSupport.Supported(levels, _), Some effort when
+                    not (List.contains effort levels && ModelReasoning.isEffort effort)
+                    ->
                     row field "Reasoning effort" (effort + " (unsupported)") (RowMode.Choice PanelTone.Attention)
                 | ReasoningSupport.Supported(_, preferred), effort ->
                     let value = defaultArg effort preferred

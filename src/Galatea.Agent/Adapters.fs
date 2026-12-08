@@ -19,8 +19,16 @@ type ProviderError =
         message: string
         /// Whether generation may have started; only requests that did not start are retried.
         started: bool
+        retryOverride: bool option
         retryAfter: TimeSpan option
     }
+
+    member this.canRetry =
+        not this.started
+        && defaultArg
+            this.retryOverride
+            (this.kind = ProviderErrorKind.RateLimit
+             || this.kind = ProviderErrorKind.Unavailable)
 
 [<NoEquality; NoComparison>]
 type ModelAdapter =
@@ -285,8 +293,7 @@ type HostConfig =
         allowUnsandboxed: unit -> bool
         rules: unit -> Rules
         classifier: Classifier option
-        contextWindow: Settings -> int64
-        reservedOutput: Settings -> int64
+        contextLimits: Settings -> ContextLimits
         /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
         deferredMcpThreshold: int
@@ -383,8 +390,13 @@ module HostConfig =
             allowUnsandboxed = fun () -> true
             rules = fun () -> Permissions.empty
             classifier = None
-            contextWindow = fun _ -> 200_000L
-            reservedOutput = fun _ -> 32_000L
+            contextLimits =
+                fun _ ->
+                    {
+                        window = 200_000L
+                        reservedOutput = 32_000L
+                        maxInput = None
+                    }
             maxTasks = 16
             deferredMcpThreshold = 10
             maxGroupAutoHops = 24

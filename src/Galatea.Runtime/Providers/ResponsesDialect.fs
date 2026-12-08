@@ -103,20 +103,33 @@ module internal ResponsesDialect =
                     let! arguments = Json.text "arguments" item
                     return TurnContribution.Call(callId, name, arguments, native)
             | "reasoning" ->
-                let! parts = Json.optItems "summary" item
+                let texts field expected =
+                    result {
+                        let! parts = Json.optItems field item
 
-                let! summaries =
-                    parts
-                    |> Json.traverse (fun part ->
-                        result {
-                            let! partKind = Json.text "type" part
+                        return!
+                            parts
+                            |> Json.traverse (fun part ->
+                                result {
+                                    let! kind = Json.text "type" part
 
-                            match partKind with
-                            | "summary_text" -> return! Json.text "text" part |> Result.map Some
-                            | _ -> return None
-                        })
+                                    if kind = expected then
+                                        return! Json.text "text" part |> Result.map Some
+                                    else
+                                        return None
+                                })
+                            |> Result.map (List.choose id)
+                    }
 
-                return TurnContribution.Reasoning(List.choose id summaries, native)
+                let! summary = texts "summary" "summary_text"
+
+                let! visible =
+                    if summary.IsEmpty then
+                        texts "content" "reasoning_text"
+                    else
+                        Ok summary
+
+                return TurnContribution.Reasoning(visible, native)
             | _ -> return TurnContribution.Ignored
         }
         |> Result.defaultWith (fun failure ->
@@ -138,7 +151,7 @@ module internal ResponsesDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput model.imageDetail images message.session message.body
+            Blocks.ofInput model.imageInput images message.session message.body
             |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content blocks ] ])
             |> Option.defaultValue []
         | MessageBody.Result(callId, reply) ->
@@ -147,7 +160,7 @@ module internal ResponsesDialect =
                     [
                         "type", text "function_call_output"
                         "call_id", text callId
-                        "output", content (Blocks.ofReply model.imageDetail images message.session reply)
+                        "output", content (Blocks.ofReply model.imageInput images message.session reply)
                     ]
             ]
         | MessageBody.Assistant turn ->
@@ -191,6 +204,8 @@ module internal ResponsesDialect =
         let subscription = isSubscription model
         let key = session request
 
+        let fineTuned = model.model.StartsWith("ft:", StringComparison.Ordinal)
+
         let tools =
             request.tools
             |> List.map (fun tool ->
@@ -202,7 +217,7 @@ module internal ResponsesDialect =
                         "name", text tool.name
                         "description", text tool.description
                         "parameters", RequestPayload.Json schema
-                        "strict", boolean (ProviderJson.supportsStrict ProviderDialect.Responses schema)
+                        "strict", boolean (ProviderJson.supportsStrict ProviderDialect.Responses fineTuned schema)
                     ])
 
         let prefixId kind (value: string) =
@@ -248,9 +263,9 @@ module internal ResponsesDialect =
 
         let reasoning =
             [
-                match model.effort with
-                | Some effort -> "effort", text effort
-                | None -> ()
+                match model.reasoning with
+                | RequestReasoning.Effort(Some effort) -> "effort", text effort
+                | _ -> ()
                 if not model.suppressThinking then
                     match model.configuration.reasoningSummary with
                     | Some ReasoningSummary.None -> ()
@@ -472,9 +487,8 @@ module internal ResponsesDialect =
                 | "response.refusal.delta" ->
                     let! delta = Json.text "delta" event
                     return state, [ { reasoning = false; text = delta } ]
-                | "response.reasoning_summary_text.delta" when not (RequestModel.visibleReasoning model) ->
-                    return state, []
-                | "response.reasoning_summary_text.delta" ->
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta" when RequestModel.visibleReasoning model ->
                     let! delta = Json.text "delta" event
 
                     return

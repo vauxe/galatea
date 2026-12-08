@@ -58,6 +58,12 @@ module ProviderKind =
             normalized
             |> Option.exists (fun url -> String.Equals(url, official, StringComparison.Ordinal))
 
+    let isDefaultEndpoint (kind: ProviderKind) endpoint =
+        let matches = matchesOfficialEndpoint endpoint
+
+        matches kind.defaultBaseUrl
+        || (kind = ProviderKind.Anthropic && matches (kind.defaultBaseUrl + "/v1"))
+
 [<RequireQualifiedAccess>]
 type ApiKeyDialect =
     | Anthropic

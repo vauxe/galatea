@@ -24,6 +24,7 @@ module internal ModelPicker =
                 let _, effort =
                     pickerEffort local (provider |> Option.orElse activeProvider) (Some model) state
 
+                let effort = Option.filter ModelReasoning.isEffort effort
                 let view = conversation state
                 let snapshot = state.conversationDefaults
 

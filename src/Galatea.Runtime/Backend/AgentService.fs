@@ -63,15 +63,20 @@ type internal AgentService
 
     let modelProfile = configuration.Bindings.Read >> Result.toOption >> Option.flatten
 
-    let contextWindow settings =
-        modelProfile settings
-        |> Option.map _.contextWindow
-        |> Option.defaultValue ModelWindows.fallback
-
-    let reservedOutput settings =
-        modelProfile settings
-        |> Option.map _.maxOutputTokens
-        |> Option.defaultValue ModelWindows.defaultOutput
+    let contextLimits settings =
+        match modelProfile settings with
+        | Some model ->
+            {
+                window = model.contextWindow
+                reservedOutput = model.maxOutputTokens
+                maxInput = ModelRegistry.maxInput model.kind model.baseUrl model.model model.reasoningEffort
+            }
+        | None ->
+            {
+                window = ModelWindows.fallback
+                reservedOutput = ModelWindows.defaultOutput
+                maxInput = None
+            }
 
     let classify =
         let review = AutoClassifier.ofModel model
@@ -316,8 +321,7 @@ type internal AgentService
             allowUnsandboxed = configuration.AllowUnsandboxed
             rules = fun () -> configuration.Current.permissions.rules
             classifier = Some classify
-            contextWindow = contextWindow
-            reservedOutput = reservedOutput
+            contextLimits = contextLimits
             publish = this.OnEvent
         }
 
@@ -362,7 +366,7 @@ type internal AgentService
             // Compaction runs when the request plus the reserved output reaches the window, so clients
             // measure context against the input budget that remains.
             providerName = modelProfile >> Option.map _.provider
-            contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings
+            contextWindow = fun session -> (contextLimits session.settings).usableInput
         }
 
     let observationContext (observed: SessionObservation) =
@@ -817,6 +821,7 @@ type internal AgentService
             yield! worktreeNotices
             if configuration.Current.model.IsNone then
                 SettingsSnapshot.noModelNotice
+            yield! configuration.EffortNotices()
             yield! services.tools.notices
         ]
 

@@ -10,95 +10,17 @@ open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
 open System.IO
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 
-/// One request's stream decoder, by dialect.
-[<RequireQualifiedAccess>]
-[<NoComparison>]
-type internal Decoder =
-    | Responses of ResponsesDialect.State
-    | Messages of MessagesDialect.State
-    | Chat of ChatDialect.State
-
-/// A request's decoding progress: the decoder and whether generation produced output.
-[<NoComparison>]
-type internal StreamState = { decoder: Decoder; generated: bool }
-
-module internal Exchange =
-    let initial dialect =
-        {
-            decoder =
-                match dialect with
-                | ProviderDialect.Responses -> Decoder.Responses ResponsesDialect.initial
-                | ProviderDialect.Messages -> Decoder.Messages MessagesDialect.initial
-                | ProviderDialect.Chat -> Decoder.Chat ChatDialect.initial
-            generated = false
-        }
-
-    let isTerminal =
-        function
-        | Decoder.Responses state -> ResponsesDialect.isTerminal state
-        | Decoder.Messages state -> MessagesDialect.isTerminal state
-        | Decoder.Chat state -> ChatDialect.isTerminal state
-
-    /// Applies one event. A failed event still records whether it showed generated output.
-    let step (model: RequestModel) (state: StreamState) (event: JsonElement) =
-        let stepped =
-            match state.decoder with
-            | Decoder.Responses value ->
-                ResponsesDialect.step model value event
-                |> Result.map (fun (next, deltas) -> Decoder.Responses next, deltas)
-            | Decoder.Messages value ->
-                MessagesDialect.step model value event
-                |> Result.map (fun (next, deltas) -> Decoder.Messages next, deltas)
-            | Decoder.Chat value ->
-                ChatDialect.step model value event
-                |> Result.map (fun (next, deltas) -> Decoder.Chat next, deltas)
-
-        let generated = state.generated || Failures.generated event
-
-        match stepped with
-        | Ok(decoder, deltas) ->
-            let deltas = deltas |> List.filter (fun delta -> delta.text <> "")
-
-            Ok(
-                {
-                    decoder = decoder
-                    generated = generated || not deltas.IsEmpty
-                },
-                deltas
-            )
-        | Error failure -> Error({ state with generated = generated }, failure)
-
-    let finish (model: RequestModel) =
-        function
-        | Decoder.Responses state -> ResponsesDialect.finish state
-        | Decoder.Messages state -> MessagesDialect.finish model state
-        | Decoder.Chat state -> ChatDialect.finish model state
-
 module internal Credentials =
-    let apiKeyHeaders (configuration: ProviderConfiguration) (key: string) =
-        let bearer = "Authorization", "Bearer " + key
-
-        if configuration.kind = ProviderKind.Anthropic then
-            let auth =
-                if configuration.isDefaultEndpoint then
-                    bearer
-                else
-                    "x-api-key", key
-
-            [ auth; "anthropic-version", "2026-10-21" ]
-        else
-            [ bearer ]
-
     let apiKeyError message : ProviderError =
         {
             kind = ProviderErrorKind.Authentication
             message = message
             started = false
+            retryOverride = None
             retryAfter = None
         }
 
@@ -112,12 +34,13 @@ module internal Credentials =
             message =
                 $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
             started = false
+            retryOverride = None
             retryAfter = None
         }
 
 module internal ImageFiles =
     /// One snapshot per file; repeated occurrences still consume their full wire share.
-    let load maximum (imageDetail: string option) (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
+    let load maximum imageInput (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
         let rec read remaining images references =
             match references with
             | [] -> Ok images
@@ -149,9 +72,9 @@ module internal ImageFiles =
                 | Error failure -> Error failure
                 | Ok(value, used) -> read (remaining - used) (Map.add key value images) rest
 
-        match imageDetail with
-        | Some _ -> read maximum Map.empty (Blocks.references request)
-        | None -> Ok Map.empty
+        match imageInput with
+        | ImageInput.TextOnly -> Ok Map.empty
+        | ImageInput.Supported _ -> read maximum Map.empty (Blocks.references request)
 
 /// Shares each account binding across Sessions that use the same registration file.
 type internal RegistrationSources(createSource: string -> Result<ChatGptAuth.Source option, ProviderError>) =
@@ -319,6 +242,7 @@ module ProviderScope =
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
     let internal createAdapter
+        (lookupModel: DiscoveryIdentity -> string -> DiscoveredModel option)
         (keyMaterial: unit -> byte array option)
         suppressThinking
         transport
@@ -333,11 +257,11 @@ module ProviderScope =
                     let digest = HMACSHA256.HashData(material, Encoding.UTF8.GetBytes key)
                     [ scope; reference; Convert.ToHexStringLower digest ])
 
-            Credentials.apiKeyHeaders configuration key, identity
+            ProviderKinds.apiKeyHeaders configuration.kind configuration.baseUrl key,
+            identity,
+            DiscoveryIdentity.ofApiKey key
 
-        let authorize
-            (cancellation: CancellationToken)
-            : Task<Result<(string * string) list * string list option, ProviderError>> =
+        let authorize (cancellation: CancellationToken) =
             match configuration.definition with
             | ProviderDefinition.ChatGpt(_, path) ->
                 match sources.Get path with
@@ -357,7 +281,8 @@ module ProviderScope =
                                         ChatGptOAuth.issuer
                                         source.clientId
                                         source.subject
-                                    ])
+                                    ],
+                                DiscoveryIdentity.ChatGpt(source.clientId, source.subject))
                             |> Result.mapError (fun error -> { error with started = false })
                     }
             | ProviderDefinition.ApiKey(_, _, CredentialSource.Environment name) ->
@@ -371,40 +296,77 @@ module ProviderScope =
                 |> Result.mapError Credentials.apiKeyError
                 |> Task.FromResult
 
-        /// The imperative shell of one request: credentials, image files, transport, and delta delivery.
-        let native
-            dialect
+        let dialect = ProviderKinds.dialect configuration.kind
+
+        let run
+            prepare
+            initial
+            step
+            isTerminal
+            finish
             settings
             (request: ModelRequest)
             (onDelta: bool -> string -> unit)
             (cancellation: CancellationToken)
             =
             task {
-                // Owned by this request: the decoder state the transport's events advance.
-                let state = ref (Exchange.initial dialect)
+                let mutable state = initial
+                let mutable generated = false
 
                 let onEvent model event =
-                    match Exchange.step model state.Value event with
-                    | Ok(next, deltas) ->
-                        state.Value <- next
+                    let decoded = step model state event
+                    generated <- generated || Failures.generated event
+
+                    match decoded with
+                    | Ok(next, deltas: Delta list) ->
+                        state <- next
 
                         for delta in deltas do
-                            onDelta delta.reasoning delta.text
+                            if delta.text <> "" then
+                                generated <- true
+                                onDelta delta.reasoning delta.text
 
-                        if Exchange.isTerminal next.decoder then
-                            Next.Stop
-                        else
-                            Next.Continue
-                    | Error(next, failure) ->
-                        state.Value <- next
-                        Next.Fail failure
+                        if isTerminal next then Next.Stop else Next.Continue
+                    | Error failure -> Next.Fail failure
 
                 try
                     cancellation.ThrowIfCancellationRequested()
 
-                    match! authorize cancellation with
+                    let slug = RequestModel.effectiveModel configuration settings
+
+                    let invalid message =
+                        Fault.create ProviderErrorKind.InvalidRequest message
+                        |> Fault.toProviderError false
+
+                    let! prepared =
+                        match
+                            ModelRegistry.bindRequest
+                                configuration.kind
+                                configuration.baseUrl
+                                slug
+                                settings.effort
+                                (not request.tools.IsEmpty)
+                        with
+                        | Error message -> Task.FromResult(Error(invalid message))
+                        | Ok resolve ->
+                            task {
+                                let! authorization = authorize cancellation
+
+                                return
+                                    authorization
+                                    |> Result.bind (fun (headers, identity, owner) ->
+                                        let live = lookupModel owner slug
+
+                                        resolve
+                                            (live |> Option.bind (fun item -> item.available.reasoning_levels))
+                                            (live |> Option.bind _.supportsImages)
+                                        |> Result.map (fun inputs -> inputs, headers, identity)
+                                        |> Result.mapError invalid)
+                            }
+
+                    match prepared with
                     | Error error -> return Error error
-                    | Ok(headers, identity) ->
+                    | Ok(inputs, headers, identity) ->
                         let url = RequestModel.endpoint configuration (ProviderDialect.path dialect)
 
                         let scope =
@@ -416,7 +378,7 @@ module ProviderScope =
                                         "galatea-native-v1"
                                         configuration.kind.key
                                         ProviderDialect.key dialect
-                                        RequestModel.effectiveModel configuration settings
+                                        slug
                                         configuration.provider
                                         url
                                     ]
@@ -424,41 +386,56 @@ module ProviderScope =
                                 )
 
                         let model =
-                            { RequestModel.resolve configuration settings scope with
+                            { RequestModel.resolve inputs configuration slug scope with
                                 suppressThinking = suppressThinking
                             }
 
-                        let render =
-                            ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageDetail files request
-                            |> Result.bind (fun images ->
-                                match dialect with
-                                | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
-                                | ProviderDialect.Messages -> MessagesDialect.render model images request
-                                | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok)
+                        let preparedRequest =
+                            ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageInput files request
+                            |> Result.bind (fun images -> prepare model images request)
 
-                        match render with
+                        match preparedRequest with
                         | Error failure -> return Error(Fault.toProviderError false failure)
-                        | Ok body ->
-                            let! transported = transport model url headers body (onEvent model) cancellation
+                        | Ok(model, extraHeaders, body) ->
+                            let! transported =
+                                transport model url (headers @ extraHeaders) body (onEvent model) cancellation
 
                             return
                                 transported
-                                |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
-                                |> Result.mapError (Fault.toProviderError state.Value.generated)
+                                |> Result.bind (fun ending -> finish model ending state)
+                                |> Result.mapError (Fault.toProviderError generated)
                 with
                 | :? OperationCanceledException as failure when cancellation.IsCancellationRequested ->
                     ExceptionDispatchInfo.Throw failure
                     return raise failure
-                | TransportFailure.Recognized failure ->
-                    return Error(Fault.toProviderError state.Value.generated failure)
+                | TransportFailure.Recognized failure -> return Error(Fault.toProviderError generated failure)
             }
 
-        let stream
-            (settings: Settings)
-            (request: ModelRequest)
-            (onDelta: bool -> string -> unit)
-            (cancellation: CancellationToken)
-            =
-            native (ProviderKinds.dialect configuration.kind) settings request onDelta cancellation
+        let prepare render model images request =
+            Ok(model, [], render model images request)
+
+        let stream =
+            match dialect with
+            | ProviderDialect.Responses ->
+                run
+                    (prepare ResponsesDialect.render)
+                    ResponsesDialect.initial
+                    ResponsesDialect.step
+                    ResponsesDialect.isTerminal
+                    (fun _ _ -> ResponsesDialect.finish)
+            | ProviderDialect.Messages ->
+                run
+                    MessagesDialect.prepare
+                    MessagesDialect.initial
+                    MessagesDialect.step
+                    MessagesDialect.isTerminal
+                    (fun model _ -> MessagesDialect.finish model)
+            | ProviderDialect.Chat ->
+                run
+                    (prepare ChatDialect.render)
+                    ChatDialect.initial
+                    ChatDialect.step
+                    ChatDialect.isTerminal
+                    ChatDialect.finish
 
         fun settings -> { stream = stream settings }

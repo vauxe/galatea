@@ -918,8 +918,8 @@ let private existingTests =
 
                     Expect.stringContains
                         (render changed)
-                        "Context window: 123k tokens"
-                        "picker resolves a smaller model"
+                        "Context window: 120k tokens"
+                        "retired model uses the fallback window minus reserved output"
 
                     let saved =
                         changed
@@ -1493,6 +1493,10 @@ let private contextBarTests =
                         tool_results_tokens = 22000L
                     }
 
+                let capped =
+                    ContextPanel.segments 100 { value with usable_window = 100_000L } |> Map.ofList
+
+                Expect.equal capped['░'] 4 "only usable input is free"
                 let segments = ContextPanel.segments 100 value
                 Expect.equal (List.sumBy snd segments) 100 "fills exactly one window"
 

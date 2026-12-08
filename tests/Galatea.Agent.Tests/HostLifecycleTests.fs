@@ -1022,8 +1022,13 @@ let lifecycleRegressions =
                     use f =
                         fixture (fun c ->
                             { c with
-                                contextWindow = fun _ -> 1_000L
-                                reservedOutput = fun _ -> 100L
+                                contextLimits =
+                                    fun _ ->
+                                        {
+                                            window = 1_000L
+                                            reservedOutput = 100L
+                                            maxInput = None
+                                        }
                             })
 
                     let s =
@@ -1043,6 +1048,7 @@ let lifecycleRegressions =
                                 kind = ProviderErrorKind.Other
                                 message = "summary failed"
                                 started = false
+                                retryOverride = None
                                 retryAfter = None
                             }
 

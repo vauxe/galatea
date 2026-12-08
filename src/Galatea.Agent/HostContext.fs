@@ -104,8 +104,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
                         frozen
                         queued
                         suspendedTurn
-                        (config.contextWindow current.settings)
-                        (config.reservedOutput current.settings)
+                        (config.contextLimits current.settings)
                         audit
 
                 Some(preview, adapters))

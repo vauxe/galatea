@@ -163,7 +163,7 @@ let tests =
                         for label, expected in
                             [
                                 "Reasoning effort",
-                                ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette "low")
+                                ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette "medium")
                                 "Permission mode", ListValueTone.SecondaryAccent
                                 "Theme", ListValueTone.SecondaryAccent
                                 "Notifications", ListValueTone.SecondaryAccent

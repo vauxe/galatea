@@ -3,6 +3,7 @@ namespace Galatea.App.Providers
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Security.Cryptography
 open Galatea.Agent
 open Galatea.App.Common
 open RequestPayload
@@ -68,7 +69,8 @@ module internal MessagesDialect =
                 let schema = parse declaration.schema
 
                 let eligible =
-                    defaultEndpoint && ProviderJson.supportsStrict ProviderDialect.Messages schema
+                    defaultEndpoint
+                    && ProviderJson.supportsStrict ProviderDialect.Messages false schema
 
                 let optional, unions = if eligible then schemaCosts schema else 0, 0
 
@@ -142,17 +144,17 @@ module internal MessagesDialect =
         node (fields value @ [ "cache_control", node [ "type", text "ephemeral" ] ])
 
     /// The (role, block) entries one stored message contributes.
-    let private entries (model: RequestModel) images (message: Message) : (string * RequestPayload) list =
+    let private entries (model: RequestModel) images saved (message: Message) : (string * RequestPayload) list =
         match message.body with
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput model.imageDetail images message.session message.body
+            Blocks.ofInput model.imageInput images message.session message.body
             |> Option.defaultValue []
             |> List.map (fun value -> "user", block value)
         | MessageBody.Result(callId, reply) ->
             let blocks =
-                Blocks.ofReply model.imageDetail images message.session reply
+                Blocks.ofReply model.imageInput images message.session reply
                 |> List.filter ((<>) (Block.Text ""))
 
             let content =
@@ -174,7 +176,7 @@ module internal MessagesDialect =
                     ]
             ]
         | MessageBody.Assistant turn ->
-            match Native.matching model turn.native with
+            match saved with
             | Some(NativeData.MessagesContent saved) ->
                 saved
                 |> List.map (fun item ->
@@ -224,7 +226,7 @@ module internal MessagesDialect =
 
     let private cacheable value =
         match blockType value with
-        | Some("thinking" | "redacted_thinking") -> false
+        | Some("thinking" | "redacted_thinking" | "tool_addition" | "tool_removal") -> false
         | _ -> nonEmptyText value
 
     let private thinkingDisplay (model: RequestModel) =
@@ -240,12 +242,150 @@ module internal MessagesDialect =
                 Some "summarized"
             | None -> None
 
-    let render (model: RequestModel) (images: Images) (request: ModelRequest) =
-        let grouped =
-            request.messages
-            |> List.collect (entries model images)
-            |> List.filter (snd >> nonEmptyText)
-            |> group
+    let private replay model (message: Message) =
+        match message.body with
+        | MessageBody.Assistant turn -> Native.matchingEnvelope model turn.native
+        | _ -> None
+
+    let private appendPayload (hash: IncrementalHash) payload =
+        for segment in RequestPayload.segments payload do
+            match segment with
+            | JsonBytes bytes -> hash.AppendData bytes.Span
+            | EncodeImage bytes -> hash.AppendData(SHA256.HashData bytes)
+
+    // Reconstruct the declarations at each turn. Each response records only the change made on its request.
+    let rec private boundHistory model images (request: ModelRequest) declarations usePrior =
+        let history = request.messages |> List.map (fun m -> m, replay model m)
+
+        let prior =
+            if usePrior && not (List.isEmpty declarations) then
+                history
+                |> List.tryPick (fun (_, envelope) -> envelope |> Option.bind _.messagesContext)
+            else
+                None
+
+        let current = declarations |> List.map (toJson >> parse)
+        let initial = prior |> Option.map _.added |> Option.defaultValue current
+
+        let toolName tool =
+            Json.text "name" tool
+            |> Result.defaultWith (fun fault -> invalidOp fault.message)
+
+        let byName tools =
+            tools |> List.map (fun tool -> toolName tool, tool) |> Map.ofList
+
+        let mutable active = byName initial
+        let blocks = ResizeArray<string * RequestPayload>()
+        let mutable inlineTools = false
+        use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
+        appendPayload hash (array [ text request.instructions; array (List.map RequestPayload.Json initial) ])
+
+        let prefix () =
+            Convert.ToHexStringLower(hash.GetCurrentHash())
+
+        let append (role, value) =
+            if nonEmptyText value then
+                appendPayload hash (array [ text role; value ])
+                blocks.Add(role, value)
+
+        let change added removed =
+            for name in removed do
+                inlineTools <- true
+
+                append (
+                    "system",
+                    node
+                        [
+                            "type", text "tool_removal"
+                            "tool", node [ "type", text "tool_reference"; "name", text name ]
+                        ]
+                )
+
+                active <- Map.remove name active
+
+            for tool in added do
+                inlineTools <- true
+
+                append (
+                    "system",
+                    node
+                        [
+                            "type", text "tool_addition"
+                            "tool", node [ "type", text "tool_definition"; "definition", RequestPayload.Json tool ]
+                        ]
+                )
+
+                active <- Map.add (toolName tool) tool active
+
+        let mutable first = true
+        let mutable reused = false
+
+        for message, envelope in history do
+            let context = envelope |> Option.bind _.messagesContext
+
+            match context with
+            | Some previous when not first && not current.IsEmpty -> change previous.added previous.removed
+            | _ -> ()
+
+            let native =
+                context
+                |> Option.filter (fun c -> c.prefix = prefix ())
+                |> Option.bind (fun _ -> envelope |> Option.map _.data)
+
+            reused <- reused || native.IsSome
+            first <- first && (if prior.IsSome then context.IsNone else native.IsNone)
+            entries model images native message |> List.iter append
+
+        if prior.IsSome && not reused then
+            // A changed prefix can invalidate the old tool chain while leaving later turns on the current baseline.
+            boundHistory model images request declarations false
+        else
+            let desired = byName current
+
+            let added =
+                current
+                |> List.filter (fun tool ->
+                    active
+                    |> Map.tryFind (toolName tool)
+                    |> Option.forall (fun old -> not (JsonElement.DeepEquals(old, tool))))
+
+            let removed =
+                active |> Map.keys |> Seq.filter (desired.ContainsKey >> not) |> Seq.toList
+
+            change added removed
+
+            let context =
+                {
+                    prefix = prefix ()
+                    added = (if first then current else added)
+                    removed = removed
+                }
+
+            let top =
+                initial
+                |> List.map (fun tool ->
+                    node [ for p in tool.EnumerateObject() -> p.Name, RequestPayload.Json p.Value ])
+
+            List.ofSeq blocks, top, Some context, inlineTools
+
+    let prepare (model: RequestModel) (images: Images) (request: ModelRequest) =
+        let declared = tools model.configuration.isDefaultEndpoint request
+
+        let entries, declared, context, inlineTools =
+            if
+                model.configuration.isDefaultEndpoint
+                && model.scope <> ""
+                && ModelRegistry.bindsThinking model.model
+            then
+                boundHistory model images request declared true
+            else
+                let history =
+                    request.messages
+                    |> List.collect (fun m -> entries model images (replay model m |> Option.map _.data) m)
+
+                history, declared, None, false
+
+        let grouped = entries |> List.filter (snd >> nonEmptyText) |> group
 
         match grouped with
         | [] ->
@@ -273,13 +413,15 @@ module internal MessagesDialect =
                     grouped
                     2
 
-            let declared = tools model.configuration.isDefaultEndpoint request
-
             let declared =
                 if declared.IsEmpty then
                     declared
                 else
                     List.updateAt (declared.Length - 1) (cache (List.last declared)) declared
+
+            let disableThinking =
+                model.reasoning = RequestReasoning.Effort(Some "none")
+                && ProviderPresets.isDeepSeekMessages model.configuration.baseUrl
 
             node
                 [
@@ -303,19 +445,31 @@ module internal MessagesDialect =
                     |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ])
                     |> array
                     "stream", boolean true
-                    for display in thinkingDisplay model |> Option.toList do
-                        "thinking", node [ "type", text "adaptive"; "display", text display ]
-                    match model.effort with
-                    | Some effort -> "output_config", node [ "effort", text effort ]
-                    | None when
-                        model.suppressThinking
-                        && model.configuration.isDefaultEndpoint
-                        && ModelRegistry.supportsAdaptiveThinking model.model
-                        ->
-                        "output_config", node [ "effort", text "low" ]
-                    | None -> ()
+                    if disableThinking then
+                        "thinking", node [ "type", text "disabled" ]
+                    else
+                        for display in thinkingDisplay model |> Option.toList do
+                            "thinking", node [ "type", text "adaptive"; "display", text display ]
+
+                        match model.reasoning with
+                        | RequestReasoning.Effort(Some effort) -> "output_config", node [ "effort", text effort ]
+                        | _ when
+                            model.suppressThinking
+                            && model.configuration.isDefaultEndpoint
+                            && ModelRegistry.supportsAdaptiveThinking model.model
+                            ->
+                            "output_config", node [ "effort", text "low" ]
+                        | _ -> ()
                 ]
-            |> Ok
+            |> fun body ->
+                Ok(
+                    { model with messagesContext = context },
+                    (if inlineTools then
+                         [ "anthropic-beta", "inline-tools-2026-09-15" ]
+                     else
+                         []),
+                    body
+                )
 
     /// Messages reports uncached input separately; `Usage.input` counts all input tokens.
     let private tokenUsage read =
@@ -379,7 +533,7 @@ module internal MessagesDialect =
     let private atLimit reason =
         reason = "max_tokens" || reason = "model_context_window_exceeded"
 
-    let private toTurn model content observed reason details =
+    let private toTurn (model: RequestModel) content observed reason details =
         let discardCalls = reason = "refusal" || atLimit reason
 
         let acc =
@@ -391,7 +545,10 @@ module internal MessagesDialect =
                     TurnAccumulator.add acc (contribution item))
 
         let turn =
-            TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
+            if model.messagesContext.IsSome && acc.native.Length <> content.Length then
+                TurnAccumulator.toTurnWithNative model None [] observed (stopReason reason) acc
+            else
+                TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
 
         if reason = "refusal" then
             let diagnostic =

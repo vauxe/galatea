@@ -373,7 +373,20 @@ let tests =
                                     tools
                                     (Context.applyMicrocompact view.Compaction path)
 
-                            Context.preview current request path view true [] false 12_000L 2_000L (auditEntries path)
+                            Context.preview
+                                current
+                                request
+                                path
+                                view
+                                true
+                                []
+                                false
+                                {
+                                    window = 12_000L
+                                    reservedOutput = 2_000L
+                                    maxInput = None
+                                }
+                                (auditEntries path)
                             |> Context.breakdown prefix
 
                         let anchor = Some(MessageId "turn")
@@ -453,7 +466,7 @@ let tests =
                         let window, reserve = 720L, 180L
 
                         let capacity =
-                            Context.summaryCapacity window reserve instructions tools user pending
+                            Context.summaryCapacity (window - reserve) instructions tools user pending
 
                         let text =
                             SummaryRetention.compose
@@ -481,20 +494,25 @@ let tests =
                                  :: pending)
 
                         Expect.isFalse
-                            (Context.needsCompaction window reserve (Context.estimate None (resulting text)))
+                            (Context.estimate None (resulting text) >= window - reserve)
                             "persisted summary fits"
 
                         Expect.isTrue
-                            (Context.needsCompaction
-                                window
-                                reserve
-                                (Context.estimate None (resulting (String('x', int capacity + 1)))))
+                            (Context.estimate None (resulting (String('x', int capacity + 1)))
+                             >= window - reserve)
                             "one more character crosses the exact budget"
 
                     testCase "compaction triggers when input and reserved output reach the window"
                     <| fun () ->
-                        Expect.isFalse (Context.needsCompaction 1_000L 100L 899L) "below"
-                        Expect.isTrue (Context.needsCompaction 1_000L 100L 900L) "at the limit"
+                        let limits =
+                            {
+                                window = 1_000L
+                                reservedOutput = 100L
+                                maxInput = None
+                            }
+
+                        Expect.equal limits.usableInput 900L "output reserve"
+                        Expect.equal { limits with maxInput = Some 800L }.usableInput 800L "provider input limit"
 
                     testCase "microcompaction only rewrites oversized results through the cutoff"
                     <| fun () ->

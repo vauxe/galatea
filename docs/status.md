@@ -24,7 +24,7 @@ The current [client protocol](client.md) (version 6) requires a matching client 
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - Wizard fixtures cover Step 3 sign-in with a copyable URL, an SSH tunnel command for remote sessions, and cancellation with `Esc` while the TUI stays active. They also exercise saved multi-account `auth_file` paths managed through `config.json` or **Providers** in `/config`. The separate `galatea auth login` flow prints its prompt to stderr.
-- Provider image capabilities come from a bundled catalog without remote refresh or config overrides, and Anthropic `pause_turn` server-tool continuation is not implemented.
+- Unlisted models without live capability metadata use best-effort image input and default context windows until discovered or configured explicitly. Anthropic `pause_turn` server-tool continuation is not implemented.
 
 ## Client
 
@@ -89,7 +89,7 @@ Local macOS 26.3 ARM64 (Apple M1) NativeAOT builds link cleanly with zero IL2xxx
 | Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, `terminal-lifecycle`, and `full`) and on macOS 26.3 ARM64 (`doc-check`, `format-check`, `unit`, `terminal-device`, `terminal-lifecycle`, and `full`, including descriptor-relative file replacement, regular-file offset checks, and alternate-case path completion). Earlier full runs passed on Linux arm64 containers; descriptor-relative file replacement and regular-file offset checks await a Linux arm64 run. |
 | Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt (including read-only review worktrees and absent managed worktree roots) and macOS process-tree termination verified on macOS 26.3 ARM64. |
 | Native avatar and GPU | The embedded asset ABI has Vulkan `llvmpipe` coverage on Linux x64. Apple M1 Metal (`avatar-native`, `check-studio`, `check-lifetime`, `check-glyphs`, `check-renderer`, `check-stability`) is verified on macOS 26.3 ARM64. Earlier renderer revisions were verified on a discrete GPU under Linux/WSL2; non-Apple integrated GPUs remain unqualified. |
-| Providers | Local HTTP fixtures cover client-side and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
+| Providers | Local HTTP and SSE fixtures cover the official preset model baselines, provider streams and client-side and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |
 
 Automated checks do not establish real-model quality, compaction handoff quality, provider reliability, or physical screen refresh rates. Commit or publish CI benchmark/capture artifacts before citing them in docs.

@@ -173,11 +173,14 @@ module internal StatusPanel =
                  | ReasoningSupport.Unsupported, Some value when not (System.String.IsNullOrWhiteSpace value) ->
                      attention (value + " (unsupported)")
                  | ReasoningSupport.Unsupported, _ -> plain "Not supported"
-                 | ReasoningSupport.Supported(levels, _), Some value when not (List.contains value levels) ->
+                 | ReasoningSupport.Supported(levels, _), Some value when
+                     not (List.contains value levels && ModelReasoning.isEffort value)
+                     ->
                      attention (value + " (unsupported)")
                  | _, Some value -> effortValue value value
+                 | ReasoningSupport.Supported(_, "default"), None -> plain "Default"
                  | ReasoningSupport.Supported(_, preferred), None -> effortValue preferred (preferred + " (default)")
-                 | ReasoningSupport.Unknown, None -> plain "Unset")
+                 | _, None -> plain "Unset")
 
                 for name in Option.toList provider do
                     "Provider", plain name

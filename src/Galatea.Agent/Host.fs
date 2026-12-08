@@ -923,8 +923,7 @@ type Host
 
                 let capacity =
                     Context.summaryCapacity
-                        (config.contextWindow current.settings)
-                        (config.reservedOutput current.settings)
+                        (config.contextLimits current.settings).usableInput
                         (context.RenderPrefix current tools None)
                         tools
                         fullPath.Head
@@ -1576,11 +1575,10 @@ type Host
                 view, request
 
             let view, request = buildRequest path
-            let window = config.contextWindow current.settings
-            let reserved = config.reservedOutput current.settings
+            let limits = config.contextLimits current.settings
 
             let! prepared =
-                if Context.needsCompaction window reserved (Context.estimate view.ReportedInputAnchor request) then
+                if Context.estimate view.ReportedInputAnchor request >= limits.usableInput then
                     task {
                         let candidate =
                             Context.selectMicrocompaction config.retainedResult view.Compaction path
@@ -1596,9 +1594,9 @@ type Host
                         let fits =
                             let input = Context.estimate None candidateRequest
 
-                            not (Context.needsCompaction window reserved input)
-                            && decimal input + decimal reserved <
-                                decimal window * decimal Context.microcompactTargetPercent / 100M
+                            input < limits.usableInput
+                            && decimal input + decimal limits.reservedOutput <
+                                decimal limits.window * decimal Context.microcompactTargetPercent / 100M
 
                         match candidate with
                         | Some next when fits ->
@@ -2375,15 +2373,12 @@ type Host
                                                 messages = request.messages @ [ prompt ]
                                             }
 
-                                        let window = config.contextWindow current.settings
-                                        let reserved = config.reservedOutput current.settings
+                                        let limits = config.contextLimits current.settings
 
                                         let prefixRequest =
                                             if
-                                                Context.needsCompaction
-                                                    window
-                                                    reserved
-                                                    (Context.estimate view.ReportedInputAnchor candidate)
+                                                Context.estimate view.ReportedInputAnchor candidate
+                                                >= limits.usableInput
                                             then
                                                 None
                                             else

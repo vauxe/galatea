@@ -76,6 +76,7 @@ module internal Composition =
                                 message =
                                     "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
                                 started = false
+                                retryOverride = None
                                 retryAfter = None
                             }
                     )
@@ -126,9 +127,7 @@ module internal Composition =
                                 return
                                     models
                                     |> Result.map (
-                                        remember (
-                                            ClientSettings.DiscoveryIdentity.ChatGpt(source.clientId, source.subject)
-                                        )
+                                        remember (DiscoveryIdentity.ChatGpt(source.clientId, source.subject))
                                     )
                                     |> Result.mapError _.message
                     with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
@@ -146,7 +145,7 @@ module internal Composition =
                         task {
                             let! result = ApiKeyModels.query dialect endpoint secret cancellation
 
-                            return result |> Result.map (remember (ClientSettings.apiKeyIdentity secret))
+                            return result |> Result.map (remember (DiscoveryIdentity.ofApiKey secret))
                         }
                     | Error reason -> Task.FromResult(Error reason)
 
@@ -227,6 +226,7 @@ module internal Composition =
                                 match settings.Bindings.Read binding with
                                 | Ok(Some configured) ->
                                     ProviderScope.createAdapter
+                                        (settings.LookupModel configured.definition)
                                         scopeKey
                                         (thinking = ModelThinking.Suppressed)
                                         ProviderHttpStream.read
@@ -245,6 +245,7 @@ module internal Composition =
                                                             kind = ProviderErrorKind.InvalidRequest
                                                             message = detail
                                                             started = false
+                                                            retryOverride = None
                                                             retryAfter = None
                                                         }
                                                 )

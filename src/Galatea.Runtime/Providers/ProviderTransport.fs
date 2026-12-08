@@ -104,7 +104,7 @@ module internal ProviderHttpStream =
         (body: RequestPayload)
         (onEvent: JsonElement -> Next)
         (cancellation: CancellationToken)
-        : Task<Result<unit, Fault>> =
+        : Task<Result<StreamEnd, Fault>> =
         task {
             use deadline = new CancellationTokenSource(totalTimeout, clock)
 
@@ -134,18 +134,25 @@ module internal ProviderHttpStream =
                         ProviderErrors.withStreamHeaders (RequestModel.kind model) response.Headers
                     // Owned by this read: the first failure reported by the consumer or the parser.
                     let failure = ref None
+                    let mutable ending = StreamEnd.Eof
 
                     let onJson raw =
                         match Json.withParsed raw onEvent with
                         | Ok Next.Continue -> true
-                        | Ok Next.Stop -> false
+                        | Ok Next.Stop ->
+                            ending <- StreamEnd.Complete
+                            false
                         | Ok(Next.Fail reason)
                         | Error reason ->
                             failure.Value <- Some(withHeaders reason)
                             false
 
                     let onData raw =
-                        String.IsNullOrWhiteSpace raw || (raw <> "[DONE]" && onJson raw)
+                        if raw = "[DONE]" then
+                            ending <- StreamEnd.Done
+                            false
+                        else
+                            String.IsNullOrWhiteSpace raw || onJson raw
 
                     let media = response.Content.Headers.ContentType |> Option.ofObj
 
@@ -177,7 +184,7 @@ module internal ProviderHttpStream =
                     return
                         match failure.Value with
                         | Some reason -> Error reason
-                        | None -> Ok()
+                        | None -> Ok ending
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)

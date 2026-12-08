@@ -170,7 +170,7 @@ let private formTests =
 
                 let live: AvailableModel =
                     {
-                        slug = "gpt-4o"
+                        slug = "gpt-5.4-mini"
                         display_name = "Proxy"
                         reasoning_levels = Some [ "small"; "large" ]
                         context_window = None
@@ -231,10 +231,21 @@ let private formTests =
 
                 for model, label, expectedTone in
                     [
-                        "gpt-4o", "Not supported", ListValueTone.Muted
+                        live.slug, "Not supported", ListValueTone.Muted
                         "private", "Manual", ListValueTone.Accent
                     ] do
-                    let current = state model None
+                    let current =
+                        state model None
+                        |> ClientState.cacheModels
+                            (Some settings)
+                            "openai"
+                            [
+                                { live with
+                                    reasoning_levels = Some []
+                                    default_reasoning_level = None
+                                }
+                            ]
+
                     let screen, _ = frame 100 40 ignore current
                     Expect.stringContains screen label "visible effort row"
                     Expect.equal (tone current) expectedTone label
@@ -573,6 +584,39 @@ let private formTests =
                     for (updated, effects), expected in [ step, "medium"; confirm, "low" ] do
                         expectEffortSave model (Some expected) initial updated effects
 
+            testCase "Selecting default clears a literal unsupported effort on switch-only models"
+            <| fun () ->
+                let model = "qwen3.7-plus"
+                let field = FormField.Session SettingField.ReasoningEffort
+
+                let config =
+                    Config.parse
+                        """{"providers":{"openai":{"kind":"openai-compat","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","key_env":"KEY"}},"model":{"provider":"openai","model":"qwen3.7-plus","context_window":32768,"max_tokens":4096}}"""
+                    |> Result.defaultWith failtest
+
+                for initial in sessionAndDraft model "default" do
+                    let current =
+                        QueryResponseFixtures.configured
+                            { settings with
+                                config = config.document
+                            }
+                            initial
+
+                    for view in [ current; apply (ClientAction.OpenPanel PanelKind.Status) current ] do
+                        Expect.stringContains (fst (frame 120 48 ignore view)) "default (unsupported)" "saved literal"
+
+                    let picker = apply (ClientAction.OpenSettingChoice field) current
+
+                    let updated, effects =
+                        act
+                            (ClientAction.PanelMessage(
+                                picker.panel.Value.scope,
+                                PanelMsg.ChoicePicker(ChoicePickerAction.Confirm "default")
+                            ))
+                            picker
+
+                    expectEffortSave model None current updated effects
+
             testCase "Unknown model effort editor persists a custom or cleared effort for the Session and new chats"
             <| fun () ->
                 let model = "team/private"
@@ -606,7 +650,7 @@ let private formTests =
                             }
                     }
 
-                let models = [ "gpt-4o"; "gpt-6-astra"; "team/private"; "proxy-limited" ]
+                let models = [ "gpt-5.4-mini"; "gpt-6-astra"; "team/private"; "proxy-limited" ]
 
                 let configured =
                     { settings with
@@ -626,11 +670,20 @@ let private formTests =
                     { withSession snapshot with
                         conversationDefaults = Some configured
                     }
-                    |> ClientState.cacheModels (Some configured) "openai" [ limited ]
+                    |> ClientState.cacheModels
+                        (Some configured)
+                        "openai"
+                        [
+                            { limited with
+                                slug = "gpt-5.4-mini"
+                                reasoning_levels = Some []
+                            }
+                            limited
+                        ]
 
                 for model, expected in
                     [
-                        "gpt-4o", None
+                        "gpt-5.4-mini", None
                         "gpt-6-astra", Some "high"
                         "team/private", None
                         "proxy-limited", Some "tiny"

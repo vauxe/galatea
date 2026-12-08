@@ -17,8 +17,7 @@ module internal ContextPanel =
 
     let internal segments cells (value: ContextBreakdownSnapshot) =
         let window = max 1L value.context_window
-        let reserved = max 0L (min window value.reserved_output)
-        let usable = window - reserved
+        let usable = max 0L (min window value.usable_window)
         let used = min usable (max 0L value.estimated_input)
 
         let categories =
@@ -36,7 +35,7 @@ module internal ContextPanel =
                 for glyph, count in categories do
                     yield glyph, decimal count / decimal total * decimal used
                 yield '░', decimal (usable - used)
-                yield '╳', decimal reserved
+                yield '╳', decimal (window - usable)
             ]
 
         let mutable edge = 0M

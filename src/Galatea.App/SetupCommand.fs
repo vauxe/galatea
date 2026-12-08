@@ -152,7 +152,9 @@ module internal SetupCommand =
 
                     match key with
                     | Error reason -> return Error reason
-                    | Ok secret -> return! ApiKeyModels.query dialect endpoint secret deadline.Token
+                    | Ok secret ->
+                        let! result = ApiKeyModels.query dialect endpoint secret deadline.Token
+                        return result |> Result.map (List.map _.available)
             with
             | :? OperationCanceledException when deadline.IsCancellationRequested ->
                 return Error "Model discovery timed out or was cancelled."

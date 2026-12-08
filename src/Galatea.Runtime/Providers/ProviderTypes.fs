@@ -6,6 +6,26 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.Common
 
+type internal DiscoveredModel =
+    {
+        available: AvailableModel
+        supportsImages: bool option
+    }
+
+[<RequireQualifiedAccess>]
+type DiscoveryIdentity =
+    | ApiKey of ContentDigest
+    | ChatGpt of clientId: string * subject: string
+
+    static member ofApiKey key =
+        DiscoveryIdentity.ApiKey(ContentDigest.compute (Utf8.encode key))
+
+[<RequireQualifiedAccess>]
+type internal StreamEnd =
+    | Complete
+    | Done
+    | Eof
+
 [<RequireQualifiedAccess>]
 type ProviderDialect =
     | Responses
@@ -36,14 +56,29 @@ module internal ProviderKinds =
         | ProviderKind.Anthropic -> ProviderDialect.Messages
         | ProviderKind.OpenAiCompat -> ProviderDialect.Chat
 
-    let isDefaultEndpoint (kind: ProviderKind) endpoint = endpoint = kind.defaultBaseUrl
+    let isDefaultEndpoint = ProviderKind.isDefaultEndpoint
+
+    let apiKeyHeaders (kind: ProviderKind) endpoint (key: string) =
+        let bearer = "Authorization", "Bearer " + key
+
+        if kind = ProviderKind.Anthropic then
+            let auth =
+                if isDefaultEndpoint kind endpoint then
+                    bearer
+                else
+                    "x-api-key", key
+
+            [ auth; "anthropic-version", "2026-10-21" ]
+        else
+            [ bearer ]
 
     let apiBase kind endpoint =
-        if
-            kind = ProviderKind.Anthropic
-            && ProviderKind.matchesOfficialEndpoint endpoint kind.defaultBaseUrl
-        then
+        let matches = ProviderKind.matchesOfficialEndpoint endpoint
+
+        if kind = ProviderKind.Anthropic && matches kind.defaultBaseUrl then
             kind.defaultBaseUrl + "/v1"
+        elif kind = ProviderKind.Anthropic && matches ProviderPresets.deepSeekMessagesBase then
+            ProviderPresets.deepSeekMessagesBase + "/v1"
         else
             endpoint
 
@@ -134,17 +169,48 @@ module internal ProviderJson =
     let private supported value =
         field "supported" value |> Option.map _.ValueKind
 
-    let effortLevels tiers item =
-        let effort = field "capabilities" item |> Option.bind (field "effort")
+    let supportsImages item =
+        match
+            field "capabilities" item
+            |> Option.bind (field "image_input")
+            |> Option.bind supported
+        with
+        | Some JsonValueKind.True -> Some true
+        | Some JsonValueKind.False -> Some false
+        | _ ->
+            field "input_modalities" item
+            |> Option.orElseWith (fun () -> field "architecture" item |> Option.bind (field "input_modalities"))
+            |> Option.bind (fun value ->
+                if value.ValueKind = JsonValueKind.Array && value.GetArrayLength() > 0 then
+                    let modes = value.EnumerateArray() |> Seq.choose StrictJson.text |> Seq.toList
 
-        match effort |> Option.bind supported with
-        | Some JsonValueKind.False -> Some []
-        | Some JsonValueKind.True ->
-            tiers
-            |> List.filter (fun tier ->
-                let flag = effort |> Option.bind (field tier) |> Option.bind supported
-                flag = Some JsonValueKind.True)
-            |> Some
+                    if modes.Length = value.GetArrayLength() then
+                        Some(List.contains "image" modes)
+                    else
+                        None
+                else
+                    None)
+
+    let effortLevels tiers item =
+        match field "capabilities" item |> Option.bind (field "effort") with
+        | Some effort when supported effort = Some JsonValueKind.False -> Some []
+        | Some effort when supported effort = Some JsonValueKind.True ->
+            seq {
+                for tier in tiers do
+                    if field tier effort |> Option.bind supported = Some JsonValueKind.True then
+                        yield tier
+
+                for tier in effort.EnumerateObject() do
+                    if
+                        supported tier.Value = Some JsonValueKind.True
+                        && StrictJson.validPropertyName tier
+                    then
+                        yield tier.Name
+            }
+            |> ModelReasoning.sanitizeLevels
+            |> function
+                | [] -> None
+                | levels -> Some levels
         | _ -> None
 
     let advertisedLevels model =
@@ -239,7 +305,7 @@ module internal ProviderJson =
 
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.
-    let rec private strictNode dialect (value: JsonElement) =
+    let rec private strictNode dialect fineTuned (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then
             false
         else
@@ -267,7 +333,7 @@ module internal ProviderJson =
                         | Some req -> req = names
                         | None -> false)
                     && properties.EnumerateObject()
-                       |> Seq.forall (fun property -> strictNode dialect property.Value)
+                       |> Seq.forall (fun property -> strictNode dialect fineTuned property.Value)
                 | _ ->
                     peekText "type" value <> Some "object"
                     && match field "type" value with
@@ -280,11 +346,13 @@ module internal ProviderJson =
             && (dialect <> ProviderDialect.Messages
                 || (field "anyOf" value).IsNone
                 || ((field "type" value).IsNone && (field "properties" value).IsNone))
-            && arrayForAll (strictNode dialect) (field "anyOf" value)
+            && arrayForAll (strictNode dialect fineTuned) (field "anyOf" value)
             && value.EnumerateObject()
                |> Seq.forall (fun property ->
-                   Set.contains property.Name strictKeywords
+                   (Set.contains property.Name strictKeywords
+                    && (not fineTuned || (property.Name <> "format" && property.Name <> "minItems")))
                    || (dialect <> ProviderDialect.Messages
+                       && not fineTuned
                        && Set.contains property.Name strictOpenAiKeywords))
             && arrayForAll isScalar (field "enum" value)
             && (field "const" value |> Option.forall isScalar)
@@ -297,7 +365,7 @@ module internal ProviderJson =
             && (dialect <> ProviderDialect.Messages
                 || (nonNullField "minItems" value
                     |> Option.forall (fun item -> let raw = item.GetRawText() in raw = "0" || raw = "1")))
-            && (nonNullField "items" value |> Option.forall (strictNode dialect))
+            && (nonNullField "items" value |> Option.forall (strictNode dialect fineTuned))
 
     // OpenAI applies aggregate limits in addition to the supported schema subset.
     let private withinOpenAiLimits schema =
@@ -346,11 +414,11 @@ module internal ProviderJson =
         visit 0 schema
         allowed && properties <= 5000 && enumValues <= 1000 && characters <= 120000
 
-    let supportsStrict dialect (schema: JsonElement) =
+    let supportsStrict dialect fineTuned (schema: JsonElement) =
         schema.ValueKind = JsonValueKind.Object
         && peekText "type" schema = Some "object"
         && (nonNullField "anyOf" schema).IsNone
-        && strictNode dialect schema
+        && strictNode dialect fineTuned schema
         && (dialect = ProviderDialect.Messages || withinOpenAiLimits schema)
 
 module internal ProviderClient =

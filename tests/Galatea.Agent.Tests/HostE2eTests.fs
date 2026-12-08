@@ -1071,6 +1071,7 @@ let tests =
                             kind = ProviderErrorKind.RateLimit
                             message = "slow down"
                             started = false
+                            retryOverride = None
                             retryAfter = None
                         }
 
@@ -1099,6 +1100,7 @@ let tests =
                             kind = ProviderErrorKind.Unavailable
                             message = "dropped mid-stream"
                             started = true
+                            retryOverride = None
                             retryAfter = None
                         }
 
@@ -1119,8 +1121,13 @@ let tests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                contextWindow = (fun _ -> 960L)
-                                reservedOutput = fun _ -> 0L
+                                contextLimits =
+                                    fun _ ->
+                                        {
+                                            window = 960L
+                                            reservedOutput = 0L
+                                            maxInput = None
+                                        }
                             })
 
                     let s = createdIn f (settings PermissionMode.Ask)

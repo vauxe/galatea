@@ -184,6 +184,40 @@ let tests =
                 "unit"
                 [
                     keyFileTests
+                    testCase "Settings.Get reports an incompatible project effort without refusing the binding"
+                    <| fun () ->
+                        Fixtures.withDirectorySync "galatea-project-effort-" (fun workdir ->
+                            let home = Path.Combine(workdir, "home")
+                            AgentDirectory.initialize home
+
+                            let raw =
+                                """{"providers":{"main":{"kind":"anthropic","key_env":"FIXTURE_KEY"}},"model":{"provider":"main","model":"claude-opus-5-5","reasoning_effort":"high"}}"""
+
+                            File.WriteAllText(Config.configurationPath home, raw)
+                            let config = Config.parse raw |> ok
+                            let settings = ClientSettings.State(home, config)
+                            let project = Directory.CreateDirectory(Path.Combine(workdir, ".galatea"))
+
+                            File.WriteAllText(
+                                Path.Combine(project.FullName, "config.json"),
+                                """{"reasoning_effort":"ultra"}"""
+                            )
+
+                            let binding = Config.projectModel home workdir config |> ok |> Option.get
+                            Expect.equal binding.reasoningEffort (Some "ultra") "project config resolves"
+
+                            let view = settings.Get(Some workdir, []) |> ok
+
+                            Expect.equal
+                                (view.project |> Option.bind _.reasoning_effort)
+                                (Some "ultra")
+                                "project effort"
+
+                            match view.notices with
+                            | Some [ notice ] ->
+                                Expect.stringContains notice "Project model reasoning_effort 'ultra'" "project notice"
+                            | _ -> failtest "Expected one project effort notice")
+
                     testCase "Session model resolution refuses invalid profiles and retains each binding"
                     <| fun () ->
                         let settings: Galatea.Agent.Settings =
@@ -289,33 +323,37 @@ let tests =
 
                         for preset, slug, total in
                             [
-                                ProviderPresets.chatGpt, "gpt-daybreak-red-latest", 372_000L
+                                ProviderPresets.chatGpt, "gpt-daybreak-red-latest", 128_000L
                                 ProviderPresets.chatGpt, "gpt-6.2-sol", 272_000L
                                 ProviderPresets.chatGpt, "gpt-6.1-terra", 500_000L
                                 ProviderPresets.openAi, "gpt-6.1-terra", 1_050_000L
                                 ProviderPresets.openAi, "gpt-5.4-2026-09-01", 1_050_000L
-                                ProviderPresets.openAi, "gpt-5.5-2026-04-23", 1_050_000L
+                                ProviderPresets.openAi, "gpt-5.5", 1_050_000L
                                 ProviderPresets.openAi, "gpt-5.4-prototype", 128_000L
                                 ProviderPresets.openAi, "gpt-5.5-2026-02-30", 128_000L
-                                ProviderPresets.anthropic, "claude-opus-4-5-20251101", 200_000L
+                                ProviderPresets.anthropic, "claude-opus-4-5-20251101", 128_000L
                                 ProviderPresets.anthropic, "claude-opus-4-6-invented", 128_000L
                                 ProviderPresets.openAi, "gpt-5.4-mini", 400_000L
                                 ProviderPresets.openAi, "gpt-5.4-invented", 128_000L
-                                ProviderPresets.openAi, "gpt-4.1-mini", 1_047_576L
-                                ProviderPresets.openAi, "o3-pro", 200_000L
+                                ProviderPresets.openAi, "gpt-4.1-mini", 128_000L
+                                ProviderPresets.openAi, "o3-pro", 128_000L
                                 ProviderPresets.anthropic, "claude-opus-4-6", 1_000_000L
-                                ProviderPresets.anthropic, "claude-opus-4-5", 200_000L
+                                ProviderPresets.anthropic, "claude-opus-4-5", 128_000L
                                 ProviderPresets.deepSeek, "deepseek-flash", 1_048_576L
                                 ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L
-                                ProviderPresets.qwen, "qwen-plus", 131_072L
-                                ProviderPresets.qwen, "qwen3.8-pro", 1_048_576L
-                                ProviderPresets.qwen, "qwen3.5-plus", 1_048_576L
-                                ProviderPresets.kimi, "kimi-k2.5", 262_144L
+                                ProviderPresets.qwen, "qwen-plus", 128_000L
+                                ProviderPresets.qwen, "qwen-plus-2025-12-01", 128_000L
+                                ProviderPresets.qwen, "qwen3.5-plus", 128_000L
+                                ProviderPresets.qwen, "qwen3.8-flash", 1_000_000L
+                                ProviderPresets.qwen, "qwen3.5-custom", 128_000L
+                                ProviderPresets.qwen, "qwen-max-2025-01-25", 128_000L
+                                ProviderPresets.qwen, "qwen-long", 128_000L
+                                ProviderPresets.kimi, "kimi-k2.6", 128_000L
+                                ProviderPresets.kimi, "kimi-k2.5", 128_000L
                                 ProviderPresets.glm, "glm-5.4", 1_000_000L
                                 ProviderPresets.glm, "glm-4.5", 128_000L
                                 ProviderPresets.grok, "grok-4.7", 500_000L
-                                ProviderPresets.grok, "grok-4.20-multi-agent", 1_000_000L
-                                ProviderPresets.grok, "grok-4-0709", 256_000L
+                                ProviderPresets.grok, "grok-4-0709", 128_000L
                             ] do
                             for endpoint in
                                 [

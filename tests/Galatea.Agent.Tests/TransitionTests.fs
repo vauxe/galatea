@@ -327,6 +327,7 @@ let tests =
                                 kind = kind
                                 message = ""
                                 started = started
+                                retryOverride = None
                                 retryAfter = None
                             }
 
@@ -358,6 +359,7 @@ let tests =
                                 kind = ProviderErrorKind.RateLimit
                                 message = ""
                                 started = false
+                                retryOverride = None
                                 retryAfter = None
                             }
 

@@ -3,6 +3,7 @@ namespace Galatea.App.Providers
 open System
 open System.Net.Http
 open System.Text.Json
+open System.Text.RegularExpressions
 open Galatea.Agent
 open Galatea.App.Common
 
@@ -11,6 +12,7 @@ type internal Fault =
     {
         kind: ProviderErrorKind
         message: string
+        retryOverride: bool option
         retryAfter: TimeSpan option
         requestId: string option
         submitted: bool
@@ -26,6 +28,7 @@ module internal Fault =
         {
             kind = kind
             message = message
+            retryOverride = None
             retryAfter = None
             requestId = None
             submitted = false
@@ -51,6 +54,7 @@ module internal Fault =
             started =
                 (generated || failure.submitted)
                 && failure.kind <> ProviderErrorKind.ContextLimit
+            retryOverride = failure.retryOverride
             retryAfter = failure.retryAfter
         }
 
@@ -78,6 +82,7 @@ module internal ProviderErrors =
                 "project_spend_limit_exceeded"
                 "organization_usage_limit_exceeded"
                 "insufficient_quota"
+                "billing_error"
             ]
 
     let private permissionCodes =
@@ -144,8 +149,7 @@ module internal ProviderErrors =
         && not (outputLimitParameters |> Set.exists contains)
         && not (contains "allowed for output" || contains "output tokens")
 
-    /// Quota exhaustion is not retried: waiting does not restore credit.
-    let private classify status code kind parameter message =
+    let private classify status code kind parameter message quotaExhausted =
         let outputLimit = anyOf outputLimitParameters parameter
 
         if
@@ -155,11 +159,7 @@ module internal ProviderErrors =
                 || kind = Some "request_too_large")
         then
             ProviderErrorKind.ContextLimit
-        elif
-            anyOf quotaCodes code
-            || kind = Some "insufficient_quota"
-            || kind = Some "billing_error"
-        then
+        elif quotaExhausted then
             ProviderErrorKind.Other
         elif
             status = Some 401
@@ -210,9 +210,33 @@ module internal ProviderErrors =
 
     let private usageLimit = "subscription_sharing_usage_limit_exceeded"
 
-    let private refusal status code kind parameter requestId retryAfter detail : Fault =
+    let private missingModelMessage =
+        Regex(
+            """\A\s*(?:(?:the\s+)?(?:requested\s+)?model(?:\s+with\s+id)?(?:\s*:\s*|\s+)(?:[`'"][^`'"\s]+[`'"]\s+|[\w./:-]+\s+)?|models/[\w./:-]+\s+)(?:does not exist|(?:was |is )?not found)\b""",
+            RegexOptions.IgnoreCase ||| RegexOptions.CultureInvariant
+        )
+
+    let private refusal status code kind parameter requestId retryAfter (detail: string) : Fault =
+        let notFound =
+            code = Some "model_not_found"
+            || kind = Some "model_not_found"
+            || ((status = Some 404 || kind = Some "not_found_error")
+                && (parameter = Some "model"
+                    || detail.TrimStart().StartsWith("model:", StringComparison.OrdinalIgnoreCase)))
+            || ((status.IsNone || status = Some 400 || status = Some 404 || status = Some 422)
+                && missingModelMessage.IsMatch(Fault.bounded 1024 detail))
+
+        let quotaExhausted = anyOf quotaCodes code || anyOf quotaCodes kind
+        let permanent = notFound || quotaExhausted
+
+        let classification =
+            if notFound then
+                ProviderErrorKind.InvalidRequest
+            else
+                classify status code kind parameter detail quotaExhausted
+
         { Fault.create
-              (classify status code kind parameter detail)
+              classification
               ([
                   match status with
                   | Some value -> yield $"provider HTTP %d{value}:"
@@ -228,15 +252,19 @@ module internal ProviderErrors =
                   | None -> ()
                   if code = Some usageLimit then
                       yield "Manage usage: https://chatgpt.com/settings/usage."
+                  if notFound then
+                      yield "This endpoint no longer offers the requested model. Pick a model from the model list."
                   yield Fault.bounded 300 detail
                ]
                |> String.concat " ") with
             requestId = requestId
-            retryAfter =
-                if code = Some usageLimit || code = Some "enforced_spend_limit_reached" then
-                    None
-                else
-                    retryAfter
+            retryOverride =
+                match classification with
+                | ProviderErrorKind.ContextLimit
+                | ProviderErrorKind.Authentication -> Some false
+                | _ when permanent -> Some false
+                | _ -> None
+            retryAfter = if permanent then None else retryAfter
         }
 
     /// A refusal decided locally, before any request was sent.
@@ -351,7 +379,12 @@ module internal ProviderErrors =
             error
             |> Option.bind (fun fields -> fields name |> Option.bind StrictJson.text |> nonBlank)
 
-        let code, kind, detail = Option.bind readCode error, read "type", read "message"
+        let code, kind = Option.bind readCode error, read "type"
+
+        let detail =
+            read "message"
+            |> Option.orElseWith (fun () -> read "detail")
+            |> Option.orElseWith (fun () -> field "error" |> Option.bind StrictJson.text |> nonBlank)
 
         let requestId = headerId |> Option.orElseWith (fun () -> bodyRequestId field error)
 
@@ -389,11 +422,33 @@ module internal ProviderErrors =
 
         let read root =
             let field name = ProviderJson.field name root
-            fromBody status requestId delay details field (errorFields field)
+            fromBody status requestId delay details field (errorFields field |> Option.orElse (Some field))
 
-        match StrictJson.withParsedObject "Provider error" details read with
-        | Ok failure -> failure
-        | Error _ -> refusal status None None None requestId delay details, None
+        let failure, code =
+            match JsonCodec.decodeText JsonCodec.rawJson details with
+            | Ok root when root.ValueKind = JsonValueKind.Object -> read root
+            | Ok root when
+                root.ValueKind = JsonValueKind.Array
+                && root.GetArrayLength() > 0
+                && root[0].ValueKind = JsonValueKind.Object
+                ->
+                read root[0]
+            | _ -> refusal status None None None requestId delay details, None
+
+        let retryOverride =
+            if kind = ProviderKind.Anthropic then
+                match headerValue response.Headers "x-should-retry" with
+                | Some value when value.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) -> Some true
+                | Some value when value.Trim().Equals("false", StringComparison.OrdinalIgnoreCase) -> Some false
+                | _ when int response.StatusCode = 409 -> Some true
+                | _ -> None
+            else
+                None
+
+        { failure with
+            retryOverride = failure.retryOverride |> Option.orElse retryOverride
+        },
+        code
 
     /// An unsuccessful credential-service response, described by `details` instead of its body.
     let credentialFailure (response: HttpResponseMessage) details =

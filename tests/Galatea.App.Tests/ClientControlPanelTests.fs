@@ -988,8 +988,7 @@ let private existingTests =
                                         { config with
                                             providers = Some(config.providers.Value.Add("remote", other))
                                         }
-                                    provider_models =
-                                        Map.ofList [ "openai", [ "fixture" ]; "remote", [ "grok-3-mini" ] ]
+                                    provider_models = Map.ofList [ "openai", [ "fixture" ]; "remote", [ "grok-4.7" ] ]
                                 })
 
                     inspect state (fun presentation token _ _ snapshot ->
@@ -1013,8 +1012,8 @@ let private existingTests =
                                 (binding ()).Value
                                 { BindingRequest.empty with
                                     provider = Some "remote"
-                                    model = Some "grok-3-mini"
-                                    reasoning_effort = Galatea.Protocol.Change.Set "high"
+                                    model = Some "grok-4.7"
+                                    reasoning_effort = Galatea.Protocol.Change.Set "xhigh"
                                 }
                                 "the target provider, model, and effort travel together"
                         })
@@ -1386,10 +1385,10 @@ let private existingTests =
                                 }
                             |> (QueryResponseFixtures.configured
                                     { SettingsFixtures.defaults with
-                                        provider_models = Map.ofList [ "openai", [ "gpt-5.4"; "gpt-5.1" ] ]
+                                        provider_models = Map.ofList [ "openai", [ "gpt-5.4"; "gpt-5.4-mini" ] ]
                                     })
 
-                        for model in [ "gpt-5.1"; "custom-id" ] do
+                        for model in [ "gpt-5.4-mini"; "custom-id" ] do
                             do!
                                 inspect state (fun presentation token _ _ snapshot ->
                                     task {
@@ -1397,9 +1396,11 @@ let private existingTests =
                                         do! shown presentation token "gpt-5.4 · ✓"
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[C"
+                                        do! shown presentation token "‹ low ›"
+                                        presentation.Push "\u001b[C\u001b[C"
                                         do! shown presentation token "‹ high ›"
 
-                                        if model = "gpt-5.1" then
+                                        if model = "gpt-5.4-mini" then
                                             presentation.Push "\u001b[B\r"
                                         else
                                             presentation.Push "\u001b[B\u001b[B\r"
@@ -1435,7 +1436,7 @@ let private existingTests =
                                             | _ -> failtestf "Expected only Bind alongside discovery, got %O" effects
 
                                         Expect.equal change.model (Some model) "Session binding model"
-                                        let expectedEffort = if model = "gpt-5.1" then Some "high" else None
+                                        let expectedEffort = if model = "gpt-5.4-mini" then Some "high" else None
 
                                         Expect.equal
                                             change.reasoning_effort

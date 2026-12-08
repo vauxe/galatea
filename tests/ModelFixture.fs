@@ -71,6 +71,7 @@ module internal ModelFixture =
                                 kind = ProviderErrorKind.Other
                                 message = "unreachable"
                                 started = false
+                                retryOverride = None
                                 retryAfter = None
                             }
                 })
@@ -92,6 +93,7 @@ module internal ModelFixture =
                                         kind = ProviderErrorKind.Other
                                         message = "No scripted reply."
                                         started = false
+                                        retryOverride = None
                                         retryAfter = None
                                     }
                             )

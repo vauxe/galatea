@@ -161,6 +161,7 @@ module internal SettingsActions =
 
         let effort =
             AvailableModels.reconcileEffort support (activeModel = Some model) current
+            |> Option.filter ModelReasoning.isEffort
 
         let defaults = modelDefault provider (Some model) effort state
         setBinding None None (Some model) (Some effort) defaults state
@@ -601,7 +602,7 @@ module internal SettingsActions =
 
         match field, value with
         | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
-            setEffort scope (Some value) state
+            setEffort scope (Option.filter ModelReasoning.isEffort (Some value)) state
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
@@ -904,7 +905,7 @@ module internal SettingsActions =
                         | SettingChoice.Permission mode, Some snapshot ->
                             snapshot.config.permissions |> Option.bind _.mode |> (<>) (Some mode)
                         | SettingChoice.Effort effort, Some snapshot ->
-                            match effortDefault (Some effort) state with
+                            match effortDefault (Option.filter ModelReasoning.isEffort (Some effort)) state with
                             | Some(_, ConfigurationSection.Model model) -> snapshot.config.model <> model
                             | _ -> false
                         | _ -> false
@@ -913,6 +914,13 @@ module internal SettingsActions =
                         field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
                         && view.session.IsNone
                         && view.setup.permissionMode.IsNone
+
+                    let unchanged =
+                        match value with
+                        | SettingChoice.Effort effort when not (ModelReasoning.isEffort effort) ->
+                            let _, _, stored = activeModelBinding state
+                            stored.IsNone
+                        | _ -> value = current
 
                     let preferencesBusy =
                         state.preferencesPending.IsSome
@@ -925,7 +933,7 @@ module internal SettingsActions =
 
                     if preferencesBusy then
                         rejected "Choice not applied. Retry after the current save."
-                    elif value = current && not defaultDiffers && not pinPermission then
+                    elif unchanged && not defaultDiffers && not pinPermission then
                         closePanel state
                     else
                         let parent, cleanup = closePanel state

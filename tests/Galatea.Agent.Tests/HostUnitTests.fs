@@ -528,6 +528,7 @@ let tests =
                             kind = ProviderErrorKind.RateLimit
                             started = false
                             message = "busy"
+                            retryOverride = None
                             retryAfter = Some(TimeSpan.FromSeconds 61.)
                         }
 

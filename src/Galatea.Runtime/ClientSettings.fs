@@ -107,7 +107,7 @@ module internal ClientSettings =
             "Configuration is too large for a settings reply."
         |> Result.map (fun () -> view)
 
-    let private withReloadNotices (view: SettingsSnapshot) (notices: string list) =
+    let private withNotices (view: SettingsSnapshot) (notices: string list) =
         let empty = { view with notices = None }
 
         if notices.IsEmpty then
@@ -151,6 +151,30 @@ module internal ClientSettings =
                 notices = if included.IsEmpty then None else Some(List.rev included)
             }
 
+    let private effortNotices lookup (saved: HostConfiguration) project =
+        [
+            "$.model", saved.model
+            "$.classifier_model", saved.classifierModel
+            "Project model", project
+        ]
+        |> List.choose (fun (path, binding) ->
+            binding
+            |> Option.bind (fun model ->
+                model.reasoningEffort
+                |> Option.bind (fun effort ->
+                    let levels =
+                        lookup model.definition model.model
+                        |> Option.bind (fun item -> item.available.reasoning_levels)
+
+                    match
+                        ModelRegistry.bindRequest model.kind model.baseUrl model.model (Some effort) false
+                        |> Result.bind (fun resolve -> resolve levels None)
+                    with
+                    | Ok _ -> None
+                    | Error detail ->
+                        Some
+                            $"{path} reasoning_effort '{effort}': {detail} Choose a supported effort or clear the setting.")))
+
     let private apply (config: ConfigDto) section =
         match section with
         | ConfigurationSection.Providers providers -> { config with providers = providers }
@@ -175,18 +199,12 @@ module internal ClientSettings =
         | Error failure -> raise (Galatea.UnixFileStatus.lockException failure)
 
 
-    [<RequireQualifiedAccess>]
-    type DiscoveryIdentity =
-        | ApiKey of ContentDigest
-        | ChatGpt of clientId: string * subject: string
-
-    let apiKeyIdentity =
-        Utf8.encode >> ContentDigest.compute >> DiscoveryIdentity.ApiKey
-
     let private currentIdentity =
         function
         | ProviderDefinition.ApiKey(_, _, source) ->
-            ApiKeyStore.readSource source |> Result.toOption |> Option.map apiKeyIdentity
+            ApiKeyStore.readSource source
+            |> Result.toOption
+            |> Option.map DiscoveryIdentity.ofApiKey
         | ProviderDefinition.ChatGpt(_, path) ->
             ChatGptCredentials.tryRead path
             |> Result.toOption
@@ -206,12 +224,14 @@ module internal ClientSettings =
         let mutable revision = 0L
         let mutable currentVersion = None
 
-        let mutable catalogs: (ProviderDefinition * DiscoveryIdentity * Map<string, int64>) list =
+        let mutable catalogs: (ProviderDefinition * DiscoveryIdentity * Map<string, DiscoveredModel>) list =
             []
 
+        let findCatalog definition =
+            catalogs |> List.tryFind (fun (owner, _, _) -> owner = definition)
+
         let lookup definition slug =
-            let find () =
-                catalogs |> List.tryFind (fun (owner, _, _) -> owner = definition)
+            let find () = findCatalog definition
 
             match Galatea.Sync.withLock gate find with
             | None -> None
@@ -220,12 +240,16 @@ module internal ClientSettings =
 
                 Galatea.Sync.withLock gate (fun () ->
                     find ()
-                    |> Option.bind (fun (_, savedIdentity, windows) ->
+                    |> Option.bind (fun (_, savedIdentity, models) ->
                         if Some savedIdentity = identity then
-                            windows.TryFind slug
+                            models.TryFind slug
                         else
                             catalogs <- catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
                             None))
+
+        let lookupWindow lookup definition slug =
+            lookup definition slug
+            |> Option.bind (fun item -> item.available.context_window)
 
         let publish version next =
             if currentVersion <> Some version then
@@ -259,16 +283,17 @@ module internal ClientSettings =
                         (bytes.Length <= ClientLimits.maxObjectUtf8Bytes)
                         (SettingsWriteError.Refused "Configuration exceeds 1 MiB.")
 
-                let preview =
+                let catalog =
                     if edit.providers = saved.document.providers then
                         lookup
                     else
-                        Config.offlineWindow
+                        fun _ _ -> None
 
                 let version = Config.version bytes
 
                 let! view =
-                    snapshot preview mounts next version None
+                    snapshot (lookupWindow catalog) mounts next version None
+                    |> fun view -> withNotices view (effortNotices catalog next None)
                     |> checkReply
                     |> Result.mapError SettingsWriteError.Refused
 
@@ -308,25 +333,31 @@ module internal ClientSettings =
 
         member internal _.Bindings = bindings
 
-        member _.LookupWindow = lookup
+        member _.LookupModel definition identity slug =
+            Galatea.Sync.withLock gate (fun () ->
+                findCatalog definition
+                |> Option.bind (fun (_, owner, models) -> if owner = identity then models.TryFind slug else None))
+
+        member _.LookupWindow = lookupWindow lookup
+
+        member _.EffortNotices() =
+            effortNotices lookup (Volatile.Read(&current)) None
 
         member _.BeginModelDiscovery(definition: ProviderDefinition) =
             let revision = Galatea.Sync.withLock gate (fun () -> generation)
 
-            fun identity (models: AvailableModel list) ->
-                let windows =
-                    models
-                    |> List.choose (fun model -> model.context_window |> Option.map (fun total -> model.slug, total))
-                    |> Map.ofList
+            fun identity (models: DiscoveredModel list) ->
+                let catalog =
+                    models |> List.map (fun item -> item.available.slug, item) |> Map.ofList
 
                 let observed = currentIdentity definition
 
                 Galatea.Sync.withLock gate (fun () ->
                     if revision = generation && observed = Some identity then
                         let others = catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
-                        catalogs <- (definition, identity, windows) :: List.truncate 31 others)
+                        catalogs <- (definition, identity, catalog) :: List.truncate 31 others)
 
-                models
+                models |> List.map _.available
 
         member _.Current = Volatile.Read(&current)
 
@@ -349,11 +380,16 @@ module internal ClientSettings =
                             return model |> Option.map (fun configured -> fullPath, configured)
                         })
 
-                return! snapshot lookup loadedMcp saved previous (Option.flatten project) |> checkReply
+                let project = Option.flatten project
+                let view = snapshot (lookupWindow lookup) loadedMcp saved previous project
+
+                return!
+                    withNotices view (effortNotices lookup saved (Option.map snd project))
+                    |> checkReply
             }
 
         member _.WithReloadNotices(view, notices) =
-            withReloadNotices view notices |> checkReply
+            withNotices view (defaultArg view.notices [] @ notices) |> checkReply
 
         member _.Update(expectedVersion, sections, loadedMcp) =
             write (fun ((configuration, previous, _) as observed) ->

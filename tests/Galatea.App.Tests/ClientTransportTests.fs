@@ -260,7 +260,7 @@ let tests =
                                         }
                                 ]
 
-                            let bounded = AvailableModel.bounded models
+                            let bounded = AvailableModel.bounded id models
                             Expect.isNonEmpty bounded "first entry fits"
                             Expect.isLessThan bounded.Length models.Length "byte bound takes effect before count"
 

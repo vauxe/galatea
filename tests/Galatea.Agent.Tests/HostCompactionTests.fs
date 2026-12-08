@@ -11,6 +11,18 @@ open HostTestSupport
 
 let private messageText (MessageId id) = id
 
+let private limits window reservedOutput : ContextLimits =
+    {
+        window = window
+        reservedOutput = reservedOutput
+        maxInput = None
+    }
+
+let private withWindow window (config: HostConfig) settings =
+    { config.contextLimits settings with
+        window = window
+    }
+
 let compactionTests =
     [
         testCase "request preview reads the cold prefix, attached branch and queue without changing the next request"
@@ -21,7 +33,7 @@ let compactionTests =
                 fixture (fun config ->
                     { config with
                         instructions = fun _ -> prefix
-                        contextWindow = fun _ -> 12L
+                        contextLimits = withWindow 12L config
                     })
 
             let s = createdIn f (settings PermissionMode.Ask)
@@ -74,9 +86,7 @@ let compactionTests =
             Expect.isFalse second.frozen "read did not freeze"
             Expect.equal second.request.instructions "second" "subsequent cold render observes changes"
 
-            Expect.isTrue
-                (Context.needsCompaction second.contextWindow second.reservedOutput second.estimatedInput)
-                "compaction would be needed"
+            Expect.isTrue (second.estimatedInput >= second.limits.usableInput) "compaction would be needed"
 
             Expect.equal second.cutoff None "read did not pin a cutoff"
             Expect.isFalse second.anchored "stored usage does not install a live anchor"
@@ -138,8 +148,7 @@ let compactionTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            contextWindow = fun _ -> window
-                            reservedOutput = fun _ -> 100L
+                            contextLimits = fun _ -> limits window 100L
                         })
 
                 let s =
@@ -410,8 +419,7 @@ let compactionTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                contextWindow = fun _ -> 1_000L
-                                reservedOutput = fun _ -> 100L
+                                contextLimits = fun _ -> limits 1_000L 100L
                             })
 
                     let s =
@@ -445,7 +453,7 @@ let compactionTests =
                         Host.Start(
                             reopened,
                             { f.config with
-                                contextWindow = fun _ -> window
+                                contextLimits = fun settings -> withWindow window f.config settings
                             }
                         )
 
@@ -504,8 +512,7 @@ let compactionTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            contextWindow = fun _ -> 1_000L
-                            reservedOutput = fun _ -> 100L
+                            contextLimits = fun _ -> limits 1_000L 100L
                         })
 
                 let s =
@@ -618,6 +625,7 @@ let compactionTests =
                         kind = ProviderErrorKind.Other
                         message = "failed summary"
                         started = false
+                        retryOverride = None
                         retryAfter = None
                     }
 
@@ -631,6 +639,7 @@ let compactionTests =
                         kind = ProviderErrorKind.ContextLimit
                         message = "window"
                         started = false
+                        retryOverride = None
                         retryAfter = None
                     }
 
@@ -669,6 +678,7 @@ let compactionFallbackTests =
             kind = ProviderErrorKind.ContextLimit
             message = "window exceeded"
             started = started
+            retryOverride = None
             retryAfter = None
         }
 
@@ -779,7 +789,7 @@ let compactionFallbackTests =
                 use f =
                     fixture (fun config ->
                         { config with
-                            contextWindow = fun _ -> window
+                            contextLimits = fun settings -> withWindow window config settings
                         })
 
                 let root = createdIn f (settings PermissionMode.Ask)
@@ -835,6 +845,7 @@ let compactionFallbackTests =
                         kind = ProviderErrorKind.Unavailable
                         message = "busy"
                         started = false
+                        retryOverride = None
                         retryAfter = None
                     }
 
@@ -900,8 +911,7 @@ let compactionFallbackTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            contextWindow = fun _ -> 1_000L
-                            reservedOutput = fun _ -> 100L
+                            contextLimits = fun _ -> limits 1_000L 100L
                             instructions = fun _ -> instructions
                         })
 
@@ -969,8 +979,7 @@ let compactionFallbackTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            contextWindow = fun _ -> window
-                            reservedOutput = fun _ -> reserved
+                            contextLimits = fun _ -> limits window reserved
                         })
 
                 let s = createdIn f (settings PermissionMode.Ask)
@@ -1153,8 +1162,7 @@ let compactionFallbackTests =
                     fixture (fun c ->
                         { c with
                             instructions = fun _ -> rendered
-                            contextWindow = fun _ -> window
-                            reservedOutput = fun _ -> 0L
+                            contextLimits = fun _ -> limits window 0L
                         })
 
                 let s = createdIn f (settings PermissionMode.Ask)
@@ -1279,8 +1287,7 @@ let compactionFallbackTests =
                     use f =
                         fixture (fun c ->
                             { c with
-                                contextWindow = fun _ -> 1_000L
-                                reservedOutput = fun _ -> 100L
+                                contextLimits = fun _ -> limits 1_000L 100L
                             })
 
                     let s =
@@ -1353,8 +1360,7 @@ let compactionFallbackTests =
                 use f =
                     fixture (fun c ->
                         { c with
-                            contextWindow = fun _ -> 1_000L
-                            reservedOutput = fun _ -> 100L
+                            contextLimits = fun _ -> limits 1_000L 100L
                         })
 
                 let s =

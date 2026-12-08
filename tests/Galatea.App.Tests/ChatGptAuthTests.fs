@@ -703,6 +703,7 @@ let private unitTests =
                                                                         Galatea.Agent.ProviderErrorKind.Authentication
                                                                     message = "refused"
                                                                     started = false
+                                                                    retryOverride = None
                                                                     retryAfter = None
                                                                 },
                                                                 "invalid_grant"
@@ -818,6 +819,7 @@ let private unitTests =
                                                                     kind = Galatea.Agent.ProviderErrorKind.Unavailable
                                                                     message = "unavailable"
                                                                     started = false
+                                                                    retryOverride = None
                                                                     retryAfter = None
                                                                 },
                                                                 "temporarily_unavailable"
@@ -1421,8 +1423,7 @@ let private discoveryTests =
                         let provider = startup.providers["sub"]
                         let learn = state.BeginModelDiscovery provider
 
-                        let identity =
-                            ClientSettings.DiscoveryIdentity.ChatGpt(saved.clientId, saved.subject)
+                        let identity = DiscoveryIdentity.ChatGpt(saved.clientId, saved.subject)
 
                         let model =
                             {
@@ -1437,8 +1438,31 @@ let private discoveryTests =
                             (state.Get(None, []) |> valid).saved.Value.context_window
 
                         Expect.equal (window ()) 500000L "offline product limit"
-                        learn identity [ model ] |> ignore
+
+                        learn
+                            identity
+                            [
+                                {
+                                    available = model
+                                    supportsImages = Some true
+                                }
+                            ]
+                        |> ignore
+
                         Expect.equal (window ()) 780000L "advertised total wins"
+
+                        Expect.equal
+                            (state.LookupModel provider identity model.slug |> Option.bind _.supportsImages)
+                            (Some true)
+                            "image permission follows the account"
+
+                        let wire = JsonCodec.encodeToBytes AvailableModel.codec model |> Utf8.decode
+
+                        Expect.equal
+                            wire
+                            """{"slug":"gpt-6.1-terra","display_name":"Terra","context_window":780000}"""
+                            "existing clients receive the original closed record"
+
                         Expect.isNone (state.LookupWindow provider "GPT-6.1-TERRA") "exact slug required"
 
                         write
@@ -1448,10 +1472,24 @@ let private discoveryTests =
                             }
 
                         Expect.equal (window ()) 500000L "replacement account has no cached window"
+
+                        Expect.isNone
+                            (state.LookupModel provider identity model.slug)
+                            "replacement account inherits no metadata"
+
                         write path saved
                         File.WriteAllText(file, config.Replace("sub", "renamed"))
                         state.Reload() |> valid |> ignore
-                        learn identity [ model ] |> ignore
+
+                        learn
+                            identity
+                            [
+                                {
+                                    available = model
+                                    supportsImages = Some true
+                                }
+                            ]
+                        |> ignore
 
                         Expect.equal
                             (window ())
@@ -1527,7 +1565,7 @@ let private discoveryTests =
                             Task.FromResult(
                                 Ok(
                                     objectOf
-                                        """{"models":[{"slug":"z","display_name":"Zed","visibility":"list"},{"slug":"hidden","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"""
+                                        """{"models":[{"slug":"z","display_name":"Zed","visibility":"list"},{"slug":"hidden","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"},{"slug":"gpt-5.4","display_name":"GPT-5.4","visibility":"list"},{"slug":"gpt-5.6-sol","display_name":"GPT-5.6 Sol","visibility":"list"},{"slug":"gpt-daybreak-red-latest","display_name":"Alias","visibility":"list"}]}"""
                                 )
                             )
 
@@ -1540,8 +1578,16 @@ let private discoveryTests =
                         let! granted = query ()
 
                         Expect.equal
-                            (granted |> Result.map (List.map (fun model -> model.slug, model.display_name)))
-                            (Ok [ "z", "Zed"; "a", "A" ])
+                            (granted
+                             |> Result.map (List.map (fun item -> item.available.slug, item.available.display_name)))
+                            (Ok
+                                [
+                                    "z", "Zed"
+                                    "a", "A"
+                                    "gpt-5.4", "GPT-5.4"
+                                    "gpt-5.6-sol", "GPT-5.6 Sol"
+                                    "gpt-daybreak-red-latest", "Alias"
+                                ])
                             "consent usable in same host"
 
                         write path { saved with subject = "other" }

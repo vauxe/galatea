@@ -65,12 +65,16 @@ module internal AnthropicModels =
             | Some slug ->
                 Ok
                     {
-                        slug = slug
-                        display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
-                        reasoning_levels =
-                            ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.Anthropic) item
-                        context_window = ProviderJson.totalWindow item
-                        default_reasoning_level = None
+                        available =
+                            {
+                                slug = slug
+                                display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
+                                reasoning_levels =
+                                    ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.Anthropic) item
+                                context_window = ProviderJson.totalWindow item
+                                default_reasoning_level = None
+                            }
+                        supportsImages = ProviderJson.supportsImages item
                     }
 
         match ProviderJson.field "data" root with
@@ -78,10 +82,10 @@ module internal AnthropicModels =
             items.EnumerateArray()
             |> Seq.toList
             |> ResultWorkflow.traverse parse
-            |> Result.map AvailableModel.bounded
+            |> Result.map (AvailableModel.bounded _.available)
         | _ -> Error "Expected an Anthropic model list."
 
-    let private readPage (client: HttpClient) (url: string) (apiKey: string) remaining cancellation =
+    let private readPage (client: HttpClient) (url: string) headers remaining cancellation =
         let read root =
             let next =
                 match ProviderJson.field "has_more" root with
@@ -94,14 +98,7 @@ module internal AnthropicModels =
 
         task {
             let! page =
-                ModelDiscovery.getJson
-                    client
-                    prefix
-                    url
-                    [ "x-api-key", apiKey; "anthropic-version", "2023-06-01" ]
-                    remaining
-                    read
-                    cancellation
+                ModelDiscovery.getJson client prefix url headers remaining read cancellation
 
             return
                 page
@@ -110,16 +107,19 @@ module internal AnthropicModels =
         }
 
     let queryModelsWith (client: HttpClient) (baseUrl: string) (apiKey: string) (cancellation: CancellationToken) =
+        let headers = ProviderKinds.apiKeyHeaders ProviderKind.Anthropic baseUrl apiKey
         let url = baseUrl.TrimEnd('/') + "/models?limit=100"
 
         let rec collect token suffix seen remaining models =
             task {
-                let! page = readPage client (url + suffix) apiKey remaining token
+                let! page = readPage client (url + suffix) headers remaining token
 
                 match page with
                 | Error reason -> return Error reason
                 | Ok(items, cursor, budget) ->
-                    let models = AvailableModel.bounded (Seq.append models items) |> List.truncate 200
+                    let models =
+                        AvailableModel.bounded _.available (Seq.append models items)
+                        |> List.truncate 200
 
                     match cursor with
                     | Some id when models.Length < 200 && Set.count seen < 4 && not (Set.contains id seen) ->
@@ -146,8 +146,6 @@ module internal OpenAiModels =
             "dall-e-"
             "omni-moderation-"
             "text-moderation-"
-            "babbage-"
-            "davinci-"
             "gpt-image-"
             "sora-"
             "chatgpt-image-"
@@ -172,12 +170,19 @@ module internal OpenAiModels =
                     |> Seq.choose StrictJson.text
                     |> Seq.exists (fun name ->
                         String.Equals(name, "reasoning", StringComparison.OrdinalIgnoreCase)
+                        || String.Equals(name, "reasoning_effort", StringComparison.OrdinalIgnoreCase)
                         || String.Equals(name, "include_reasoning", StringComparison.OrdinalIgnoreCase))
 
                 if advertisesReasoning then None else Some []
             | _ -> None)
 
-    let parseModels officialOpenAi root =
+    let parseModels endpoint root =
+        let officialOpenAi =
+            ProviderKind.matchesOfficialEndpoint endpoint ProviderKind.OpenAi.defaultBaseUrl
+
+        let gemini =
+            ProviderPresets.officialCompatibleAt (Some endpoint) = Some ProviderPresets.gemini
+
         let parse item =
             let text field =
                 ProviderJson.peekText field item
@@ -185,16 +190,26 @@ module internal OpenAiModels =
 
             text "id"
             |> Option.orElseWith (fun () -> text "slug")
-            |> Option.map (fun slug ->
+            |> Option.map (fun id ->
+                let slug =
+                    if gemini && id.StartsWith("models/", StringComparison.OrdinalIgnoreCase) then
+                        id.Substring("models/".Length)
+                    else
+                        id
+
                 {
-                    slug = slug
-                    display_name =
-                        text "display_name"
-                        |> Option.orElseWith (fun () -> text "name")
-                        |> Option.defaultValue slug
-                    reasoning_levels = reasoning item
-                    context_window = ProviderJson.totalWindow item
-                    default_reasoning_level = ProviderJson.defaultLevel item
+                    available =
+                        {
+                            slug = slug
+                            display_name =
+                                text "display_name"
+                                |> Option.orElseWith (fun () -> text "name")
+                                |> Option.defaultValue slug
+                            reasoning_levels = reasoning item
+                            context_window = ProviderJson.totalWindow item
+                            default_reasoning_level = ProviderJson.defaultLevel item
+                        }
+                    supportsImages = ProviderJson.supportsImages item
                 })
 
         match
@@ -202,32 +217,23 @@ module internal OpenAiModels =
             |> Option.orElseWith (fun () -> ProviderJson.field "models" root)
         with
         | Some items when items.ValueKind = JsonValueKind.Array ->
-            let models = items.EnumerateArray() |> Seq.choose parse
+            let visible model =
+                not officialOpenAi
+                || not (
+                    utilities
+                    |> List.exists (fun prefix ->
+                        model.available.slug.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                )
 
-            let visible =
-                if officialOpenAi then
-                    let starts (slug: string) (prefix: string) =
-                        slug.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-
-                    models
-                    |> Seq.filter (fun model -> not (List.exists (starts model.slug) utilities))
-                    |> Seq.sortBy (fun model ->
-                        let prefixes = [ "gpt-6"; "gpt-5"; "o4"; "o3"; "o1"; "gpt-4" ]
-
-                        prefixes
-                        |> List.tryFindIndex (starts model.slug)
-                        |> Option.defaultValue prefixes.Length,
-                        model.slug)
-                else
-                    models
-
-            Ok(AvailableModel.bounded visible)
+            Ok(
+                items.EnumerateArray()
+                |> Seq.choose parse
+                |> Seq.filter visible
+                |> AvailableModel.bounded _.available
+            )
         | _ -> Error "Expected a model list under data or models."
 
     let queryModelsWith (client: HttpClient) (baseUrl: string) (apiKey: string) (cancellation: CancellationToken) =
-        let official =
-            ProviderKind.matchesOfficialEndpoint baseUrl ProviderKind.OpenAi.defaultBaseUrl
-
         let headers =
             if String.IsNullOrWhiteSpace apiKey then
                 []
@@ -243,7 +249,7 @@ module internal OpenAiModels =
                         (baseUrl.TrimEnd('/') + "/models")
                         headers
                         (4 * 1024 * 1024)
-                        (parseModels official)
+                        (parseModels baseUrl)
                         token
 
                 return page |> Result.bind fst

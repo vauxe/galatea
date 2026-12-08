@@ -1,6 +1,7 @@
 module Galatea.App.ClientSettingsTests
 
 open Galatea.App.Fixtures
+open Galatea.App.Providers
 open Galatea.App.Common
 open System
 open System.IO
@@ -121,14 +122,18 @@ let private integrationTests =
 
                     host.BeginModelDiscovery
                         config.providers["gateway"]
-                        (ClientSettings.apiKeyIdentity "fixture")
+                        (DiscoveryIdentity.ofApiKey "fixture")
                         [
                             {
-                                slug = "custom"
-                                display_name = "Custom"
-                                context_window = Some 512_000L
-                                reasoning_levels = None
-                                default_reasoning_level = None
+                                available =
+                                    {
+                                        slug = "custom"
+                                        display_name = "Custom"
+                                        context_window = Some 512_000L
+                                        reasoning_levels = None
+                                        default_reasoning_level = None
+                                    }
+                                supportsImages = None
                             }
                         ]
                     |> ignore

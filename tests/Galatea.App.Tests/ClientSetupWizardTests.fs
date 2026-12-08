@@ -2610,7 +2610,7 @@ let private unitTests =
                     3, "glm", "https://open.bigmodel.cn/api/paas/v4", "glm-5.4"
                     6, "grok", "https://api.x.ai/v1", "grok-4.7"
                     7, "kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"
-                    8, "qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"
+                    8, "qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"
                 ] do
                 let wizard = pick initial index
 
@@ -2691,7 +2691,7 @@ let private unitTests =
                 Expect.equal (resolvedModelOf customModel form, form.query.Text) ("", "") "custom model starts blank"
             | _ -> failtest "Expected custom model form"
 
-        testCase "Step 4 cycles the rendered OpenAI effort button through six tier styles"
+        testCase "Step 4 cycles the rendered OpenAI effort button through the five public tiers"
         <| fun () ->
             let start =
                 enter initial
@@ -2707,7 +2707,7 @@ let private unitTests =
                 let colors = ResizeArray<Color>()
                 let key = "setup:reasoning"
 
-                for effort in [ "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ] do
+                for effort in [ "medium"; "high"; "xhigh"; "max"; "low" ] do
                     let dispatch msg = wizard <- step msg wizard
 
                     let view = renderScenario palette dispatch wizard 29 42 SetupWizardView.Compact None
@@ -2734,7 +2734,7 @@ let private unitTests =
                     Galatea.App.ClientConfigTestFixture.press "Right" button
 
                 if background.IsSome then
-                    Expect.equal (colors |> Seq.distinct |> Seq.length) 6 "every focused tier changes color"
+                    Expect.equal (colors |> Seq.distinct |> Seq.length) 5 "every focused tier changes color"
 
         testCase "Step 4 resolves real tiers, carries edits across models and saves the selected level"
         <| fun () ->
@@ -2762,10 +2762,11 @@ let private unitTests =
 
             for preset, preferred in
                 [
-                    ProviderPresets.openAi, "low"
-                    ProviderPresets.kimi, "max"
-                    ProviderPresets.glm, "max"
-                    ProviderPresets.deepSeek, "high"
+                    ProviderPresets.openAi, Some "medium"
+                    ProviderPresets.kimi, Some "max"
+                    ProviderPresets.glm, Some "max"
+                    ProviderPresets.deepSeek, Some "high"
+                    ProviderPresets.qwen, None
                 ] do
                 let untouched =
                     enter initial
@@ -2775,7 +2776,13 @@ let private unitTests =
                     |> step Msg.Advance
 
                 let dto = saved untouched
-                Expect.equal (Some dto.model, dto.reasoning_effort) (preset.model, Some preferred) "untouched starter"
+                Expect.equal (Some dto.model, dto.reasoning_effort) (preset.model, preferred) "untouched starter"
+
+                if preset = ProviderPresets.qwen then
+                    let off = step (Msg.CycleReasoning 1) untouched
+                    Expect.stringContains (shown off) "Reasoning ‹ none ›" "visible thinking switch"
+                    Expect.equal (saved off).reasoning_effort (Some "none") "explicitly disabled"
+                    Expect.isNone (saved (step (Msg.CycleReasoning 1) off)).reasoning_effort "restores provider default"
 
             let discoveryId =
                 match wizard.step with
@@ -2792,6 +2799,7 @@ let private unitTests =
             let models =
                 Galatea.App.Providers.AnthropicModels.parseModels response.RootElement
                 |> Result.defaultWith failtest
+                |> List.map _.available
 
             Expect.equal
                 (saved (step (Msg.ModelsLoaded(discoveryId, Ok models)) wizard)).reasoning_effort

@@ -21,12 +21,7 @@ module internal HostModel =
                 let! result = charge (fun () -> model.stream request emit cancellation)
 
                 match result, delays with
-                | Error({ retryAfter = Some wait } as error), _ when
-                    wait > Loop.retryBudget
-                    && not error.started
-                    && (error.kind = ProviderErrorKind.RateLimit
-                        || error.kind = ProviderErrorKind.Unavailable)
-                    ->
+                | Error({ retryAfter = Some wait } as error), _ when wait > Loop.retryBudget && error.canRetry ->
                     return
                         Error
                             { error with
@@ -169,10 +164,8 @@ module internal HostModel =
                 }
 
             if
-                Context.needsCompaction
-                    (config.contextWindow current.settings)
-                    (config.reservedOutput current.settings)
-                    (Context.estimate view request)
+                Context.estimate view request
+                >= (config.contextLimits current.settings).usableInput
             then
                 return Error "The side question exceeds the Session context window."
             else

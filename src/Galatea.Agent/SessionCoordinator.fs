@@ -460,6 +460,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
                             kind = ProviderErrorKind.Unavailable
                             started = true
                             message = reason
+                            retryOverride = None
                             retryAfter = None
                         }
             | Ok lease ->

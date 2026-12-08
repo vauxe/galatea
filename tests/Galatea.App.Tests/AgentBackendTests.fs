@@ -5035,6 +5035,49 @@ let private e2eTests =
                                 Expect.equal second "A Skill did not load." "second notice"
                             }))
 
+            testCaseTask "saved model effort mismatches reach the client before any turn"
+            <| fun () ->
+                Fixtures.withDirectory "agent-backend-effort-notices" (fun directory ->
+                    let config =
+                        """{"providers":{"qwen":{"kind":"openai-compat","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","key_env":"FIXTURE"},"glm":{"kind":"openai-compat","base_url":"https://open.bigmodel.cn/api/paas/v4","key_env":"FIXTURE"}},"model":{"provider":"qwen","model":"qwen3.7-plus","reasoning_effort":"medium"},"classifier_model":{"provider":"glm","model":"glm-4.7","reasoning_effort":"high"}}"""
+
+                    File.WriteAllText(Config.configurationPath directory, config)
+
+                    backend directory (FakeModel()) (fun client _ ->
+                        task {
+                            let notice (path: string) =
+                                client.WaitFor(
+                                    (function
+                                    | ServerFrame.Event(HostEvent.StartupNotice(_, _, text)) when
+                                        text.StartsWith(path, StringComparison.Ordinal)
+                                        ->
+                                        Some text
+                                    | _ -> None),
+                                    "startup model effort notice"
+                                )
+
+                            let! main = notice "$.model "
+                            let! classifier = notice "$.classifier_model "
+                            Expect.stringContains main "reasoning_effort 'medium'" "names the saved main effort"
+
+                            Expect.stringContains
+                                main
+                                "qwen3.7-plus supports only disabling thinking"
+                                "main correction"
+
+                            Expect.stringContains
+                                classifier
+                                "reasoning_effort 'high'"
+                                "names the saved classifier effort"
+
+                            Expect.stringContains
+                                classifier
+                                "glm-4.7 does not support reasoning_effort"
+                                "classifier correction"
+
+                            Expect.stringContains main "clear the setting" "actionable warning"
+                        }))
+
             testCaseTask "fresh and compacted context estimates include Session instructions and offered tools"
             <| fun () ->
                 let model = FakeModel()

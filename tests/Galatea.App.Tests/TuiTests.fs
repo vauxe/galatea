@@ -17,6 +17,25 @@ open Galatea.App.ClientTransitionFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
+let private modelPickerWithoutEffort state =
+    let settings = SettingsFixtures.defaults
+
+    state
+    |> PanelRouter.openPanel (PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get)
+    |> QueryResponseFixtures.configured settings
+    |> ClientState.cacheModels
+        (Some settings)
+        "openai"
+        [
+            {
+                slug = "gpt-5.4-mini"
+                display_name = "GPT-5.4 mini"
+                reasoning_levels = Some []
+                context_window = None
+                default_reasoning_level = None
+            }
+        ]
+
 let private exchange (connection: IClientConnection) maximumBytes json (cancellation: CancellationToken) =
     task {
         match Protocol.decode maximumBytes json with
@@ -901,18 +920,15 @@ let tests =
                                 (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                 (ClientState.create "/tmp" "main")
 
-                        let picker =
-                            bound
-                            |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                            |> QueryResponseFixtures.configured SettingsFixtures.defaults
+                        let picker = modelPickerWithoutEffort bound
 
                         for start, action, model, effort in
                             [
                                 bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
                                 bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
                                 picker,
-                                ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")),
-                                Some "gpt-4o",
+                                ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-5.4-mini")),
+                                Some "gpt-5.4-mini",
                                 Some None
                             ] do
                             let _, effects = act action start
@@ -1192,14 +1208,13 @@ let tests =
                             (Some "max")
                             "first message carries explicit effort"
 
-                        let picker =
-                            explicit
-                            |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                            |> QueryResponseFixtures.configured SettingsFixtures.defaults
+                        let picker = modelPickerWithoutEffort explicit
 
                         let cleared, _ =
                             act
-                                (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")))
+                                (ClientAction.ModelPicker(
+                                    ModelPickerAction.ApplyProvider(Some "openai", "gpt-5.4-mini")
+                                ))
                                 picker
 
                         Expect.isNone (QueryResponseFixtures.effort cleared) "non-reasoning model clears project effort"

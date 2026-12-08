@@ -29,25 +29,20 @@ module ModelReasoning =
         |> Option.orElseWith (fun () -> List.tryHead levels)
 
     let resolve liveLevels liveDefault kind endpoint (model: string) =
-        let known () =
-            ModelRegistry.reasoning kind endpoint model
+        match ModelRegistry.reasoning kind endpoint model, liveLevels with
+        | (ReasoningSupport.Supported(_, "default") as known), Some []
+        | known, None -> known
+        | known, Some raw ->
+            let levels = sanitizeLevels raw
 
-        match liveLevels with
-        | None -> known ()
-        | Some raw ->
-            match sanitizeLevels raw with
-            | [] -> ReasoningSupport.Unsupported
-            | levels ->
-                let preferred =
-                    liveDefault
-                    |> Option.orElseWith (fun () ->
-                        match known () with
-                        | ReasoningSupport.Supported(_, preferred) -> Some preferred
-                        | _ -> None)
+            let preferred =
+                match known with
+                | ReasoningSupport.Supported(_, preferred) -> liveDefault |> Option.orElse (Some preferred)
+                | _ -> liveDefault
 
-                match chooseDefault levels preferred with
-                | Some level -> ReasoningSupport.Supported(levels, level)
-                | None -> ReasoningSupport.Unsupported
+            chooseDefault levels preferred
+            |> Option.map (fun level -> ReasoningSupport.Supported(levels, level))
+            |> Option.defaultValue ReasoningSupport.Unsupported
 
 type AvailableModel =
     {
@@ -75,7 +70,7 @@ module AvailableModel =
         |> JsonCodec.opt "default_reasoning_level" JsonCodec.string _.default_reasoning_level
         |> JsonCodec.objectCodec
 
-    let bounded models =
+    let bounded (project: 'a -> AvailableModel) (models: 'a seq) =
         let valid limit value =
             not (String.IsNullOrWhiteSpace value || Seq.exists Char.IsControl value)
             && Encoding.UTF8.GetByteCount value <= limit
@@ -83,12 +78,14 @@ module AvailableModel =
         let mutable usedBytes = 2
 
         models
-        |> Seq.filter (fun model -> valid 256 model.slug && valid 512 model.display_name)
-        |> Seq.distinctBy _.slug
+        |> Seq.filter (fun item ->
+            let model = project item
+            valid 256 model.slug && valid 512 model.display_name)
+        |> Seq.distinctBy (fun item -> (project item).slug)
         |> Seq.truncate 1000
-        |> Seq.takeWhile (fun model ->
+        |> Seq.takeWhile (fun item ->
             // Reserve room for the IPC envelope using the escaped model payload size.
-            usedBytes <- usedBytes + 1 + (JsonCodec.encodeToBytes codec model).Length
+            usedBytes <- usedBytes + 1 + (JsonCodec.encodeToBytes codec (project item)).Length
             usedBytes <= 768 * 1024)
         |> Seq.toList
 

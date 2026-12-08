@@ -361,7 +361,17 @@ let private run setupOnly () =
         try
             use backend = new PtyBackend(agent)
             let launch = if setupOnly then startClientWith [] else startClient
-            let childPid, masterFd = launch repository agent Map.empty
+            // This journey exercises offline starter metadata and uses a synthetic API key.
+            let offlineDiscovery =
+                Map.ofList
+                    [
+                        "https_proxy", "http://127.0.0.1:1"
+                        "HTTPS_PROXY", "http://127.0.0.1:1"
+                        "no_proxy", "localhost,127.0.0.1"
+                        "NO_PROXY", "localhost,127.0.0.1"
+                    ]
+
+            let childPid, masterFd = launch repository agent offlineDiscovery
             pid <- childPid
             master <- masterFd
             let requests = backend.Requests
@@ -620,15 +630,15 @@ let private run setupOnly () =
                 write "\r"
                 until (fun () -> screen.Contains "Paste API key") "re-enter credentials"
                 write (paste + "\r")
-                until (fun () -> screen.Contains "Reasoning ‹ low ›") "real default effort on re-entry"
+                until (fun () -> screen.Contains "Reasoning ‹ medium ›") "real default effort on re-entry"
                 write "\t\u001b[C"
-                until (fun () -> screen.Contains "Reasoning ‹ medium ›") "Right steps the focused effort"
+                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Right steps the focused effort"
                 write " "
-                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Space cycles effort"
+                until (fun () -> screen.Contains "Reasoning ‹ xhigh ›") "Space cycles effort"
                 write "\u001b[D"
-                until (fun () -> screen.Contains "Reasoning ‹ medium ›") "Left returns to medium"
+                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Left returns to high"
                 write "\r"
-                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Enter cycles the focused effort"
+                until (fun () -> screen.Contains "Reasoning ‹ xhigh ›") "Enter cycles the focused effort"
                 write "\u0013"
                 let save = nextRequest ()
 
@@ -646,7 +656,7 @@ let private run setupOnly () =
                     | other -> failtestf "Expected versioned setup save: %O" other
 
                 let provider = saved.config.providers.Value["openai"]
-                Expect.equal saved.config.model.Value.reasoning_effort (Some "high") "wizard saves the selected effort"
+                Expect.equal saved.config.model.Value.reasoning_effort (Some "xhigh") "wizard saves the selected effort"
                 Expect.isNone provider.key_env "setup selects the local key"
                 let path = provider.key_file.Value
                 Expect.equal (Path.GetDirectoryName path) (Path.Combine(agent, "keys")) "private key directory"

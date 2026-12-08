@@ -18,6 +18,16 @@ type ModelRequest =
         messages: Message list
     }
 
+type ContextLimits =
+    {
+        window: int64
+        reservedOutput: int64
+        maxInput: int64 option
+    }
+
+    member this.usableInput =
+        min (defaultArg this.maxInput this.window) (max 0L (this.window - this.reservedOutput))
+
 type ContextConsumer =
     {
         kind: string
@@ -112,8 +122,7 @@ type RequestPreview =
         summaryBoundary: MessageId option
         queuedInputs: Message list
         suspended: bool
-        contextWindow: int64
-        reservedOutput: int64
+        limits: ContextLimits
         estimatedInput: int64
         anchored: bool
         cacheSummary: CacheAuditSummary
@@ -403,7 +412,7 @@ module Context =
     let internal estimateInput anchor instructionLength tools messages =
         estimateWithAnchor anchor instructionLength tools messages |> fst
 
-    let internal summaryCapacity window reserved instructions tools (first: Message) trailing =
+    let internal summaryCapacity usableInput instructions tools (first: Message) trailing =
         let empty =
             { first with
                 body = MessageBody.Summary ""
@@ -412,7 +421,7 @@ module Context =
         let baseline =
             estimateInput None (String.length instructions) tools (empty :: trailing)
 
-        (window - reserved - baseline - 1L) * charsPerToken
+        (usableInput - baseline - 1L) * charsPerToken
 
     let estimate anchor (request: ModelRequest) =
         estimateInput anchor request.instructions.Length request.tools request.messages
@@ -425,8 +434,7 @@ module Context =
         frozen
         queued
         suspended
-        window
-        reserved
+        limits
         branch
         =
         let estimated, anchored =
@@ -457,8 +465,7 @@ module Context =
                     | _ -> None)
             queuedInputs = queued
             suspended = suspended
-            contextWindow = window
-            reservedOutput = reserved
+            limits = limits
             estimatedInput = estimated
             anchored = anchored
             cacheSummary = summary
@@ -532,9 +539,9 @@ module Context =
                 | _ -> ()
 
         {
-            contextWindow = preview.contextWindow
-            reservedOutput = preview.reservedOutput
-            usableWindow = max 0L (preview.contextWindow - preview.reservedOutput)
+            contextWindow = preview.limits.window
+            reservedOutput = preview.limits.reservedOutput
+            usableWindow = preview.limits.usableInput
             estimatedInput = preview.estimatedInput
             anchoredToReported = preview.anchored
             systemInstructionsTokens = charsToTokens (int64 preview.request.instructions.Length)
@@ -550,7 +557,3 @@ module Context =
             spent = preview.session.spent
             topConsumers = top
         }
-
-    /// Compact when the request plus the reserved output would reach the context window.
-    let needsCompaction (window: int64) (reservedOutput: int64) (estimatedInput: int64) =
-        estimatedInput + reservedOutput >= window

@@ -164,15 +164,11 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let retryBudget = TimeSpan.FromSeconds 60.
 
     /// The delay before retrying a failed request, or None when it must not be retried.
-    /// Only rate limits and outages that did not start generation are retried.
     let retryWait (error: ProviderError) (delay: TimeSpan) =
-        match error.kind with
-        | ProviderErrorKind.RateLimit
-        | ProviderErrorKind.Unavailable when not error.started ->
-            match error.retryAfter with
-            | Some after when after > retryBudget -> None
-            | after -> Some(max (min retryBudget delay) (defaultArg after TimeSpan.Zero))
-        | _ -> None
+        match error.retryAfter with
+        | _ when not error.canRetry -> None
+        | Some after when after > retryBudget -> None
+        | after -> Some(max (min retryBudget delay) (defaultArg after TimeSpan.Zero))
 
     let jitteredRetryWait sample (error: ProviderError) delay =
         let jittered =

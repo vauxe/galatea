@@ -20,14 +20,14 @@ module internal ChatDialect =
                     "image_url", node [ "url", Blocks.dataUrl mediaType data; "detail", text detail ]
                 ]
 
-    let private userMessage blocks : RequestPayload =
-        let content =
-            if Blocks.hasImage blocks then
-                blocks |> List.map chatBlock |> array
-            else
-                text (Blocks.joinedText blocks)
+    let private messageContent blocks =
+        if Blocks.hasImage blocks then
+            blocks |> List.map chatBlock |> array
+        else
+            text (Blocks.joinedText blocks)
 
-        node [ "role", text "user"; "content", content ]
+    let private userMessage blocks : RequestPayload =
+        node [ "role", text "user"; "content", messageContent blocks ]
 
     let private assistant (model: RequestModel) (turn: AssistantTurn) : RequestPayload =
         let replay =
@@ -75,7 +75,7 @@ module internal ChatDialect =
             images: Block list
         }
 
-    /// Chat tool messages carry text only; their images follow in one user message after the results.
+    /// Endpoints with text-only tool messages receive their images in a user message after the results.
     let private flush (rendering: Rendering) =
         match rendering.images with
         | [] -> rendering
@@ -85,21 +85,25 @@ module internal ChatDialect =
                 images = []
             }
 
-    let private add (model: RequestModel) images (rendering: Rendering) (message: Message) =
+    let private add (model: RequestModel) images toolImages (rendering: Rendering) (message: Message) =
         match message.body with
         | MessageBody.Result(callId, reply) ->
-            let blocks = Blocks.ofReply model.imageDetail images message.session reply
+            let blocks = Blocks.ofReply model.imageInput images message.session reply
 
             let tool =
                 node
                     [
                         "role", text "tool"
                         "tool_call_id", text callId
-                        "content", text (Blocks.joinedText blocks)
+                        "content",
+                        (if toolImages then
+                             messageContent blocks
+                         else
+                             text (Blocks.joinedText blocks))
                     ]
 
             let pending =
-                if Blocks.hasImage blocks then
+                if not toolImages && Blocks.hasImage blocks then
                     List.rev (Block.Text("Images from tool call " + callId + ":") :: blocks)
                 else
                     []
@@ -113,7 +117,7 @@ module internal ChatDialect =
         | MessageBody.Notice _ ->
             let flushed = flush rendering
 
-            match Blocks.ofInput model.imageDetail images message.session message.body with
+            match Blocks.ofInput model.imageInput images message.session message.body with
             | Some blocks ->
                 { flushed with
                     messages = userMessage blocks :: flushed.messages
@@ -126,7 +130,12 @@ module internal ChatDialect =
                 messages = assistant model turn :: flushed.messages
             }
 
+    let private isDeepSeek (model: RequestModel) =
+        ProviderPresets.officialCompatibleAt (Some model.configuration.baseUrl) = Some ProviderPresets.deepSeek
+
     let render (model: RequestModel) (images: Images) (request: ModelRequest) =
+        let deepSeek = isDeepSeek model
+
         let instructions =
             [
                 if not (String.IsNullOrWhiteSpace request.instructions) then
@@ -135,7 +144,7 @@ module internal ChatDialect =
 
         let rendered =
             request.messages
-            |> List.fold (add model images) { messages = []; images = [] }
+            |> List.fold (add model images deepSeek) { messages = []; images = [] }
             |> flush
 
         let tools =
@@ -165,21 +174,47 @@ module internal ChatDialect =
                 "stream_options", node [ "include_usage", boolean true ]
                 if not tools.IsEmpty then
                     "tools", array tools
-                match model.effort with
-                | Some effort -> "reasoning_effort", text effort
-                | None -> ()
+                match model.reasoning with
+                | RequestReasoning.ThinkingDisabled -> "enable_thinking", boolean false
+                | RequestReasoning.Effort(Some "none") when deepSeek -> "thinking", node [ "type", text "disabled" ]
+                | RequestReasoning.Effort(Some effort) -> "reasoning_effort", text effort
+                | RequestReasoning.Effort None -> ()
             ]
 
-    /// `prompt_tokens` counts all input tokens, including cached ones.
-    let private mergeUsage (prior: Usage) root =
+    type TokenCounts =
+        {
+            prompt: int64 option
+            completion: int64 option
+            total: int64 option
+            cacheRead: int64
+            cacheWrite: int64
+        }
+
+        member this.HasCounts =
+            this.prompt.IsSome && (this.completion.IsSome || this.total.IsSome)
+
+    let private noCounts =
+        {
+            prompt = None
+            completion = None
+            total = None
+            cacheRead = 0L
+            cacheWrite = 0L
+        }
+
+    let private mergeUsage prior root =
         Json.present "usage" root
         |> Option.map (fun value ->
             let detail name =
                 Json.present "prompt_tokens_details" value |> Option.bind (Json.count name)
 
+            let count name previous =
+                Json.count name value |> Option.orElse previous
+
             {
-                input = Json.count "prompt_tokens" value |> Option.defaultValue prior.input
-                output = Json.count "completion_tokens" value |> Option.defaultValue prior.output
+                prompt = count "prompt_tokens" prior.prompt
+                completion = count "completion_tokens" prior.completion
+                total = count "total_tokens" prior.total
                 cacheRead =
                     detail "cached_tokens"
                     |> Option.orElseWith (fun () -> Json.count "prompt_cache_hit_tokens" value)
@@ -187,6 +222,25 @@ module internal ChatDialect =
                 cacheWrite = detail "cache_write_tokens" |> Option.defaultValue prior.cacheWrite
             })
         |> Option.defaultValue prior
+
+    let private usage (model: RequestModel) (counts: TokenCounts) : Usage =
+        let output =
+            match counts.total, counts.prompt with
+            | Some total, Some prompt when
+                total >= prompt
+                && (counts.completion.IsNone
+                    || ProviderPresets.officialCompatibleAt (Some model.configuration.baseUrl) =
+                        Some ProviderPresets.grok)
+                ->
+                total - prompt
+            | _ -> defaultArg counts.completion 0L
+
+        {
+            input = defaultArg counts.prompt 0L
+            output = output
+            cacheRead = counts.cacheRead
+            cacheWrite = counts.cacheWrite
+        }
 
     let private allowsCalls =
         function
@@ -289,7 +343,15 @@ module internal ChatDialect =
                     (fun acc call -> addCall (messageCall call) (ChatReplay.extraContent call) acc)
                     (TurnAccumulator.empty, Map.empty)
 
-            return turn model parts reasoning (ChatReplay.extraContent message) finish (mergeUsage Usage.zero root) acc
+            return
+                turn
+                    model
+                    parts
+                    reasoning
+                    (ChatReplay.extraContent message)
+                    finish
+                    (mergeUsage (mergeUsage noCounts choice) root |> usage model)
+                    acc
         }
 
     /// One streamed tool call. `arguments` holds fragments newest first.
@@ -313,7 +375,8 @@ module internal ChatDialect =
             calls: Map<int, ToolParts>
             messageExtra: JsonElement option
             stop: string option
-            usage: Usage
+            usage: TokenCounts
+            usageTrailer: bool
             complete: AssistantTurn option
         }
 
@@ -325,7 +388,8 @@ module internal ChatDialect =
             calls = Map.empty
             messageExtra = None
             stop = None
-            usage = Usage.zero
+            usage = noCounts
+            usageTrailer = false
             complete = None
         }
 
@@ -510,11 +574,10 @@ module internal ChatDialect =
                 let! complete = decode model event
                 return { state with complete = Some complete }, []
             else
-                let observed = mergeUsage state.usage event
                 do! ProviderErrors.check event
                 let! choices = Json.optItems "choices" event
 
-                return!
+                let! next, deltas =
                     choices
                     |> List.fold
                         (fun acc choice ->
@@ -522,13 +585,50 @@ module internal ChatDialect =
                             |> Result.bind (fun (current, deltas) ->
                                 choiceDelta current choice
                                 |> Result.map (fun (next, more) -> next, deltas @ more)))
-                        (Ok({ state with usage = observed }, []))
+                        (Ok(state, []))
+
+                let choice =
+                    choices |> List.tryFind (fun choice -> Json.count "index" choice = Some 0L)
+
+                let observed =
+                    choice
+                    |> Option.map (mergeUsage state.usage)
+                    |> Option.defaultValue state.usage
+                    |> fun counts -> mergeUsage counts event
+
+                let usagePresent =
+                    (Json.present "usage" event).IsSome
+                    || (choice |> Option.bind (Json.present "usage")).IsSome
+
+                return
+                    { next with
+                        usage = observed
+                        usageTrailer = state.usageTrailer || (next.stop.IsSome && usagePresent && observed.HasCounts)
+                    },
+                    deltas
         }
 
-    let finish (model: RequestModel) (state: State) =
+    let finish (model: RequestModel) ending (state: State) =
+        let vendor = ProviderPresets.officialCompatibleAt (Some model.configuration.baseUrl)
+
+        let expectsUsage =
+            model.configuration.isDefaultEndpoint
+            || vendor
+               |> Option.exists (fun v ->
+                   v = ProviderPresets.deepSeek
+                   || v = ProviderPresets.qwen
+                   || v = ProviderPresets.kimi
+                   || v = ProviderPresets.grok)
+
+        let expectsDone = expectsUsage || vendor = Some ProviderPresets.glm
+
         match state.complete, state.stop with
         | Some complete, _ -> Ok complete
         | None, None -> Error(Fault.malformed "Chat stream ended without a finish reason.")
+        | None, Some _ when expectsDone && ending <> StreamEnd.Done ->
+            Error(Fault.malformed "Chat stream ended before [DONE].")
+        | None, Some _ when expectsUsage && not state.usageTrailer ->
+            Error(Fault.malformed "Chat stream ended without the requested usage trailer.")
         | None, Some reason ->
             let joined values = values |> List.rev |> String.concat ""
 
@@ -558,4 +658,4 @@ module internal ChatDialect =
             let reasoning =
                 state.reasoning |> List.tryHead |> Option.map (fun _ -> joined state.reasoning)
 
-            Ok(turn model parts reasoning state.messageExtra reason state.usage acc)
+            Ok(turn model parts reasoning state.messageExtra reason (usage model state.usage) acc)

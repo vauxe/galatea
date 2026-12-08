@@ -739,7 +739,9 @@ module SetupWizard =
             | _ -> saved
 
         { form with
-            reasoningEffort = AvailableModels.reconcileEffort support true current
+            reasoningEffort =
+                AvailableModels.reconcileEffort support true current
+                |> Option.filter ModelReasoning.isEffort
         }
 
     let modelBadge data state credential slug =
@@ -1508,6 +1510,7 @@ module SetupWizard =
             | ReasoningSupport.Supported(levels, preferred) ->
                 let value =
                     ChoicePicker.cycleChoice levels (defaultArg form.reasoningEffort preferred) delta
+                    |> Option.filter ModelReasoning.isEffort
 
                 keepStep (
                     Model

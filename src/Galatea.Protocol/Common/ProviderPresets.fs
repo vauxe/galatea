@@ -55,6 +55,12 @@ module ProviderPresets =
     let deepSeek =
         compatiblePreset "deepseek" "DeepSeek" "https://api.deepseek.com/v1" "DEEPSEEK_API_KEY" "deepseek-flash"
 
+    let internal deepSeekMessagesBase = "https://api.deepseek.com/anthropic"
+
+    let internal isDeepSeekMessages endpoint =
+        let matches = ProviderKind.matchesOfficialEndpoint endpoint
+        matches deepSeekMessagesBase || matches (deepSeekMessagesBase + "/v1")
+
     let gemini =
         compatiblePreset
             "gemini"
@@ -69,7 +75,7 @@ module ProviderPresets =
             "Qwen"
             "https://dashscope.aliyuncs.com/compatible-mode/v1"
             "DASHSCOPE_API_KEY"
-            "qwen-plus"
+            "qwen3.7-plus"
 
     let kimi =
         compatiblePreset "kimi" "Kimi" "https://api.moonshot.cn/v1" "MOONSHOT_API_KEY" "kimi-k3.1-pro"
@@ -108,6 +114,25 @@ module ProviderPresets =
         else
             None
 
+    let private qwenWorkspace (endpoint: string) =
+        match Uri.TryCreate(endpoint, UriKind.Absolute) with
+        | true, NonNull uri when
+            uri.Scheme = "https"
+            && uri.IsDefaultPort
+            && uri.UserInfo = ""
+            && uri.Query = ""
+            && uri.Fragment = ""
+            && uri.AbsolutePath.TrimEnd('/') = "/compatible-mode/v1"
+            ->
+            match uri.Host.Split('.') with
+            | [| workspace
+                 ("cn-beijing" | "ap-southeast-1" | "us-east-1" | "eu-central-1" | "ap-northeast-1" | "cn-hongkong")
+                 "maas"
+                 "aliyuncs"
+                 "com" |] -> workspace.Length > 0
+            | _ -> false
+        | _ -> false
+
     let officialCompatibleAt (endpoint: string option) =
         endpoint
         |> Option.bind (fun url ->
@@ -116,7 +141,12 @@ module ProviderPresets =
             officialCompatible
             |> List.tryFind (fun preset ->
                 Option.exists matches preset.baseUrl
-                || Option.exists matches (internationalEndpoint preset)))
+                || Option.exists matches (internationalEndpoint preset)
+                || (preset = qwen
+                    && (matches "https://dashscope-us.aliyuncs.com/compatible-mode/v1"
+                        || matches "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1"
+                        || qwenWorkspace url))
+                || (preset = deepSeek && matches "https://api.deepseek.com")))
 
     let savedCompatible name endpoint =
         officialCompatibleAt endpoint

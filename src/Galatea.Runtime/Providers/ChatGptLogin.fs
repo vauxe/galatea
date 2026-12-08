@@ -549,17 +549,21 @@ module internal ChatGptLogin =
                             return
                                 Some
                                     {
-                                        slug = slug
-                                        display_name = name
-                                        reasoning_levels = ProviderJson.advertisedLevels model
-                                        context_window = ProviderJson.totalWindow model
-                                        default_reasoning_level = ProviderJson.defaultLevel model
+                                        available =
+                                            {
+                                                slug = slug
+                                                display_name = name
+                                                reasoning_levels = ProviderJson.advertisedLevels model
+                                                context_window = ProviderJson.totalWindow model
+                                                default_reasoning_level = ProviderJson.defaultLevel model
+                                            }
+                                        supportsImages = ProviderJson.supportsImages model
                                     }
                         else
                             return None
                     })
 
-            return List.choose id visible |> AvailableModel.bounded
+            return visible |> Seq.choose id |> AvailableModel.bounded _.available
         }
 
     let queryModelsWith getJson (source: ChatGptAuth.Source) cancellation =
@@ -585,5 +589,7 @@ module internal ChatGptLogin =
 
             match source with
             | Error error -> return Error error
-            | Ok source -> return! queryModels source cancellation
+            | Ok source ->
+                let! discovered = queryModels source cancellation
+                return discovered |> Result.map (List.map _.available)
         }

@@ -91,15 +91,31 @@ let private request model bodies : ModelRequest =
 
 let private fixtureScope = String('a', 64)
 
+let private resolveRequest kind endpoint slug effort tools levels images =
+    ModelRegistry.bindRequest kind endpoint slug effort tools
+    |> Result.bind (fun resolve -> resolve levels images)
+
+let private resolveModel (config: ProviderConfiguration) (settings: Settings) scope =
+    let slug = RequestModel.effectiveModel config settings
+
+    let inputs =
+        resolveRequest config.kind config.baseUrl slug settings.effort false None None
+        |> Result.defaultWith failtest
+
+    RequestModel.resolve inputs config slug scope
+
 let private resolved kind model =
-    RequestModel.resolve (configuration kind "http://provider.invalid") (settings model) fixtureScope
+    resolveModel (configuration kind "http://provider.invalid") (settings model) fixtureScope
 
 let private noFiles (_: SessionId) (_: FileRef) : Stream = failwith "no files in this fixture"
 
 let private testScopeKey = Some(Array.create 32 0x5auy)
 
+let private scopeWithCatalog lookup transport =
+    ProviderScope.createAdapter lookup (fun () -> testScopeKey) false transport
+
 let private scopeWithTransport transport =
-    ProviderScope.createAdapter (fun () -> testScopeKey) false transport
+    scopeWithCatalog (fun _ _ -> None) transport
 
 let private scopeWithSource config createSource =
     scopeWithTransport ProviderHttpStream.read config noFiles (RegistrationSources createSource)
@@ -132,7 +148,9 @@ let private decoded (result: Result<'a, Fault>) =
     | Error failure -> failtestf "unexpected decoding failure: %s" failure.message
 
 let private renderMessages model images request =
-    MessagesDialect.render model images request |> decoded
+    MessagesDialect.prepare model images request
+    |> decoded
+    |> fun (_, _, body) -> body
 
 let private element (value: string) = Json.parse value |> decoded
 
@@ -147,6 +165,9 @@ let private str (value: JsonNode | null) = (nonNull value).GetValue<string>()
 
 let private user value =
     MessageBody.Input(Source.User, [ Part.Text value ])
+
+let private toolResult callId parts =
+    MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned parts))
 
 let private emptyTurn model : AssistantTurn =
     {
@@ -188,7 +209,7 @@ let private continuation model (turn: AssistantTurn) =
         [
             user "calculate"
             MessageBody.Assistant turn
-            MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned [ Part.Text "1" ]))
+            toolResult "call_1" [ Part.Text "1" ]
             user "explain"
         ]
 
@@ -556,20 +577,17 @@ let private renderingTests =
                         }
                     ]
 
-                for kind, render in
+                for kind, render, id in
                     [
-                        ProviderKind.OpenAi, ResponsesDialect.render
-                        ProviderKind.Anthropic, renderMessages
+                        ProviderKind.OpenAi, ResponsesDialect.render, "gpt-5.4-mini"
+                        ProviderKind.Anthropic, renderMessages, "claude-sonnet-4-6"
                     ] do
                     let model =
-                        RequestModel.resolve
-                            (configuration kind kind.defaultBaseUrl)
-                            (settings "fixture-model")
-                            fixtureScope
+                        resolveModel (configuration kind kind.defaultBaseUrl) (settings id) fixtureScope
 
                     let requestWith part =
                         { request
-                              "fixture-model"
+                              id
                               [
                                   user "plan"
                                   assistant
@@ -597,7 +615,7 @@ let private renderingTests =
             testCase "Responses settings select model and effort, and tools are strict when eligible"
             <| fun () ->
                 let model =
-                    RequestModel.resolve
+                    resolveModel
                         (configuration ProviderKind.OpenAi "http://provider.invalid")
                         { settings "other-model" with
                             effort = Some "high"
@@ -850,7 +868,7 @@ let private renderingTests =
                                 }
                         }
 
-                    let model = RequestModel.resolve config request.settings fixtureScope
+                    let model = resolveModel config request.settings fixtureScope
                     let body = ChatDialect.render model noImages request |> parseRendered
 
                     Expect.equal (at "reasoning_effort" body |> Option.ofObj |> Option.map str) effort "Session effort"
@@ -925,24 +943,30 @@ let private renderingTests =
                     }
                     :> Stream
 
-                let exact = ImageFiles.load 9L (Some "high") files history |> decoded
+                let exact =
+                    ImageFiles.load 9L (ImageInput.Supported "high") files history |> decoded
+
                 Expect.sequenceEqual opened [ missing; first; repeated ] "read every distinct file once"
                 Expect.equal exact[session, repeated] (Ok [| 1uy; 2uy; 3uy |]) "exact limit preserves the snapshot"
                 Expect.equal exact[session, missing] (Error "fixture missing") "unreadable image retains its note"
                 bytesRead <- 0
 
-                match ImageFiles.load 8L (Some "high") files history with
+                match ImageFiles.load 8L (ImageInput.Supported "high") files history with
                 | Ok _ -> failtest "Repeated image exceeded the request budget."
                 | Error fault ->
                     Expect.equal fault.kind ProviderErrorKind.ContextLimit "the host can compact"
                     Expect.isFalse fault.submitted "refused locally"
                     Expect.equal bytesRead 3 "the file whose copies overflow was never read"
 
-                let omitted = ImageFiles.load 0L None noFiles history |> decoded
+                let omitted = ImageFiles.load 0L ImageInput.TextOnly noFiles history |> decoded
                 Expect.isEmpty omitted "omitted images never open an attachment or create an image snapshot"
 
-                let contents = Blocks.ofInput None omitted session history.messages.Head.body
-                let omittedImage = Block.Text "[Image omitted: this model does not support images.]"
+                let contents =
+                    Blocks.ofInput ImageInput.TextOnly omitted session history.messages.Head.body
+
+                let omittedImage =
+                    Block.Text "[Image omitted: image input is unavailable for this model.]"
+
                 Expect.equal contents (Some(List.replicate 3 omittedImage)) "all references yield an omission"
 
             testCaseTask "Each dialect streams intact multi-chunk image fields and text with a known length"
@@ -1100,7 +1124,7 @@ let private renderingTests =
                 let body =
                     ChatDialect.render
                         model
-                        (ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageDetail files images
+                        (ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageInput files images
                          |> decoded)
                         images
                     |> parseRendered
@@ -1325,7 +1349,7 @@ let private decodingTests =
                     runStream
                         (ChatDialect.step model)
                         ChatDialect.initial
-                        (ChatDialect.finish model)
+                        (ChatDialect.finish model StreamEnd.Done)
                         [
                             """{"choices":[{"index":0,"delta":{"reasoning_content":"first "}}]}"""
                             """{"choices":[{"index":0,"delta":{"reasoning_content":"thought"}}]}"""
@@ -1357,7 +1381,7 @@ let private decodingTests =
                     runStream
                         (ChatDialect.step model)
                         ChatDialect.initial
-                        (ChatDialect.finish model)
+                        (ChatDialect.finish model StreamEnd.Done)
                         [
                             """{"choices":[{"index":0,"delta":{"content":"Work"}}]}"""
                             """{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"a","type":"function","function":{"name":"sum","arguments":"{\"va"}}]}}]}"""
@@ -1542,6 +1566,87 @@ let private failureTests =
                 Expect.isNone usage.retryAfter "a usage limit carries no assumed reset delay"
                 Expect.stringContains usage.message "chatgpt.com/settings/usage" "usage guidance"
 
+            testCase "Model lookup refusals are explicit and never retried"
+            <| fun () ->
+                let classify kind status body =
+                    use response = new HttpResponseMessage(enum<HttpStatusCode> status)
+                    response.Headers.Add("x-should-retry", "true")
+                    response.Headers.Add("Retry-After", "7")
+
+                    ProviderErrors.statusFailure kind response body
+                    |> fst
+                    |> Fault.toProviderError false
+
+                let message =
+                    "This endpoint no longer offers the requested model. Pick a model from the model list."
+
+                let expectMissing (error: ProviderError) =
+                    Expect.equal error.kind ProviderErrorKind.InvalidRequest "model refusal"
+                    Expect.isFalse error.canRetry "model availability is permanent for this request"
+                    Expect.isNone error.retryAfter "no retry advice"
+                    Expect.stringContains error.message message "actionable model picker message"
+
+                for kind, status, body in
+                    [
+                        ProviderKind.OpenAi, 404, """{"error":{"code":"model_not_found","message":"Unavailable."}}"""
+                        ProviderKind.Anthropic,
+                        404,
+                        """{"error":{"type":"not_found_error","message":"model: claude-missing"}}"""
+                        ProviderKind.OpenAiCompat,
+                        400,
+                        """{"error":{"message":"The model `sold-out` does not exist."}}"""
+                        ProviderKind.OpenAiCompat,
+                        404,
+                        """{"error":{"message":"models/gemini-b is not found for API version v1."}}"""
+                        ProviderKind.OpenAiCompat, 404, """{"message":"Model not found: gateway-model"}"""
+                        ProviderKind.OpenAiCompat, 404, """{"detail":"Model gateway-model was not found."}"""
+                        ProviderKind.OpenAiCompat, 404, """{"error":"Model gateway-model does not exist."}"""
+                    ] do
+                    classify kind status body |> expectMissing
+
+                for status, body in
+                    [
+                        404, """{"error":{"message":"The requested URL was not found."}}"""
+                        404, """{"error":{"type":"not_found_error","message":"Tool not found for this model."}}"""
+                        400, """{"error":{"param":"model","message":"Model is required."}}"""
+                        400, """{"error":{"message":"Tool 'calculator' not found for this model."}}"""
+                    ] do
+                    let error = classify ProviderKind.OpenAi status body
+                    Expect.equal error.kind ProviderErrorKind.InvalidRequest body
+                    Expect.isFalse (error.message.Contains(message, StringComparison.Ordinal)) body
+
+                let streamed =
+                    ProviderErrors.check (
+                        element """{"type":"error","error":{"code":"model_not_found","message":"Unknown identifier"}}"""
+                    )
+
+                match streamed with
+                | Error fault -> Fault.toProviderError false fault |> expectMissing
+                | Ok() -> failtest "Expected a streamed model refusal."
+
+            testCase "HTTP error arrays classify their first object like an object body"
+            <| fun () ->
+                use response = new HttpResponseMessage(HttpStatusCode.NotFound)
+                response.Headers.Add("Retry-After", "7")
+                let read = ProviderErrors.statusFailure ProviderKind.OpenAiCompat response
+
+                for body, code in
+                    [
+                        """{"error":{"code":404,"message":"models/gemini-b is not found for API version v1."}}""", None
+                        """{"error":{"code":"model_not_found","message":"Unknown identifier"}}""",
+                        Some "model_not_found"
+                    ] do
+                    let fault, parsedCode = read ("[" + body + ",{}]")
+                    Expect.equal (fault, parsedCode) (read body) "array and object diagnostics match"
+                    Expect.equal parsedCode code "provider code"
+                    Expect.stringContains fault.message "Pick a model from the model list." "model classification"
+                    Expect.isFalse (Fault.toProviderError false fault).canRetry "model refusal cannot be retried"
+
+                for body in [ "[]"; """[null,{"error":{"code":"model_not_found"}}]""" ] do
+                    let fault, code = read body
+                    Expect.isNone code "only a first object is read"
+                    Expect.equal fault.retryAfter (Some(TimeSpan.FromSeconds 7.)) "status headers still apply"
+
             testCase "Error request IDs follow dialect precedence and fall back to the body"
             <| fun () ->
                 use response = new HttpResponseMessage(HttpStatusCode.BadRequest)
@@ -1722,7 +1827,11 @@ let private propertyTests =
                             yield """{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}"""
                         ]
 
-                    runStream (ChatDialect.step model) ChatDialect.initial (ChatDialect.finish model) events
+                    runStream
+                        (ChatDialect.step model)
+                        ChatDialect.initial
+                        (ChatDialect.finish model StreamEnd.Done)
+                        events
                     |> fst
 
                 Check.One(
@@ -1912,6 +2021,9 @@ let private withKey (action: string -> Task<unit>) =
         finally
             Environment.SetEnvironmentVariable(name, null)
     }
+
+let private testCaseWithKey name action =
+    testCaseTask name (fun () -> withKey action)
 
 let private ok (result: Result<AssistantTurn, ProviderError>) =
     match result with
@@ -2637,6 +2749,7 @@ let private httpTests =
                                                 kind = ProviderErrorKind.Authentication
                                                 message = "refused"
                                                 started = false
+                                                retryOverride = None
                                                 retryAfter = None
                                             },
                                             "invalid_grant"
@@ -2857,44 +2970,1048 @@ let private testResponse status (stream: Stream) =
     content.Headers.ContentType <- Headers.MediaTypeHeaderValue("text/event-stream")
     new HttpResponseMessage(status, Content = content)
 
+let private streamRequest history (adapter: ModelAdapter) =
+    adapter.stream history (fun _ _ -> ()) CancellationToken.None
+
+let private streamEvents config history events =
+    task {
+        use client =
+            deadlineClient (fun _ ->
+                let body = new MemoryStream(Encoding.UTF8.GetBytes(sse events))
+                Task.FromResult(testResponse HttpStatusCode.OK body))
+
+        return! testAdapterFor client TimeProvider.System config |> streamRequest history
+    }
+
 let private wireCompatibilityTest =
-    testCaseTask "HTTP SSE without sockets honors Chat retry state and Responses cancellation"
-    <| fun () ->
-        withKey (fun key ->
-            task {
-                for kind, events, expectedKind, expectedStarted in wireErrorCases do
-                    use client =
-                        deadlineClient (fun _ ->
-                            let body = new MemoryStream(Encoding.UTF8.GetBytes(sse events))
-                            Task.FromResult(testResponse HttpStatusCode.OK body))
+    testCaseWithKey "HTTP SSE without sockets honors Chat retry state and Responses cancellation"
+    <| fun key ->
+        task {
+            for kind, events, expectedKind, expectedStarted in wireErrorCases do
+                let config = apiKeyConfiguration kind "https://provider.invalid" key
+                let! result = streamEvents config (request "fixture-model" [ user "ask" ]) events
 
-                    let config = configuration kind "https://provider.invalid"
+                let error = failed result
+                Expect.equal error.kind expectedKind "wire error classification"
+                Expect.equal error.started expectedStarted "retry eligibility tracks output"
+        }
 
-                    let config = config |> withApiKey (CredentialSource.Environment key)
+let private officialContractTests =
+    let runWithCatalog lookup transport config files (history: ModelRequest) =
+        scopeWithCatalog lookup transport config files (RegistrationSources createSource) history.settings
+        |> streamRequest history
 
-                    let transport =
-                        ProviderHttpStream.readWith
-                            client
-                            TimeProvider.System
-                            ProviderHttpStream.responseHeadersTimeout
-                            ProviderHttpStream.bodyInactivityTimeout
-                            ProviderHttpStream.responseTimeout
+    let run transport =
+        runWithCatalog (fun _ _ -> None) transport
 
-                    let adapter =
-                        scopeWithTransport
-                            transport
-                            config
-                            noFiles
-                            (RegistrationSources createSource)
-                            (settings "fixture-model")
+    let reply kind inspect _ url _ body onEvent _ =
+        inspect url body
 
-                    let! result =
-                        adapter.stream (request "fixture-model" [ user "ask" ]) (fun _ _ -> ()) CancellationToken.None
+        let response =
+            match kind with
+            | ProviderKind.Anthropic -> messagesTurn
+            | ProviderKind.OpenAi -> responsesTurn
+            | _ -> chatTurn
 
-                    let error = failed result
-                    Expect.equal error.kind expectedKind "wire error classification"
-                    Expect.equal error.started expectedStarted "retry eligibility tracks output"
-            })
+        onEvent (element response) |> ignore
+        Task.FromResult(Ok StreamEnd.Complete)
+
+    let trackedImage () =
+        let mutable reads = 0
+
+        let files _ _ =
+            reads <- reads + 1
+            new MemoryStream([| 1uy |]) :> Stream
+
+        files, fun () -> reads
+
+    testList
+        "official endpoint contracts"
+        [
+            testCaseWithKey "Chat waits for the requested usage and terminal marker before releasing tools"
+            <| fun key ->
+                task {
+                    let call =
+                        """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"sum","arguments":"{}"}}]},"finish_reason":null}],"usage":null}"""
+
+                    let finish =
+                        """{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}"""
+
+                    let separateUsage =
+                        """{"choices":[],"usage":{"prompt_tokens":373,"completion_tokens":93,"total_tokens":466,"completion_tokens_details":{"reasoning_tokens":71},"prompt_tokens_details":{"cache_write_tokens":256}}}"""
+
+                    let combinedUsage =
+                        """{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":373,"completion_tokens":93,"total_tokens":466,"prompt_cache_hit_tokens":117,"prompt_cache_miss_tokens":256}}"""
+
+                    let deepSeek = ProviderPresets.deepSeek.baseUrl.Value
+
+                    for endpoint, model in
+                        [
+                            ProviderKind.OpenAi.defaultBaseUrl, "gpt-5.4-mini"
+                            deepSeek, "deepseek-flash"
+                            ProviderPresets.qwen.baseUrl.Value, "qwen3.7-plus"
+                            ProviderPresets.kimi.baseUrl.Value, "kimi-k3.1-pro"
+                            ProviderPresets.grok.baseUrl.Value, "grok-4.7"
+                            "https://custom.invalid", "fixture-model"
+                        ] do
+                        let withUsage =
+                            if endpoint = deepSeek then
+                                [ combinedUsage ]
+                            else
+                                [ finish; separateUsage ]
+
+                        let complete = withUsage @ [ "[DONE]" ]
+
+                        let config =
+                            { apiKeyConfiguration ProviderKind.OpenAiCompat endpoint key with
+                                model = model
+                            }
+
+                        let history = request model [ user "calculate" ]
+
+                        for trailer in [ [ finish ]; withUsage; [ finish; "[DONE]" ]; complete ] do
+                            let! reply = streamEvents config history (call :: trailer)
+
+                            if endpoint = "https://custom.invalid" || trailer = complete then
+                                let turn = ok reply
+                                Expect.equal turn.calls.Length 1 "complete tool batch"
+
+                                if trailer = complete then
+                                    Expect.equal (turn.usage.input, turn.usage.output) (373L, 93L) "terminal usage"
+
+                                    if endpoint = deepSeek then
+                                        Expect.equal turn.usage.cacheRead 117L "DeepSeek reports cache hits"
+                                    else
+                                        Expect.equal turn.usage.cacheWrite 256L "terminal usage includes cache writes"
+                            else
+                                let refusal = failed reply
+                                Expect.isTrue refusal.started "truncated generation must not be retried"
+
+                                let missing =
+                                    if List.last trailer = "[DONE]" then
+                                        "usage trailer"
+                                    else
+                                        "[DONE]"
+
+                                Expect.stringContains refusal.message missing endpoint
+                }
+
+            testCaseWithKey "Chat usage can arrive in or after the finishing choice and stays recorded"
+            <| fun key ->
+                task {
+                    let finish =
+                        """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"""
+
+                    let withUsage (location: string) =
+                        location.Replace(
+                            "USAGE",
+                            """{"prompt_tokens":42,"completion_tokens":7}""",
+                            StringComparison.Ordinal
+                        )
+
+                    let scenarios =
+                        [
+                            [
+                                withUsage
+                                    """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop","usage":USAGE}]}"""
+                            ]
+                            [ finish; withUsage """{"choices":[{"index":0,"usage":USAGE}]}""" ]
+                            [ finish; withUsage """{"choices":[{"index":0,"delta":{}}],"usage":USAGE}""" ]
+                            [ finish; withUsage """{"usage":USAGE}""" ]
+                        ]
+
+                    for endpoint, slug in
+                        [
+                            ProviderPresets.kimi.baseUrl.Value, "kimi-k3.1-pro"
+                            ProviderPresets.deepSeek.baseUrl.Value, "deepseek-v4-pro"
+                        ] do
+                        let config = apiKeyConfiguration ProviderKind.OpenAiCompat endpoint key
+                        let history = request slug [ user "hello" ]
+
+                        for events in scenarios do
+                            let! result =
+                                streamEvents config history (events @ [ """{"choices":[],"usage":null}"""; "[DONE]" ])
+
+                            let turn = ok result
+                            Expect.equal (turn.usage.input, turn.usage.output) (42L, 7L) slug
+
+                        let early = withUsage """{"choices":[{"index":0,"delta":{}}],"usage":USAGE}"""
+
+                        let! result = streamEvents config history [ early; finish; "[DONE]" ]
+
+                        Expect.stringContains
+                            (failed result).message
+                            "usage trailer"
+                            "usage before finish does not suffice"
+                }
+
+            testCase "published model cards supply the offline budgets for official bindings"
+            <| fun () ->
+                let api = ProviderKind.OpenAi
+                let chat = ProviderKind.OpenAiCompat
+
+                let cases =
+                    [
+                        ProviderPresets.anthropic, "claude-opus-5-5", 1_000_000L, None
+                        ProviderPresets.chatGpt, "gpt-6.2-astra", 272_000L, None
+                        ProviderPresets.openAi, "gpt-6.2-astra", 1_050_000L, Some 922_000L
+                        ProviderPresets.openAi, "gpt-6-luna", 1_050_000L, Some 922_000L
+                        ProviderPresets.openAi, "gpt-5.6-terra", 1_050_000L, Some 922_000L
+                        ProviderPresets.openAi, "gpt-5.4-mini", 400_000L, None
+                        ProviderPresets.deepSeek, "deepseek-flash", 1_048_576L, None
+                        ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L, None
+                        ProviderPresets.gemini, "gemini-3.6-flash", 1_048_576L, None
+                        ProviderPresets.qwen, "qwen3.7-plus", 1_000_000L, Some 983_616L
+                        ProviderPresets.qwen, "qwen3.6-35b-a3b", 262_144L, Some 258_048L
+                        ProviderPresets.qwen, "qwen3.7-flash", 1_000_000L, Some 983_616L
+                        ProviderPresets.qwen, "qwen3.7-max", 1_000_000L, Some 983_616L
+                        ProviderPresets.kimi, "kimi-k3.1-pro", 1_048_576L, None
+                        ProviderPresets.kimi, "kimi-k3", 1_048_576L, None
+                        ProviderPresets.glm, "glm-5.4", 1_000_000L, None
+                        ProviderPresets.glm, "glm-5.3-flashx", 1_000_000L, None
+                        ProviderPresets.grok, "grok-4.7", 500_000L, None
+                        ProviderPresets.grok, "grok-4.20-0309-reasoning", 1_000_000L, None
+                    ]
+
+                for preset in ProviderPresets.all do
+                    for model in preset.model |> Option.toList do
+                        Expect.isTrue
+                            (cases
+                             |> List.exists (fun (candidate, slug, _, _) -> candidate = preset && slug = model))
+                            preset.name
+
+                for preset, slug, window, input in cases do
+                    let url = defaultArg preset.baseUrl preset.kind.defaultBaseUrl
+                    Expect.isOk (ModelRegistry.validateBinding preset.kind url slug) slug
+                    Expect.equal (ModelRegistry.window preset.kind url slug) (Some window) slug
+                    Expect.equal (ModelRegistry.maxInput preset.kind url slug None) input slug
+
+                for kind, endpoint, slug in
+                    [
+                        api, api.defaultBaseUrl, "gpt-6.2-sol"
+                        chat, api.defaultBaseUrl, "gpt-5.4-mini"
+                        chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.7-flash"
+                        chat, ProviderPresets.gemini.baseUrl.Value, "gemini-3.6-flash"
+                        chat, ProviderPresets.glm.baseUrl.Value, "glm-5.3-flashx"
+                    ] do
+                    let input, _ =
+                        resolveRequest kind endpoint slug None false None None
+                        |> Result.defaultWith failtest
+
+                    Expect.notEqual input ImageInput.TextOnly slug
+
+            testCaseWithKey "DeepSeek uses the documented thinking control on each endpoint"
+            <| fun key ->
+                task {
+                    let chat = ProviderKind.OpenAiCompat
+                    let api = ProviderKind.OpenAi
+                    let messages = ProviderKind.Anthropic
+                    let deepSeek = ProviderPresets.deepSeek.baseUrl.Value
+
+                    for kind, url, off, on in
+                        [
+                            chat, deepSeek, "thinking.type", "reasoning_effort"
+                            messages, ProviderPresets.deepSeekMessagesBase, "thinking.type", "output_config.effort"
+                            api, deepSeek, "reasoning.effort", "reasoning.effort"
+                            chat, "https://gateway.test/v1", "reasoning_effort", "reasoning_effort"
+                        ] do
+                        for effort in [ "none"; "high" ] do
+                            let model = "deepseek-flash"
+                            let history = request model [ user "Say hello" ]
+
+                            let history =
+                                { history with
+                                    settings =
+                                        { history.settings with
+                                            effort = Some effort
+                                        }
+                                }
+
+                            let inspect _ body =
+                                let wire = parseRendered body
+
+                                if effort = "none" && off <> on then
+                                    Expect.equal (str (at off wire)) "disabled" url
+                                    Expect.isNull (at on wire) url
+                                else
+                                    Expect.equal (str (at on wire)) effort url
+                                    Expect.isNull (at "thinking" wire) url
+
+                            let! result =
+                                run (reply kind inspect) (apiKeyConfiguration kind url key) noFiles history
+
+                            Expect.isOk result url
+                }
+
+            testCase "Official Qwen Chat models can disable thinking through their boolean switch"
+            <| fun () ->
+                let chat = ProviderKind.OpenAiCompat
+                let endpoint = ProviderPresets.qwen.baseUrl.Value
+
+                let render url slug effort liveLevels =
+                    let history = request slug [ user "Say hello" ]
+
+                    let inputs =
+                        resolveRequest chat url slug effort true liveLevels None
+                        |> Result.defaultWith failtest
+
+                    let model = RequestModel.resolve inputs (configuration chat url) slug fixtureScope
+                    ChatDialect.render model noImages history |> parseRendered
+
+                let switches =
+                    [
+                        "qwen3.7-plus"
+                        "qwen3.7-max"
+                        "qwen3.7-flash"
+                        "qwen3.6-plus"
+                        "qwen3.6-35b-a3b"
+                    ]
+
+                for slug in switches do
+                    Expect.equal
+                        (ModelReasoning.resolve (Some []) None chat (Some endpoint) slug)
+                        (ReasoningSupport.Supported([ "default"; "none" ], "default"))
+                        slug
+
+                    Expect.isError (resolveRequest chat endpoint slug (Some "high") true None None) slug
+                    Expect.isError (resolveRequest chat endpoint slug (Some "default") true None None) slug
+                    let body = render endpoint slug (Some "none") (Some [])
+                    Expect.isFalse ((nonNull (at "enable_thinking" body)).GetValue<bool>()) slug
+                    Expect.isNull (at "reasoning_effort" body) slug
+
+                    let live = Some [ "high" ]
+                    let advertised = render endpoint slug (Some "high") live
+                    Expect.equal (str (at "reasoning_effort" advertised)) "high" "advertised tiers take precedence"
+                    Expect.isNull (at "enable_thinking" advertised) slug
+
+                    Expect.isError (resolveRequest chat endpoint slug (Some "none") true live None) slug
+                    let advertisedNone = render endpoint slug (Some "none") (Some [ "none"; "high" ])
+                    Expect.equal (str (at "reasoning_effort" advertisedNone)) "none" slug
+                    Expect.isNull (at "enable_thinking" advertisedNone) slug
+
+                let defaultBody = render endpoint "qwen3.7-plus" None None
+                Expect.isNull (at "enable_thinking" defaultBody) "thinking stays at the model default"
+                Expect.isNull (at "reasoning_effort" defaultBody) "no implicit effort"
+
+                for url, slug in [ endpoint, "qwen4-max"; "https://gateway.test/v1", "qwen3.7-plus" ] do
+                    let body = render url slug (Some "none") None
+                    Expect.equal (str (at "reasoning_effort" body)) "none" slug
+                    Expect.isNull (at "enable_thinking" body) slug
+
+                for slug, enabled, disabled in
+                    [ "qwen3.7-plus", 983_616L, 991_808L; "qwen3.6-35b-a3b", 258_048L, 260_096L ] do
+                    let maxInput = ModelRegistry.maxInput chat endpoint slug
+                    Expect.equal (maxInput None) (Some enabled) slug
+                    Expect.equal (maxInput (Some "high")) (Some enabled) slug
+                    Expect.equal (maxInput (Some "none")) (Some disabled) slug
+
+                for host in [ "dashscope-us.aliyuncs.com"; "cn-hongkong.dashscope.aliyuncs.com" ] do
+                    let url = $"https://{host}/compatible-mode/v1"
+                    Expect.equal (ProviderPresets.officialCompatibleAt (Some url)) (Some ProviderPresets.qwen) host
+                    let body = render url "qwen3.6-35b-a3b" (Some "none") None
+                    Expect.isFalse ((nonNull (at "enable_thinking" body)).GetValue<bool>()) host
+
+            testCase "xAI output includes billed reasoning exactly once in JSON and chunked usage"
+            <| fun () ->
+                let model =
+                    resolveModel
+                        (configuration ProviderKind.OpenAiCompat ProviderPresets.grok.baseUrl.Value)
+                        (settings "grok-4.7")
+                        fixtureScope
+
+                let json =
+                    """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1259,"completion_tokens":55,"total_tokens":1479,"completion_tokens_details":{"reasoning_tokens":165}}}"""
+
+                let complete = ChatDialect.decode model (element json) |> decoded
+
+                let streamed, _ =
+                    runStream
+                        (ChatDialect.step model)
+                        ChatDialect.initial
+                        (ChatDialect.finish model StreamEnd.Done)
+                        [
+                            """{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":1479}}"""
+                            """{"choices":[],"usage":{"prompt_tokens":1259,"completion_tokens":55}}"""
+                        ]
+
+                for turn in [ complete; streamed ] do
+                    Expect.equal (Usage.spent turn.usage) 1479L "official example"
+
+                let openai = resolved ProviderKind.OpenAiCompat "fixture"
+                let included = json.Replace("1259", "1094").Replace("1479", "1149")
+
+                Expect.equal
+                    (ChatDialect.decode openai (element included) |> decoded).usage.output
+                    55L
+                    "OpenAI completion includes reasoning"
+
+            testCase "HTTP retry advice preserves classification and stops once output starts"
+            <| fun () ->
+                for status, header, expected in
+                    [
+                        503, Some "false", false
+                        409, Some "true", true
+                        409, None, true
+                        400, Some "true", true
+                        400, Some " TRUE ", true
+                        503, Some "False", false
+                        400, None, false
+                    ] do
+                    use response = new HttpResponseMessage(enum status)
+
+                    header
+                    |> Option.iter (fun value -> response.Headers.Add("x-should-retry", (value: string)))
+
+                    let fault, _ = ProviderErrors.statusFailure ProviderKind.Anthropic response "{}"
+                    let refusal = Fault.toProviderError false fault
+                    Expect.equal refusal.canRetry expected "Anthropic retry decision"
+
+                    Expect.equal
+                        refusal.kind
+                        (if status >= 500 then
+                             ProviderErrorKind.Unavailable
+                         else
+                             ProviderErrorKind.InvalidRequest)
+                        "original reason"
+
+                    Expect.isFalse (Fault.toProviderError true fault).canRetry "already started"
+
+            testCase "Anthropic retry advice cannot override a permanent refusal or context limit"
+            <| fun () ->
+                for status, body, expected in
+                    [
+                        413, "request too large", ProviderErrorKind.ContextLimit
+                        400, "prompt is too long", ProviderErrorKind.ContextLimit
+                        401, "unauthorized", ProviderErrorKind.Authentication
+                        429, """{"error":{"type":"insufficient_quota"}}""", ProviderErrorKind.Other
+                        409, """{"error":{"code":"billing_error"}}""", ProviderErrorKind.Other
+                        404, """{"error":{"code":"model_not_found"}}""", ProviderErrorKind.InvalidRequest
+                    ] do
+                    use response = new HttpResponseMessage(enum status)
+                    response.Headers.Add("x-should-retry", "true")
+
+                    let refusal =
+                        ProviderErrors.statusFailure ProviderKind.Anthropic response body |> fst
+
+                    let error = Fault.toProviderError false refusal
+                    Expect.equal error.kind expected body
+                    Expect.isFalse error.canRetry body
+
+            testCase "public API contracts are scoped to the bound product and endpoint"
+            <| fun () ->
+                let api = ProviderKind.OpenAi
+                let chat = ProviderKind.OpenAiCompat
+
+                let effort kind endpoint model level =
+                    resolveRequest kind endpoint model level false None None
+
+                let slug = "gpt-6.2-astra"
+                Expect.isError (effort api api.defaultBaseUrl slug (Some "ultra")) "public effort"
+
+                Expect.isOk (effort ProviderKind.ChatGpt api.defaultBaseUrl slug (Some "ultra")) "subscription"
+
+                Expect.isOk (effort api "https://proxy.invalid" slug (Some "ultra")) "gateway setting"
+
+                let glm = effort chat ProviderPresets.glm.baseUrl.Value
+                Expect.isError (glm "glm-5.4" (Some "medium")) "GLM 5.4 has three tiers"
+                Expect.isOk (glm "glm-5.2" (Some "medium")) "GLM 5.2 accepts the compatibility alias"
+
+                let qwenEffort = effort chat ProviderPresets.qwen.baseUrl.Value "qwen4-max"
+
+                Expect.isOk (qwenEffort (Some "medium")) "Qwen accepts aliases omitted from the selector"
+                Expect.isError (qwenEffort (Some "ultra")) "Qwen rejects unrecognized effort levels"
+
+                let gemini = effort chat ProviderPresets.gemini.baseUrl.Value
+                Expect.isOk (gemini "gemini-4-hydrogen" (Some "minimal")) "Google maps the Chat alias to low"
+                Expect.isError (gemini "gemini-3.8-flash" (Some "minimal")) "Gemini 3.8 Flash excludes minimal"
+
+                Expect.isError
+                    (effort api ProviderPresets.gemini.baseUrl.Value "gemini-4-hydrogen" (Some "minimal"))
+                    "Gemini Responses excludes the Chat alias"
+
+                let grok = ProviderPresets.grok.baseUrl.Value
+
+                for model in [ "grok-4.20-multi-agent-0309" ] do
+                    Expect.isError (ModelRegistry.validateBinding chat grok model) model
+                    Expect.isOk (resolveRequest api grok model None false None None) model
+                    Expect.isError (resolveRequest api grok model None true None None) model
+                    Expect.equal (ModelRegistry.window api grok model) (Some 1_000_000L) model
+
+                Expect.isOk
+                    (resolveRequest chat "https://gateway.test/v1" "grok-4.20-multi-agent" None true None None)
+                    "a gateway defines its own model capabilities"
+
+                Expect.isError
+                    (resolveRequest chat api.defaultBaseUrl slug None true None None)
+                    "Chat tools require Responses"
+
+                let limits =
+                    {
+                        window = 1_050_000L
+                        reservedOutput = 8192L
+                        maxInput = ModelRegistry.maxInput api api.defaultBaseUrl slug None
+                    }
+
+                Expect.equal limits.usableInput 922_000L "public input ceiling"
+                Expect.equal { limits with window = 100_000L }.usableInput 91_808L "local override"
+                let ft = resolved api "ft:gpt-4.1:org:model"
+
+                let constrained =
+                    { sumTool with
+                        schema = sumTool.schema.Replace("\"integer\"", "\"integer\",\"minimum\":1")
+                    }
+
+                let render tool =
+                    ResponsesDialect.render
+                        ft
+                        noImages
+                        { request ft.model [] with
+                            tools = [ tool ]
+                        }
+                    |> parseRendered
+
+                Expect.isFalse
+                    ((nonNull (at "tools.0.strict" (render constrained))).GetValue<bool>())
+                    "fine-tuned numeric constraint"
+
+                Expect.isTrue
+                    ((nonNull (at "tools.0.strict" (render sumTool))).GetValue<bool>())
+                    "fine-tuned base subset"
+
+            testCaseTask "the adapter rejects unavailable routes before credentials, files or transport"
+            <| fun () ->
+                task {
+                    let api = ProviderKind.OpenAi
+                    let chat = ProviderKind.OpenAiCompat
+
+                    let route kind slug effort tools =
+                        resolveRequest kind api.defaultBaseUrl slug effort tools None None
+
+                    let reject kind endpoint (history: ModelRequest) diagnostic =
+                        task {
+                            let slug = history.settings.model
+
+                            let unexpected _ _ _ _ _ _ =
+                                failtestf "Rejected model %s reached transport" slug
+
+                            let! result = run unexpected (configuration kind endpoint) noFiles history
+                            let error = failed result
+                            Expect.equal error.kind ProviderErrorKind.InvalidRequest slug
+                            Expect.isFalse error.started slug
+                            Expect.stringContains error.message diagnostic slug
+                        }
+
+                    let image =
+                        MessageBody.Input(Source.User, [ Part.Image(FileRef "unused", "image/png") ])
+
+                    for kind, slug, tools, diagnostic in
+                        [
+                            chat, "gpt-5.4-pro", [], "Responses API"
+                            chat, "gpt-5.4-pro-2026-03-05", [ sumTool ], "Responses API"
+                            chat, "gpt-6.2-astra", [ sumTool ], "Tool calling"
+                            chat, "gpt-6-luna", [ sumTool ], "Tool calling"
+                        ] do
+                        do!
+                            reject
+                                kind
+                                api.defaultBaseUrl
+                                { request slug [ image ] with
+                                    tools = tools
+                                }
+                                diagnostic
+
+                    for kind, slug, effort, tools in
+                        [
+                            api, "gpt-5.4-pro", None, true
+                            chat, "gpt-6.2-astra", None, false
+                            chat, "gpt-6-luna", Some "none", true
+                        ] do
+                        Expect.isOk (route kind slug effort tools) slug
+
+                    for slug in [ "gpt-5.4-pro"; "gpt-3.5-turbo" ] do
+                        Expect.isOk (resolveRequest chat "https://gateway.test/v1" slug None true None None) slug
+
+                    let config kind slug =
+                        sprintf
+                            """{"providers":{"p":{"kind":"%s","key_env":"FIXTURE"}},"model":{"provider":"p","model":"%s"}}"""
+                            kind
+                            slug
+                        |> Config.parse
+
+                    Expect.isError (config "openai-compat" "gpt-5.4-pro") "invalid binding at selection"
+                    Expect.isOk (config "openai" "gpt-5.4-pro") "Responses binding"
+                    Expect.isOk (config "openai" "gpt-3.5-turbo") "unlisted model"
+
+                    for slug in [ "gpt-5.4"; "gpt-5.5"; "gpt-5.6-sol"; "gpt-5.6-terra" ] do
+                        let raw =
+                            sprintf
+                                """{"providers":{"p":{"kind":"chatgpt"}},"model":{"provider":"p","model":"%s"}}"""
+                                slug
+
+                        Expect.isOk (config "openai" slug) slug
+                        Expect.isOk (Config.parse raw) slug
+                        Expect.isOk (route ProviderKind.ChatGpt slug None false) slug
+
+                    Expect.isNone
+                        (ModelRegistry.window chat api.defaultBaseUrl "gpt-3.5-turbo")
+                        "unlisted model has no bundled window"
+
+                    let fable = config "anthropic" "claude-fable-5-2" |> Result.defaultWith failtest
+                    Expect.equal fable.model.Value.contextWindow 1_000_000L "offline Fable 5.2 budget"
+
+                    let nova =
+                        element
+                            """{"data":[{"id":"claude-sonnet-4-6","capabilities":{"image_input":{"supported":true}}}]}"""
+
+                    let listed = AnthropicModels.parseModels nova |> Result.defaultWith failtest
+
+                    Expect.equal listed.Head.supportsImages (Some true) "Claude discovery image flag"
+
+                    let publicEffort advertised =
+                        resolveRequest api api.defaultBaseUrl "gpt-6.2-astra" (Some "ultra") false advertised None
+
+                    Expect.isOk (publicEffort (Some [ "ultra" ])) "an explicitly advertised tier takes precedence"
+                    Expect.isError (publicEffort (Some [])) "provider expressly disables effort"
+                }
+
+            testCase "official discovery preserves live IDs, order, aliases and snapshots"
+            <| fun () ->
+                let claude =
+                    { ProviderPresets.anthropic with
+                        model = Some "claude-sonnet-4-6"
+                    }
+
+                let publicChat =
+                    { ProviderPresets.compatible with
+                        model = Some "gpt-5.4-mini"
+                    }
+
+                let catalogs =
+                    [
+                        ProviderPresets.openAi,
+                        [ "chat-latest"; "gpt-4o"; "gpt-5.3-codex"; "o3-pro"; "OPENAI/GPT-6.2-SOL" ]
+                        publicChat, [ "gpt-5.1-chat-latest" ]
+                        claude, [ "claude-haiku-4-5"; "claude-opus-4-5-20251101"; "claude-3-7-sonnet-20250219" ]
+                        ProviderPresets.gemini,
+                        [
+                            "models/gemini-flash-latest"
+                            "gemini-4-argon"
+                            "gemini-2.0-flash-001"
+                            "gemini-2.0-flash-001-custom"
+                            "gemini-2.5-pro-preview-05-06"
+                            "gemini-2.5-pro"
+                        ]
+                        ProviderPresets.deepSeek, [ "deepseek-reasoner"; "deepseek-v4-flash" ]
+                        ProviderPresets.qwen,
+                        [
+                            "qwen3-coder-plus"
+                            "qwen-plus"
+                            "qwen-plus-latest"
+                            "qwen-plus-2025-12-01"
+                            "qwen-max-2025-01-25"
+                            "qwen-long"
+                            "qwen3.7-plus-2026-12-01"
+                        ]
+                        ProviderPresets.kimi, [ "kimi-latest"; "kimi-k2.7-code" ]
+                        ProviderPresets.glm, [ "GLM-5.4" ]
+                        ProviderPresets.grok, [ "grok-4.7-latest"; "grok-3-mini"; "grok-build-0.1" ]
+                    ]
+
+                for preset, liveIds in catalogs do
+                    let kind = preset.kind
+                    let endpoint = defaultArg preset.baseUrl kind.defaultBaseUrl
+                    let ids = liveIds @ [ preset.model.Value ]
+                    let rows = ids |> List.map (sprintf """{"id":"%s"}""") |> String.concat ","
+                    let catalog = element (sprintf """{"data":[%s]}""" rows)
+
+                    let listed =
+                        if preset = claude then
+                            AnthropicModels.parseModels catalog
+                        else
+                            OpenAiModels.parseModels endpoint catalog
+                        |> Result.map (List.map (fun item -> item.available.slug))
+
+                    let expected =
+                        if preset = ProviderPresets.gemini then
+                            "gemini-flash-latest" :: List.tail ids
+                        else
+                            ids
+
+                    Expect.equal listed (Ok expected) preset.name
+
+            testCaseWithKey "an unlisted official model loads and reaches transport with its original ID"
+            <| fun key ->
+                task {
+                    let kind = ProviderKind.OpenAi
+                    let slug = "future-model-latest"
+
+                    let raw =
+                        """{"providers":{"p":{"kind":"openai","key_env":KEY}},"model":{"provider":"p","model":"future-model-latest"}}"""
+                            .Replace("KEY", TestJson.text key)
+
+                    do!
+                        Fixtures.withDirectory "unlisted-official-model" (fun directory ->
+                            task {
+                                File.WriteAllText(Config.configurationPath directory, raw)
+                                let config = Config.load directory |> Result.defaultWith failtest
+                                let configured = config.model.Value
+                                Expect.equal configured.contextWindow ModelWindows.fallback "offline window"
+                                Expect.equal configured.model slug "original binding"
+
+                                Expect.isOk
+                                    (Config.selectModel
+                                        Config.offlineWindow
+                                        config
+                                        config.model
+                                        (Some "p")
+                                        (Some slug)
+                                        None)
+                                    "model selection"
+
+                                Expect.isOk
+                                    (Config.rebindModel Config.offlineWindow config config.model None None (Some None))
+                                    "model rebinding"
+
+                                Expect.isOk (Config.refreshWindow Config.offlineWindow configured) "window refresh"
+
+                                let inspect _ body =
+                                    Expect.equal (str (at "model" (parseRendered body))) slug "wire model ID"
+
+                                let! turn =
+                                    run (reply kind inspect) configured noFiles (request slug [ user "hello" ])
+
+                                Expect.isOk turn slug
+                            })
+                }
+
+            testCaseWithKey "user and tool-result images follow the model on the bound endpoint"
+            <| fun key ->
+                task {
+                    let chat = ProviderKind.OpenAiCompat
+                    let deepseek = ProviderPresets.deepSeek.baseUrl.Value
+
+                    for kind, endpoint, slug, sendsImages in
+                        [
+                            chat, deepseek, "deepseek-v4-pro", false
+                            chat, deepseek, "deepseek-flash", true
+                            chat, "https://api.deepseek.com", "deepseek-flash", true
+                            ProviderKind.OpenAi, "https://api.deepseek.com", "deepseek-v4-pro", false
+                            ProviderKind.OpenAi, "https://api.deepseek.com", "deepseek-flash", true
+                            ProviderKind.Anthropic, ProviderPresets.deepSeekMessagesBase, "deepseek-v4-pro", false
+                            ProviderKind.Anthropic, ProviderPresets.deepSeekMessagesBase + "/v1", "deepseek-flash", true
+                            chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.7-plus", true
+                            chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.7-flash", true
+                            chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.7-max", false
+                            chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.8-2.4t-a95b", false
+                            ProviderKind.OpenAi, ProviderKind.OpenAi.defaultBaseUrl, "gpt-6.2-sol", true
+                            chat, "https://gateway.test/v1", "deepseek-v4-pro", true
+                            chat, ProviderPresets.glm.baseUrl.Value, "glm-5.3", false
+                            chat, ProviderPresets.glm.baseUrl.Value, "glm-5.3-flash", true
+                        ] do
+                        let image = Part.Image(FileRef "shared.png", "image/png")
+                        let first = MessageBody.Input(Source.User, [ image ])
+
+                        let result = toolResult "call_1" [ image ]
+                        let config = apiKeyConfiguration kind endpoint key
+
+                        let prior =
+                            ChatDialect.decode (resolveModel config (settings slug) fixtureScope) (element chatTurn)
+                            |> decoded
+
+                        let history = request slug [ first; MessageBody.Assistant prior; result ]
+                        let files, reads = trackedImage ()
+
+                        let inspect url body =
+                            if kind = ProviderKind.Anthropic then
+                                Expect.equal url "https://api.deepseek.com/anthropic/v1/messages" "Messages endpoint"
+
+                            let wire = RequestPayload.toJson body
+
+                            let count (value: string) =
+                                wire.Split(value, StringSplitOptions.None).Length - 1
+
+                            Expect.equal (count "AQ==") (if sendsImages then 2 else 0) slug
+                            Expect.equal (count "Image omitted:") (if sendsImages then 0 else 2) slug
+
+                            if not sendsImages && kind = chat then
+                                Expect.isFalse (wire.Contains("image_url", StringComparison.Ordinal)) slug
+
+                            if
+                                kind = chat
+                                && (endpoint = deepseek || endpoint = "https://api.deepseek.com")
+                                && sendsImages
+                            then
+                                let parsed = parseRendered body
+
+                                Expect.equal
+                                    (str (at "messages.3.content.0.type" parsed))
+                                    "image_url"
+                                    "native tool image"
+
+                                Expect.equal
+                                    ((nonNull (at "messages" parsed)).AsArray().Count)
+                                    4
+                                    "no extra user message"
+
+                        let! turn = run (reply kind inspect) config files history
+                        Expect.isOk turn slug
+                        Expect.equal (reads ()) (if sendsImages then 1 else 0) slug
+                }
+
+            testCaseWithKey "live image support takes precedence and unlisted models try images by default"
+            <| fun key ->
+                task {
+                    let kind = ProviderKind.OpenAiCompat
+                    let endpoint = ProviderPresets.deepSeek.baseUrl.Value
+
+                    for slug, metadata, image, expected in
+                        [
+                            "future", "", true, true
+                            "future", "", false, false
+                            "future", ""","input_modalities":["text","image"]""", true, true
+                            "future", ""","input_modalities":["text"]""", true, false
+                            "deepseek-v4-pro", ""","input_modalities":["text","image"]""", true, true
+                            "deepseek-flash", ""","input_modalities":["text"]""", true, false
+                            "deepseek-v4-pro", ""","input_modalities":[23]""", true, false
+                        ] do
+                        let catalog = element (sprintf """{"data":[{"id":"%s"%s}]}""" slug metadata)
+
+                        let listed =
+                            OpenAiModels.parseModels endpoint catalog |> Result.defaultWith failtest
+
+                        let part =
+                            if image then
+                                Part.Image(FileRef "photo.png", "image/png")
+                            else
+                                Part.Text "hello"
+
+                        let history = request slug [ MessageBody.Input(Source.User, [ part ]) ]
+                        let files, reads = trackedImage ()
+
+                        let inspect _ body =
+                            Expect.equal
+                                ((RequestPayload.toJson body).Contains("AQ==", StringComparison.Ordinal))
+                                expected
+                                slug
+
+                        let lookup owner id =
+                            Expect.equal
+                                owner
+                                (DiscoveryIdentity.ofApiKey "fixture-key")
+                                "catalog is selected by the authorized key"
+
+                            List.tryFind (fun item -> item.available.slug = id) listed
+
+                        let config = apiKeyConfiguration kind endpoint key
+                        let! turn = runWithCatalog lookup (reply kind inspect) config files history
+
+                        Expect.isOk turn slug
+                        Expect.equal (reads ()) (if expected then 1 else 0) slug
+                }
+
+            testCase "Known Claude, DeepSeek and Grok efforts are validated until discovery supplies tiers"
+            <| fun () ->
+                let messages = ProviderKind.Anthropic
+                let responses = ProviderKind.OpenAi
+                let grok = ProviderPresets.grok.baseUrl.Value
+
+                for kind, endpoint, slug, invalid in
+                    [
+                        messages, messages.defaultBaseUrl, "claude-opus-4-6", [ "xhigh"; "none" ]
+                        messages, messages.defaultBaseUrl, "claude-opus-5-5", [ "none"; "ultra" ]
+                        messages, ProviderPresets.deepSeekMessagesBase, "deepseek-flash", [ "extreme" ]
+                        responses, ProviderPresets.deepSeek.baseUrl.Value, "deepseek-v4-pro", [ "extreme" ]
+                        responses, grok, "grok-4.7", [ "ultra" ]
+                    ] do
+                    let resolve effort levels =
+                        resolveRequest kind endpoint slug (Some effort) false levels None
+
+                    Expect.isOk (resolve "high" None) slug
+                    Expect.isError (resolve "high" (Some [])) slug
+
+                    for level in invalid do
+                        Expect.isError (resolve level None) slug
+                        Expect.isOk (resolve level (Some [ level ])) slug
+
+                let slug = "grok-4.20-0309-non-reasoning"
+
+                let grokEffort levels =
+                    resolveRequest responses grok slug (Some "high") false levels None
+
+                Expect.isError (grokEffort None) "bundled catalog explicitly rules out effort"
+                Expect.isOk (grokEffort (Some [ "high" ])) "live tiers override bundled refusal"
+
+            testCase "DeepSeek Responses exposes streamed and terminal reasoning exactly once and preserves replay"
+            <| fun () ->
+                let model =
+                    resolveModel
+                        (configuration ProviderKind.OpenAi "https://api.deepseek.com")
+                        (settings "deepseek-flash")
+                        fixtureScope
+
+                let payload =
+                    """{"status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thinking"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}"""
+
+                let delta =
+                    """{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"thinking"}"""
+
+                let doneText =
+                    """{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"thinking"}"""
+
+                let terminal = sprintf """{"type":"response.completed","response":%s}""" payload
+
+                let streamed model =
+                    runStream
+                        (ResponsesDialect.step model)
+                        ResponsesDialect.initial
+                        ResponsesDialect.finish
+                        [ delta; doneText; terminal ]
+
+                let turn, deltas = streamed model
+
+                Expect.equal deltas [ true, "thinking" ] "one visible delta"
+
+                for reply in [ turn; decodeResponses model (element payload) |> decoded ] do
+                    Expect.equal reply.reasoning (Some "thinking") "terminal content is authoritative"
+                    Expect.stringContains reply.native.Value "reasoning_text" "provider replay remains intact"
+
+                let hidden, hiddenDeltas = streamed { model with suppressThinking = true }
+                Expect.isNone hidden.reasoning "suppressed thinking"
+                Expect.isEmpty hiddenDeltas "no suppressed deltas"
+
+            testCase "Claude replays tool changes at their original turn and invalidates only edited prefixes"
+            <| fun () ->
+                let slug = "claude-opus-5-5"
+
+                let model =
+                    resolveModel
+                        (configuration ProviderKind.Anthropic ProviderKind.Anthropic.defaultBaseUrl)
+                        (settings slug)
+                        fixtureScope
+
+                let prepare req =
+                    MessagesDialect.prepare model noImages req |> decoded
+
+                let first = request slug [ user "calculate" ]
+                let firstModel, firstHeaders, _ = prepare first
+                Expect.isEmpty firstHeaders "no beta needed for ordinary requests"
+                let turn = MessagesDialect.decode firstModel (element messagesTurn) |> decoded
+
+                let incomplete =
+                    messagesTurn.Replace("\"content\":[", "\"content\":[{\"type\":\"unknown\"},")
+                    |> element
+                    |> MessagesDialect.decode firstModel
+                    |> decoded
+
+                Expect.isNone incomplete.native "cannot replay a signed turn with omitted blocks"
+                Expect.equal incomplete.calls turn.calls "visible tool use survives"
+
+                let replacement =
+                    { sumTool with
+                        description = "Updated definition"
+                    }
+
+                let next =
+                    { continuation slug turn with
+                        tools = [ { sumTool with name = "weather" }; replacement ]
+                    }
+
+                let secondModel, headers, payload = prepare next
+                let body = parseRendered payload
+                Expect.equal headers [ "anthropic-beta", "inline-tools-2026-09-15" ] "tool-change beta"
+                Expect.equal ((nonNull body["tools"]).AsArray().Count) 1 "original top level"
+                Expect.equal (str (at "messages.1.content.0.signature" body)) "signed" "search turn thinking retained"
+
+                Expect.equal
+                    (str (at "messages.2.content.0.type" body))
+                    "tool_result"
+                    "paired result precedes declaration"
+
+                Expect.equal (str (at "messages.3.content.0.tool.definition.name" body)) "weather" "new schema"
+
+                Expect.equal
+                    (str (at "messages.3.content.1.tool.definition.description" body))
+                    replacement.description
+                    "same-name replacement"
+
+                Expect.isNull (at "messages.3.content.0.cache_control" body) "tool addition has no breakpoint"
+                Expect.isNotNull (at "messages.2.content.1.cache_control" body) "latest user content gets a breakpoint"
+
+                let second =
+                    MessagesDialect.decode secondModel (element (messagesTurn.Replace("signed", "later")))
+                    |> decoded
+
+                let continued =
+                    { next with
+                        messages =
+                            next.messages
+                            @ List.map message [ MessageBody.Assistant second; toolResult "call_1" [ Part.Text "ok" ] ]
+                    }
+
+                let _, _, removed = prepare { continued with tools = first.tools }
+                let removed = parseRendered removed
+                Expect.equal (str (at "messages.6.content.0.type" removed)) "tool_removal" "removed tool block"
+                Expect.isNull (at "messages.6.content.0.cache_control" removed) "tool removal has no breakpoint"
+
+                Expect.isNotNull
+                    (at "messages.5.content.0.cache_control" removed)
+                    "latest tool result gets a breakpoint"
+
+                let _, replayHeaders, replayed = prepare continued
+                let wire = RequestPayload.toJson replayed
+                Expect.equal replayHeaders headers "restart reconstructs from stored turns"
+                Expect.stringContains wire "later" "later thinking replayed"
+
+                let rewritten =
+                    { continued with
+                        messages =
+                            continued.messages
+                            |> List.map (fun m ->
+                                match m.body with
+                                | MessageBody.Result(id, _) ->
+                                    { m with
+                                        body = toolResult id [ Part.Text "shortened" ]
+                                    }
+                                | _ -> m)
+                    }
+
+                let _, _, edited = prepare rewritten
+                let edited = RequestPayload.toJson edited
+                Expect.stringContains edited "signed" "unchanged prefix still valid"
+
+                Expect.isFalse
+                    (edited.Contains("later", StringComparison.Ordinal))
+                    "edited tool output invalidates later thinking"
+
+                let _, resetHeaders, reset =
+                    prepare
+                        { continued with
+                            instructions = "new system prompt"
+                            tools = [ replacement ]
+                        }
+
+                let wire = RequestPayload.toJson reset
+                Expect.isEmpty resetHeaders "invalid prefixes need no inline beta"
+
+                Expect.equal
+                    (str (at "tools.0.description" (parseRendered reset)))
+                    replacement.description
+                    "current tools"
+
+                for obsolete in [ "tool_addition"; "tool_removal"; "signature"; "weather" ] do
+                    Expect.isFalse (wire.Contains(obsolete, StringComparison.Ordinal)) obsolete
+
+                let _, _, lean =
+                    prepare
+                        { continued with
+                            instructions = "summarize"
+                            tools = []
+                        }
+
+                let lean = RequestPayload.toJson lean
+                Expect.isFalse (lean.Contains("signature", StringComparison.Ordinal)) "summary uses visible history"
+                Expect.stringContains lean "tool_result" "tool outcomes retained"
+        ]
 
 let private chunkStream (read: CancellationToken -> Task<string>) =
     { new MemoryStream() with
@@ -3192,7 +4309,7 @@ let private responseRegressionTests =
         [
             testCase "API-key requests omit prefix IDs and send reasoning only with effort"
             <| fun () ->
-                let model = resolved ProviderKind.OpenAi "gpt-4o"
+                let model = resolved ProviderKind.OpenAi "gpt-5.4-mini"
                 let request = request model.model [ user "hello" ]
 
                 let render model =
@@ -3211,11 +4328,16 @@ let private responseRegressionTests =
                     "reasoning.encrypted_content"
                     "encrypted replay remains enabled"
 
-                let explicit = render { model with effort = Some "high" }
+                let explicit =
+                    render
+                        { model with
+                            reasoning = RequestReasoning.Effort(Some "high")
+                        }
+
                 Expect.equal (str (at "reasoning.effort" explicit)) "high" "configured effort"
                 Expect.isNull (at "reasoning.summary" explicit) "API-key requests do not ask for summaries"
 
-            testCase "Official image details come from the catalog and unknown or custom endpoints use high"
+            testCase "Official image details come from model metadata and custom endpoints use high"
             <| fun () ->
                 let file = FileRef "image.png"
                 let history = [ MessageBody.Input(Source.User, [ Part.Image(file, "image/png") ]) ]
@@ -3225,14 +4347,13 @@ let private responseRegressionTests =
                     [
                         "gpt-6.2-astra", "https://api.openai.com/v1", "original"
                         "gpt-6.2-sol", "https://api.openai.com/v1/", "original"
-                        "GPT-6.2-SOL", "https://api.openai.com/v1", "high"
-                        "openai/gpt-6.2-sol", "https://api.openai.com/v1", "high"
                         "gpt-5.4", "https://api.openai.com/v1", "original"
-                        "unknown", "https://api.openai.com/v1", "high"
+                        "gpt-5.4-mini", "https://api.openai.com/v1", "high"
+                        "unknown", "https://provider.invalid/v1", "high"
                         "gpt-6.2-astra", "https://provider.invalid/v1", "high"
                     ] do
                     let resolve kind =
-                        RequestModel.resolve (configuration kind baseUrl) (settings model) fixtureScope
+                        resolveModel (configuration kind baseUrl) (settings model) fixtureScope
 
                     let request = request model history
 
@@ -3366,12 +4487,12 @@ let private anthropicRegressionTests =
                     configuration ProviderKind.Anthropic "https://proxy.invalid/anthropic/v1/"
 
                 Expect.equal
-                    (Credentials.apiKeyHeaders official "fixture")
+                    (ProviderKinds.apiKeyHeaders official.kind official.baseUrl "fixture")
                     [ "Authorization", "Bearer fixture"; "anthropic-version", "2026-10-21" ]
                     "official authentication"
 
                 Expect.equal
-                    (Credentials.apiKeyHeaders custom "fixture")
+                    (ProviderKinds.apiKeyHeaders custom.kind custom.baseUrl "fixture")
                     [ "x-api-key", "fixture"; "anthropic-version", "2026-10-21" ]
                     "custom authentication"
 
@@ -3386,18 +4507,17 @@ let private anthropicRegressionTests =
                     "proxy path"
 
                 let render config name effort =
-                    let model =
-                        RequestModel.resolve config { settings name with effort = effort } fixtureScope
+                    let model = resolveModel config { settings name with effort = effort } fixtureScope
 
                     renderMessages model noImages (request name [ user "hello" ]) |> parseRendered
 
                 for name in
                     [
                         "claude-opus-4-6"
-                        "claude-sonnet-4-7-20261021"
+                        "claude-opus-4-7"
                         "claude-opus-4-8"
                         "claude-opus-5-5"
-                        "claude-sonnet-5-0-20261021"
+                        "claude-sonnet-5"
                         "claude-fable-5"
                     ] do
                     let body = render official name None
@@ -3406,14 +4526,13 @@ let private anthropicRegressionTests =
                     Expect.isTrue ((nonNull (at "tools.0.strict" body)).GetValue<bool>()) "official strict"
                     Expect.isNull (at "output_config" body) "no implicit effort"
 
-                for name in
-                    [
-                        "claude-3-7-sonnet"
-                        "claude-opus-4-0"
-                        "claude-sonnet-4-5-20250929"
-                        "unknown"
-                    ] do
+                let haiku = "claude-haiku-4-5-20251001"
+                Expect.isNull (at "thinking" (render official haiku None)) haiku
+
+                for name in [ "claude-opus-4-0"; "claude-sonnet-4-5-20250929" ] do
+                    Expect.isOk (ModelRegistry.validateBinding official.kind official.baseUrl name) name
                     Expect.isNull (at "thinking" (render official name None)) name
+                    Expect.isNull (at "thinking" (render custom name None)) name
 
                 let body = render custom "claude-opus-5-5" (Some "high")
                 Expect.isNull (at "thinking" body) "proxy has no automatic thinking"
@@ -3430,7 +4549,7 @@ let private anthropicRegressionTests =
                             + """},"additionalProperties":false}"""
                         )
 
-                    ProviderJson.supportsStrict ProviderDialect.Messages schema
+                    ProviderJson.supportsStrict ProviderDialect.Messages false schema
 
                 Expect.isTrue (strict """{"anyOf":[{"type":"string"},{"type":"integer"}]}""") "untyped union"
                 Expect.isFalse (strict """{"type":"string","anyOf":[{"const":"a"},{"const":"b"}]}""") "typed union"
@@ -3469,7 +4588,7 @@ let private anthropicRegressionTests =
                         "empty blocks removed"
 
                 for history in [ []; [ user "" ]; [ user ""; MessageBody.Assistant turn; user "later" ] ] do
-                    match MessagesDialect.render model noImages (request model.model history) with
+                    match MessagesDialect.prepare model noImages (request model.model history) with
                     | Ok body -> failtestf "Invalid history rendered: %O" body
                     | Error fault -> Expect.equal fault.kind ProviderErrorKind.InvalidRequest "local refusal"
 
@@ -3532,10 +4651,12 @@ let private anthropicRegressionTests =
                     """{"type":"error","error":{"type":"rate_limit_error","message":"spend limit","details":{"error_code":"enforced_spend_limit_reached"}}}"""
 
                 use response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                response.Headers.Add("x-should-retry", "true")
                 response.Headers.TryAddWithoutValidation("Retry-After", "30") |> ignore
                 let http, code = ProviderErrors.statusFailure ProviderKind.Anthropic response nested
                 Expect.equal code (Some "enforced_spend_limit_reached") "nested HTTP code"
                 Expect.equal http.kind ProviderErrorKind.Other "spend limit is permanent"
+                Expect.isFalse (Fault.toProviderError false http).canRetry "spend limit ignores retry advice"
                 Expect.isNone http.retryAfter "HTTP delay ignored"
 
                 match ProviderErrors.check (element nested) with
@@ -3558,7 +4679,7 @@ let private chatRegressionTests =
                     [
                         user "ask"
                         MessageBody.Assistant
-                            { emptyTurn "fixture-model" with
+                            { emptyTurn "gpt-5.4-mini" with
                                 calls =
                                     [
                                         {
@@ -3571,16 +4692,13 @@ let private chatRegressionTests =
                     ]
 
                 let request =
-                    { request "fixture-model" history with
+                    { request "gpt-5.4-mini" history with
                         instructions = "  \t"
                     }
 
                 for endpoint, official in [ "https://api.openai.com/v1/", true; "https://gateway.invalid", false ] do
                     let model =
-                        RequestModel.resolve
-                            (configuration ProviderKind.OpenAiCompat endpoint)
-                            request.settings
-                            fixtureScope
+                        resolveModel (configuration ProviderKind.OpenAiCompat endpoint) request.settings fixtureScope
 
                     let body = ChatDialect.render model noImages request |> parseRendered
                     Expect.equal (str (at "messages.0.role" body)) "user" "empty system message omitted"
@@ -3624,7 +4742,7 @@ let private chatRegressionTests =
                     runStream
                         (ChatDialect.step model)
                         ChatDialect.initial
-                        (ChatDialect.finish model)
+                        (ChatDialect.finish model StreamEnd.Done)
                         [
                             """{"choices":[{"index":0,"finish_reason":"","delta":{"role":"assistant","content":""}}]}"""
                             """{"choices":[{"index":0,"delta":{"extra_content":"""
@@ -3715,7 +4833,7 @@ let private chatRegressionTests =
                         """{"choices":[{"index":0,"finish_reason":"length","delta":{}}],"usage":{"completion_tokens":4}}"""
                     |> decoded
 
-                let turn = ChatDialect.finish model tail |> decoded
+                let turn = ChatDialect.finish model StreamEnd.Done tail |> decoded
                 Expect.equal turn.stop StopReason.OutputLimit "explicit output limit preserved"
                 Expect.equal turn.usage.output 4L "usage tail is applied"
 
@@ -3769,7 +4887,7 @@ let private scopeTests =
 
                             match event (element raw) with
                             | Next.Fail failure -> Task.FromResult(Error failure)
-                            | _ -> Task.FromResult(Ok())
+                            | _ -> Task.FromResult(Ok StreamEnd.Complete)
 
                         let sources =
                             RegistrationSources(fun _ ->
@@ -3873,7 +4991,7 @@ let private persistentScopeTests =
 
                             match onEvent (element responsesTurn) with
                             | Next.Fail failure -> Task.FromResult(Error failure)
-                            | _ -> Task.FromResult(Ok())
+                            | _ -> Task.FromResult(Ok StreamEnd.Complete)
 
                         let adapter =
                             scopeWithTransport
@@ -3988,10 +5106,11 @@ let private persistentScopeTests =
 
                                             match onEvent (element raw) with
                                             | Next.Fail failure -> Task.FromResult(Error failure)
-                                            | _ -> Task.FromResult(Ok())
+                                            | _ -> Task.FromResult(Ok StreamEnd.Complete)
 
                                         let adapter =
                                             ProviderScope.createAdapter
+                                                (fun _ _ -> None)
                                                 (fun () -> Some loaded)
                                                 false
                                                 transport
@@ -4124,7 +5243,7 @@ let private boundaryRegressionTests =
                         runStream
                             (ChatDialect.step model)
                             ChatDialect.initial
-                            (ChatDialect.finish model)
+                            (ChatDialect.finish model StreamEnd.Done)
                             [
                                 """{"choices":[{"index":0,"delta":{"content":"visible","reasoning_content":"thought","tool_calls":[{"id":"partial","function":{"name":"sum","arguments":"{"}},{"id":"complete","function":{"name":"sum","arguments":"{}"}}]}}],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":3}}}"""
                                 (sprintf
@@ -4163,7 +5282,7 @@ let private boundaryRegressionTests =
                     runStream
                         (ChatDialect.step model)
                         ChatDialect.initial
-                        (ChatDialect.finish model)
+                        (ChatDialect.finish model StreamEnd.Done)
                         [ start; signed; stop ]
 
                 Expect.equal
@@ -4203,7 +5322,7 @@ let private boundaryRegressionTests =
                     runStream
                         (ChatDialect.step model)
                         ChatDialect.initial
-                        (ChatDialect.finish model)
+                        (ChatDialect.finish model StreamEnd.Done)
                         [ single; anonymous; stop ]
 
                 Expect.stringContains turn.native.Value "anonymous" "single candidate receives the signature"
@@ -4386,16 +5505,15 @@ let private boundaryRegressionTests =
                 Expect.isTrue official.isDefaultEndpoint "normalized OpenAI endpoint"
 
                 Expect.equal
-                    (RequestModel.resolve official (settings "gpt-5.4") fixtureScope).imageDetail
-                    (Some "original")
+                    (resolveModel official (settings "gpt-5.4") fixtureScope).imageInput
+                    (ImageInput.Supported "original")
                     "official model capability"
 
                 let anthropic = configuration ProviderKind.Anthropic "https://api.anthropic.com/"
 
-                Expect.equal
-                    (RequestModel.resolve anthropic (settings "gpt-5.4") fixtureScope).imageDetail
-                    (Some "high")
-                    "other dialect"
+                Expect.isNone
+                    (ModelRegistry.window anthropic.kind anthropic.baseUrl "gpt-5.4")
+                    "Anthropic receives no OpenAI window metadata"
 
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
@@ -4447,7 +5565,7 @@ let private boundaryRegressionTests =
                             let config = config |> withApiKey (CredentialSource.Environment key)
 
                             let configured = settings "fixture-model"
-                            let model = RequestModel.resolve config configured fixtureScope
+                            let model = resolveModel config configured fixtureScope
                             let history = ChatDialect.decode model (element chatTurn) |> decoded
 
                             let transport _ _ _ body onEvent _ =
@@ -4461,10 +5579,11 @@ let private boundaryRegressionTests =
                                     "visible history remains"
 
                                 onEvent (element chatTurn) |> ignore
-                                Task.FromResult(Ok())
+                                Task.FromResult(Ok StreamEnd.Complete)
 
                             let adapter =
                                 ProviderScope.createAdapter
+                                    (fun _ _ -> None)
                                     (fun () -> ProviderScope.loadKey directory |> Result.toOption)
                                     false
                                     transport
@@ -4493,7 +5612,7 @@ let private boundaryRegressionTests =
                         for raw in
                             [
                                 "{}"
-                                """{"providers":{"c":{"kind":"chatgpt"}},"model":{"provider":"c","model":"gpt-5.4"}}"""
+                                """{"providers":{"c":{"kind":"chatgpt"}},"model":{"provider":"c","model":"gpt-6.2-sol"}}"""
                             ] do
                             File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
                             let config = Config.parse raw |> Fixtures.requireOk "config"
@@ -4553,10 +5672,11 @@ let private boundaryRegressionTests =
                             let transport _ _ _ body onEvent _ =
                                 bodies <- parseRendered body :: bodies
                                 onEvent (element chatTurn) |> ignore
-                                Task.FromResult(Ok())
+                                Task.FromResult(Ok StreamEnd.Complete)
 
                             let adapter =
                                 ProviderScope.createAdapter
+                                    (fun _ _ -> None)
                                     keyMaterial
                                     false
                                     transport
@@ -4626,7 +5746,7 @@ let private boundaryRegressionTests =
                                 failure.message
                                 "Invalid provider response: Provider JSON must be valid JSON"
                                 raw
-                        | Ok() -> failtestf "Malformed SSE was accepted: %s" raw
+                        | Ok _ -> failtestf "Malformed SSE was accepted: %s" raw
                 }
 
             testCaseTask "all streamed dialects replay native data after event documents are disposed"
@@ -4790,7 +5910,7 @@ let private boundaryRegressionTests =
                                                 "model",
                                                 box (
                                                     (TestJson.objectValue
-                                                        [ "provider", box ("openai"); "model", box ("fixture-model") ])
+                                                        [ "provider", box ("openai"); "model", box ("gpt-5.4-mini") ])
                                                 )
                                             ]
                                     )
@@ -4830,7 +5950,11 @@ let private boundaryRegressionTests =
                                 Some "high",
                                 Some "high"
                                 ProviderKind.Anthropic, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
-                                ProviderKind.Anthropic, "https://api.anthropic.com", "custom", None, None
+                                ProviderKind.Anthropic,
+                                "https://api.anthropic.com",
+                                "claude-haiku-4-5-20251001",
+                                None,
+                                None
                                 ProviderKind.OpenAiCompat, "https://proxy.invalid/v1", "claude-opus-5-5", None, None
                             ] do
                             use client =
@@ -4871,6 +5995,7 @@ let private boundaryRegressionTests =
 
                             let adapter =
                                 ProviderScope.createAdapter
+                                    (fun _ _ -> None)
                                     (fun () -> None)
                                     true
                                     transport
@@ -5091,7 +6216,7 @@ let private boundaryRegressionTests =
                         "https://proxy.invalid/v1", None
                     ] do
                     let model =
-                        RequestModel.resolve
+                        resolveModel
                             (configuration ProviderKind.Anthropic endpoint)
                             (settings "claude-sonnet-5")
                             fixtureScope
@@ -5122,27 +6247,65 @@ let private modelReasoningTests =
     testList
         "model discovery"
         [
-            testCase "Claude gateway aliases preserve reasoning without an official context window"
+            testCase "model metadata recognizes case, vendor prefixes, resource paths and dated snapshots"
+            <| fun () ->
+                let api = ProviderKind.OpenAi
+                let claude = ProviderKind.Anthropic
+                let chat = ProviderKind.OpenAiCompat
+
+                for kind, endpoint, slug, qualified in
+                    [
+                        api, api.defaultBaseUrl, "gpt-5.4", "OPENAI/GPT-5.4-2026-03-05"
+                        claude, claude.defaultBaseUrl, "claude-opus-4-6", "ANTHROPIC/claude-opus-4-6-20260205"
+                        claude, claude.defaultBaseUrl, "claude-haiku-4-5", "claude-haiku-4-5-20251001"
+                        chat, ProviderPresets.gemini.baseUrl.Value, "gemini-3.8-flash", "Google/Models/Gemini-3.8-Flash"
+                        chat, ProviderPresets.deepSeek.baseUrl.Value, "deepseek-v4-pro", "deepseek/deepseek-v4-pro"
+                        chat, ProviderPresets.qwen.baseUrl.Value, "qwen3.7-plus", "qwen/qwen3.7-plus-2026-12-01"
+                        chat, ProviderPresets.kimi.baseUrl.Value, "kimi-k3", "moonshotai/kimi-k3"
+                        chat, ProviderPresets.glm.baseUrl.Value, "glm-5.4", "z-ai/glm-5.4"
+                        chat,
+                        ProviderPresets.grok.baseUrl.Value,
+                        "grok-4.20-0309-non-reasoning",
+                        "models/x-ai/grok-4.20-0309-non-reasoning"
+                    ] do
+                    let metadata id =
+                        ModelRegistry.reasoning kind (Some endpoint) id,
+                        ModelRegistry.window kind endpoint id,
+                        resolveRequest kind endpoint id None false None None
+
+                    let reasoning, window, _ = metadata slug
+                    Expect.notEqual reasoning ReasoningSupport.Unknown slug
+                    Expect.isSome window slug
+                    Expect.equal (metadata qualified) (metadata slug) qualified
+
+                    Expect.equal
+                        (ModelRegistry.reasoning kind (Some endpoint) (qualified + "-latest"))
+                        ReasoningSupport.Unknown
+                        qualified
+
+                let grok = ProviderPresets.grok.baseUrl.Value
+                let slug = "grok-4.20-0309-non-reasoning"
+                Expect.equal (ModelRegistry.window chat grok slug) (Some 1_000_000L) slug
+                Expect.equal (ModelRegistry.reasoning chat (Some grok) slug) ReasoningSupport.Unsupported slug
+
+                Expect.equal
+                    (resolveRequest chat grok slug None false None None)
+                    (Ok(ImageInput.Supported "high", RequestReasoning.Effort None))
+                    slug
+
+            testCase "Claude model aliases have no inferred capabilities"
             <| fun () ->
                 let kind = ProviderKind.Anthropic
                 let endpoint = kind.defaultBaseUrl
 
-                let cases =
-                    [
-                        "claude-opus-4-6-latest", ReasoningSupport.Supported([ "low"; "medium"; "high"; "max" ], "high")
-                        "claude-sonnet-4-5-v1", ReasoningSupport.Unsupported
-                        "claude-haiku-5-5-latest",
-                        ReasoningSupport.Supported([ "low"; "medium"; "high"; "xhigh"; "max" ], "medium")
-                    ]
-
-                for alias, reasoning in cases do
-                    Expect.equal (ModelRegistry.reasoning kind (Some endpoint) alias) reasoning alias
-                    Expect.equal (ModelRegistry.window kind endpoint alias) None "alias has no official window"
+                for alias in [ "claude-opus-4-6-latest"; "claude-sonnet-4-5-v1"; "claude-haiku-5-5-latest" ] do
+                    Expect.equal (ModelRegistry.reasoning kind (Some endpoint) alias) ReasoningSupport.Unknown alias
+                    Expect.isNone (ModelRegistry.window kind endpoint alias) alias
+                    Expect.isOk (ModelRegistry.validateBinding kind endpoint alias) alias
 
             testCase "catalogs resolve vendor models and live capabilities take precedence"
             <| fun () ->
                 let standard = [ "low"; "medium"; "high" ]
-                let optional = "none" :: standard
 
                 let test kind slug levels preferred =
                     Expect.equal
@@ -5162,34 +6325,23 @@ let private modelReasoningTests =
                         "gpt-6-astra"
                         "gpt-6.1-sol"
                         "gpt-6.1-terra"
-                        "gpt-5.6-sol"
-                        "gpt-daybreak-blue-latest"
                     ] do
                     test ProviderKind.ChatGpt slug ultra "low"
 
-                for slug in [ "gpt-6-sol"; "gpt-5.6-terra"; "gpt-daybreak-red-latest" ] do
-                    test ProviderKind.ChatGpt slug ultra "medium"
+                test ProviderKind.ChatGpt "gpt-6-sol" ultra "medium"
 
-                for slug in [ "gpt-6-luna"; "gpt-5.6-luna"; "codex-auto-review" ] do
+                for slug in [ "gpt-6-luna"; "gpt-5.6-luna" ] do
                     test ProviderKind.ChatGpt slug maximum "medium"
 
                 for model, levels, preferred in
                     [
-                        "gpt-5.5", extended, "medium"
-                        "openai/gpt-6-astra", ultra, "low"
-                        "OpenAI/GPT-6.2-SOL", ultra, "low"
-                        "gpt-5-pro", [ "high" ], "high"
-                        "gpt-5-pro-2025-10-06", [ "high" ], "high"
-                        "gpt-5.3-codex", extended, "medium"
+                        "gpt-5.5", "none" :: extended, "medium"
+                        "gpt-6-astra", maximum, "medium"
+                        "gpt-6.2-sol", maximum, "medium"
                         "gpt-5.2-pro", [ "medium"; "high"; "xhigh" ], "medium"
-                        "gpt-5.2-pro-2025-12-11", [ "medium"; "high"; "xhigh" ], "medium"
                         "gpt-5.4-pro", [ "medium"; "high"; "xhigh" ], "medium"
-                        "gpt-5.4-pro-2026-03-05", [ "medium"; "high"; "xhigh" ], "medium"
-                        "gpt-5.4", "none" :: extended, "medium"
-                        "gpt-5.2-2025-12-11", "none" :: extended, "medium"
-                        "gpt-5.1", optional, "medium"
-                        "gpt-5-mini", "minimal" :: standard, "medium"
-                        "o3-mini", standard, "medium"
+                        "gpt-5.4", "none" :: extended, "none"
+                        "gpt-5.4-mini", "none" :: extended, "none"
                     ] do
                     test ProviderKind.OpenAi model levels preferred
 
@@ -5199,49 +6351,38 @@ let private modelReasoningTests =
                         "claude-haiku-5-5", maximum, "medium"
                         "claude-sonnet-5-5", maximum, "high"
                         "claude-opus-4-7", maximum, "high"
-                        " Anthropic/Claude-Opus-4-6 ", standard @ [ "max" ], "high"
-                        "claude-sonnet-4-6", standard, "high"
-                        "claude-opus-4-5", standard, "high"
-                        "google/gemini-2.5-flash", "none" :: "minimal" :: standard, "medium"
+                        "claude-opus-4-6", standard @ [ "max" ], "high"
+                        "claude-sonnet-4-6", standard @ [ "max" ], "high"
+                        "gemini-3.5-flash-lite", "minimal" :: standard, "minimal"
+                        "gemini-2.5-flash-lite", "none" :: "minimal" :: standard, "none"
                         "gemini-3.8-flash", standard, "medium"
-                        "gemini-3-flash", "minimal" :: standard, "medium"
-                        "gemini-3.1-pro", standard, "medium"
-                        "gemini-2.5-pro", standard, "medium"
-                        "gemini-4-hydrogen", "minimal" :: extended, "medium"
-                        "gemini-4-neon", "minimal" :: extended, "medium"
-                        "deepseek/deepseek-r1", lowHighMax, "high"
-                        "deepseek-reasoner", lowHighMax, "high"
+                        "gemini-3-flash-preview", "minimal" :: standard, "high"
+                        "gemini-3.1-pro-preview", standard, "high"
+                        "gemini-4-hydrogen", extended, "high"
+                        "gemini-4-neon", extended, "high"
                         "deepseek-flash", "none" :: lowHighMax, "high"
-                        "deepseek-v4", "none" :: lowHighMax, "high"
-                        "qwen/qwen3", optional, "medium"
-                        "qwen3.5-plus", optional, "medium"
-                        "qwen3.8-max", extended, "xhigh"
-                        "qwen4", extended, "xhigh"
-                        "moonshotai/kimi-k2.5", lowHighMax, "high"
+                        "deepseek-v4-pro", "none" :: lowHighMax, "high"
+                        "qwen3.8-max", [ "none"; "low"; "medium"; "xhigh" ], "xhigh"
+                        "qwen4-max", [ "none"; "low"; "high"; "xhigh" ], "high"
+                        "kimi-k3", lowHighMax, "max"
                         "kimi-k3.1-pro", lowHighMax, "max"
-                        "z-ai/glm-5.4", lowHighMax, "max"
+                        "glm-5.4", lowHighMax, "max"
                         "glm-5.3", lowHighMax, "max"
-                        "glm-4.7", "none" :: lowHighMax, "high"
-                        "glm-4.5", "none" :: lowHighMax, "high"
-                        "x-ai/grok-3-mini", [ "low"; "high" ], "low"
-                        "grok-4.3", [ "none"; "low"; "medium" ], "low"
-                        "grok-4.20-multi-agent", extended, "medium"
+                        "glm-5.2", [ "none"; "high"; "max" ], "max"
+                        "grok-4.3", "none" :: extended, "low"
+                        "grok-4.20-multi-agent-0309", extended, "medium"
                         "grok-4.6", extended, "high"
                         "grok-4.7", extended, "high"
-                        "grok-4.5", standard, "high"
-                        "grok-4-0709", standard, "high"
-                        "grok-4", standard, "high"
+                        "grok-4.5", extended, "high"
                     ] do
                     test ProviderKind.OpenAiCompat model levels preferred
 
                 for model in
                     [
-                        "gpt-4o"
-                        "claude-3-5-haiku"
-                        "claude-sonnet-4-5"
-                        "claude-haiku-4-5"
-                        "deepseek-chat"
-                        "gemini-2.0-flash"
+                        "claude-haiku-4-5-20251001"
+                        "glm-5"
+                        "glm-4.7"
+                        "glm-4.5"
                         "grok-4.20-0309-reasoning"
                     ] do
                     Expect.equal
@@ -5252,6 +6393,11 @@ let private modelReasoningTests =
                 for model in
                     [
                         "gpt-6-private"
+                        "deepseek-chat"
+                        "deepseek-reasoner"
+                        "deepseek/deepseek-r1"
+                        "kimi-k2.5"
+                        "gemini-3-private-flash"
                         "gpt-5.2-private"
                         "gpt-5-pro-preview"
                         "gpt-5.3"
@@ -5259,7 +6405,8 @@ let private modelReasoningTests =
                         "claude-opus-5-private"
                         "gemini-4-pro"
                         "grok-4-preview"
-                        "glm-5"
+                        "grok-4-0709"
+                        "glm-5-custom"
                     ] do
                     Expect.equal
                         (ModelReasoning.resolve None None ProviderKind.OpenAiCompat None model)
@@ -5300,31 +6447,33 @@ let private modelReasoningTests =
                         """"max_input_tokens":999999,"input_token_limit":999999""", None
                     ] do
                     let item =
-                        """{"id":"sku","slug":"sku","display_name":"SKU","visibility":"list","""
+                        """{"id":"claude-sonnet-4-6","slug":"gpt-6.2-sol","display_name":"SKU","visibility":"list","""
                         + metadata
                         + "}"
 
                     let read wrapper parser =
                         use doc = JsonDocument.Parse("{\"" + wrapper + "\":[" + item + "]}")
 
-                        let models: AvailableModel list =
+                        let models: DiscoveredModel list =
                             parser doc.RootElement |> Result.defaultWith failtest
 
-                        Expect.equal models.Head.context_window expected metadata
+                        Expect.equal models.Head.available.context_window expected metadata
 
                     read "models" ChatGptLogin.visibleModels
                     read "data" AnthropicModels.parseModels
-                    read "data" (OpenAiModels.parseModels false)
+                    read "data" (OpenAiModels.parseModels "https://gateway.test")
 
             testCase "ChatGPT accepts tier objects and strings and distinguishes empty from absent"
             <| fun () ->
                 use json =
                     JsonDocument.Parse(
-                        """{"models":[{"slug":"one","display_name":"One","visibility":"list","supported_reasoning_levels":[{"effort":"minimal"},"max","max",{"effort":"bad\nvalue"}],"default_reasoning_level":"max"},{"slug":"two","display_name":"Two","visibility":"list","supported_reasoning_levels":[]},{"slug":"three","display_name":"Three","visibility":"list"}]}"""
+                        """{"models":[{"slug":"gpt-6.2-sol","display_name":"One","visibility":"list","supported_reasoning_levels":[{"effort":"minimal"},"max","max",{"effort":"bad\nvalue"}],"default_reasoning_level":"max"},{"slug":"gpt-6.2-astra","display_name":"Two","visibility":"list","supported_reasoning_levels":[]},{"slug":"gpt-5.6-luna","display_name":"Three","visibility":"list"}]}"""
                     )
 
                 let models =
-                    ChatGptLogin.visibleModels json.RootElement |> Result.defaultWith failtest
+                    ChatGptLogin.visibleModels json.RootElement
+                    |> Result.defaultWith failtest
+                    |> List.map _.available
 
                 Expect.equal
                     (models |> List.map (fun m -> m.reasoning_levels, m.default_reasoning_level))
@@ -5335,14 +6484,23 @@ let private modelReasoningTests =
             <| fun () ->
                 let parse official (body: string) =
                     use document = JsonDocument.Parse body
-                    OpenAiModels.parseModels official document.RootElement
+                    let kind = defaultArg official ProviderKind.OpenAiCompat
+
+                    let endpoint =
+                        if official.IsSome then
+                            kind.defaultBaseUrl
+                        else
+                            "https://gateway.test"
+
+                    OpenAiModels.parseModels endpoint document.RootElement
+                    |> Result.map (List.map _.available)
 
                 for wrapper in [ "data"; "models" ] do
                     let body =
                         """{"WRAPPER":[null,{},{"id":" ","slug":"alias","name":"Alias","supported_reasoning_levels":["auto","small",{"effort":"big"},"small"],"default_reasoning_level":"big","supported_parameters":[]},{"id":"tiers","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":false},"ultra":{"supported":true}}},"supported_parameters":[]},{"id":"refused","capabilities":{"effort":{"supported":false}},"supported_parameters":["reasoning"]},{"id":"plain","supported_parameters":["tools"]},{"id":"openai/o3","supported_parameters":["INCLUDE_REASONING"]},{"id":"anthropic/claude-sonnet-4-6","supported_parameters":["ReAsOnInG"]},{"id":"unknown","default_reasoning_level":"auto"},{"id":"alias"}]}"""
 
                     let models =
-                        parse false (body.Replace("WRAPPER", wrapper)) |> Result.defaultWith failtest
+                        parse None (body.Replace("WRAPPER", wrapper)) |> Result.defaultWith failtest
 
                     Expect.equal
                         (models
@@ -5364,8 +6522,8 @@ let private modelReasoningTests =
 
                     Expect.equal
                         (resolve ProviderKind.OpenAi 4)
-                        (ReasoningSupport.Supported([ "low"; "medium"; "high" ], "medium"))
-                        "OpenAI Responses gateway"
+                        ReasoningSupport.Unknown
+                        "gateway-qualified names have no guessed OpenAI capabilities"
 
                     Expect.equal
                         (resolve ProviderKind.OpenAi 5)
@@ -5374,21 +6532,30 @@ let private modelReasoningTests =
 
                     Expect.equal
                         (resolve ProviderKind.OpenAiCompat 5)
-                        (ReasoningSupport.Supported([ "low"; "medium"; "high" ], "high"))
-                        "Chat Completions gateway"
+                        (ModelRegistry.reasoning ProviderKind.OpenAiCompat None "claude-sonnet-4-6")
+                        "gateway-qualified names inherit Claude metadata"
+
+                let mixed =
+                    """{"data":[{"id":"gpt-5.4-pro"},{"id":"gpt-3.5-turbo"},{"id":"gpt-6.2-astra"}]}"""
+
+                let ids kind =
+                    parse kind mixed |> Result.map (List.map _.slug)
+
+                for kind in [ Some ProviderKind.OpenAiCompat; Some ProviderKind.OpenAi; None ] do
+                    Expect.equal (ids kind) (Ok [ "gpt-5.4-pro"; "gpt-3.5-turbo"; "gpt-6.2-astra" ]) "catalog order"
 
                 for invalid in [ "{}"; """{"data":null,"models":[]}"""; "[]" ] do
-                    Expect.isError (parse false invalid) invalid
+                    Expect.isError (parse None invalid) invalid
 
                 let body =
-                    """{"data":[{"id":"tts-private"},{"id":"o3"},{"id":"text-embedding-3-small"},{"id":"gpt-5"},{"id":"gpt-image-1"},{"id":"gpt-4o-mini-transcribe"},{"id":"gpt-transcribe"},{"id":"gpt-live-1.1"}],"models":[]}"""
+                    """{"data":[{"id":"gpt-5.4"},{"id":"o3"},{"id":"text-embedding-3-small"},{"id":"gpt-5"},{"id":"gpt-6.2-astra"},{"id":"gpt-4o-mini-transcribe"},{"id":"gpt-transcribe"},{"id":"gpt-live-1.1"}],"models":[]}"""
 
                 Expect.equal
-                    (parse true body |> Result.map (List.map _.slug))
-                    (Ok [ "gpt-5"; "o3" ])
-                    "official chat catalog"
+                    (parse (Some ProviderKind.OpenAi) body |> Result.map (List.map _.slug))
+                    (Ok [ "gpt-5.4"; "o3"; "gpt-5"; "gpt-6.2-astra" ])
+                    "public catalog filters utility IDs"
 
-                Expect.equal (parse false body |> Result.map List.length) (Ok 8) "third parties own their IDs"
+                Expect.equal (parse None body |> Result.map List.length) (Ok 8) "third parties own their IDs"
 
                 let large =
                     TestJson.text (
@@ -5399,7 +6566,7 @@ let private modelReasoningTests =
                             ])
                     )
 
-                Expect.equal (parse false large |> Result.map List.length) (Ok 1000) "gateway catalog bound"
+                Expect.equal (parse None large |> Result.map List.length) (Ok 1000) "gateway catalog bound"
 
             testCaseTask "OpenAI discovery bounds responses, reports failures and propagates caller cancellation"
             <| fun () ->
@@ -5467,19 +6634,22 @@ let private modelReasoningTests =
             <| fun () ->
                 use json =
                     JsonDocument.Parse(
-                        """{"data":[{"id":"a","capabilities":{"effort":{"supported":true,"max":{"supported":true},"medium":{"supported":false},"high":{"supported":true},"low":{"supported":true}}}},{"id":"b","capabilities":{"effort":{"supported":false,"high":{"supported":true}}}},{"id":"c","display_name":"Custom"},{"id":"a"},{"id":"bad\nslug"}]}"""
+                        """{"data":[{"id":"a","capabilities":{"effort":{"supported":true,"future-z":{"supported":true},"max":{"supported":true},"medium":{"supported":false},"high":{"supported":true},"auto":{"supported":true},"future-a":{"supported":true},"plain":true,"low":{"supported":true}}}},{"id":"b","capabilities":{"effort":{"supported":false,"high":{"supported":true}}}},{"id":"c","display_name":"Custom"},{"id":"unknown-tiers","capabilities":{"effort":{"supported":true}}},{"id":"a"},{"id":"bad\nslug"}]}"""
                     )
 
                 let models =
-                    AnthropicModels.parseModels json.RootElement |> Result.defaultWith failtest
+                    AnthropicModels.parseModels json.RootElement
+                    |> Result.defaultWith failtest
+                    |> List.map _.available
 
                 Expect.equal
                     (models
                      |> List.map (fun m -> m.display_name, m.reasoning_levels, m.default_reasoning_level))
                     [
-                        "a", Some [ "low"; "high"; "max" ], None
+                        "a", Some [ "low"; "high"; "max"; "future-z"; "future-a" ], None
                         "b", Some [], None
                         "Custom", None, None
+                        "unknown-tiers", None, None
                     ]
                     "capabilities, display fallback and bounds"
 
@@ -5541,7 +6711,7 @@ let private modelReasoningTests =
                         Expect.equal calls expectedPages "bounded requests"
 
                         Expect.equal
-                            (result |> Result.map (List.map _.slug))
+                            (result |> Result.map (List.map (fun item -> item.available.slug)))
                             (Ok [ for i in 0 .. expectedCount - 1 -> string<int> i ])
                             "distinct IDs in page order"
                     }
@@ -5598,7 +6768,7 @@ let private modelReasoningTests =
 
                                     Expect.sequenceEqual
                                         (request.Headers.GetValues "anthropic-version")
-                                        [ "2023-06-01" ]
+                                        [ "2026-10-21" ]
                                         "version"
 
                                     let response = new HttpResponseMessage(HttpStatusCode.Forbidden)
@@ -5633,6 +6803,7 @@ let tests =
                     propertyTests
                     deadlineTests
                     wireCompatibilityTest
+                    officialContractTests
                     responseRegressionTests
                     anthropicRegressionTests
                     chatRegressionTests

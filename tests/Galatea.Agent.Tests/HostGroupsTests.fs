@@ -913,6 +913,7 @@ let groupTests =
                                 kind = ProviderErrorKind.Other
                                 message = "failed"
                                 started = true
+                                retryOverride = None
                                 retryAfter = None
                             }
                     else
