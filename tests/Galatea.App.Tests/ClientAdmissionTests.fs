@@ -51,6 +51,38 @@ let tests =
                         let _, retry = act (ClientAction.RetryPending "m") unknown
                         Expect.equal retry [ ClientEffect.Send submitted.pending["m"].request ] "same request and ID"
 
+                    testCase "disconnect restores the newest sent draft before older pending drafts"
+                    <| fun () ->
+                        let submit id text state =
+                            ClientDrafts.beginMessage "main" id text MessageOrigin.Composer state |> fst
+
+                        let waiting =
+                            ClientState.create "/project" "main"
+                            |> submit "create" "create"
+                            |> submit "a" "first"
+                            |> submit "z" "second"
+                            |> submit "m" "latest"
+
+                        let receipt =
+                            HostReply.Accepted(AdmissionKind.Message, SessionTarget.ofSelector "main", "seed", 1L)
+
+                        let sent, _ =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Reply("create", receipt)))
+                                waiting
+
+                        let offline, _ = ClientTransition.update 0L (ClientEvent.Disconnected "lost") sent
+
+                        Expect.equal (ClientState.composerEditor offline).Text "latest" "the last sent draft wins"
+
+                        Expect.equal
+                            (offline.recoveredDrafts
+                             |> List.map (fun (id, draft) -> id, draft.editor.Text)
+                             |> Map.ofList)
+                            (Map.ofList [ "a", "first"; "z", "second" ])
+                            "older pending drafts stay available in Alerts"
+
                     testCase "queued messages retain their attachment files"
                     <| fun () ->
                         let initial = ClientState.create "/project" "main"

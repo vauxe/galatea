@@ -42,25 +42,16 @@ module internal ClientNotifications =
             change
                 key
                 (fun v ->
-                    ({ v with
-                        historyThrough =
-                            if v.session = Some snapshot.session then
-                                v.historyThrough
-                            else
-                                None
-                        historyRepair =
-                            if v.session = Some snapshot.session then
-                                v.historyRepair
-                            else
-                                None
-                        desiredHistoryTarget =
-                            if v.session = Some snapshot.session then
-                                v.desiredHistoryTarget
-                            else
-                                None
-                        reveal = if v.session = Some snapshot.session then v.reveal else None
-                     }
-                     |> ConversationState.bind snapshot.session))
+                    let sameSession = v.session = Some snapshot.session
+                    let retain value = if sameSession then value else None
+
+                    { v with
+                        historyThrough = retain v.historyThrough
+                        historyRepair = retain v.historyRepair
+                        desiredHistoryTarget = retain v.desiredHistoryTarget
+                        reveal = retain v.reveal
+                    }
+                    |> ConversationState.bind snapshot.session)
                 next
 
         PanelRouter.map
@@ -485,12 +476,7 @@ module internal ClientNotifications =
                         }
 
                     let updated, emitted =
-                        sendBackground
-                            pending.target
-                            None
-                            (RequestContext.Message queued.origin)
-                            (Request.Message request)
-                            current
+                        sendMessage false pending.target queued.origin request current
 
                     updated, effects @ emitted)
                 (next, historyEffects)
@@ -687,10 +673,6 @@ module internal ClientNotifications =
                     problem.id
                     |> Option.map state.pending.Remove
                     |> Option.defaultValue state.pending
-                messageOrder =
-                    problem.id
-                    |> Option.map (fun id -> state.messageOrder |> List.filter ((<>) id))
-                    |> Option.defaultValue state.messageOrder
             }
 
         match pending, problem.id with
@@ -803,7 +785,7 @@ module internal ClientNotifications =
                 request.operation = ClientOperation.History
                 && problem.code = ProblemCode.Refused
                 && (query.cursor.IsSome || query.after.IsSome)
-                && currentHistory request initialState
+                && (currentHistory request initialState).IsSome
                 ->
                 { resetSessionHistory request.target next with
                     records = next.records.Remove session
@@ -816,9 +798,9 @@ module internal ClientNotifications =
                     { ConversationQuery.empty with
                         pageSize = 32
                     }
-            | Request.ReadHistory _ when currentHistory request initialState ->
-                match request.context with
-                | RequestContext.ConversationHistory(around, _) ->
+            | Request.ReadHistory _ ->
+                match currentHistory request initialState with
+                | Some(_, _, around, _) ->
                     change
                         request.target
                         (fun view ->
@@ -828,7 +810,7 @@ module internal ClientNotifications =
                                 view)
                         next
                     |> finishHistory request.target
-                | _ -> next, []
+                | None -> next, []
             | _ -> next, []
         | None, None ->
             let target = problem.session |> Option.map (fun session -> keyFor session next)
@@ -847,14 +829,9 @@ module internal ClientNotifications =
         | _ -> next, []
 
     let private receivedSettings id (settings: SettingsSnapshot) (state: ClientSnapshot) =
-        match state.pending.TryFind id with
+        match takePending id state with
         | None -> state, []
-        | Some pending ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
+        | Some(pending, next) ->
             let configureProject next =
                 let configured = applySettings settings next
 
@@ -1123,14 +1100,9 @@ module internal ClientNotifications =
             |> hideAbandoned target (SessionRecords.abandoned records)
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
-        match state.pending.TryFind id with
+        match takePending id state with
         | None -> state, []
-        | Some pending ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
+        | Some(pending, next) ->
             match reply with
             | HistoryReply.Context breakdown ->
                 PanelRouter.reply
@@ -1188,28 +1160,15 @@ module internal ClientNotifications =
                         feedback = requestFeedback pending id "Record response has no matching reader." next
                     },
                     []
-            | HistoryReply.Conversation _ when
-                pending.operation = ClientOperation.History
-                && not (currentHistory pending state)
-                ->
-                next, []
             | HistoryReply.Conversation records ->
-                match pending.operation, pending.request with
-                | ClientOperation.History,
-                  Request.ReadHistory(_,
-                                      {
-                                          session = session
-                                          view = HistoryReadView.Conversation query
-                                      }) ->
+                match pending.operation, currentHistory pending state with
+                | ClientOperation.History, Some(session, query, _, previous) ->
                     let freshCursor = records.cursor
                     let catchingUp = query.after.IsSome
                     let completeWindow = not catchingUp || freshCursor.IsNone
                     let target = pending.target
 
-                    let pages =
-                        match pending.context with
-                        | RequestContext.ConversationHistory(_, previous) -> records :: previous
-                        | _ -> [ records ]
+                    let pages = records :: previous
 
                     // The host sends newer pages first. Keep at most 32 frames before publishing a batch.
                     let publish =
@@ -1277,11 +1236,7 @@ module internal ClientNotifications =
                             loadRewindHistory target next
                         else
                             next, effects
-                | ClientOperation.History, _ ->
-                    { next with
-                        feedback = requestFeedback pending id "History response has no conversation request." next
-                    },
-                    []
+                | ClientOperation.History, None -> next, []
                 | _ ->
                     let data: HistoryPage =
                         {
@@ -1304,14 +1259,9 @@ module internal ClientNotifications =
                     []
 
     let private receivedSessions id (data: SessionPage) (state: ClientSnapshot) =
-        match state.pending.TryFind id with
+        match takePending id state with
         | None -> state, []
-        | Some pending ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
+        | Some(pending, next) ->
             match pending.request, pending.current with
             | Request.Sessions _, true when
                 (match pending.context with
@@ -1374,15 +1324,11 @@ module internal ClientNotifications =
             | _ -> next, []
 
     let private receivedCapabilities id (data: CapabilityPage) (state: ClientSnapshot) =
-        match state.pending.TryFind id with
+        match takePending id state with
         | Some({
                    request = Request.Settings(_, SettingsRequest.Capabilities query)
-               } as pending) ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
+               } as pending,
+               next) ->
             match capabilityRequestView pending query state with
             | Some view ->
                 let firstDraftPage =
@@ -1443,14 +1389,9 @@ module internal ClientNotifications =
         | _ -> state, []
 
     let private receivedRenamed id (state: ClientSnapshot) =
-        match state.pending.TryFind id with
+        match takePending id state with
         | None -> state, []
-        | Some _ ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
+        | Some(_, next) ->
             { next with
                 feedback = ClientFeedback.confirm "Session renamed." next.feedback
             },
@@ -1636,15 +1577,9 @@ module internal ClientNotifications =
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
         | ServerFrame.Reply(id, HostReply.Btw(session, answer)) ->
-            match state.pending.TryFind id with
-            | Some({ request = Request.Btw(_, target, _) } as pending) when target = session ->
-                PanelRouter.acceptBtw
-                    pending
-                    answer
-                    { state with
-                        pending = state.pending.Remove id
-                    },
-                []
+            match takePending id state with
+            | Some(({ request = Request.Btw(_, target, _) } as pending), next) when target = session ->
+                PanelRouter.acceptBtw pending answer next, []
             | _ -> state, []
         | ServerFrame.Reply(id, HostReply.GroupPreset(reply)) -> ClientManagementReplies.groupPresetReply id reply state
         | ServerFrame.Reply(id, HostReply.Profile(reply)) -> ClientManagementReplies.profileReply id reply state
@@ -1671,14 +1606,9 @@ module internal ClientNotifications =
             state, []
         | ServerFrame.Event(HostEvent.Host host) -> { state with host = Some host }, []
         | ServerFrame.Reply(id, HostReply.SessionDetail(detail)) ->
-            match state.pending.TryFind id with
+            match takePending id state with
             | None -> state, []
-            | Some pending ->
-                let next =
-                    { state with
-                        pending = state.pending.Remove id
-                    }
-
+            | Some(pending, next) ->
                 let selected =
                     next.conversations.TryFind pending.target
                     |> Option.bind _.session

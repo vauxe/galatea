@@ -209,13 +209,10 @@ module internal StoreMessages =
     let validHead transaction (SessionId id) head =
         head
         |> Option.forall (fun (MessageId message) ->
-            query
+            hasRow
                 transaction
                 "SELECT 1 FROM messages WHERE id = @head AND session_id = @session AND queued = 0;"
-                [ "@head", box message; "@session", box id ]
-                ignore
-            |> List.isEmpty
-            |> not)
+                [ "@head", box message; "@session", box id ])
 
     let invalidHead = "The rewind target must be an attached message in this Session."
 
@@ -369,7 +366,7 @@ module internal StoreMessages =
         // The copied history is context. The new delegation supplies the child preview.
         appendBodies false tx child None (forkBodies path) |> ignore
 
-    let private branchThrough stop =
+    let branchThrough stop =
         """WITH RECURSIVE branch(id, parent_id, depth, kind, seq) AS (
             SELECT id, parent_id, 0, kind, seq FROM messages
             WHERE id = CASE WHEN @active = 1 THEN (SELECT head_id FROM sessions WHERE id = @session) ELSE @head END
@@ -391,19 +388,30 @@ module internal StoreMessages =
             "@active", box (if active then 1L else 0L)
         ]
 
-    let private readPath transaction chain parameters =
-        query
-            transaction
-            (chain
-             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
-                   FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
-            parameters
-            readMessage
+    let private pathQuery stop tail =
+        branchThrough stop
+        + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+              FROM branch b CROSS JOIN messages m ON m.id = b.id """
+        + tail
+
+    let private path = pathQuery "" "ORDER BY b.depth DESC;"
 
     let pathIn transaction session head throughSummary active =
-        readPath transaction branch (branchParameters session head throughSummary active)
+        query transaction path (branchParameters session head throughSummary active) readMessage
 
-    let private suffix = branchThrough " AND b.parent_id IS NOT @stop"
+    let private recent = pathQuery " AND b.depth + 1 < @limit" "ORDER BY b.depth;"
+
+    let recentBranchIn transaction session head (limit: int) =
+        query transaction recent (("@limit", box limit) :: branchParameters session head true false) readMessage
+
+    let private recovery =
+        pathQuery " AND b.kind <> 'assistant'" "WHERE b.kind IN ('assistant', 'result') ORDER BY b.depth DESC;"
+
+    let activeRecoveryMessages transaction session =
+        query transaction recovery (branchParameters session None true true) readMessage
+
+    let private suffix =
+        pathQuery " AND b.parent_id IS NOT @stop" "ORDER BY b.depth DESC;"
 
     let attachedSuffixIn transaction session (head: MessageId option) cachedHead =
         if head = cachedHead || head.IsNone then
@@ -411,22 +419,24 @@ module internal StoreMessages =
         else
             match cachedHead with
             | Some(MessageId stop) ->
-                readPath transaction suffix (("@stop", box stop) :: branchParameters session head false false)
+                query transaction suffix (("@stop", box stop) :: branchParameters session head false false) readMessage
             | None -> pathIn transaction session head false false
 
-    let queuedIn transaction (SessionId id) =
+    let private queuedRows transaction (SessionId id) columns restriction read =
         query
             transaction
-            $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
+            $"SELECT %s{columns} FROM messages WHERE session_id = @session AND queued = 1%s{restriction} ORDER BY seq;"
             [ "@session", box id ]
-            readMessage
+            read
 
-    let queuedIdsIn transaction (SessionId id) =
-        query
-            transaction
-            "SELECT id FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
-            [ "@session", box id ]
-            (fun reader -> MessageId(reader.GetString 0))
+    let queuedIn transaction session =
+        queuedRows transaction session messageColumns "" readMessage
+
+    let queuedIdsIn transaction session =
+        queuedRows transaction session "id" "" (fun reader -> MessageId(reader.GetString 0))
+
+    let queuedReportsIn transaction session =
+        queuedRows transaction session messageColumns " AND kind = 'task'" readMessage
 
     let queueFromAgent transaction child origin parent prompt now =
         let body =
@@ -436,13 +446,10 @@ module internal StoreMessages =
 
 
     let isOnBranch transaction session head active (MessageId message) =
-        query
+        hasRow
             transaction
             (branch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
             (("@message", box message) :: branchParameters session head true active)
-            ignore
-        |> List.isEmpty
-        |> not
 
     let visibleAfter transaction (SessionId session as id) (sequence: int64) frozenTip currentHead =
         query
@@ -776,17 +783,10 @@ module internal StoreMessages =
                 continuation = continuation
             })
 
-    let attachQueued transaction (SessionId id as session) =
-        let queued =
-            query
-                transaction
-                $"SELECT %s{storedMessageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
-                [ "@session", box id ]
-                readStoredMessage
-
-        match queued with
+    let attachQueued transaction session =
+        match queuedRows transaction session storedMessageColumns "" readStoredMessage with
         | [] -> []
-        | _ ->
+        | queued ->
             let mutable head = (StoreSessions.sessionIn transaction session |> Option.get).head
 
             let attached =

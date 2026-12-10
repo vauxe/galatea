@@ -132,24 +132,23 @@ module internal ProviderHttpStream =
 
                     let withHeaders =
                         ProviderErrors.withStreamHeaders (RequestModel.kind model) response.Headers
-                    // Owned by this read: the first failure reported by the consumer or the parser.
-                    let failure = ref None
-                    let mutable ending = StreamEnd.Eof
+
+                    let mutable outcome = Ok StreamEnd.Eof
 
                     let onJson raw =
                         match Json.withParsed raw onEvent with
                         | Ok Next.Continue -> true
                         | Ok Next.Stop ->
-                            ending <- StreamEnd.Complete
+                            outcome <- Ok StreamEnd.Complete
                             false
                         | Ok(Next.Fail reason)
                         | Error reason ->
-                            failure.Value <- Some(withHeaders reason)
+                            outcome <- Error(withHeaders reason)
                             false
 
                     let onData raw =
                         if raw = "[DONE]" then
-                            ending <- StreamEnd.Done
+                            outcome <- Ok StreamEnd.Done
                             false
                         else
                             String.IsNullOrWhiteSpace raw || onJson raw
@@ -179,12 +178,9 @@ module internal ProviderHttpStream =
                                 onData
                                 requestToken
                     else
-                        failure.Value <- Some(Fault.malformed "Expected application/json or text/event-stream.")
+                        outcome <- Error(Fault.malformed "Expected application/json or text/event-stream.")
 
-                    return
-                        match failure.Value with
-                        | Some reason -> Error reason
-                        | None -> Ok ending
+                    return outcome
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)

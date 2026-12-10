@@ -791,7 +791,8 @@ let private unitTests =
                 "all presets follow the saved provider"
 
             match (step Msg.Advance wizard).step with
-            | Credential(ApiKey(_, File(path, true))) -> Expect.equal path "/private/openai.key" "only the reference"
+            | Credential(ApiKey(_, Stored(CredentialSource.File path, true))) ->
+                Expect.equal path "/private/openai.key" "only the reference"
             | _ -> failtest "Expected ready existing key reference"
 
             let next = wizard |> step (choose ProviderPresets.openAi)
@@ -964,7 +965,7 @@ let private unitTests =
 
                     match next.step with
                     | Model {
-                                credential = ApiKey(_, File("/private/anthropic.key", true))
+                                credential = ApiKey(_, Stored(CredentialSource.File "/private/anthropic.key", true))
                             } -> ()
                     | _ -> failtest "The private draft is released before sending settings"
 
@@ -3714,7 +3715,7 @@ let private unitTests =
                 let credential = step Msg.Advance wizard
 
                 match credential.step with
-                | Credential(ApiKey(provider, ExistingEnv("TEAM_API_KEY", false))) ->
+                | Credential(ApiKey(provider, Stored(CredentialSource.Environment "TEAM_API_KEY", false))) ->
                     Expect.equal provider.defaultModel (Some model) "saved proxy retains the starter model"
                 | _ -> failtest "Expected saved environment variable"
 

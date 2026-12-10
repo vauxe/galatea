@@ -549,62 +549,42 @@ type InputDecoder() =
                         | '_' when index + 2 >= pending.Count && not final ->
                             // Wait briefly to distinguish Alt+_ from a Kitty graphics APC (\x1b_G...\x1b\\).
                             incomplete <- true
-                        | ']'
-                        | 'P' as introducer ->
-                            // OSC ends with BEL or ST; DCS ends with ST.
+                        | (']' | 'P' | '_') as introducer when
+                            introducer <> '_'
+                            || (index + 2 < pending.Count && pending[index + 2] = byte 'G')
+                            ->
+                            // All three strings end with ST; OSC also accepts BEL.
                             let mutable j = index + 2
-                            let mutable ending = -1
                             let mutable terminatorLength = 0
 
-                            while ending < 0 && j < pending.Count do
+                            while terminatorLength = 0 && j < pending.Count do
                                 if pending[j] = 0x07uy && introducer = ']' then
-                                    ending <- j
                                     terminatorLength <- 1
                                 elif pending[j] = 0x1buy && j + 1 < pending.Count && pending[j + 1] = byte '\\' then
-                                    ending <- j
                                     terminatorLength <- 2
                                 else
                                     j <- j + 1
 
-                            if ending < 0 then
+                            if terminatorLength = 0 then
                                 if final || pending.Count - index > 8192 then
                                     // An unterminated string is dropped rather than read as keys.
                                     index <- pending.Count
                                 else
                                     incomplete <- true
                             else
-                                let body = decodeText pending (index + 2) (ending - index - 2)
-                                index <- ending + terminatorLength
+                                let body = decodeText pending (index + 2) (j - index - 2)
+                                index <- j + terminatorLength
 
-                                if introducer = ']' then
-                                    osc body |> Option.iter emit
-                                elif body.StartsWith(">|", StringComparison.Ordinal) then
+                                match introducer with
+                                | ']' -> osc body |> Option.iter emit
+                                | 'P' when body.StartsWith(">|", StringComparison.Ordinal) ->
                                     emit (Reply(TerminalName(body.Substring 2)))
-                        | '_' when index + 2 < pending.Count && pending[index + 2] = byte 'G' ->
-                            // Kitty graphics APC (\x1b_G...\x1b\\) ends with ST.
-                            let mutable j = index + 3
-                            let mutable ending = -1
-
-                            while ending < 0 && j < pending.Count do
-                                if pending[j] = 0x1buy && j + 1 < pending.Count && pending[j + 1] = byte '\\' then
-                                    ending <- j
-                                else
-                                    j <- j + 1
-
-                            if ending < 0 then
-                                if final || pending.Count - index > 8192 then
-                                    index <- pending.Count
-                                else
-                                    incomplete <- true
-                            else
-                                let body = decodeText pending (index + 2) (ending - index - 2)
-                                index <- ending + 2
-
-                                if
+                                | '_' when
                                     body.StartsWith("Gi=31;", StringComparison.Ordinal)
                                     && body.EndsWith(";OK", StringComparison.Ordinal)
-                                then
+                                    ->
                                     emit (Reply KittyGraphicsSupported)
+                                | _ -> ()
                         | _ ->
                             // Escape followed by a key is Alt with that key.
                             let next = pending[index + 1]

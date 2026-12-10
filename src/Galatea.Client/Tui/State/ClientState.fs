@@ -125,7 +125,6 @@ module internal ClientState =
             sessions = SessionIndex.Empty
             records = Map.empty
             pending = Map.empty
-            messageOrder = []
             drafts = Map.empty
             metadataRefresh = []
             compactingSessions = Set.empty
@@ -1469,21 +1468,17 @@ module internal ClientState =
         | _ -> state, []
 
     let receiveAvailableModels id provider outcome (state: ClientSnapshot) =
-        match state.pending.TryFind id, state.availableModels.TryFind provider with
-        | Some {
+        match takePending id state, state.availableModels.TryFind provider with
+        | Some({
                    request = Request.Settings(_, SettingsRequest.AvailableModels requested)
                },
+               next),
           Some({
                    state = AvailableModelState.Loading(loading, previous)
                } as entry) when
             loading = id
             && Option.map (fun (name: ProviderName) -> name.value) requested = provider
             ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
             let result = AvailableModels.finish previous outcome
 
             let next =
@@ -1505,14 +1500,11 @@ module internal ClientState =
                 | _ -> panel
 
             PanelRouter.map accept next, []
-        | Some {
+        | Some({
                    request = Request.Settings(_, SettingsRequest.AvailableModels _)
                },
-          _ ->
-            { state with
-                pending = state.pending.Remove id
-            },
-            []
+               next),
+          _ -> next, []
         | _ -> state, []
 
     let draftToolSelection (view: ConversationState) =

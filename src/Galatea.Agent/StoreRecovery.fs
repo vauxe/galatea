@@ -9,24 +9,8 @@ open StoreMessages
 open StoreTasks
 
 module internal StoreRecovery =
-    let activeRecoveryMessages transaction (SessionId id) =
-        query
-            transaction
-            ("""WITH RECURSIVE latest(id, parent_id, kind, depth) AS (
-                    SELECT m.id, m.parent_id, m.kind, 0 FROM sessions s JOIN messages m ON m.id = s.head_id
-                    WHERE s.id = @session
-                    UNION ALL
-                    SELECT m.id, m.parent_id, m.kind, l.depth + 1 FROM latest l JOIN messages m ON m.id = l.parent_id
-                    WHERE l.kind <> 'assistant' AND m.session_id = @session AND m.queued = 0
-                )
-                SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
-                FROM latest l CROSS JOIN messages m ON m.id = l.id
-                WHERE l.kind IN ('assistant', 'result') ORDER BY l.depth DESC;""")
-            [ "@session", box id ]
-            readMessage
-
     let hasUnreportedBackgroundTask transaction (SessionId id) =
-        query
+        hasRow
             transaction
             """WITH RECURSIVE background(parent_id, kind, task_id) AS (
                    SELECT event.parent_id, event.kind, event.background_task_id
@@ -45,21 +29,12 @@ module internal StoreRecovery =
                SELECT 1 FROM unreported u JOIN tasks t ON t.id = u.task_id
                WHERE t.session_id = @session LIMIT 1;"""
             [ "@session", box id ]
-            ignore
-        |> List.isEmpty
-        |> not
 
     let recoveryPlan transaction (current: Session) plan =
-        let (SessionId id) = current.id
+        let path =
+            pathIn transaction current.id current.head true false
+            @ queuedReportsIn transaction current.id
 
-        let queuedReports =
-            query
-                transaction
-                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'task' ORDER BY seq;"
-                [ "@session", box id ]
-                readMessage
-
-        let path = pathIn transaction current.id current.head true false @ queuedReports
         plan (tasksIn transaction current.id) path
 
     let isEmpty (plan: RecoveryPlan) =

@@ -314,8 +314,10 @@ module internal SetupWizardView =
                 ]
 
             match credential with
-            | ExistingEnv(name, ready) -> saved "● Environment · " name ready "   ! not set" "Replace with local key"
-            | File(_, ready) -> saved "● Key file · " "private" ready "   ! unavailable" "Replace API key"
+            | Stored(CredentialSource.Environment name, ready) ->
+                saved "● Environment · " name ready "   ! not set" "Replace with local key"
+            | Stored(CredentialSource.File _, ready) ->
+                saved "● Key file · " "private" ready "   ! unavailable" "Replace API key"
             | Paste value ->
                 [
                     entry Field.Key value "Paste API key" "Hidden input" true
@@ -388,8 +390,8 @@ module internal SetupWizardView =
 
         let warning =
             match form.credential with
-            | ApiKey(_, ExistingEnv(_, false)) -> " (! not set)"
-            | ApiKey(_, File(_, false)) -> " (! unavailable)"
+            | ApiKey(_, Stored(CredentialSource.Environment _, false)) -> " (! not set)"
+            | ApiKey(_, Stored(CredentialSource.File _, false)) -> " (! unavailable)"
             | _ -> ""
 
         let available =
@@ -694,10 +696,11 @@ module internal SetupWizardView =
     let private credentialDialogue =
         function
         | ApiKey(_, Paste _) -> "Paste your API key. Stored locally for your account."
-        | ApiKey(_, File(_, true)) -> "Saved API key is ready."
-        | ApiKey(_, File(_, false)) -> "Saved key file is unavailable. Paste a new key."
-        | ApiKey(_, ExistingEnv(_, true)) -> "Configured environment key is ready."
-        | ApiKey(_, ExistingEnv(_, false)) -> "Configured environment key is not set. Paste a local key to use now."
+        | ApiKey(_, Stored(CredentialSource.File _, true)) -> "Saved API key is ready."
+        | ApiKey(_, Stored(CredentialSource.File _, false)) -> "Saved key file is unavailable. Paste a new key."
+        | ApiKey(_, Stored(CredentialSource.Environment _, true)) -> "Configured environment key is ready."
+        | ApiKey(_, Stored(CredentialSource.Environment _, false)) ->
+            "Configured environment key is not set. Paste a local key to use now."
         | ChatGpt(_,
                   Registered {
                                  state = LocalState.Ready | LocalState.Refreshable
@@ -761,7 +764,7 @@ module internal SetupWizardView =
                             | ChatGpt(_, Registered status) when not (ready status) -> "Sign in with ChatGPT", back
                             | ChatGpt _ when state.mode = ManageChatGpt ->
                                 "Done", button key dispatch "choose-model" "Choose model…" Msg.ChooseChatGptModel
-                            | ApiKey(_, (File(_, false) | ExistingEnv(_, false))) -> "Continue anyway", back
+                            | ApiKey(_, Stored(_, false)) -> "Continue anyway", back
                             | _ -> "Continue", back
 
                         keybar

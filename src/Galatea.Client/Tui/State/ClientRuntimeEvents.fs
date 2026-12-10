@@ -115,13 +115,15 @@ module internal ClientRuntimeEvents =
             state, []
         else
             let pendingMessages =
-                state.messageOrder
-                |> List.choose (fun id ->
-                    state.pending.TryFind id
-                    |> Option.bind (fun pending ->
-                        match pending.request with
-                        | Request.Message message when not message.context_only -> Some message.id
-                        | _ -> None))
+                state.pending.Values
+                |> Seq.choose (fun pending ->
+                    match pending.request, pending.context with
+                    | Request.Message message, RequestContext.Message(_, order) when not message.context_only ->
+                        Some(order, message.id)
+                    | _ -> None)
+                |> Seq.sortByDescending fst
+                |> Seq.map snd
+                |> List.ofSeq
 
             let queued =
                 [
@@ -261,7 +263,7 @@ module internal ClientRuntimeEvents =
                     | MessageOrigin.Shell _ -> shellDelivery target queued.origin ItemState.NotShared current)
 
             let next =
-                (next, List.rev pendingMessages)
+                (next, pendingMessages)
                 ||> List.fold (fun current id -> recover id AdmissionState.Unknown current)
 
             let availableModels =

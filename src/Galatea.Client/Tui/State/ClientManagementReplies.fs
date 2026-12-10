@@ -7,14 +7,9 @@ module internal ClientManagementReplies =
     open ClientRequests
 
     let private finish id apply (state: ClientSnapshot) =
-        match state.pending.TryFind id with
-        | Some pending ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id
-                }
-
-            if pending.current then apply pending next else next, []
+        match takePending id state with
+        | Some(pending, next) when pending.current -> apply pending next
+        | Some(_, next) -> next, []
         | None -> state, []
 
     let worktreeReply id reply =
@@ -353,7 +348,6 @@ module internal ClientManagementReplies =
                         state.director
                 presentationUpdates = Set.difference state.presentationUpdates targets
                 pending = pending
-                messageOrder = state.messageOrder |> List.filter (retired.ContainsKey >> not)
                 drafts = drafts
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh

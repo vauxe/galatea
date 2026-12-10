@@ -364,10 +364,8 @@ module internal ClientDrafts =
                             })
                         next,
                     []
-                elif contextOnly then
-                    sendBackground target None (RequestContext.Message origin) (Request.Message message) next
                 else
-                    sendAs target None (RequestContext.Message origin) (Request.Message message) next
+                    sendMessage (not contextOnly) target origin message next
 
             if contextOnly then
                 next, effects
@@ -407,7 +405,6 @@ module internal ClientDrafts =
 
         { state with
             pending = state.pending.Remove id
-            messageOrder = state.messageOrder |> List.filter ((<>) id)
             drafts = state.drafts.Remove id
             feedback =
                 if restored then

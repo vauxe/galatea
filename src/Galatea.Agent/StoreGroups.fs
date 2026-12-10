@@ -211,19 +211,18 @@ module internal GroupStore =
             match binding with
             | GroupMemberSession.Existing sid ->
                 let available =
-                    query
+                    hasRow
                         tx
                         """SELECT 1 FROM sessions WHERE id=@session AND closed=0 AND parent_id IS NULL
                                 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=@session AND queued=1)
                                 AND NOT EXISTS(SELECT 1 FROM tasks WHERE session_id=@session AND done=0)
                                 AND NOT EXISTS(SELECT 1 FROM group_members WHERE session_id=@session)"""
                         [ session sid ]
-                        ignore
 
-                if available.IsEmpty then
-                    Error "Attaching a Session requires an idle, open standalone Root."
-                else
+                if available then
                     add tx id sid handle coordinator now
+                else
+                    Error "Attaching a Session requires an idle, open standalone Root."
             | GroupMemberSession.Create(sid, settings) ->
                 StoreSessions.createSession
                     tx
@@ -616,8 +615,7 @@ module internal GroupStore =
             store.ReadTransaction(fun tx -> wakes tx "group_id=@group" [ group id ])
 
         member internal store.HasGroupWakes() =
-            store.ReadTransaction(fun tx ->
-                query tx "SELECT 1 FROM group_wakes LIMIT 1" [] ignore |> List.isEmpty |> not)
+            store.ReadTransaction(fun tx -> hasRow tx "SELECT 1 FROM group_wakes LIMIT 1" [])
 
         member internal store.ReadyGroupSessions() =
             store.ReadTransaction(fun tx ->
@@ -705,13 +703,10 @@ module internal GroupStore =
 
         member internal store.OwnsGroupWake(receipt) =
             store.ReadTransaction(fun tx ->
-                query
+                hasRow
                     tx
                     "SELECT 1 FROM group_wakes WHERE input_id=@input AND attached_seq IS NOT NULL"
-                    [ input receipt ]
-                    ignore
-                |> List.isEmpty
-                |> not)
+                    [ input receipt ])
 
         member internal store.AppendGroupReply(session, receipt, posted, turn, now) =
             let text = Part.text turn.parts

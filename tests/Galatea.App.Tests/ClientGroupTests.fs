@@ -188,7 +188,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                 {
                     target = "private"
                     panelScope = None
-                    context = RequestContext.Message MessageOrigin.Composer
+                    context = RequestContext.Message(MessageOrigin.Composer, 1L)
                     request =
                         Request.Message
                             {

@@ -6,22 +6,34 @@ open Galatea.Protocol
 
 /// Request identity, response ownership, supersession, and admission to the transport.
 module internal ClientRequests =
+    let takePending id (state: ClientSnapshot) =
+        state.pending.TryFind id
+        |> Option.map (fun pending ->
+            pending,
+            { state with
+                pending = state.pending.Remove id
+            })
+
     let currentHistory (pending: PendingRequest) (state: ClientSnapshot) =
         match pending.context, pending.request with
-        | RequestContext.ConversationHistory _, Request.ReadHistory(_, read) when pending.current ->
+        | RequestContext.ConversationHistory(reveal, pages),
+          Request.ReadHistory(_,
+                              {
+                                  session = session
+                                  view = HistoryReadView.Conversation query
+                              }) when pending.current ->
             state.conversations.TryFind pending.target
-            |> Option.exists (fun view -> view.session = Some read.session)
-        | _ -> false
+            |> Option.filter (fun view -> view.session = Some session)
+            |> Option.map (fun _ -> session, query, reveal, pages)
+        | _ -> None
 
     let historyRead target (state: ClientSnapshot) =
         state.pending
         |> Map.tryPick (fun id pending ->
-            match pending.context with
-            | RequestContext.ConversationHistory(reveal, _) when
-                pending.target = target && currentHistory pending state
-                ->
-                Some(id, reveal)
-            | _ -> None)
+            if pending.target = target then
+                currentHistory pending state |> Option.map (fun (_, _, reveal, _) -> id, reveal)
+            else
+                None)
 
     let correlate event (state: ClientSnapshot) =
         match event with
@@ -36,6 +48,16 @@ module internal ClientRequests =
         | ClientEvent.InvalidReply(id, _) when not (state.pending.ContainsKey id) -> None
         | _ -> Some event
 
+    let private createPending target scope context request =
+        {
+            request = request
+            target = target
+            panelScope = scope
+            current = true
+            context = context
+            unconfirmed = false
+        }
+
     let registerSubscription request (state: ClientSnapshot) =
         let sameStream previous =
             match request, previous with
@@ -46,15 +68,7 @@ module internal ClientRequests =
         let pending =
             state.pending |> Map.filter (fun _ owner -> not (sameStream owner.request))
 
-        let owner =
-            {
-                request = request
-                target = state.active.target
-                panelScope = None
-                current = true
-                context = RequestContext.Default
-                unconfirmed = false
-            }
+        let owner = createPending state.active.target None RequestContext.Default request
 
         { state with
             pending = pending.Add(Request.id request, owner)
@@ -130,16 +144,7 @@ module internal ClientRequests =
     let saveInProgress = "A settings save is already in progress."
 
     let private send initiatedByUser target panelScope context request (state: ClientSnapshot) =
-        let pending =
-            {
-                target = target
-                panelScope = panelScope
-                context = context
-                request = request
-                unconfirmed = false
-                current = true
-            }
-
+        let pending = createPending target panelScope context request
         let operation = pending.operation
 
         if not state.connected then
@@ -171,13 +176,7 @@ module internal ClientRequests =
                 && (sameScope && panelScope.IsSome && not toolsScope
                     || (sameScope || capabilities) && requestOwner previous = owner)
 
-            let order =
-                match request with
-                | Request.Message _ when not (List.contains id state.messageOrder) -> state.messageOrder @ [ id ]
-                | _ -> state.messageOrder
-
             { state with
-                messageOrder = order
                 feedback =
                     if initiatedByUser && target = state.active.target then
                         { state.feedback with
@@ -212,3 +211,22 @@ module internal ClientRequests =
 
     let sendBackground target panelScope context request state =
         send false target panelScope context request state
+
+    let sendMessage initiatedByUser target origin (message: Message) (state: ClientSnapshot) =
+        // A message queued during Session creation can be sent after requests whose IDs were allocated later.
+        let sentOrder =
+            match state.pending.TryFind message.id with
+            | Some {
+                       context = RequestContext.Message(_, order)
+                   } -> order
+            | _ ->
+                state.pending
+                |> Map.fold
+                    (fun latest _ pending ->
+                        match pending.context with
+                        | RequestContext.Message(_, order) -> max latest order
+                        | _ -> latest)
+                    0L
+                |> fun latest -> latest + 1L
+
+        send initiatedByUser target None (RequestContext.Message(origin, sentOrder)) (Request.Message message) state

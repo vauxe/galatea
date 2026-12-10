@@ -661,6 +661,18 @@ module SecondaryMotion =
 
                 struct (s, t)
 
+    let inline private poseBone (local: Matrix4x4) (world: Matrix4x4 array) parent =
+        if parent < 0 then local else local * world[parent]
+
+    let inline private poseSpring (posed: Matrix4x4) (root: Vector3) rest point =
+        let delta =
+            rotation (direction -Vector3.UnitY (rest - root)) (direction -Vector3.UnitY (point - root))
+
+        posed
+        * Matrix4x4.CreateTranslation(-root)
+        * Matrix4x4.CreateFromQuaternion(delta)
+        * Matrix4x4.CreateTranslation(root)
+
     /// One animator owns the solver. Time is in seconds; all lengths use model units.
     type Solver
         internal
@@ -811,13 +823,7 @@ module SecondaryMotion =
 
             for idx = 0 to order.Length - 1 do
                 let bone = order[idx]
-                let parent = bones[bone].Parent
-
-                let posed =
-                    if parent < 0 then
-                        localTransforms[bone]
-                    else
-                        localTransforms[bone] * world[parent]
+                let posed = poseBone localTransforms[bone] world bones[bone].Parent
 
                 let i = byBone[bone]
                 world[bone] <- posed
@@ -892,14 +898,7 @@ module SecondaryMotion =
                         previous[i] <- tips[i]
                         tips[i] <- point
 
-                    let delta =
-                        rotation (direction -Vector3.UnitY (rest - root)) (direction -Vector3.UnitY (point - root))
-
-                    world[bone] <-
-                        posed
-                        * Matrix4x4.CreateTranslation(-root)
-                        * Matrix4x4.CreateFromQuaternion(delta)
-                        * Matrix4x4.CreateTranslation(root)
+                    world[bone] <- poseSpring posed root rest point
 
                 skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
 
@@ -931,13 +930,7 @@ module SecondaryMotion =
                     if anyCrossMoved then
                         for idx = 0 to order.Length - 1 do
                             let bone = order[idx]
-                            let parent = bones[bone].Parent
-
-                            let posed =
-                                if parent < 0 then
-                                    localTransforms[bone]
-                                else
-                                    localTransforms[bone] * world[parent]
+                            let posed = poseBone localTransforms[bone] world bones[bone].Parent
 
                             let i = byBone[bone]
                             world[bone] <- posed
@@ -949,16 +942,7 @@ module SecondaryMotion =
                                 let point = constrainIdx i root rest tips[i]
                                 tips[i] <- point
 
-                                let delta =
-                                    rotation
-                                        (direction -Vector3.UnitY (rest - root))
-                                        (direction -Vector3.UnitY (point - root))
-
-                                world[bone] <-
-                                    posed
-                                    * Matrix4x4.CreateTranslation(-root)
-                                    * Matrix4x4.CreateFromQuaternion(delta)
-                                    * Matrix4x4.CreateTranslation(root)
+                                world[bone] <- poseSpring posed root rest point
 
                             skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
 

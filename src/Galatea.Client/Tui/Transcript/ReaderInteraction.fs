@@ -161,21 +161,9 @@ module ReaderInteraction =
                 endpoint
                 |> Option.bind (fun (line, endpoint) ->
                     let forward =
-                        if endpoint.EntryId = position.EntryId then
-                            let key =
-                                function
-                                | TranscriptPosition.Summary pos -> 0, pos.offset
-                                | TranscriptPosition.Text pos -> 1, pos.offset
-
-                            key endpoint > key position
-                            || (key endpoint = key position && pointer.column > origin.column)
-                        else
-                            let index id =
-                                next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
-
-                            match index position.EntryId, index endpoint.EntryId with
-                            | Some first, Some last -> last > first
-                            | _ -> false
+                        match next.PositionOrder position, next.PositionOrder endpoint with
+                        | Some first, Some last -> last > first || (last = first && pointer.column > origin.column)
+                        | _ -> false
 
                     if forward then
                         next.HitTestAfter(pointer.column, line)

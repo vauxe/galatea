@@ -74,8 +74,7 @@ type private TranscriptLayoutChange =
 type private TranscriptSnapshot =
     {
         entries: TranscriptEntry list
-        entryIndex: Map<string, TranscriptEntry>
-        entryOrder: Map<string, int>
+        entryIndex: Map<string, struct (int * TranscriptEntry)>
         cache: ImmutableDictionary<string, struct (int * int * CachedTranscriptEntry)>
         rows: TranscriptRow array
         width: int
@@ -96,7 +95,6 @@ module private TranscriptSnapshot =
         {
             entries = []
             entryIndex = Map.empty
-            entryOrder = Map.empty
             cache = ImmutableDictionary.Empty
             rows = [||]
             width = 80
@@ -112,7 +110,8 @@ module private TranscriptSnapshot =
             layoutChange = AllEntries
         }
 
-    let findEntry snapshot id = snapshot.entryIndex.TryFind id
+    let findEntry snapshot id =
+        snapshot.entryIndex.TryFind id |> Option.map (fun struct (_, entry) -> entry)
 
     let navigable (row: TranscriptRow) =
         row.sourceStart >= 0 || row.FirstSource.IsSome
@@ -230,9 +229,11 @@ module private TranscriptSnapshot =
             let rows = entryRows snapshot id
             if rows.Count = 0 then None else Some rows.Offset
         | EntryStartRow id ->
-            entryRows snapshot id
+            let rows = entryRows snapshot id
+
+            rows
             |> Seq.tryFindIndex (fun row -> not (row.IsEmpty && row.sourceStart < 0))
-            |> Option.map (fun index -> (entryRows snapshot id).Offset + index)
+            |> Option.map (fun index -> rows.Offset + index)
         | SourceRow position -> findRow snapshot position
         | UserDividerRow(id, opening) ->
             let rows = entryRows snapshot id
@@ -240,6 +241,17 @@ module private TranscriptSnapshot =
             if rows.Count = 0 then None
             elif opening then Some(userStart rows)
             else Some(rows.Offset + rows.Count - 1)
+
+    let private anchoredTop height follow anchor fallback snapshot =
+        let last = latestTop snapshot.rows height
+
+        if follow then
+            last
+        else
+            anchor
+            |> Option.bind (findAnchor snapshot)
+            |> Option.defaultValue fallback
+            |> min last
 
     let relayout snapshot =
         if snapshot.layoutChange = Unchanged then
@@ -325,18 +337,9 @@ module private TranscriptSnapshot =
                     layoutChange = Unchanged
                 }
 
-            let last = latestTop rows snapshot.height
-
-            let top =
-                if snapshot.follow then
-                    last
-                else
-                    oldAnchor
-                    |> Option.bind (findAnchor laidOut)
-                    |> Option.defaultValue snapshot.top
-                    |> min last
-
-            { laidOut with top = top }
+            { laidOut with
+                top = anchoredTop snapshot.height snapshot.follow oldAnchor snapshot.top laidOut
+            }
 
     let textOf (entry: TranscriptEntry) region =
         match region with
@@ -347,6 +350,10 @@ module private TranscriptSnapshot =
         function
         | TranscriptPosition.Summary _ -> TranscriptRegion.Summary
         | TranscriptPosition.Text _ -> TranscriptRegion.Body
+
+    let positionOrder snapshot (position: TranscriptPosition) =
+        snapshot.entryIndex.TryFind position.EntryId
+        |> Option.map (fun struct (index, _) -> index, regionOf position, position.Offset)
 
     let textPosition =
         function
@@ -389,25 +396,20 @@ module private TranscriptSnapshot =
             && position.Offset <= source.Length)
 
     let private captureSelection snapshot (anchor: TranscriptPosition) (active: TranscriptPosition) =
-        let entryOrder = snapshot.entryOrder
-
         match sourcePosition snapshot anchor, sourcePosition snapshot active with
         | Some anchor, Some active ->
-            let a, b = entryOrder[anchor.EntryId], entryOrder[active.EntryId]
-
-            let order (position: TranscriptPosition) =
-                entryOrder[position.EntryId],
-                (if regionOf position = TranscriptRegion.Summary then
-                     0
-                 else
-                     1),
-                position.Offset
+            let anchorOrder = (positionOrder snapshot anchor).Value
+            let activeOrder = (positionOrder snapshot active).Value
+            let a, _, _ = anchorOrder
+            let b, _, _ = activeOrder
 
             let first, last =
-                if order anchor <= order active then
+                if anchorOrder <= activeOrder then
                     anchor, active
                 else
                     active, anchor
+
+            let firstRegion, lastRegion = regionOf first, regionOf last
 
             let spans =
                 snapshot.entries
@@ -417,27 +419,23 @@ module private TranscriptSnapshot =
                     [ TranscriptRegion.Summary; TranscriptRegion.Body ]
                     |> List.collect (fun region ->
                         let source = textOf entry region
-                        let candidate = atRegion region { entryId = entry.id; offset = 0 }
 
                         if
                             source = ""
                             || (entry.kind = Compacted && region = TranscriptRegion.Summary)
-                            || order candidate > order last
-                            || order candidate <
-                                (entryOrder[first.EntryId],
-                                 (if regionOf first = TranscriptRegion.Summary then 0 else 1),
-                                 0)
+                            || (entry.id = first.EntryId && region < firstRegion)
+                            || (entry.id = last.EntryId && region > lastRegion)
                         then
                             []
                         else
                             let start =
-                                if entry.id = first.EntryId && region = regionOf first then
+                                if entry.id = first.EntryId && region = firstRegion then
                                     first.Offset
                                 else
                                     0
 
                             let finish =
-                                if entry.id = last.EntryId && region = regionOf last then
+                                if entry.id = last.EntryId && region = lastRegion then
                                     last.Offset
                                 else
                                     source.Length
@@ -610,6 +608,14 @@ module private TranscriptSnapshot =
     let visibleRows snapshot =
         Array.sub snapshot.rows snapshot.top (min snapshot.height (snapshot.rows.Length - snapshot.top))
 
+    let visibleRowIndex line snapshot =
+        let index = snapshot.top + line
+
+        if line >= 0 && line < snapshot.height && index < snapshot.rows.Length then
+            index
+        else
+            -1
+
     let selectionRegionRanges snapshot =
         selectedSpans snapshot
         |> List.collect (fun (entry, span) ->
@@ -646,22 +652,11 @@ module private TranscriptSnapshot =
 
     let restoreScroll (saved: TranscriptScrollState) snapshot =
         let snapshot = relayout snapshot
-        let last = latestTop snapshot.rows snapshot.height
-
-        let top =
-            if saved.follow then
-                last
-            else
-                saved.anchor
-                |> Option.bind (findAnchor snapshot)
-                |> Option.defaultValue saved.top
-                |> max 0
-                |> min last
 
         { snapshot with
             follow = saved.follow
             anchor = saved.anchor
-            top = top
+            top = anchoredTop snapshot.height saved.follow saved.anchor (max 0 saved.top) snapshot
         }
 
     let restoreBookmark (saved: TranscriptBookmark) snapshot =
@@ -673,17 +668,8 @@ module private TranscriptSnapshot =
             saved.selection
             |> Option.bind (reconcileSelection lookup lookup valid (fun _ _ -> None))
 
-        let last = latestTop snapshot.rows snapshot.height
-
         let top =
-            if saved.follow then
-                last
-            else
-                saved.topAnchor
-                |> Option.bind (findAnchor snapshot)
-                |> Option.defaultValue snapshot.top
-                |> max 0
-                |> min last
+            anchoredTop snapshot.height saved.follow saved.topAnchor (max 0 snapshot.top) snapshot
 
         { snapshot with
             dragPoint = None
@@ -708,25 +694,20 @@ module private TranscriptSnapshot =
         match changedEntries snapshot.entries next with
         | Unchanged -> snapshot
         | change ->
-            let entries, order =
+            let index =
                 match change with
-                | LastEntry entry -> snapshot.entryIndex.Add(entry.id, entry), snapshot.entryOrder
+                | LastEntry entry ->
+                    let struct (index, _) = snapshot.entryIndex[entry.id]
+                    snapshot.entryIndex.Add(entry.id, struct (index, entry))
                 | _ ->
-                    let order =
-                        if
-                            List.compareWith (fun a b -> String.CompareOrdinal(a.id, b.id)) snapshot.entries next = 0
-                        then
-                            snapshot.entryOrder
-                        else
-                            next |> List.mapi (fun index entry -> entry.id, index) |> Map.ofList
-
-                    (next |> List.map (fun entry -> entry.id, entry) |> Map.ofList), order
+                    next
+                    |> List.mapi (fun index entry -> entry.id, struct (index, entry))
+                    |> Map.ofList
 
             let updated =
                 { snapshot with
                     entries = next
-                    entryIndex = entries
-                    entryOrder = order
+                    entryIndex = index
                     layoutChange =
                         if snapshot.layoutChange = AllEntries then
                             AllEntries
@@ -745,15 +726,7 @@ module private TranscriptSnapshot =
             }
 
     let private topAtHeight lines snapshot =
-        let last = latestTop snapshot.rows lines
-
-        if snapshot.follow then
-            last
-        else
-            snapshot.anchor
-            |> Option.bind (findAnchor snapshot)
-            |> Option.defaultValue snapshot.top
-            |> min last
+        anchoredTop lines snapshot.follow snapshot.anchor snapshot.top snapshot
 
     let layout columns lines snapshot =
         let columns = max 1 columns
@@ -804,10 +777,7 @@ module private TranscriptSnapshot =
     let reveal entryId snapshot =
         let snapshot = relayout snapshot
 
-        match
-            snapshot.rows
-            |> Array.tryFindIndex (fun row -> row.entryId = entryId && not (row.IsEmpty && row.sourceStart < 0))
-        with
+        match findAnchor snapshot (EntryStartRow entryId) with
         | None -> snapshot
         | Some index ->
             let top = min index (latestTop snapshot.rows snapshot.height)
@@ -845,7 +815,8 @@ module private TranscriptSnapshot =
                     let rows = entryRows snapshot row.entryId
 
                     if row.kind = UserMessage && userStart rows < top then
-                        Some(snapshot.entryIndex[row.entryId], userStart rows)
+                        let struct (_, entry) = snapshot.entryIndex[row.entryId]
+                        Some(entry, userStart rows)
                     else
                         previous (rows.Offset - 1)
 
@@ -889,20 +860,13 @@ module private TranscriptSnapshot =
 
     /// Resolve a link from the displayed cell, not a nearby source offset or trailing blank.
     let linkAt column line snapshot =
-        let index = snapshot.top + line
-        let rows = snapshot.rows
+        let index = visibleRowIndex line snapshot
         let width = snapshot.width
 
-        if
-            column < 0
-            || column >= width
-            || line < 0
-            || line >= snapshot.height
-            || index >= rows.Length
-        then
+        if index < 0 || column < 0 || column >= width then
             None
         else
-            let row = rows[index]
+            let row = snapshot.rows[index]
             let left = if row.horizontal then snapshot.horizontal else 0
 
             row.VisibleCells(left, width)
@@ -913,92 +877,66 @@ module private TranscriptSnapshot =
                     None)
 
     let hitTest column line snapshot =
-        let index = snapshot.top + line
-        let rows = snapshot.rows
+        let index = visibleRowIndex line snapshot
 
-        if line < 0 || line >= snapshot.height || index >= rows.Length then
+        if index < 0 then
             None
-        elif
-            rows[index].sourceStart < 0
-            && (rows[index].IsEmpty
-                || rows[index].style = Omission
-                || rows[index].style = UserDivider)
-        then
-            None
-        elif rows[index].sourceStart < 0 then
-            let row = rows[index]
-            let cells = row.cells
-            let mutable x = 0
-            let mutable hit = None
-
-            for cell in cells do
-                if column >= x && column < x + cell.width && cell.sourceStart >= 0 then
-                    hit <-
-                        Some(
-                            TranscriptPosition.Summary
-                                {
-                                    entryId = row.entryId
-                                    offset = cell.sourceStart
-                                }
-                        )
-
-                x <- x + cell.width
-
-            if hit.IsNone && column >= x then
-                cells
-                |> Array.tryFindBack (fun cell -> cell.sourceEnd >= 0)
-                |> Option.map (fun cell ->
-                    TranscriptPosition.Summary
-                        {
-                            entryId = row.entryId
-                            offset = cell.sourceEnd
-                        })
-            else
-                hit
         else
-            let row = rows[index]
-            let target = max 0 (column + if row.horizontal then snapshot.horizontal else 0)
-            let result = row.SourceAtColumn target
+            let row = snapshot.rows[index]
 
-            Some(
-                TranscriptPosition.Text
-                    {
-                        entryId = row.entryId
-                        offset = result
-                    }
-            )
+            let position offset : TextPosition =
+                {
+                    entryId = row.entryId
+                    offset = offset
+                }
+
+            if row.sourceStart >= 0 then
+                let target = max 0 (column + if row.horizontal then snapshot.horizontal else 0)
+                Some(TranscriptPosition.Text(position (row.SourceAtColumn target)))
+            elif row.IsEmpty || row.style = Omission || row.style = UserDivider then
+                None
+            else
+                let mutable x = 0
+                let mutable hit = -1
+
+                for cell in row.cells do
+                    if column >= x && column < x + cell.width && cell.sourceStart >= 0 then
+                        hit <- cell.sourceStart
+
+                    x <- x + cell.width
+
+                if hit >= 0 then
+                    Some(TranscriptPosition.Summary(position hit))
+                elif column >= x then
+                    row.cells
+                    |> Array.tryFindBack (fun cell -> cell.sourceEnd >= 0)
+                    |> Option.map (fun cell -> TranscriptPosition.Summary(position cell.sourceEnd))
+                else
+                    None
 
     let hitTestAfter column line snapshot =
         hitTest column line snapshot
-        |> Option.map (function
-            | TranscriptPosition.Summary position ->
-                match findEntry snapshot position.entryId with
-                | None -> TranscriptPosition.Summary position
-                | Some entry ->
-                    let summary = entry.label
+        |> Option.map (fun position ->
+            match findEntry snapshot position.EntryId with
+            | None -> position
+            | Some entry ->
+                let region = regionOf position
+                let source = textOf entry region
+                let value = textPosition position
 
-                    let finish =
-                        if position.offset >= summary.Length then
-                            summary.Length
-                        else
-                            position.offset + StringInfo.GetNextTextElementLength(summary, position.offset)
+                let finish =
+                    if value.offset >= source.Length then
+                        source.Length
+                    else
+                        value.offset + StringInfo.GetNextTextElementLength(source, value.offset)
 
-                    TranscriptPosition.Summary { position with offset = finish }
-            | TranscriptPosition.Text position ->
-                match findEntry snapshot position.entryId with
-                | None -> TranscriptPosition.Text position
-                | Some entry ->
-                    let finish =
-                        if position.offset >= entry.text.Length then
-                            entry.text.Length
-                        else
-                            position.offset
-                            + StringInfo.GetNextTextElementLength(entry.text, position.offset)
+                let offset =
+                    if region = TranscriptRegion.Body then
+                        min snapshot.rows[snapshot.top + line].sourceEnd finish
+                    else
+                        finish
 
-                    TranscriptPosition.Text
-                        { position with
-                            offset = min snapshot.rows[snapshot.top + line].sourceEnd finish
-                        })
+                atRegion region { value with offset = offset })
 
     let beginSelection position (snapshot: TranscriptSnapshot) =
         { snapshot with
@@ -1116,45 +1054,30 @@ module private TranscriptSnapshot =
                 cursor = Some last
             }
 
-    let foldableRow column line snapshot =
-        let index = snapshot.top + line
+    let private foldable (row: TranscriptRow) =
+        (row.kind = Tool || row.kind = Reasoning)
+        && (not row.IsEmpty || row.sourceStart >= 0)
 
-        if
-            column < 0
-            || column >= snapshot.width
-            || line < 0
-            || line >= snapshot.height
-            || index >= snapshot.rows.Length
-        then
+    let foldableRow column line snapshot =
+        let index = visibleRowIndex line snapshot
+
+        if index < 0 || column < 0 || column >= snapshot.width then
+            None
+        else
+            let row = snapshot.rows[index]
+            if foldable row then Some row.entryId else None
+
+    let hitDisclosure column line snapshot =
+        let index = visibleRowIndex line snapshot
+
+        if index < 0 || column < 0 then
             None
         else
             let row = snapshot.rows[index]
 
             if
-                (row.kind = Tool || row.kind = Reasoning)
-                && (not row.IsEmpty || row.sourceStart >= 0)
-            then
-                Some row.entryId
-            else
-                None
-
-    let hitDisclosure column line snapshot =
-        foldableRow column line snapshot
-        |> Option.orElseWith (fun () ->
-            let index = snapshot.top + line
-
-            if
-                column < 0
-                || line < 0
-                || line >= snapshot.height
-                || index >= snapshot.rows.Length
-            then
-                None
-            else
-                let row = snapshot.rows[index]
-
-                if
-                    row.style = DetailHeader
+                (column < snapshot.width && foldable row)
+                || (row.style = DetailHeader
                     && (match row.kind with
                         | Compacted ->
                             column < row.DisplayWidth
@@ -1162,11 +1085,11 @@ module private TranscriptSnapshot =
                         | Shell ->
                             column < 2
                             && row.cells |> Array.exists (fun cell -> cell.role = CellRole.Disclosure)
-                        | _ -> false)
-                then
-                    Some row.entryId
-                else
-                    None)
+                        | _ -> false))
+            then
+                Some row.entryId
+            else
+                None
 
     let moveToStart snapshot =
         let snapshot = relayout snapshot
@@ -1251,7 +1174,7 @@ module private TranscriptSnapshot =
             (findEntry snapshot source.entryId
              |> Option.exists (fun entry -> source.offset < entry.label.Length || delta < 0))
             ->
-            let entry = snapshot.entryIndex[source.entryId]
+            let struct (_, entry) = snapshot.entryIndex[source.entryId]
             let summary = entry.label
             let mutable offset = source.offset
 
@@ -1518,6 +1441,9 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
     member this.Entry(id) =
         TranscriptSnapshot.findEntry this.Current id
 
+    member internal this.PositionOrder(position) =
+        TranscriptSnapshot.positionOrder this.Current position
+
     member this.Entries = this.Current.entries
     member this.Rows = this.Read.rows
     member this.VisibleRows = TranscriptSnapshot.visibleRows this.Read
@@ -1585,15 +1511,15 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
     member internal this.CodeHeaderSource(line) =
         let current = this.Read
-        let index = current.top + line
+        let index = TranscriptSnapshot.visibleRowIndex line current
 
-        if line < 0 || line >= current.height then
+        if index < 0 then
             None
         else
-            match Array.tryItem index current.rows, Array.tryItem (index + 1) current.rows with
-            | Some header, Some code when
-                header.style = CodeHeader && code.style = Code && code.entryId = header.entryId
-                ->
+            let header = current.rows[index]
+
+            match Array.tryItem (index + 1) current.rows with
+            | Some code when header.style = CodeHeader && code.style = Code && code.entryId = header.entryId ->
                 Some
                     {
                         entryId = code.entryId

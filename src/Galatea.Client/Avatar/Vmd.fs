@@ -154,6 +154,38 @@ module Vmd =
 
         lo
 
+    let private nameIndex count nameAt =
+        let index = Dictionary<string, int>(StringComparer.Ordinal)
+
+        for i = 0 to count - 1 do
+            let name = nameAt i
+
+            if not (String.IsNullOrEmpty name) then
+                index.TryAdd(name, i) |> ignore
+
+        index
+
+    let private addKey (buckets: Dictionary<int, ResizeArray<'key>>) index key =
+        match buckets.TryGetValue index with
+        | true, keys -> keys.Add key
+        | _ ->
+            let keys = ResizeArray<'key>()
+            keys.Add key
+            buckets.Add(index, keys)
+
+    let private sortDedup frameOf (items: ResizeArray<'key>) =
+        let keys = items.ToArray()
+        Array.sortInPlaceBy frameOf keys
+        let dedup = ResizeArray<'key>(keys.Length)
+
+        for key in keys do
+            if dedup.Count > 0 && frameOf dedup[dedup.Count - 1] = frameOf key then
+                dedup[dedup.Count - 1] <- key
+            else
+                dedup.Add key
+
+        dedup.ToArray()
+
     /// Loads and validates a binary VMD v1 or v2 clip bounded to 64 MiB and 500,000 keys per section.
     let load (model: Model) (path: string) : Clip =
         use stream = File.OpenRead path
@@ -193,22 +225,8 @@ module Vmd =
         then
             invalidArg "motion" "Invalid or excessive VMD bone keyframe count."
 
-        let boneByName = Dictionary<string, int>(StringComparer.Ordinal)
-
-        for i in 0 .. model.Bones.Length - 1 do
-            let name = model.Bones[i].Name
-
-            if not (String.IsNullOrEmpty name) && not (boneByName.ContainsKey name) then
-                boneByName[name] <- i
-
-        let morphByName = Dictionary<string, int>(StringComparer.Ordinal)
-
-        for i in 0 .. model.Morphs.Length - 1 do
-            let name = model.Morphs[i].Name
-
-            if not (String.IsNullOrEmpty name) && not (morphByName.ContainsKey name) then
-                morphByName[name] <- i
-
+        let boneByName = nameIndex model.Bones.Length (fun i -> model.Bones[i].Name)
+        let morphByName = nameIndex model.Morphs.Length (fun i -> model.Morphs[i].Name)
         let boneBuckets = Dictionary<int, ResizeArray<BoneKeyframe>>()
         let mutable maxFrame = 0
 
@@ -256,15 +274,9 @@ module Vmd =
 
                 let struct (lo, hi) = packCurve interp
 
-                let list =
-                    match boneBuckets.TryGetValue boneIdx with
-                    | true, existing -> existing
-                    | _ ->
-                        let created = ResizeArray<BoneKeyframe>()
-                        boneBuckets[boneIdx] <- created
-                        created
-
-                list.Add
+                addKey
+                    boneBuckets
+                    boneIdx
                     {
                         Frame = frame
                         Translation = trans
@@ -299,46 +311,14 @@ module Vmd =
 
                 match morphByName.TryGetValue name with
                 | true, morphIdx ->
-                    let list =
-                        match morphBuckets.TryGetValue morphIdx with
-                        | true, existing -> existing
-                        | _ ->
-                            let created = ResizeArray<MorphKeyframe>()
-                            morphBuckets[morphIdx] <- created
-                            created
-
-                    list.Add
+                    addKey
+                        morphBuckets
+                        morphIdx
                         {
                             Frame = frame
                             Weight = Math.Clamp(weight, 0.f, 2.f)
                         }
                 | _ -> ()
-
-        let sortDedupBone (items: ResizeArray<BoneKeyframe>) =
-            let arr = items.ToArray()
-            Array.sortInPlaceBy (fun (k: BoneKeyframe) -> k.Frame) arr
-            let dedup = ResizeArray<BoneKeyframe>(arr.Length)
-
-            for k in arr do
-                if dedup.Count > 0 && dedup[dedup.Count - 1].Frame = k.Frame then
-                    dedup[dedup.Count - 1] <- k
-                else
-                    dedup.Add k
-
-            dedup.ToArray()
-
-        let sortDedupMorph (items: ResizeArray<MorphKeyframe>) =
-            let arr = items.ToArray()
-            Array.sortInPlaceBy (fun (k: MorphKeyframe) -> k.Frame) arr
-            let dedup = ResizeArray<MorphKeyframe>(arr.Length)
-
-            for k in arr do
-                if dedup.Count > 0 && dedup[dedup.Count - 1].Frame = k.Frame then
-                    dedup[dedup.Count - 1] <- k
-                else
-                    dedup.Add k
-
-            dedup.ToArray()
 
         let boneTracks =
             boneBuckets
@@ -346,7 +326,7 @@ module Vmd =
             |> Seq.map (fun kv ->
                 {
                     Bone = kv.Key
-                    Keys = sortDedupBone kv.Value
+                    Keys = sortDedup (fun (key: BoneKeyframe) -> key.Frame) kv.Value
                 })
             |> Seq.toArray
 
@@ -356,7 +336,7 @@ module Vmd =
             |> Seq.map (fun kv ->
                 {
                     Morph = kv.Key
-                    Keys = sortDedupMorph kv.Value
+                    Keys = sortDedup (fun (key: MorphKeyframe) -> key.Frame) kv.Value
                 })
             |> Seq.toArray
 

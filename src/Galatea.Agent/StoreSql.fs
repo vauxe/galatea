@@ -23,31 +23,30 @@ module internal StoreSql =
         | Some v -> box v
         | None -> box DBNull.Value
 
-    let execute (transaction: SqliteTransaction) sql (parameters: (string * objnull) list) =
+    let inline private withCommand (transaction: SqliteTransaction) sql (parameters: (string * objnull) list) action =
         use command = new SqliteCommand(sql, transaction.Connection, transaction)
 
         for name, value in parameters do
             parameter command name value
 
-        command.ExecuteNonQuery()
+        action command
 
-    let query
-        (transaction: SqliteTransaction)
-        sql
-        (parameters: (string * objnull) list)
-        (read: SqliteDataReader -> 'T)
-        =
-        use command = new SqliteCommand(sql, transaction.Connection, transaction)
+    let execute transaction sql parameters =
+        withCommand transaction sql parameters _.ExecuteNonQuery()
 
-        for name, value in parameters do
-            parameter command name value
+    let hasRow transaction sql parameters =
+        withCommand transaction sql parameters (fun command ->
+            use reader = command.ExecuteReader()
+            reader.Read())
 
-        use reader = command.ExecuteReader()
+    let query transaction sql parameters (read: SqliteDataReader -> 'T) =
+        withCommand transaction sql parameters (fun command ->
+            use reader = command.ExecuteReader()
 
-        [
-            while reader.Read() do
-                yield read reader
-        ]
+            [
+                while reader.Read() do
+                    yield read reader
+            ])
 
     let text (reader: SqliteDataReader) (index: int) =
         if reader.IsDBNull index then

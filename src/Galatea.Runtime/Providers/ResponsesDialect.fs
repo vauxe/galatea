@@ -446,6 +446,14 @@ module internal ResponsesDialect =
             return List.map snd indexed
         }
 
+    let private complete model state status response =
+        result {
+            let! output = assemble state response
+            let summary = state.summary |> List.rev |> String.concat ""
+            let! turn = decodeOutput model summary status response output
+            return { state with terminal = Some turn }, []
+        }
+
     /// Applies one stream event.
     let step (model: RequestModel) (state: State) (event: JsonElement) =
         result {
@@ -467,17 +475,7 @@ module internal ResponsesDialect =
                         "ChatGPT plan requests require a response.completed stream event."
 
                 do! ProviderErrors.check event
-                let! output = assemble state event
-
-                let! terminal =
-                    decodeOutput
-                        model
-                        (state.summary |> List.rev |> String.concat "")
-                        (Json.peekText "status" event)
-                        event
-                        output
-
-                return { state with terminal = Some terminal }, []
+                return! complete model state (Json.peekText "status" event) event
             else
                 do! ProviderErrors.check event
                 let! kind = Json.text "type" event
@@ -569,13 +567,7 @@ module internal ResponsesDialect =
                                  && (status.IsSome || (Json.peekText "id" response).IsSome)))
                             "Response terminal event is missing output."
 
-                    let! output = assemble state response
-                    let status = Some expected
-
-                    let! terminal =
-                        decodeOutput model (state.summary |> List.rev |> String.concat "") status response output
-
-                    return { state with terminal = Some terminal }, []
+                    return! complete model state (Some expected) response
                 | "response.failed"
                 | "error" -> return! Error(Fault.malformed "Provider returned a failed response.")
                 | _ -> return state, []

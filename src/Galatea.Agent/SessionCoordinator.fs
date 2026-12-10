@@ -2,6 +2,7 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
@@ -133,7 +134,7 @@ type private SessionLive =
         activeTurn: ActiveTurn option
         preferOrdinary: bool
         toolStep: (Map<string, ToolAdapter> * TaskCompletionSource<unit> * (Set<string> -> Set<string>) option) option
-        workers: Map<int64, Task>
+        workers: ImmutableHashSet<Task>
         context: ContextView
         stopBlocks: int
         turnSteps: int
@@ -165,7 +166,6 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let tasks = Dictionary<TaskId, TaskLive>()
     let mutable stopped = false
     let mutable sealedAdmission = 0
-    let mutable workerRevision = 0L
     /// Publications and deferred actions queued while the gate or the lifecycle lock is held.
     let pending = ResizeArray<unit -> unit>()
     let lifecyclePending = ResizeArray<unit -> unit>()
@@ -185,7 +185,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             activeTurn = None
             preferOrdinary = false
             toolStep = None
-            workers = Map.empty
+            workers = ImmutableHashSet<Task>.Empty
             context = ContextView.Full None
             stopBlocks = 0
             turnSteps = 0
@@ -250,6 +250,12 @@ type internal SessionCoordinator(publish: Event -> unit) =
         edit id (fun state -> { state with step = change state.step })
 
     let startStep = { cancellation = None; rerun = false }
+
+    let interruptStep state =
+        { state with
+            step = state.step |> Option.map (fun step -> { step with rerun = false })
+            stopBlocks = 0
+        }
 
     let forSessions project =
         sessions
@@ -474,16 +480,11 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member this.Track(id, running: Task, ?taskId: TaskId) =
         let drained = newSignal ()
 
-        let key =
-            owner.ReadOrChange(fun () ->
-                workerRevision <- workerRevision + 1L
-
-                edit id (fun state ->
-                    { state with
-                        workers = state.workers.Add(workerRevision, drained.Task)
-                    })
-
-                workerRevision)
+        owner.ReadOrChange(fun () ->
+            edit id (fun state ->
+                { state with
+                    workers = state.workers.Add drained.Task
+                }))
 
         running.ContinueWith(
             (fun (completed: Task) ->
@@ -507,7 +508,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
                     owner.Settle(fun () ->
                         edit id (fun state ->
                             { state with
-                                workers = state.workers.Remove key
+                                workers = state.workers.Remove drained.Task
                             })
 
                         drained.SetResult())),
@@ -524,7 +525,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | None ->
                 [|
                     for state in forSessions (fun _ state -> Some state) do
-                        yield! state.workers.Values
+                        yield! state.workers
 
                         for lifecycle in Option.toList state.lifecycle do
                             yield lifecycle.Completion
@@ -533,7 +534,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | Some ids ->
                 [|
                     for id in ids do
-                        yield! (live id).workers.Values
+                        yield! (live id).workers
                 |])
 
     static member WaitForIdle(timeout: TimeSpan option, pending: unit -> Task array) =
@@ -615,10 +616,12 @@ type internal SessionCoordinator(publish: Event -> unit) =
             let again =
                 open_ && state.lifecycle.IsNone && (more || state.step |> Option.exists _.rerun)
 
-            changeStep id (fun _ -> if again then Some startStep else None)
-
-            if not again then
-                edit id (fun state -> { state with turnSteps = 0 })
+            replace
+                id
+                { state with
+                    step = if again then Some startStep else None
+                    turnSteps = if again then state.turnSteps else 0
+                }
 
             again)
 
@@ -632,9 +635,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         owner.ReadOrChange(fun () -> changeStep id (Option.map (fun step -> { step with rerun = false })))
 
     member _.InterruptStep(id) =
-        owner.Settle(fun () ->
-            changeStep id (Option.map (fun step -> { step with rerun = false }))
-            edit id (fun state -> { state with stopBlocks = 0 }))
+        owner.Settle(fun () -> edit id interruptStep)
 
     member _.BeginInterrupt(id, receipt) =
         owner.Settle(fun () ->
@@ -649,18 +650,21 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
             scope
             |> Option.map (fun scope ->
-                match state.activeTurn with
-                | Some(ActiveTurn.Client turn) when turn.interrupt <> Some InterruptScope.Session ->
-                    edit id (fun state ->
+                let next =
+                    match state.activeTurn with
+                    | Some(ActiveTurn.Client turn) when turn.interrupt <> Some InterruptScope.Session ->
                         { state with
                             activeTurn = Some(ActiveTurn.Client { turn with interrupt = Some scope })
-                        })
-                | _ -> ()
+                        }
+                    | _ -> state
 
-                if scope = InterruptScope.Session then
-                    changeStep id (Option.map (fun step -> { step with rerun = false }))
-                    edit id (fun state -> { state with stopBlocks = 0 })
+                let next =
+                    if scope = InterruptScope.Session then
+                        interruptStep next
+                    else
+                        next
 
+                replace id next
                 state.step |> Option.bind _.cancellation))
 
     member _.BeginPublication(id, signal) =

@@ -178,15 +178,14 @@ module internal StoreSessions =
             | SessionLineage.Root _ -> Ok None
             | SessionLineage.Child((SessionId sid as parentId), MessageId turn) ->
                 let attached =
-                    query
+                    hasRow
                         transaction
                         "SELECT 1 FROM messages WHERE session_id=@session AND id=@id AND queued=0"
                         [ "@session", box sid; "@id", box turn ]
-                        ignore
 
                 match sessionIn transaction parentId with
                 | Some parentSession when parentSession.parent.IsSome -> Error "Only a Root Session can create a child."
-                | Some parentSession when not parentSession.closed && not attached.IsEmpty -> Ok(Some parentId)
+                | Some parentSession when not parentSession.closed && attached -> Ok(Some parentId)
                 | Some _ -> Error "The child requires an open parent and an attached origin turn."
                 | None -> Error "The parent Session does not exist."
 
@@ -203,11 +202,7 @@ module internal StoreSessions =
             |> Result.bind (fun id ->
                 if (sessionIn transaction (SessionId id)).IsSome then
                     Error "A Session with that ID already exists."
-                elif
-                    not
-                        (query transaction "SELECT 1 FROM session_cleanup WHERE id=@id;" [ "@id", box id ] ignore)
-                            .IsEmpty
-                then
+                elif hasRow transaction "SELECT 1 FROM session_cleanup WHERE id=@id;" [ "@id", box id ] then
                     Error "A Session directory with that ID is pending cleanup."
                 else
                     Ok(root, id)))

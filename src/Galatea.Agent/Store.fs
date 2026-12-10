@@ -227,11 +227,7 @@ type Store
             |> List.exactlyOne
 
         if found = 0L then
-            if
-                not
-                    (query transaction "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1" [] ignore)
-                        .IsEmpty
-            then
+            if hasRow transaction "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1" [] then
                 raise (InvalidDataException "Unversioned database contains user objects. No data was changed.")
 
             true
@@ -342,7 +338,7 @@ type Store
         then
             raise (InvalidDataException "The store failed SQLite integrity validation.")
 
-        if not (query transaction "SELECT 1 FROM pragma_foreign_key_check LIMIT 1" [] ignore).IsEmpty then
+        if hasRow transaction "SELECT 1 FROM pragma_foreign_key_check LIMIT 1" [] then
             raise (InvalidDataException "The store contains an invalid foreign key.")
 
         deletedSessionDirectories transaction |> ignore
@@ -373,7 +369,7 @@ type Store
         scan StoreWorktrees.select (StoreWorktrees.read >> ignore)
 
         let incompatible =
-            query
+            hasRow
                 transaction
                 """SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL)
@@ -382,9 +378,8 @@ type Store
                        (SELECT 1 FROM sessions s WHERE s.id=m.session_id AND s.parent_id IS NULL)
                    LIMIT 1"""
                 []
-                ignore
 
-        if not incompatible.IsEmpty then
+        if incompatible then
             raise (InvalidDataException "This store contains invalid Root Session lineage or Group membership.")
 
     static let transact (connection: SqliteConnection) deferred shouldCommit (body: SqliteTransaction -> 'T) =
@@ -581,15 +576,25 @@ type Store
         else
             queueMessage transaction session 1L (Some client) None body now
 
+    let sessionDirectory (SessionId id) = Path.Combine(directory, "sessions", id)
+
+    let createStagedRoot settings id selector title budget activated now (stage: SessionStaging) append =
+        writeResult (fun tx ->
+            createSession tx settings (SessionLineage.Root(Some selector)) title now (Some id) budget false activated
+            |> Result.map (fun session ->
+                let result = append tx session
+                stage.Move(sessionDirectory id)
+                result))
+        |> Result.map (fun result ->
+            stage.Committed()
+            result)
+
     let hasQueuedIn transaction (SessionId id) requiringStep =
-        query
+        hasRow
             transaction
             """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
                AND (@requiringStep = 0 OR kind <> 'system') LIMIT 1;"""
             [ "@session", box id; "@requiringStep", box requiringStep ]
-            ignore
-        |> List.isEmpty
-        |> not
 
 
     let validateBinding tx (current: Session) (next: Settings) =
@@ -766,17 +771,16 @@ type Store
     member _.ReserveWorktree(wt: WorktreeRef, now) =
         writeResult (fun tx ->
             let overlaps =
-                query
+                hasRow
                     tx
                     """SELECT 1 FROM sessions WHERE closed=0 AND workspace_access='read_write'
                        AND workspace_overlaps(workspace_path,@path) LIMIT 1"""
                     [ "@path", box wt.path ]
-                    ignore
 
-            if overlaps.IsEmpty then
-                StoreWorktrees.register tx wt None now
+            if overlaps then
+                Error "A writable directory overlaps the managed worktree."
             else
-                Error "A writable directory overlaps the managed worktree.")
+                StoreWorktrees.register tx wt None now)
 
     member _.ActivateWorktree(id, now) =
         writeResult (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
@@ -914,7 +918,7 @@ type Store
 
     member _.Directory = directory
 
-    member _.SessionDirectory(SessionId id) = Path.Combine(directory, "sessions", id)
+    member _.SessionDirectory(id) = sessionDirectory id
 
     /// Reads deletion intents from a private backup snapshot. SQLite may replay its journal here.
     static member internal DeletedSessionDirectories(directory: string) =
@@ -1060,40 +1064,19 @@ type Store
     member internal this.RecoverSessionDirectories() =
         SessionStaging.Recover(Path.Combine(directory, "sessions"), fun id -> read (fun tx -> (sessionIn tx id).IsSome))
 
-    member internal this.CreateRootInput
+    member internal _.CreateRootInput
         (settings, id, selector, title, budget, now, stage: SessionStaging, body, client, attached)
         =
-        writeResult (fun tx ->
-            createSession tx settings (SessionLineage.Root(Some selector)) title now (Some id) budget false Set.empty
-            |> Result.map (fun session ->
-                let stored = admitClientInput tx id None attached client body now
-                stage.Move(this.SessionDirectory id)
-                session, stored))
-        |> Result.map (fun result ->
-            stage.Committed()
-            result)
+        createStagedRoot settings id selector title budget Set.empty now stage (fun tx session ->
+            session, admitClientInput tx id None attached client body now)
 
-    member internal this.CreateRootFork
+    member internal _.CreateRootFork
         (settings: Settings, id, selector, title, activated, now, stage: SessionStaging, messages)
         =
+        let activated = Set.intersect settings.tools activated
 
-        writeResult (fun tx ->
-            createSession
-                tx
-                settings
-                (SessionLineage.Root(Some selector))
-                title
-                now
-                (Some id)
-                None
-                false
-                (Set.intersect settings.tools activated)
-            |> Result.map (fun session ->
-                appendAfter tx id None (forkBodies messages) |> ignore
-                stage.Move(this.SessionDirectory id)
-                session))
-        |> Result.map (fun session ->
-            stage.Committed()
+        createStagedRoot settings id selector title None activated now stage (fun tx session ->
+            appendAfter tx id None (forkBodies messages) |> ignore
             session)
 
     member this.ActivateTools(id: SessionId, names: string list) =
@@ -1461,20 +1444,8 @@ type Store
         read (fun transaction -> hasQueuedIn transaction id (defaultArg requiringStep false))
 
     /// Reads at most limit original attached rows, newest first, including ancestors behind a Summary.
-    member internal _.RecentBranch(SessionId session, MessageId head, limit: int) =
-        read (fun transaction ->
-            query
-                transaction
-                """WITH RECURSIVE recent(id, parent_id, depth) AS (
-                       SELECT id, parent_id, 0 FROM messages WHERE id = @head AND session_id = @session AND queued = 0
-                       UNION ALL
-                       SELECT m.id, m.parent_id, r.depth + 1 FROM recent r JOIN messages m ON m.id = r.parent_id
-                       WHERE r.depth + 1 < @limit AND m.session_id = @session AND m.queued = 0
-                   )
-                   SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
-                   FROM recent r JOIN messages m ON m.id = r.id ORDER BY r.depth;"""
-                [ "@head", box head; "@session", box session; "@limit", box limit ]
-                readMessage)
+    member internal _.RecentBranch(session, head, limit: int) =
+        read (fun transaction -> recentBranchIn transaction session (Some head) limit)
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
@@ -1833,7 +1804,7 @@ type Store
             let ordinal =
                 (cursor
                  |> Option.exists (fun (_, _, key: string) -> key |> Seq.exists Char.IsSurrogate))
-                || not (query tx "SELECT 1 FROM sessions WHERE id GLOB '*[𐀀-􏿿]*' LIMIT 1" [] ignore).IsEmpty
+                || hasRow tx "SELECT 1 FROM sessions WHERE id GLOB '*[𐀀-􏿿]*' LIMIT 1" []
 
             let order = if ordinal then "id COLLATE listing_ordinal" else "id"
 
@@ -1943,15 +1914,12 @@ type Store
 
     member _.HasUnfinishedTasks() : bool =
         read (fun transaction ->
-            query
+            hasRow
                 transaction
                 """SELECT 1 FROM tasks t CROSS JOIN sessions s ON s.id = t.session_id
                    WHERE s.closed = 0 AND t.done = 0
                    LIMIT 1;"""
-                []
-                ignore
-            |> List.isEmpty
-            |> not)
+                [])
 
     member internal _.UnfinishedTasks(session) =
         read (fun transaction -> unfinishedTasksIn transaction session)
@@ -1967,18 +1935,10 @@ type Store
                 readMessage
             |> List.tryHead)
 
-    member internal _.PreviewInputs(SessionId id as session) =
+    member internal _.PreviewInputs(session) =
         read (fun transaction ->
             sessionIn transaction session
-            |> Option.map (fun current ->
-                let queued =
-                    query
-                        transaction
-                        $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 ORDER BY seq;"
-                        [ "@session", box id ]
-                        readMessage
-
-                current, queued))
+            |> Option.map (fun current -> current, queuedIn transaction session))
 
     member internal _.PreviewHistory(current: Session) =
         // Archive scans should not make a caller holding the host gate wait for the store's shared reader.
@@ -2049,13 +2009,7 @@ type Store
     member internal _.TryMarkClean(SessionId id as session, plan: TaskRecord list -> Message list -> RecoveryPlan) =
         write (fun transaction ->
             let dirty =
-                query
-                    transaction
-                    "SELECT 1 FROM sessions WHERE id = @id AND needs_recovery = 1;"
-                    [ "@id", box id ]
-                    ignore
-                |> List.isEmpty
-                |> not
+                hasRow transaction "SELECT 1 FROM sessions WHERE id = @id AND needs_recovery = 1;" [ "@id", box id ]
 
             if dirty && not (hasUnfinishedIn transaction session) then
                 if

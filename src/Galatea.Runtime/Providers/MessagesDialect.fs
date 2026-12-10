@@ -12,48 +12,6 @@ open Galatea.App.Common.ResultWorkflow
 /// Anthropic Messages requests and streams.
 /// Native data: the turn's accepted content blocks in order, including signed `thinking` and `redacted_thinking`.
 module internal MessagesDialect =
-    // Request limits count optional properties and unions, including nested schemas.
-    let rec private schemaCosts schema =
-        let kind key =
-            ProviderJson.field key schema |> Option.map _.ValueKind
-
-        let union =
-            if
-                kind "type" = Some JsonValueKind.Array
-                || kind "anyOf" = Some JsonValueKind.Array
-            then
-                1
-            else
-                0
-
-        let fields =
-            match ProviderJson.field "properties" schema with
-            | Some fields when fields.ValueKind = JsonValueKind.Object ->
-                let required =
-                    match ProviderJson.field "required" schema with
-                    | Some names when names.ValueKind = JsonValueKind.Array ->
-                        names.EnumerateArray() |> Seq.choose StrictJson.text |> Set.ofSeq
-                    | _ -> Set.empty
-
-                fields.EnumerateObject()
-                |> Seq.map (fun field ->
-                    let optional, unions = schemaCosts field.Value
-                    optional + (if required.Contains field.Name then 0 else 1), unions)
-                |> Seq.toList
-            | _ -> []
-
-        let choices =
-            match ProviderJson.field "anyOf" schema with
-            | Some choices when choices.ValueKind = JsonValueKind.Array ->
-                choices.EnumerateArray() |> Seq.map schemaCosts |> Seq.toList
-            | _ -> []
-
-        let items =
-            ProviderJson.field "items" schema |> Option.map schemaCosts |> Option.toList
-
-        (fields @ choices @ items)
-        |> List.fold (fun (o, u) (optional, unions) -> o + optional, u + unions) (0, union)
-
     type private StrictBudget =
         {
             tools: int
@@ -68,17 +26,18 @@ module internal MessagesDialect =
             (fun (budget: StrictBudget) declaration ->
                 let schema = parse declaration.schema
 
-                let eligible =
-                    defaultEndpoint
-                    && ProviderJson.supportsStrict ProviderDialect.Messages false schema
-
-                let optional, unions = if eligible then schemaCosts schema else 0, 0
-
                 let strict =
-                    eligible
-                    && budget.tools < 20
-                    && budget.unions + unions <= 16
-                    && budget.optional + optional <= 24
+                    if defaultEndpoint then
+                        ProviderJson.strictMessagesCosts schema
+                        |> Option.map (fun (optional, unions) ->
+                            {
+                                tools = budget.tools + 1
+                                unions = budget.unions + unions
+                                optional = budget.optional + optional
+                            })
+                        |> Option.filter (fun next -> next.tools <= 20 && next.unions <= 16 && next.optional <= 24)
+                    else
+                        None
 
                 let tool =
                     node
@@ -86,20 +45,11 @@ module internal MessagesDialect =
                             "name", text declaration.name
                             "description", text declaration.description
                             "input_schema", RequestPayload.Json schema
-                            if strict then
+                            if strict.IsSome then
                                 "strict", boolean true
                         ]
 
-
-                tool,
-                if strict then
-                    {
-                        tools = budget.tools + 1
-                        unions = budget.unions + unions
-                        optional = budget.optional + optional
-                    }
-                else
-                    budget)
+                tool, defaultArg strict budget)
             { tools = 0; unions = 0; optional = 0 }
         |> fst
 

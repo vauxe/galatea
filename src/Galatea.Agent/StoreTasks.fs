@@ -79,23 +79,18 @@ module internal StoreTasks =
             [ "@session", box id ]
             readTask
 
-    let inlineToolFacts transaction (message: StoredMessage) (call: string) =
-        let (SessionId session) = message.message.session
-        let parent = message.message.parent |> Option.map (fun (MessageId id) -> id)
+    // Inline replies from one assistant batch form a consecutive chain of results.
+    let private issuingBranch = StoreMessages.branchThrough " AND b.kind = 'result'"
 
-        // Inline replies from one assistant batch form a consecutive chain of results.
+    let inlineToolFacts transaction (message: StoredMessage) (call: string) =
         query
             transaction
-            """WITH RECURSIVE issuing(id, parent_id, kind) AS (
-                   SELECT id, parent_id, kind FROM messages WHERE id = @parent AND session_id = @session
-                   UNION ALL
-                   SELECT m.id, m.parent_id, m.kind FROM issuing i JOIN messages m ON m.id = i.parent_id
-                    WHERE i.kind = 'result' AND m.session_id = @session
-               )
-               SELECT t.facts FROM issuing i JOIN tasks t ON t.turn_id = i.id
-                WHERE i.kind = 'assistant' AND t.session_id = @session AND t.call_id = @call
-                  AND t.done = 1 LIMIT 2;"""
-            [ "@parent", optional parent; "@session", box session; "@call", box call ]
+            (issuingBranch
+             + """ SELECT t.facts FROM branch b JOIN tasks t ON t.turn_id = b.id
+                   WHERE b.kind = 'assistant' AND t.session_id = @session AND t.call_id = @call
+                     AND t.done = 1 LIMIT 2;""")
+            (("@call", box call)
+             :: StoreMessages.branchParameters message.message.session message.message.parent true false)
             (fun reader -> text reader 0)
         |> function
             | [ Some facts ] -> Some(TaskFactsJson.read facts)
@@ -137,13 +132,10 @@ module internal StoreTasks =
             readActiveTask
 
     let hasUnfinishedIn transaction (SessionId id) =
-        query
+        hasRow
             transaction
             "SELECT 1 FROM tasks WHERE session_id = @session AND done = 0 LIMIT 1;"
             [ "@session", box id ]
-            ignore
-        |> List.isEmpty
-        |> not
 
     let unfinishedTasksBySession transaction sessions =
         let ids = sessions |> List.map (fun (SessionId id) -> id)

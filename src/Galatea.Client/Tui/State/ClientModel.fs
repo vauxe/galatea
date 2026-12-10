@@ -486,7 +486,7 @@ type QueuedMessage =
 
 [<RequireQualifiedAccess; NoComparison>]
 type RequestContext =
-    | Message of MessageOrigin
+    | Message of MessageOrigin * sentOrder: int64
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
     | RecordText of displayId: string * progress: RecordTextProgress option
@@ -528,7 +528,7 @@ type PendingRequest =
 
     member this.messageOrigin =
         match this.context with
-        | RequestContext.Message origin -> origin
+        | RequestContext.Message(origin, _) -> origin
         | _ -> MessageOrigin.Composer
 
     member this.recordRead =
@@ -1439,7 +1439,6 @@ type ClientSnapshot =
         /// Messages and tasks read for each Session ID; display items derive from them.
         records: Map<string, SessionRecords>
         pending: Map<string, PendingRequest>
-        messageOrder: string list
         drafts: Map<string, PromptDraft>
         metadataRefresh: string list
         compactingSessions: Set<string>
