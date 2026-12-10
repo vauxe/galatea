@@ -232,4 +232,4 @@ module internal ConfigDetailPanel =
             | _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> action frame DetailAction.Save)
 
         settings frame local
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts
+        |> PanelWidgets.present (PanelHeader.Title(title, "")) "" shortcuts

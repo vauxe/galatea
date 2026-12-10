@@ -36,6 +36,9 @@ module ClientEditors =
             state
 
 module ClientPanelUpdate =
+    let internal focusCustomModel =
+        PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name FormField.CustomModel)
+
     let update action state =
         let update (panel: ClientPanel) =
             match action with
@@ -72,35 +75,10 @@ module ClientPanelUpdate =
                             }
                     }
             }
-        | Some panel,
-          (PanelAction.SetField(FormField.CustomModel, _) | PanelAction.SetFieldText(FormField.CustomModel, _)) ->
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent =
-                            FocusIntent.Return(
-                                {
-                                    key = Some(panel.ControlKey(PanelKeys.entry panel.name FormField.CustomModel))
-                                    region = FocusRegion.Panel
-                                },
-                                false
-                            )
-                    }
-            }
-        | Some panel, PanelAction.ClearSelectedField when
+        | Some _, (PanelAction.SetField(FormField.CustomModel, _) | PanelAction.SetFieldText(FormField.CustomModel, _)) ->
+            focusCustomModel next
+        | Some _, PanelAction.ClearSelectedField when
             state.panel |> Option.exists (fun panel -> panel.settingField.IsSome)
             ->
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent =
-                            FocusIntent.Return(
-                                {
-                                    key = Some(panel.listViewKey PanelList.Models)
-                                    region = FocusRegion.Panel
-                                },
-                                false
-                            )
-                    }
-            }
+            PanelRouter.requestFocus (fun _ -> PanelList.Models.terminalKey) next
         | _ -> next

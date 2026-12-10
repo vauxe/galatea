@@ -11,7 +11,6 @@ type internal PanelHeader =
 [<NoEquality; NoComparison>]
 type internal PanelPresentation =
     {
-        surface: PanelSurface
         header: PanelHeader
         body: Element list
         pinnedActions: Element list

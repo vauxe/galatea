@@ -1297,29 +1297,24 @@ type Host
                     let answer = answer stopAdmission current finalBatchStart
 
                     if concurrent then
-                        let isLeaf (_, (call: ToolCall, _)) = HostTools.usesLeafSlot call.name
+                        let deferred = ResizeArray<_>()
                         let mutable slots = taskRunner.MaxTasks
-                        let mutable suffix = batch
 
+                        // Controls can stop a running leaf or start children even when every leaf waiter is occupied.
                         let started =
                             [
-                                for item in batch do
-                                    let leaf = isLeaf item
+                                for (_, (call, _) as item) in batch do
+                                    let leaf = HostTools.usesLeafSlot call.name
 
-                                    if slots > 0 then
-                                        suffix <- suffix.Tail
-
+                                    if leaf && slots = 0 then
+                                        deferred.Add item
+                                    else
                                         if leaf then
                                             slots <- slots - 1
 
                                         yield leaf, answer item
-                                    elif not leaf then
-                                        yield false, answer item
                             ]
 
-                        // Controls can stop a running leaf or start children. Admit them even when every
-                        // leaf waiter is occupied, then refill each waiter from the original batch.
-                        let remaining = suffix |> Seq.filter isLeaf |> Seq.toArray
                         let mutable next = -1
 
                         let drain (first: Task<unit>) =
@@ -1327,15 +1322,15 @@ type Host
                                 do! first
                                 let mutable index = Interlocked.Increment(&next)
 
-                                while index < remaining.Length do
-                                    do! answer remaining[index]
+                                while index < deferred.Count do
+                                    do! answer deferred[index]
                                     index <- Interlocked.Increment(&next)
                             }
 
                         do!
                             started
                             |> Seq.map (fun (leaf, first) ->
-                                (if leaf && remaining.Length > 0 then drain first else first) :> Task)
+                                (if leaf && deferred.Count > 0 then drain first else first) :> Task)
                             |> Task.WhenAll
                     else
                         for item in batch do

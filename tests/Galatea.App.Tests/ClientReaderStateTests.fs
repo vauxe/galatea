@@ -16,6 +16,12 @@ let private retainedId (item: ClientItem) =
     let id = item.record.Value
     id.value
 
+let private recordProgress (pending: PendingRequest) =
+    pending.recordRead |> Option.bind _.progress
+
+let private hasRecordProgress (state: ClientSnapshot) =
+    state.pending |> Map.exists (fun _ pending -> (recordProgress pending).IsSome)
+
 let private toolItem id kind sequence state text =
     ({
         id = id
@@ -760,7 +766,7 @@ let private existingTests =
                             Expect.equal offset 0L "read starts at the beginning"
 
                             match revealed.pending[id].context with
-                            | RequestContext.ConversationBody entry ->
+                            | RequestContext.ConversationBody(entry, None) ->
                                 Expect.equal entry source.id "background body read"
                             | _ -> failtest "expected a background body read"
 
@@ -1153,7 +1159,15 @@ let private existingTests =
                     let partial = answer 0L firstBytes false firstText loading
 
                     let accumulated =
-                        partial.recordProgress["main", item.retained.Value, RecordField.Text].text
+                        partial.pending
+                        |> Map.pick (fun _ owner ->
+                            owner.recordRead
+                            |> Option.filter (fun read ->
+                                owner.target = "main"
+                                && read.source = item.retained.Value
+                                && read.field = RecordField.Text)
+                            |> Option.bind _.progress
+                            |> Option.map _.text)
 
                     match accumulated with
                     | ClientText.Segmented(_, _, text) ->
@@ -1161,7 +1175,7 @@ let private existingTests =
                     | _ -> failtest "expected retained segments"
 
                     let completed = answer firstBytes total true secondText partial
-                    Expect.isEmpty completed.recordProgress "completion retires progress"
+                    Expect.isFalse (hasRecordProgress completed) "completion retires progress"
 
                     Expect.equal
                         completed.conversations["main"].items[item.id].fullText[RecordField.Text]
@@ -1239,7 +1253,7 @@ let private existingTests =
 
                     let away, _ = act (ClientAction.SelectSession "other") partial
                     Expect.isFalse away.pending[stale].current "leaving invalidates the in-flight page"
-                    Expect.isEmpty away.recordProgress "leaving discards the original prefix"
+                    Expect.isFalse (hasRecordProgress away) "leaving discards the original prefix"
 
                     let returned, _ = act (ClientAction.SelectSession "session") away
                     let copying, effects = act ClientAction.CopyLatest returned
@@ -1254,7 +1268,11 @@ let private existingTests =
                     let afterStale, effects = reply stale 4L 8L " old" copying
                     Expect.isEmpty effects "the old response has no visible effect"
                     Expect.equal afterStale.pendingCopy copying.pendingCopy "the old response leaves copy pending"
-                    Expect.equal afterStale.recordProgress copying.recordProgress "the new prefix survives the old page"
+
+                    Expect.equal
+                        (recordProgress afterStale.pending[continuation])
+                        (recordProgress copying.pending[continuation])
+                        "the new prefix survives the old page"
 
                     let completed, effects = reply continuation 4L 8L "text" afterStale
                     Expect.equal effects [ ClientEffect.Copy("main", "fulltext") ] "copy emits the exact full reply"
@@ -1326,7 +1344,7 @@ let private existingTests =
                         let rejected, effects = answer id offset finish total complete text partial
                         Expect.isEmpty effects "a malformed range cannot be copied or continued"
                         Expect.isNone rejected.pendingCopy "failure retires the copy"
-                        Expect.isEmpty rejected.recordProgress "failure discards accumulated chunks"
+                        Expect.isFalse (hasRecordProgress rejected) "failure discards accumulated chunks"
                         Expect.equal rejected.conversations["main"].items[item.id] item "the preview remains in place"
                         Expect.isSome rejected.notice "the read failure is visible"
                         let _, retry = ClientTransition.update 0L copy rejected

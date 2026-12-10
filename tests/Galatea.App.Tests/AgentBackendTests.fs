@@ -75,6 +75,13 @@ let private turn text calls =
             stop = StopReason.Natural
         }
 
+type private SessionView =
+    {
+        session: Session
+        chain: StoredMessage list
+        tasks: TaskRecord list
+    }
+
 /// A linear log of bodies with sequences 1..n, its head at the last message.
 let private linear (bodies: MessageBody list) =
     let log =
@@ -98,11 +105,18 @@ let private linear (bodies: MessageBody list) =
             })
 
     let head = log |> List.tryLast |> Option.map _.message.id
-    BackendProjection.ofLog { session with head = head } log []
 
-let private activePath (view: SessionView) =
+    {
+        session = { session with head = head }
+        chain = log
+        tasks = []
+    }
+
+let private activePath (session: Session) (log: StoredMessage list) =
+    let queued, attached = List.partition _.queued log
+
     let messages =
-        view.chain
+        attached
         |> List.map (fun stored -> stored.message.id, stored.message)
         |> Map.ofList
 
@@ -115,8 +129,7 @@ let private activePath (view: SessionView) =
             | MessageBody.Summary _ -> message :: acc
             | _ -> walk message.parent (message :: acc)
 
-    walk view.session.head []
-    @ (view.chain |> List.filter _.queued |> List.map _.message)
+    walk session.head [] @ List.map _.message queued
 
 let private observe stepping (view: SessionView) =
     {
@@ -133,7 +146,8 @@ let private observe stepping (view: SessionView) =
                 unfinishedTasks = List.choose TaskRecord.tryActive view.tasks
                 todos = None
             }
-        estimatedTokens = Context.estimate None (Context.build view.session.settings "" [] (activePath view))
+        estimatedTokens =
+            Context.estimate None (Context.build view.session.settings "" [] (activePath view.session view.chain))
         stepping = stepping
     }
 
@@ -3442,6 +3456,8 @@ let private e2eTests =
                         do!
                             backend directory model (fun client workdir ->
                                 task {
+                                    Directory.CreateDirectory(Path.Combine(workdir, ".git")) |> ignore
+
                                     File.WriteAllText(
                                         Path.Combine(workdir, "AGENTS.md"),
                                         "project-instructions-marker"
@@ -5978,8 +5994,7 @@ let private summaryTests =
 
                     for row in rows do
                         let id = SessionId row.snapshot.session
-                        let session, log, tasks = store.Observe id |> Option.get
-                        let view = BackendProjection.ofLog session log tasks
+                        let session, log, _ = store.Observe id |> Option.get
                         let opened = service.ReadDetail id |> Option.get
                         // The live request prefix and an estimate over the projected active path are the oracle.
                         let context = service.Host.Runtime.ContextView id
@@ -5990,7 +6005,7 @@ let private summaryTests =
                                 context.ReportedInputAnchor
                                 request.instructions.Length
                                 request.tools
-                                (Context.applyMicrocompact context.Compaction (activePath view))
+                                (Context.applyMicrocompact context.Compaction (activePath session log))
 
                         Expect.equal opened.context.estimated_tokens (Some estimate) "opening loads the active path"
                         Expect.equal row.snapshot (SessionSummary.ofDetail opened) "list and detail agree"
@@ -9165,14 +9180,12 @@ let private batchStorageTests =
                         let queued = user "follow up"
                         store.Queue(source.id, queued, at) |> Result.defaultWith failtest |> ignore
 
-                        let! reply =
-                            send (
-                                Request.Control(
-                                    "fork",
-                                    ControlRequest.Fork(BackendProjection.sessionText source.id, "copy", None)
-                                )
-                            )
+                        let sourceId = BackendProjection.sessionText source.id
 
+                        let fork selector before =
+                            send (Request.Control(selector, ControlRequest.Fork(sourceId, selector, before)))
+
+                        let! reply = fork "copy" None
                         let target, _, _ = acceptedOf reply
                         let path = store.Path(SessionId target)
                         Expect.isTrue (Loop.completeToolHistory path) "the fork is ready for its next model request"
@@ -9186,6 +9199,22 @@ let private batchStorageTests =
                         | other -> failtestf "Unexpected fork history %O" other
 
                         Expect.isEmpty (store.Tasks(SessionId target)) "the fork never owns the original task"
+
+                        let before =
+                            store.Queue(source.id, user "leave in the source", at)
+                            |> Result.defaultWith failtest
+                            |> (_.message.id >> BackendProjection.messageText)
+
+                        let! prefixed = fork "prefix" (Some before)
+                        let prefix, _, _ = acceptedOf prefixed
+                        let copied = store.Path(SessionId prefix)
+                        Expect.equal (List.map _.body copied) (List.map _.body path) "queued prefix"
+
+                        let! refused =
+                            send (Request.Control("rewind-queued", ControlRequest.Rewind(sourceId, before)))
+
+                        let offPath = "The input is not on the active conversation path."
+                        Expect.equal (problemOf refused) offPath "queued rewind"
 
                         Expect.equal
                             (store.Task task.id).Value.state

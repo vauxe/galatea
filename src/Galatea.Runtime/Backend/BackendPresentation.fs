@@ -135,32 +135,6 @@ module internal Selectors =
         SessionId(SessionTarget.ofSelector selector)
 
 module internal Controls =
-    let private isUserInput (stored: StoredMessage) =
-        match stored.message.body with
-        | MessageBody.Input(Source.User, _) -> true
-        | _ -> false
-
-    let rewindTarget (view: SessionView) (before: string) =
-        view.chain
-        |> List.tryFind (fun stored ->
-            not stored.queued
-            && BackendProjection.messageText stored.message.id = before
-            && isUserInput stored)
-        |> Option.map (fun stored -> stored.message.parent)
-        |> ofOption "The input is not on the active conversation path."
-
-    /// The messages a fork keeps: the active chain before an input, or all of it.
-    let forkMessages (view: SessionView) (before: string option) =
-        let chain = view.chain |> List.map _.message
-
-        match before with
-        | None -> Ok chain
-        | Some input ->
-            chain
-            |> List.tryFindIndex (fun message -> BackendProjection.messageText message.id = input)
-            |> Option.map (fun index -> List.take index chain)
-            |> ofOption "The input is not on the active conversation path."
-
     /// Settings after a binding change. `directory` is the resolved working directory of a changed workdir.
     let bind (toolNames: Set<string>) (change: BindingRequest) (directory: string option) =
         result {

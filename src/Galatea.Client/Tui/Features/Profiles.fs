@@ -78,7 +78,7 @@ module internal Profiles =
                     ]
                 |> Ui.bind (bindListFilter frame FormField.ProfileFilter)
         }
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) hint shortcuts
+        |> PanelWidgets.present (PanelHeader.FilterBar header) hint shortcuts
 
     let private profile frame detail =
         match detail with
@@ -134,4 +134,4 @@ module internal Profiles =
             | _ -> ()
 
         profile frame detail
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts
+        |> PanelWidgets.present (PanelHeader.Title(title, "")) "" shortcuts

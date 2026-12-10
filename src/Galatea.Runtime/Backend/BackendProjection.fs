@@ -12,14 +12,6 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.App.Tools
 
-/// The full active chain with sequences and tasks, for operations such as forking.
-type internal SessionView =
-    {
-        session: Session
-        chain: StoredMessage list
-        tasks: TaskRecord list
-    }
-
 /// Where the full text of an item field lives.
 [<RequireQualifiedAccess>]
 type internal FieldText =
@@ -161,30 +153,6 @@ module internal BackendProjection =
         | MessageBody.Input(_, parts) -> parts
         | MessageBody.Assistant turn -> turn.parts
         | _ -> []
-
-    /// The view of a Session from its message log and tasks.
-    let ofLog (session: Session) (log: StoredMessage list) (tasks: TaskRecord list) =
-        let byId =
-            log
-            |> List.filter (fun stored -> not stored.queued)
-            |> List.map (fun stored -> stored.message.id, stored)
-            |> Map.ofList
-
-        let rec walk current seen acc =
-            match current |> Option.bind (fun id -> Map.tryFind id byId) with
-            | Some stored when not (Set.contains stored.message.id seen) ->
-                walk stored.message.parent (Set.add stored.message.id seen) (stored :: acc)
-            | _ -> acc
-
-        let attached = walk session.head Set.empty []
-        // Accepted input waiting for the next step boundary follows the chain, so clients show it at once.
-        let queued = log |> List.filter _.queued
-
-        {
-            session = session
-            chain = attached @ queued
-            tasks = tasks
-        }
 
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId

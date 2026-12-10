@@ -23,6 +23,7 @@ module internal PanelChrome =
 
     let render
         (scope: PanelKeyScope)
+        surface
         palette
         width
         height
@@ -113,7 +114,7 @@ module internal PanelChrome =
         let headerHeight = UiMeasure.height heading width
 
         let height =
-            match presentation.surface with
+            match surface with
             | PanelSurface.Fullscreen
             | PanelSurface.Sheet -> height
             | PanelSurface.Dock compactMaxRows ->

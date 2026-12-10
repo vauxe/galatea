@@ -164,22 +164,11 @@ module internal PanelPickers =
                     | _ -> ""
 
                 let applySetting field =
-                    let parent, cleanup = ClientState.closePanel state
-                    let next, effects = SettingsActions.applyPickedPath field value parent
-
-                    let refusal =
-                        next.feedback.actionOwner
-                        |> Option.bind (fun owner ->
-                            match next.feedback.conditions.TryFind owner with
-                            | Some current when parent.feedback.conditions.TryFind owner <> Some current ->
-                                Some current.text
-                            | _ -> None)
-
-                    match effects, refusal with
-                    | [], Some text -> rejected text
-                    | [], None when obj.ReferenceEquals(next, parent) ->
-                        rejected "The setting cannot be updated right now."
-                    | _ -> next, cleanup @ effects
+                    ClientState.applyPickerSetting
+                        "The setting cannot be updated right now."
+                        (SettingsActions.applyPickedPath field value)
+                        rejected
+                        state
 
                 match picker.destination, state.coveredPanels with
                 | PathPickerDestination.FooterWorkdir, [] when state.selected = active.owner ->
@@ -216,24 +205,10 @@ module internal PanelPickers =
                 | _ -> rejected "The original destination is no longer available."
         | _ -> state, []
 
-    let private focus key (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    focusIntent =
-                        FocusIntent.Return(
-                            {
-                                key = state.panel |> Option.map (fun panel -> panel.ControlKey key)
-                                region = FocusRegion.Panel
-                            },
-                            false
-                        )
-                }
-        }
-
     let execute command (state: ClientSnapshot) =
         match command, state.panel with
-        | PathPickerCommand.Focus key, Some { state = PanelPage.PathPicker _ } -> focus key state, []
+        | PathPickerCommand.Focus key, Some { state = PanelPage.PathPicker _ } ->
+            PanelRouter.requestFocus (fun _ -> key) state, []
         | PathPickerCommand.Read(intent, read), Some { state = PanelPage.PathPicker picker } ->
             request intent read picker state
         | PathPickerCommand.Complete outcome, Some { state = PanelPage.PathPicker _ } -> complete outcome state
@@ -264,7 +239,7 @@ module internal PanelPickers =
                     && (((PathPicker.tree "" picker).IsEmpty && picker.filter.Text = "")
                         || PathPicker.isPath (picker.filter.Text.Trim()))
                 then
-                    focus PathPicker.listKey.terminalKey accepted
+                    PanelRouter.requestFocus (fun _ -> PathPicker.listKey.terminalKey) accepted
                 else
                     accepted
 

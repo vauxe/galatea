@@ -126,36 +126,8 @@ let rec nodes (node: Arranged) =
             yield! nodes child
     }
 
-let configure (node: Arranged) =
-    let focus =
-        { new IFocusControl with
-            member _.FocusNext() = ()
-            member _.FocusPrevious() = ()
-            member _.FocusVertical _ = ()
-            member _.FocusHorizontal _ = ()
-            member _.Focus _ = ()
-        }
-
-    let bindings = Bindings(focus, node.Bounds)
-
-    match node.Element.Node with
-    | ListBox spec ->
-        bindings.SelectedListIndex <- fun () -> Some spec.Selected
-        bindings.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnActivate spec.Selected), BindingRole.Activate)
-        bindings.Bind(KeyPress.Of Key.Up, ignore)
-    | Button _ ->
-        UiDefaults.bind
-            (fun () -> node)
-            ignore
-            (fun () -> UiInteractionState.Empty)
-            UiViewState.Empty
-            ignore
-            node
-            bindings
-    | _ -> ()
-
-    node.Element.Configure |> List.iter (fun configure -> configure bindings)
-    bindings
+let private bindButton node bindings _ =
+    UiDefaults.bind (fun () -> node) ignore (fun () -> UiInteractionState.Empty) UiViewState.Empty ignore node bindings
 
 /// Unwraps scope-gated panel gestures into the actions they dispatch.
 let actionsOnly action =
@@ -163,27 +135,8 @@ let actionsOnly action =
     | ClientAction.PanelGesture(_, actions) -> actions
     | action -> [ action ]
 
-let press key node =
-    let chord = KeyChord.tryParse key |> Option.get
-
-    (configure node).TryFind chord
-    |> Option.defaultWith (fun () -> failtestf "No binding for %s" key)
-    |> fun run -> run ()
-
-let tryPressFocused key focusedKey tree =
-    let chord = KeyChord.tryParse key |> Option.get
-
-    let binding =
-        UiLayout.path (find focusedKey tree).Element.Key tree
-        |> Option.defaultWith (fun () -> failtestf "Missing focused control %s" focusedKey)
-        |> List.rev
-        |> List.tryPick (fun node -> (configure node).TryFind chord)
-
-    match binding with
-    | Some run ->
-        run ()
-        true
-    | None -> false
+let press = ClientPanelScreenTestFixture.press bindButton
+let tryPressFocused = ClientPanelScreenTestFixture.tryPressFocused bindButton
 
 let select key (state: ClientSnapshot) =
     apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.SelectRow key)) state

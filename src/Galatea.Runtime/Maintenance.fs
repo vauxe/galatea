@@ -161,104 +161,65 @@ module internal Maintenance =
 
         rootPair :: subPairs
 
+    let private memoryFileExists role directory path =
+        match Galatea.UnixFileStatus.pathStatus directory with
+        | None -> Ok false
+        | Some entry when entry.mode &&& 0xf000us <> 0x4000us ->
+            Error $"{role} memory directory '{directory}' must be a regular directory without links."
+        | Some _ ->
+            match Galatea.UnixFileStatus.pathStatus path with
+            | None -> Ok false
+            | Some entry when entry.mode &&& 0xf000us = 0x8000us -> Ok true
+            | Some _ -> Error $"{role} memory file '{path}' must be a regular file without links."
+
     let private planMemoryMigration (dataRoot: string) (plan: Galatea.Agent.StoreMigrationPlan) =
-        result {
-            let memoryRoot = Path.Combine(dataRoot, "memory")
+        let memoryRoot = Path.Combine(dataRoot, "memory")
 
-            match Galatea.UnixFileStatus.pathStatus memoryRoot with
-            | None -> return []
-            | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
-                return! Error "The memory directory must be a regular directory without symbolic links."
-            | Some _ ->
-                let pairs = distinctDirectoryPairs plan
+        match Galatea.UnixFileStatus.pathStatus memoryRoot with
+        | None -> Ok []
+        | Some entry when entry.mode &&& 0xf000us <> 0x4000us ->
+            Error "The memory directory must be a regular directory without symbolic links."
+        | Some _ ->
+            let rec collect (plannedTargets: Set<string>) acc =
+                function
+                | [] -> Ok(List.rev acc)
+                | (oldWorkspace, newWorkspace) :: rest ->
+                    result {
+                        let! oldMemDir = AgentInstructions.resolveMemoryDirectory dataRoot oldWorkspace
+                        let oldMemFile = Path.Combine(oldMemDir, "MEMORY.md")
+                        let! exists = memoryFileExists "Source" oldMemDir oldMemFile
 
-                let rec loop (plannedTargets: Set<string>) (acc: MemoryMigrationEntry list) =
-                    function
-                    | [] -> Ok(List.rev acc)
-                    | (oldWorkspace, newWorkspace) :: rest ->
-                        result {
-                            let! oldMemDir = AgentInstructions.resolveMemoryDirectory dataRoot oldWorkspace
+                        if not exists then
+                            return! collect plannedTargets acc rest
+                        else
+                            let! newMemDir = AgentInstructions.resolveMemoryDirectory dataRoot newWorkspace
+                            let newMemFile = Path.Combine(newMemDir, "MEMORY.md")
 
-                            match Galatea.UnixFileStatus.pathStatus oldMemDir with
-                            | None -> return! loop plannedTargets acc rest
-                            | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
-                                return!
-                                    Error
-                                        $"Source memory directory '{oldMemDir}' must be a regular directory without links."
-                            | Some _ ->
-                                let oldMemFile = Path.Combine(oldMemDir, "MEMORY.md")
+                            let! skip =
+                                if HostFilePath.samePath oldMemDir newMemDir || plannedTargets.Contains newMemDir then
+                                    Ok true
+                                else
+                                    memoryFileExists "Destination" newMemDir newMemFile
 
-                                match Galatea.UnixFileStatus.pathStatus oldMemFile with
-                                | None -> return! loop plannedTargets acc rest
-                                | Some entry when int entry.mode &&& 0xf000 <> 0x8000 ->
-                                    return!
-                                        Error $"Source memory file '{oldMemFile}' must be a regular file without links."
-                                | Some _ ->
-                                    let! newMemDir = AgentInstructions.resolveMemoryDirectory dataRoot newWorkspace
-                                    let newMemFile = Path.Combine(newMemDir, "MEMORY.md")
+                            let status, targets =
+                                if skip then
+                                    MemoryMigrationStatus.SkippedExisting, plannedTargets
+                                else
+                                    MemoryMigrationStatus.Copied, plannedTargets.Add newMemDir
 
-                                    if
-                                        HostFilePath.samePath oldMemDir newMemDir || plannedTargets.Contains newMemDir
-                                    then
-                                        let entry =
-                                            {
-                                                oldWorkspace = oldWorkspace
-                                                newWorkspace = newWorkspace
-                                                sourcePath = oldMemFile
-                                                targetPath = newMemFile
-                                                status = MemoryMigrationStatus.SkippedExisting
-                                            }
+                            let entry =
+                                {
+                                    oldWorkspace = oldWorkspace
+                                    newWorkspace = newWorkspace
+                                    sourcePath = oldMemFile
+                                    targetPath = newMemFile
+                                    status = status
+                                }
 
-                                        return! loop plannedTargets (entry :: acc) rest
-                                    else
-                                        match Galatea.UnixFileStatus.pathStatus newMemDir with
-                                        | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
-                                            return!
-                                                Error
-                                                    $"Destination memory directory '{newMemDir}' must be a regular directory without links."
-                                        | None ->
-                                            let entry =
-                                                {
-                                                    oldWorkspace = oldWorkspace
-                                                    newWorkspace = newWorkspace
-                                                    sourcePath = oldMemFile
-                                                    targetPath = newMemFile
-                                                    status = MemoryMigrationStatus.Copied
-                                                }
+                            return! collect targets (entry :: acc) rest
+                    }
 
-                                            return! loop (plannedTargets.Add newMemDir) (entry :: acc) rest
-                                        | Some _ ->
-                                            match Galatea.UnixFileStatus.pathStatus newMemFile with
-                                            | None ->
-                                                let entry =
-                                                    {
-                                                        oldWorkspace = oldWorkspace
-                                                        newWorkspace = newWorkspace
-                                                        sourcePath = oldMemFile
-                                                        targetPath = newMemFile
-                                                        status = MemoryMigrationStatus.Copied
-                                                    }
-
-                                                return! loop (plannedTargets.Add newMemDir) (entry :: acc) rest
-                                            | Some entry when int entry.mode &&& 0xf000 = 0x8000 ->
-                                                let entry =
-                                                    {
-                                                        oldWorkspace = oldWorkspace
-                                                        newWorkspace = newWorkspace
-                                                        sourcePath = oldMemFile
-                                                        targetPath = newMemFile
-                                                        status = MemoryMigrationStatus.SkippedExisting
-                                                    }
-
-                                                return! loop plannedTargets (entry :: acc) rest
-                                            | Some _ ->
-                                                return!
-                                                    Error
-                                                        $"Destination memory file '{newMemFile}' must be a regular file without links."
-                        }
-
-                return! loop Set.empty [] pairs
-        }
+            collect Set.empty [] (distinctDirectoryPairs plan)
 
     let private executeMemoryMigration copy (entries: MemoryMigrationEntry list) =
         entries

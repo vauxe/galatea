@@ -35,7 +35,7 @@ module internal ModelDiscovery =
         (url: string)
         (headers: (string * string) list)
         limit
-        (read: JsonElement -> 'a)
+        (read: JsonElement -> Result<'a, string>)
         (cancellation: CancellationToken)
         =
         task {
@@ -50,7 +50,10 @@ module internal ModelDiscovery =
             if response.IsSuccessStatusCode then
                 let! body = HttpBody.readUtf8 limit response.Content cancellation
                 use document = JsonDocument.Parse body
-                return Ok(read document.RootElement, Utf8.byteCount body)
+
+                return
+                    read document.RootElement
+                    |> Result.map (fun value -> value, Utf8.byteCount body)
             else
                 return Error($"{prefix} returned HTTP {(int response.StatusCode)}.")
         }
@@ -63,19 +66,12 @@ module internal AnthropicModels =
             match ProviderJson.peekText "id" item with
             | None -> Error "Missing Anthropic model ID."
             | Some slug ->
-                Ok
-                    {
-                        available =
-                            {
-                                slug = slug
-                                display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
-                                reasoning_levels =
-                                    ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.Anthropic) item
-                                context_window = ProviderJson.totalWindow item
-                                default_reasoning_level = None
-                            }
-                        supportsImages = ProviderJson.supportsImages item
-                    }
+                let name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
+
+                let levels =
+                    ProviderJson.effortLevels (ReasoningEffort.advertisedBy ProviderKind.Anthropic) item
+
+                Ok(ProviderJson.discoveredModel item slug name levels None)
 
         match ProviderJson.field "data" root with
         | Some items when items.ValueKind = JsonValueKind.Array ->
@@ -85,26 +81,15 @@ module internal AnthropicModels =
             |> Result.map (AvailableModel.bounded _.available)
         | _ -> Error "Expected an Anthropic model list."
 
-    let private readPage (client: HttpClient) (url: string) headers remaining cancellation =
-        let read root =
-            let next =
-                match ProviderJson.field "has_more" root with
-                | Some flag when flag.ValueKind = JsonValueKind.True ->
-                    ProviderJson.peekText "last_id" root
-                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                | _ -> None
+    let private readPage root =
+        let next =
+            match ProviderJson.field "has_more" root with
+            | Some flag when flag.ValueKind = JsonValueKind.True ->
+                ProviderJson.peekText "last_id" root
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            | _ -> None
 
-            parseModels root |> Result.map (fun models -> models, next)
-
-        task {
-            let! page =
-                ModelDiscovery.getJson client prefix url headers remaining read cancellation
-
-            return
-                page
-                |> Result.bind (fun (parsed, bytes) ->
-                    parsed |> Result.map (fun (models, next) -> models, next, remaining - bytes))
-        }
+        parseModels root |> Result.map (fun models -> models, next)
 
     let queryModelsWith (client: HttpClient) (baseUrl: string) (apiKey: string) (cancellation: CancellationToken) =
         let headers = ProviderKinds.apiKeyHeaders ProviderKind.Anthropic baseUrl apiKey
@@ -112,11 +97,14 @@ module internal AnthropicModels =
 
         let rec collect token suffix seen remaining models =
             task {
-                let! page = readPage client (url + suffix) headers remaining token
+                let! page =
+                    ModelDiscovery.getJson client prefix (url + suffix) headers remaining readPage token
 
                 match page with
                 | Error reason -> return Error reason
-                | Ok(items, cursor, budget) ->
+                | Ok((items, cursor), bytes) ->
+                    let budget = remaining - bytes
+
                     let models =
                         AvailableModel.bounded _.available (Seq.append models items)
                         |> List.truncate 200
@@ -132,8 +120,6 @@ module internal AnthropicModels =
             }
 
         ModelDiscovery.run prefix cancellation (fun token -> collect token "" Set.empty (1024 * 1024) [])
-
-    let queryModels = queryModelsWith ProviderClient.http
 
 module internal OpenAiModels =
     let private prefix = "Model discovery"
@@ -197,20 +183,12 @@ module internal OpenAiModels =
                     else
                         id
 
-                {
-                    available =
-                        {
-                            slug = slug
-                            display_name =
-                                text "display_name"
-                                |> Option.orElseWith (fun () -> text "name")
-                                |> Option.defaultValue slug
-                            reasoning_levels = reasoning item
-                            context_window = ProviderJson.totalWindow item
-                            default_reasoning_level = ProviderJson.defaultLevel item
-                        }
-                    supportsImages = ProviderJson.supportsImages item
-                })
+                let name =
+                    text "display_name"
+                    |> Option.orElseWith (fun () -> text "name")
+                    |> Option.defaultValue slug
+
+                ProviderJson.discoveredModel item slug name (reasoning item) (ProviderJson.defaultLevel item))
 
         match
             ProviderJson.field "data" root
@@ -252,16 +230,14 @@ module internal OpenAiModels =
                         (parseModels baseUrl)
                         token
 
-                return page |> Result.bind fst
+                return Result.map fst page
             })
-
-    let queryModels = queryModelsWith ProviderClient.http
 
 module internal ApiKeyModels =
     let query (dialect: ApiKeyDialect) endpoint secret cancellation =
         let baseUrl = ProviderKinds.apiBase dialect.kind endpoint
 
         match dialect with
-        | ApiKeyDialect.Anthropic -> AnthropicModels.queryModels baseUrl secret cancellation
+        | ApiKeyDialect.Anthropic -> AnthropicModels.queryModelsWith ProviderClient.http baseUrl secret cancellation
         | ApiKeyDialect.OpenAi
-        | ApiKeyDialect.OpenAiCompat -> OpenAiModels.queryModels baseUrl secret cancellation
+        | ApiKeyDialect.OpenAiCompat -> OpenAiModels.queryModelsWith ProviderClient.http baseUrl secret cancellation

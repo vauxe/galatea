@@ -256,7 +256,6 @@ module internal PathPickerView =
                 |> Ui.fixedHeight 1
 
         {
-            surface = PanelSurface.Sheet
             header = PanelHeader.FilterBar header
             body = body
             pinnedActions = []

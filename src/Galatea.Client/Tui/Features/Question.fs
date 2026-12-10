@@ -308,4 +308,4 @@ module internal Question =
                     bindings.Bind(KeyPress.Of(key, Modifiers.Alt), step)
 
         view frame question selected switchMembers
-        |> PanelWidgets.present (PanelSurface.Dock None) header (if switchMembers then "←→ member" else "") shortcuts
+        |> PanelWidgets.present header (if switchMembers then "←→ member" else "") shortcuts

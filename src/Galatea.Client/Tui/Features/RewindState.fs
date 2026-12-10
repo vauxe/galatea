@@ -20,7 +20,6 @@ module internal RewindState =
             pagesRemaining = 32
         }
 
-    let surface = PanelSurface.Dock None
     let focusCandidates = [ "prompts"; "scroll" ]
 
     let meta state =

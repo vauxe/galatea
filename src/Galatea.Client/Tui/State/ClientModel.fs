@@ -160,77 +160,70 @@ type PanelPage =
     member this.surface =
         match this with
         | PanelPage.Setup _ -> PanelSurface.Fullscreen
-        | PanelPage.Hub _
-        | PanelPage.GroupEditor _ -> PanelSurface.Sheet
-        | PanelPage.Question _ -> (PanelSurface.Dock None)
+        | PanelPage.Rename _
+        | PanelPage.Close
+        | PanelPage.Leave -> PanelSurface.Dock(Some 7)
+        | PanelPage.Question _
         | PanelPage.ModelPicker _
         | PanelPage.ChoicePicker _
-        | PanelPage.BackdropDim _ -> (PanelSurface.Dock None)
+        | PanelPage.BackdropDim _
+        | PanelPage.Btw _
+        | PanelPage.Rewind _
+        | PanelPage.Item { mode = ItemMode.Actions } -> PanelSurface.Dock None
+        | PanelPage.Hub _
+        | PanelPage.GroupEditor _
         | PanelPage.Settings _
         | PanelPage.SettingsDetail _
         | PanelPage.Profiles _
         | PanelPage.ProfileDetail _
         | PanelPage.PathPicker _
-        | PanelPage.Tools _ -> PanelSurface.Sheet
-        | PanelPage.Status _ -> StatusPanelState.surface
-        | PanelPage.Rename _
-        | PanelPage.Close
-        | PanelPage.Leave -> Dialogs.compact
-        | PanelPage.Btw _ -> Dialogs.Btw.surface
-        | PanelPage.Rewind _ -> RewindState.surface
+        | PanelPage.Tools _
+        | PanelPage.Status _
         | PanelPage.Context _
         | PanelPage.Call _
         | PanelPage.Item { mode = ItemMode.Diagnostics }
         | PanelPage.Alerts
         | PanelPage.Search _ -> PanelSurface.Sheet
-        | PanelPage.Item { mode = ItemMode.Actions } -> PanelSurface.Dock None
 
     member this.meta =
         match this with
-        | PanelPage.Status _ -> StatusPanelState.meta
         | PanelPage.Rewind local -> RewindState.meta local
         | PanelPage.Setup _ ->
-            { PanelMeta.standard with
+            { PanelMeta.covered with
                 browsing = false
-                transcriptOverlay = TranscriptOverlay.Cover
             }
-        | PanelPage.Context _
-        | PanelPage.Call _
-        | PanelPage.Item { mode = ItemMode.Diagnostics }
-        | PanelPage.Alerts
-        | PanelPage.Search _ ->
-            { PanelMeta.standard with
-                transcriptOverlay = TranscriptOverlay.Cover
-            }
-        | PanelPage.Close -> Dialogs.Close.meta
-        | PanelPage.Leave -> Dialogs.Leave.meta
-        | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } ->
+        | PanelPage.Close
+        | PanelPage.Leave ->
             { PanelMeta.standard with
                 destructive = true
-                transcriptOverlay = TranscriptOverlay.Cover
+            }
+        | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } ->
+            { PanelMeta.covered with
+                destructive = true
             }
         | PanelPage.Hub local ->
-            { PanelMeta.standard with
+            { PanelMeta.covered with
                 destructive = local.confirmation.IsSome
-                transcriptOverlay = TranscriptOverlay.Cover
             }
         | PanelPage.GroupEditor detail ->
-            { PanelMeta.standard with
+            { PanelMeta.covered with
                 destructive =
                     match detail with
                     | GroupDetail.ConfirmDelete _ -> true
                     | _ -> false
-                transcriptOverlay = TranscriptOverlay.Cover
             }
+        | PanelPage.Status _
+        | PanelPage.Context _
+        | PanelPage.Call _
+        | PanelPage.Item { mode = ItemMode.Diagnostics }
+        | PanelPage.Alerts
+        | PanelPage.Search _
         | PanelPage.Settings _
         | PanelPage.SettingsDetail _
         | PanelPage.Profiles _
         | PanelPage.ProfileDetail _
         | PanelPage.PathPicker _
-        | PanelPage.Tools _ ->
-            { PanelMeta.standard with
-                transcriptOverlay = TranscriptOverlay.Cover
-            }
+        | PanelPage.Tools _ -> PanelMeta.covered
         | _ -> PanelMeta.standard
 
     /// The inline filter of a list page: its field, the list it filters, and its editor.
@@ -455,12 +448,17 @@ module internal PanelInteraction =
                 })
         | _ -> panel
 
-/// A projection of the pending protocol request, not separately stored state.
+[<NoComparison>]
+type RecordTextProgress = { totalBytes: int64; text: ClientText }
+
+/// A projection of the pending protocol request and its retained prefix.
+[<NoComparison>]
 type RecordRead =
     {
         source: RetainedEntry
         field: RecordField
         offset: int64
+        progress: RecordTextProgress option
     }
 
 type PendingCopy =
@@ -486,13 +484,13 @@ type QueuedMessage =
         origin: MessageOrigin
     }
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; NoComparison>]
 type RequestContext =
     | Message of MessageOrigin
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
-    | RecordText of displayId: string
-    | ConversationBody of displayId: string
+    | RecordText of displayId: string * progress: RecordTextProgress option
+    | ConversationBody of displayId: string * progress: RecordTextProgress option
     | ConversationHistory of reveal: HistoryTarget option * pages: ConversationPage list
     | GroupCandidates of append: bool
     | GroupProfile of draft: int
@@ -509,6 +507,7 @@ type RequestContext =
     | SessionMetadata of liveBaseline: (string * int64) option
     | Default
 
+[<NoComparison>]
 type PendingRequest =
     {
         target: string
@@ -538,12 +537,13 @@ type PendingRequest =
                               {
                                   view = HistoryReadView.RecordText(record, field, range)
                               }),
-          (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
+          (RequestContext.RecordText(entry, progress) | RequestContext.ConversationBody(entry, progress)) ->
             Some
                 {
                     source = { record = record; entry = entry }
                     field = field
                     offset = range.offset
+                    progress = progress
                 }
         | _ -> None
 
@@ -1352,14 +1352,6 @@ module DirectorSignals =
             setupCompletedAt = None
         }
 
-[<NoComparison>]
-type RecordTextProgress =
-    {
-        nextOffset: int64
-        totalBytes: int64
-        text: ClientText
-    }
-
 [<RequireQualifiedAccess>]
 type ConnectionState =
     | Connected
@@ -1451,7 +1443,6 @@ type ClientSnapshot =
         drafts: Map<string, PromptDraft>
         metadataRefresh: string list
         compactingSessions: Set<string>
-        recordProgress: Map<string * RetainedEntry * RecordField, RecordTextProgress>
         pendingCopy: PendingCopy option
         availableModels: Map<string option, AvailableModelEntry>
         conversationDefaults: SettingsSnapshot option

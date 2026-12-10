@@ -357,7 +357,6 @@ module internal ClientManagementReplies =
                 drafts = drafts
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh
-                recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
                 panelStack =
                     PanelStack.create
                         state.panel

@@ -145,33 +145,13 @@ module SetupWizard =
         member this.models = this.discovery |> Option.bind _.models
 
     [<NoComparison>]
-    type DownloadScope =
-        | Single of Guid * PackReleaseSpec
-        | Batch of active: Map<Guid, PackReleaseSpec> * pending: PackReleaseSpec list
-
-    [<NoComparison>]
     type Download =
         {
-            scope: DownloadScope
-            progress: Map<string, CompanionDownloadProgress>
+            active: Map<Guid, PackReleaseSpec * int64>
+            pending: PackReleaseSpec list
             cancelling: bool
+            selectWhenReady: bool
         }
-
-        member this.active =
-            match this.scope with
-            | Single(id, spec) -> Map.ofList [ id, spec ]
-            | Batch(active, _) -> active
-
-        member this.pending =
-            match this.scope with
-            | Single _ -> []
-            | Batch(_, pending) -> pending
-
-        member this.tryRelease id =
-            match this.scope with
-            | Single(key, spec) when key = id -> Some spec
-            | Single _ -> None
-            | Batch(active, _) -> active.TryFind id
 
     [<NoComparison>]
     type CompanionActivity =
@@ -348,7 +328,7 @@ module SetupWizard =
         | ModelsLoaded of string * Result<AvailableModel list, string>
         | KeyWritten of Guid * Result<string, string>
         | Saved of Guid * Result<SettingsSnapshot, SaveFailure> * cleanupNote: string option
-        | DownloadProgress of Guid * CompanionDownloadProgress
+        | DownloadProgress of Guid * downloadedBytes: int64
         | DownloadFinished of Guid * Result<CompanionPack, string>
         | CompanionSaved of Guid * Result<ClientPreferences, string>
 
@@ -1186,7 +1166,18 @@ module SetupWizard =
         let editOptions options form =
             keepStep (Companion { form with options = options })
 
-        let download (current: Model) form job slots =
+        let refillDownloads (current: Model) form (job: Download) =
+            let starting, pending =
+                List.splitAt (min (4 - job.active.Count) job.pending.Length) job.pending
+
+            let slots = starting |> List.map (fun spec -> Guid.NewGuid(), spec)
+
+            let job =
+                { job with
+                    active = List.fold (fun active (id, spec) -> Map.add id (spec, 0L) active) job.active slots
+                    pending = pending
+                }
+
             effects (
                 { current with
                     step = Companion { form with activity = Downloading job }
@@ -1194,26 +1185,16 @@ module SetupWizard =
                 List.map Effect.Download slots
             )
 
-        let scheduleBatch
-            (current: Model)
-            form
-            job
-            (active: Map<Guid, PackReleaseSpec>)
-            (pending: PackReleaseSpec list)
-            =
-            let starting, pending = List.splitAt (min (4 - active.Count) pending.Length) pending
-            let slots = starting |> List.map (fun spec -> Guid.NewGuid(), spec)
-
-            let active =
-                List.fold (fun (active: Map<_, _>) (id, spec) -> active.Add(id, spec)) active slots
-
-            download
-                current
+        let startDownloads form selectWhenReady pending =
+            refillDownloads
+                { state with feedback = None }
                 form
-                { job with
-                    scope = Batch(active, pending)
+                {
+                    active = Map.empty
+                    pending = pending
+                    cancelling = false
+                    selectWhenReady = selectWhenReady
                 }
-                slots
 
         match message, state.step with
         | Msg.SettingsLoaded(id, result), _ when state.loading = Some id ->
@@ -1782,45 +1763,31 @@ module SetupWizard =
         | Msg.Download, Companion form ->
             match form.activity with
             | ConfirmDownload spec ->
-                let id = Guid.NewGuid()
-
-                download
-                    { state with feedback = None }
+                startDownloads
                     { form with
                         failures = form.failures.Remove spec.Id
                     }
-                    {
-                        scope = Single(id, spec)
-                        progress = Map.empty
-                        cancelling = false
-                    }
-                    [ id, spec ]
+                    true
+                    [ spec ]
             | OfferDownload when state.packScan.IsNone ->
-                scheduleBatch
-                    { state with feedback = None }
-                    { form with failures = Map.empty }
-                    {
-                        scope = Batch(Map.empty, [])
-                        progress = Map.empty
-                        cancelling = false
-                    }
-                    Map.empty
-                    CompanionReleaseCatalog.all
+                startDownloads { form with failures = Map.empty } false CompanionReleaseCatalog.all
             | _ -> stay state
-        | Msg.DownloadProgress(id, progress), Companion({ activity = Downloading job } as form) when not job.cancelling ->
-            match job.tryRelease id with
+        | Msg.DownloadProgress(id, downloaded), Companion({ activity = Downloading job } as form) when
+            not job.cancelling
+            ->
+            match job.active.TryFind id with
             | None -> stay state
-            | Some spec ->
+            | Some(spec, _) ->
                 let job =
                     { job with
-                        progress = job.progress.Add(spec.Id, progress)
+                        active = job.active.Add(id, (spec, downloaded))
                     }
 
                 keepStep (Companion { form with activity = Downloading job })
         | Msg.DownloadFinished(id, result), Companion({ activity = Downloading job } as form) ->
-            match job.tryRelease id with
+            match job.active.TryFind id with
             | None -> stay state
-            | Some spec ->
+            | Some(spec, _) ->
                 let data =
                     match result with
                     | Ok pack ->
@@ -1853,26 +1820,23 @@ module SetupWizard =
                             step = Companion { form with activity = activity }
                         }
 
-                match job.scope, result with
-                | Single _, Ok _ when not job.cancelling -> saveSelectionFrom next form (ProviderHint.Character spec)
-                | Single _, _ -> finish Idle
-                | Batch(active, pending), _ ->
-                    let active = active.Remove id
+                if job.selectWhenReady && not job.cancelling && Result.isOk result then
+                    saveSelectionFrom next form (ProviderHint.Character spec)
+                else
+                    let active = job.active.Remove id
 
-                    if pending.IsEmpty && active.IsEmpty then
-                        if not job.cancelling && not failures.IsEmpty && not (hasRelease data) then
+                    if job.pending.IsEmpty && active.IsEmpty then
+                        if
+                            not job.selectWhenReady
+                            && not job.cancelling
+                            && not failures.IsEmpty
+                            && not (hasRelease data)
+                        then
                             finish OfferDownload
                         else
                             finish Idle
                     else
-                        scheduleBatch
-                            next
-                            form
-                            { job with
-                                progress = job.progress.Remove spec.Id
-                            }
-                            active
-                            pending
+                        refillDownloads next form { job with active = active }
         | Msg.CompanionSaved(id, result), _ ->
             // FIFO receipts confirm the disk state even when a newer selection owns the preview.
             let next =
@@ -1906,10 +1870,7 @@ module SetupWizard =
                                     Downloading
                                         { job with
                                             cancelling = true
-                                            scope =
-                                                match job.scope with
-                                                | Batch(active, _) -> Batch(active, [])
-                                                | single -> single
+                                            pending = []
                                         }
                             }
                 },

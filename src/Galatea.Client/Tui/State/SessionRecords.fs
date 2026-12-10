@@ -23,8 +23,7 @@ type SessionRecords =
         tasks: Map<string, TaskSnapshot>
         liveTasks: Set<string>
         step: ModelStep
-        timeline: Lazy<ConversationBranch * MessageSnapshot list>
-        branch: Lazy<ConversationBranch>
+        timeline: Lazy<ConversationBranch * Lazy<MessageSnapshot list>>
         tools: Lazy<RecordProjection.ToolHistory>
         position: int64
     }
@@ -129,70 +128,63 @@ module SessionRecords =
             tasks = Map.empty
             liveTasks = Set.empty
             step = ModelStep.Inactive
-            timeline = lazy (branch, [])
-            branch = lazy branch
+            timeline = lazy (branch, lazy [])
             tools = lazy RecordProjection.emptyTools
             position = 0L
         }
 
-    let chain (records: SessionRecords) = snd records.timeline.Value
+    let chain (records: SessionRecords) = (snd records.timeline.Value).Value
 
-    let abandoned (records: SessionRecords) = records.branch.Value.abandoned
+    let abandoned (records: SessionRecords) = (fst records.timeline.Value).abandoned
 
     let addMessages (messages: MessageSnapshot list) (records: SessionRecords) =
-        if messages.IsEmpty then
+        let updated =
+            (records.messages, messages)
+            ||> List.fold (fun known message ->
+                match known.TryFind message.id with
+                | Some previous when (not previous.queued && message.queued) || previous = message -> known
+                | _ -> known.Add(message.id, message))
+
+        if obj.ReferenceEquals(updated, records.messages) then
             records
         else
-            let updated =
-                (records.messages, messages)
-                ||> List.fold (fun known message ->
-                    match known.TryFind message.id with
-                    | Some previous when (not previous.queued && message.queued) || previous = message -> known
-                    | _ -> known.Add(message.id, message))
+            let view =
+                lazy
+                    (let branch, path = timeline updated
+                     branch, lazy path)
 
-            if obj.ReferenceEquals(updated, records.messages) then
-                records
-            else
-                let view = lazy (timeline updated)
-
-                { records with
-                    messages = updated
-                    timeline = view
-                    branch = lazy (fst view.Value)
-                    tools = lazy (RecordProjection.toolHistory (snd view.Value) records.tasks)
-                    position =
-                        (records.position, messages)
-                        ||> List.fold (fun latest message -> max latest message.sequence)
-                }
+            { records with
+                messages = updated
+                timeline = view
+                tools = lazy (RecordProjection.toolHistory (snd view.Value).Value records.tasks)
+                position =
+                    (records.position, messages)
+                    ||> List.fold (fun latest message -> max latest message.sequence)
+            }
 
     /// A newly appended record cannot repair an old parent link or change branch visibility.
     let addLiveMessage (message: MessageSnapshot) records =
-        let updated = addMessages [ message ] records
-
         if message.sequence <= records.position || records.messages.ContainsKey message.id then
-            updated, false
+            addMessages [ message ] records, false
         else
-            let previous = records.branch.Value
+            let previous, _ = records.timeline.Value
 
             let branch =
                 if message.queued then
-                    Some records.branch
+                    Some previous
                 elif message.parent = previous.tip && not (previous.parents.Contains message.id) then
-                    Some(
-                        lazy
-                            { previous with
-                                tip = Some message.id
-                                parents =
-                                    message.parent
-                                    |> Option.map previous.parents.Add
-                                    |> Option.defaultValue previous.parents
-                            }
-                    )
+                    Some
+                        { previous with
+                            tip = Some message.id
+                            parents =
+                                message.parent
+                                |> Option.fold (fun parents parent -> Set.add parent parents) previous.parents
+                        }
                 else
                     None
 
             match branch with
-            | None -> updated, false
+            | None -> addMessages [ message ] records, false
             | Some branch ->
                 let tools =
                     match message.body with
@@ -205,9 +197,13 @@ module SessionRecords =
                         lazy tools
                     | _ -> records.tools
 
-                { updated with
-                    branch = branch
+                let updated = records.messages.Add(message.id, message)
+
+                { records with
+                    messages = updated
+                    timeline = lazy (branch, lazy (snd (timeline updated)))
                     tools = tools
+                    position = message.sequence
                 },
                 true
 

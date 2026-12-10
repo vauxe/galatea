@@ -894,10 +894,14 @@ module internal ClientActions =
 
     let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
         panel.state.filter
-        |> Option.map (fun (field, list, _) -> field, list)
-        |> Option.filter (fun (field, _) ->
-            ClientEditors.pageText panel field "" <> ""
-            || state.focusOrigin.key = Some(panel.ControlKey(PanelKeys.entry panel.name field)))
+        |> Option.bind (fun (field, list, editor) ->
+            if
+                editor.Text <> ""
+                || state.focusOrigin.key = Some(panel.ControlKey(PanelKeys.entry panel.name field))
+            then
+                Some(field, list)
+            else
+                None)
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with

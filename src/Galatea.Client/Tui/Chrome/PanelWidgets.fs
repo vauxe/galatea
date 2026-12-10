@@ -919,26 +919,14 @@ module internal PanelWidgets =
             bindings.Bind(KeyPress.Of Key.Down, down))
         |> TerminalTheme.inputWell palette
 
-    let present surface header hint shortcuts (content: PanelContent) =
+    let present header hint shortcuts (content: PanelContent) =
         {
-            surface = surface
             header = header
             body = content.body
             pinnedActions = content.footer
             readers = content.readers
             hint = defaultArg content.hint hint
             bindShortcuts = shortcuts
-        }
-
-    let sheet title hint (content: PanelContent) =
-        {
-            surface = PanelSurface.Sheet
-            header = PanelHeader.Title(title, "")
-            body = content.body
-            pinnedActions = content.footer
-            readers = content.readers
-            hint = hint
-            bindShortcuts = ignore
         }
 
     let reader (frame: PanelRenderFrame) source slot title content =

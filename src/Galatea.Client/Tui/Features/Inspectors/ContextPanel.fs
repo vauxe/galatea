@@ -200,7 +200,6 @@ module internal ContextPanel =
             | None -> "Context", ""
 
         {
-            surface = PanelSurface.Sheet
             header = PanelHeader.Title(title, summary)
             body = body
             pinnedActions = []

@@ -387,6 +387,15 @@ type Store
         if not incompatible.IsEmpty then
             raise (InvalidDataException "This store contains invalid Root Session lineage or Group membership.")
 
+    static let transact (connection: SqliteConnection) deferred shouldCommit (body: SqliteTransaction -> 'T) =
+        use transaction = connection.BeginTransaction(deferred = deferred)
+        let result = body transaction
+
+        if shouldCommit result then
+            transaction.Commit()
+
+        result
+
     static let inspectDatabase source mode action =
         use connection =
             new SqliteConnection(
@@ -394,12 +403,29 @@ type Store
             )
 
         connection.Open()
-        use tx = connection.BeginTransaction(deferred = true)
-        action tx
+        transact connection true (fun _ -> false) action
+
+    static let inspectImmutable database action =
+        let source = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
+        inspectDatabase source SqliteOpenMode.ReadOnly action
+
+    // SQLite may create shared memory or recover a journal even for inspection.
+    static let inspectPrivateCopy database sidecars action =
+        let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
+
+        try
+            let copy = Path.Combine(temporary.FullName, "galatea.sqlite")
+            File.Copy(database, copy)
+
+            for suffix in sidecars do
+                File.Copy(database + suffix, copy + suffix)
+
+            inspectDatabase copy SqliteOpenMode.ReadWrite action
+        finally
+            temporary.Delete true
 
     static let preflight directory allowEmpty =
         let database = Path.Combine(directory, "galatea.sqlite")
-        let immutable = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
 
         let validate tx =
             if isEmptyDatabase tx then
@@ -412,30 +438,21 @@ type Store
         let journal = File.Exists(database + "-journal")
 
         if not (wal || journal) then
-            inspectDatabase immutable SqliteOpenMode.ReadOnly validate
+            inspectImmutable database validate
         elif
             not journal
             && File.Exists(database + "-shm")
-            && inspectDatabase immutable SqliteOpenMode.ReadOnly (fun tx ->
+            && inspectImmutable database (fun tx ->
                 query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ])
         then
             // A live writer owns the WAL. Read its committed snapshot under SQLite locks.
             inspectDatabase database SqliteOpenMode.ReadOnly validate
         else
-            // Even mode=ro may create shared memory or need journal recovery. Keep those writes private.
-            let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
+            let sidecars =
+                [ "-wal"; "-journal" ]
+                |> Seq.filter (fun suffix -> File.Exists(database + suffix))
 
-            try
-                let copy = Path.Combine(temporary.FullName, "galatea.sqlite")
-                File.Copy(database, copy)
-
-                for suffix in [ "-wal"; "-journal" ] do
-                    if File.Exists(database + suffix) then
-                        File.Copy(database + suffix, copy + suffix)
-
-                inspectDatabase copy SqliteOpenMode.ReadWrite validate
-            finally
-                temporary.Delete true
+            inspectPrivateCopy database sidecars validate
 
     static let requireRegularFile path label =
         match pathStatus path with
@@ -457,25 +474,18 @@ type Store
         let journal = checkMigrationSidecar database "-journal"
 
         if not (wal || journal) then
-            let immutable = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
-            inspectDatabase immutable SqliteOpenMode.ReadOnly action
+            inspectImmutable database action
         else
-            // Keep WAL/journal recovery in a private temp directory so inspection never writes to the store.
-            let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
+            let sidecars =
+                [
+                    if wal then
+                        "-wal"
 
-            try
-                let copy = Path.Combine(temporary.FullName, "galatea.sqlite")
-                File.Copy(database, copy)
+                    if journal then
+                        "-journal"
+                ]
 
-                if wal then
-                    File.Copy(database + "-wal", copy + "-wal")
-
-                if journal then
-                    File.Copy(database + "-journal", copy + "-journal")
-
-                inspectDatabase copy SqliteOpenMode.ReadWrite action
-            finally
-                temporary.Delete true
+            inspectPrivateCopy database sidecars action
 
     static let withExclusiveStoreLock directory dryRun action =
         let fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath directory)
@@ -515,28 +525,16 @@ type Store
                     use _held = openLock lockPath StoreLockMode.Exclusive false
                     action fullDirectory
 
-    let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
-        Galatea.Sync.withLock gate (fun () ->
-            use transaction = connection.BeginTransaction(deferred = deferred)
-            let result = body transaction
-            transaction.Commit()
-            result)
+    let readOn gate connection body =
+        Galatea.Sync.withLock gate (fun () -> transact connection true (fun _ -> true) body)
 
-    let read body =
-        transact readGate readConnection true body
+    let read body = readOn readGate readConnection body
 
     let write body =
-        transact writeGate writeConnection false body
+        Galatea.Sync.withLock writeGate (fun () -> transact writeConnection false (fun _ -> true) body)
 
     let writeResult (body: SqliteTransaction -> Result<'T, string>) =
-        Galatea.Sync.withLock writeGate (fun () ->
-            use transaction = writeConnection.BeginTransaction(deferred = false)
-            let result = body transaction
-
-            if Result.isOk result then
-                transaction.Commit()
-
-            result)
+        Galatea.Sync.withLock writeGate (fun () -> transact writeConnection false Result.isOk body)
 
     let withTransientReader admit refused action =
         let closed, admitted =
@@ -977,16 +975,12 @@ type Store
                                     "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
 
                                 pragmas.ExecuteNonQuery() |> ignore
-                                use tx = connection.BeginTransaction(deferred = false)
 
-                                if isEmptyDatabase tx then
-                                    raise (InvalidDataException "An empty database cannot be migrated.")
+                                transact connection false Result.isOk (fun tx ->
+                                    if isEmptyDatabase tx then
+                                        raise (InvalidDataException "An empty database cannot be migrated.")
 
-                                match StoreMigration.apply tx plan with
-                                | Error reason -> Error reason
-                                | Ok() ->
-                                    tx.Commit()
-                                    Ok()
+                                    StoreMigration.apply tx plan)
 
                         migrateFiles plan commit |> Result.map (fun files -> plan, files))
         with
@@ -997,12 +991,6 @@ type Store
         | :? IOException
         | :? ArgumentException
         | :? NotSupportedException as failure -> Error failure.Message
-
-    static member internal MigrateWorkspace
-        (directory: string, oldDirectory: string, newDirectory: string, dryRun: bool, ?cwd: string)
-        : Result<StoreMigrationPlan, string> =
-        Store.MigrateWorkspace(directory, oldDirectory, newDirectory, dryRun, (fun _ commit -> commit ()), ?cwd = cwd)
-        |> Result.map fst
 
     /// Opens a store directory, creating it and its schema when absent.
     /// The store holds its directory lock until disposal.
@@ -1025,9 +1013,7 @@ type Store
             writeConnection.Open()
             initializeConnection writeConnection
 
-            do
-                use transaction = writeConnection.BeginTransaction(deferred = false)
-
+            transact writeConnection false (fun _ -> true) (fun transaction ->
                 let empty = isEmptyDatabase transaction
 
                 if empty then
@@ -1037,9 +1023,7 @@ type Store
                 execute transaction auxiliaryIndexes [] |> ignore
 
                 if not empty then
-                    validateExisting transaction
-
-                transaction.Commit()
+                    validateExisting transaction)
 
             use pragmas = writeConnection.CreateCommand()
 
@@ -1554,6 +1538,37 @@ type Store
             sessionIn transaction id
             |> Option.map (fun session -> session, logIn transaction id, tasksIn transaction id))
 
+    member internal _.ReadForkPath(id, before) =
+        read (fun transaction ->
+            match sessionIn transaction id with
+            | None -> Error "Session is unavailable."
+            | Some session ->
+                let path = pathIn transaction id session.head true false @ queuedIn transaction id
+
+                match before with
+                | None -> Ok(session, path)
+                | Some target ->
+                    match path |> List.tryFindIndex (fun message -> message.id = target) with
+                    | Some index -> Ok(session, List.take index path)
+                    | None -> Error inputOffBranch)
+
+    member internal _.ReadRewindTarget(sessionId, MessageId before) =
+        read (fun transaction ->
+            query
+                transaction
+                (branch
+                 + """ SELECT s.head_id, m.parent_id, m.body FROM sessions s
+                       LEFT JOIN messages m ON m.id = (SELECT id FROM branch WHERE id = @before LIMIT 1)
+                       WHERE s.id = @session;""")
+                (("@before", box before) :: branchParameters sessionId None true true)
+                (fun row ->
+                    match text row 2 |> Option.map StoreJson.decodeBody with
+                    | Some(MessageBody.Input(Source.User, _)) ->
+                        Ok(text row 1 |> Option.map MessageId, text row 0 |> Option.map MessageId)
+                    | _ -> Error inputOffBranch)
+            |> List.tryHead
+            |> Option.defaultValue (Error "Session is unavailable."))
+
     member internal _.ReadConversation(id, after, position, around, pageSize, select, project, ?issuedCursor) =
         let page transaction =
             let issued = defaultArg issuedCursor false
@@ -1598,14 +1613,11 @@ type Store
                 (fun () ->
                     try
                         use connection = openReader directory
-                        use transaction = connection.BeginTransaction(deferred = true)
-                        let result = page transaction
-                        transaction.Commit()
-                        result
+                        transact connection true (fun _ -> true) page
                     finally
                         historySlots.Release() |> ignore)
 
-    member internal _.RewindInputs(SessionId id as session, head) =
+    member internal _.RewindInputs(session, head) =
         read (fun transaction ->
             if not (validHead transaction session head) then
                 Error invalidHead
@@ -1617,14 +1629,7 @@ type Store
                         (branchParameters session head true false)
                         (fun reader -> MessageId(reader.GetString 0))
 
-                let detached =
-                    query
-                        transaction
-                        "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
-                        [ "@id", box id ]
-                        (fun reader -> MessageId(reader.GetString 0))
-
-                Ok(kept, detached))
+                Ok(kept, queuedIdsIn transaction session))
 
     member internal _.TodosAt(head: MessageId option) =
         if head.IsNone then
@@ -1662,7 +1667,7 @@ type Store
     member internal _.ReadObservationMessages
         (snapshot: SessionObservationMetadata, cached: AttachedObservation option, cachedPreview, missingQueued)
         =
-        transact observationGate observationConnection true (fun transaction ->
+        readOn observationGate observationConnection (fun transaction ->
             let current = snapshot.session
             let cachedHead = cached |> Option.bind _.head
             let suffix = attachedSuffixIn transaction current.id current.head cachedHead
@@ -1977,9 +1982,7 @@ type Store
 
     member internal _.PreviewHistory(current: Session) =
         // Archive scans should not make a caller holding the host gate wait for the store's shared reader.
-        readTransient (fun reader ->
-            use transaction = reader.BeginTransaction(deferred = true)
-
+        let preview transaction =
             let path = pathIn transaction current.id current.head false false
 
             let audit =
@@ -2006,8 +2009,9 @@ type Store
                                 StoreJson.decodeUsage (row.GetString 3)
                             ))
 
-            transaction.Commit()
-            path, audit)
+            path, audit
+
+        readTransient (fun reader -> transact reader true (fun _ -> true) preview)
 
     member internal _.ActivePath(session) =
         read (fun transaction ->

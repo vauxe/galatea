@@ -579,12 +579,7 @@ module internal AgentRequests =
         | ControlRequest.Rewind(source, before) ->
             change source [] false (fun session ->
                 task {
-                    match
-                        service.Observe session.id
-                        |> Result.bind (fun view ->
-                            Controls.rewindTarget view before
-                            |> Result.map (fun head -> head, view.session.head))
-                    with
+                    match service.Store.ReadRewindTarget(session.id, MessageId before) with
                     | Error reason -> return Error reason
                     | Ok(head, expected) ->
                         let! rewound = service.Host.Rewind(session.id, head, expectedHead = expected)
@@ -592,11 +587,8 @@ module internal AgentRequests =
                 })
         | ControlRequest.Fork(source, selector, before) ->
             change source [ Selectors.session selector ] false (fun session ->
-                result {
-                    let! view = service.Observe session.id
-                    let! kept = Controls.forkMessages view before
-                    return! fork service view.session selector kept
-                }
+                service.Store.ReadForkPath(session.id, Option.map MessageId before)
+                |> Result.bind (fun (source, kept) -> fork service source selector kept)
                 |> Task.FromResult)
         | ControlRequest.Budget(source, tokens) ->
             update source (fun session ->

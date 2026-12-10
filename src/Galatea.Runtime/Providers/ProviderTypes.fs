@@ -227,6 +227,19 @@ module internal ProviderJson =
         |> ModelReasoning.sanitizeLevels
         |> List.tryHead
 
+    let discoveredModel item slug name levels defaultLevel : DiscoveredModel =
+        {
+            available =
+                {
+                    slug = slug
+                    display_name = name
+                    reasoning_levels = levels
+                    context_window = totalWindow item
+                    default_reasoning_level = defaultLevel
+                }
+            supportsImages = supportsImages item
+        }
+
     let node (fields: (string * (JsonNode | null)) list) =
         let value = JsonObject()
 

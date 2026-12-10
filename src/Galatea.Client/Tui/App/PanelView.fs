@@ -101,6 +101,7 @@ module internal PanelView =
             let element =
                 PanelChrome.render
                     panel.keyScope
+                    panel.state.surface
                     palette
                     width
                     height

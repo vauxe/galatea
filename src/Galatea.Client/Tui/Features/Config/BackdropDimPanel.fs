@@ -40,8 +40,5 @@ module internal BackdropDimPanel =
                     bindings.Bind(KeyPress.Of Key.Left, step -5)
                     bindings.Bind(KeyPress.Of Key.Right, step 5))
         }
-        |> PanelWidgets.present
-            (PanelSurface.Dock None)
-            (PanelHeader.Title("Backdrop dim", ""))
-            "←→ step · Enter/Ctrl+S save"
-            (fun bindings -> TerminalKeys.bind bindings "Ctrl+S" save)
+        |> PanelWidgets.present (PanelHeader.Title("Backdrop dim", "")) "←→ step · Enter/Ctrl+S save" (fun bindings ->
+            TerminalKeys.bind bindings "Ctrl+S" save)

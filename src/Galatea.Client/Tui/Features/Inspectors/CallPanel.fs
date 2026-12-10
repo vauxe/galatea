@@ -106,4 +106,4 @@ module internal CallPanel =
                         "The task outcome is unknown. Tell the agent what you observed or ask it to check again."
 
         }
-        |> PanelWidgets.sheet "Tool call" "↑↓ scroll"
+        |> PanelWidgets.present (PanelHeader.Title("Tool call", "")) "↑↓ scroll" ignore

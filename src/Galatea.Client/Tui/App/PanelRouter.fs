@@ -21,6 +21,8 @@ module internal PanelRouter =
     let notify notice state =
         update (fun panel -> { panel with notice = Some notice }) state, []
 
+    let attention text = notify (PanelNotice.Attention text)
+
     let private setView view (state: ClientSnapshot) =
         { state with
             interaction =
@@ -256,10 +258,7 @@ module internal PanelRouter =
 
     let showConversation (state: ClientSnapshot) =
         let state =
-            [
-                yield! Option.toList state.panel
-                for panel, _ in state.coveredPanels -> panel
-            ]
+            pages state
             |> List.fold (fun current panel -> restoreRewindScroll panel current) state
 
         let next, _ = deactivate state
@@ -405,16 +404,16 @@ module internal PanelRouter =
             }
         | _ -> state
 
+    let focusOutcome local (panel: ClientPanel) =
+        PanelOutcome.Focus
+            {
+                scope = panel.keyScope
+                local = local
+            }
+
     let requestFocus localKey (state: ClientSnapshot) =
         match state.panel with
-        | Some panel ->
-            applyFocus
-                (PanelOutcome.Focus
-                    {
-                        scope = panel.keyScope
-                        local = localKey panel
-                    })
-                state
+        | Some panel -> applyFocus (focusOutcome (localKey panel) panel) state
         | None -> state
 
     let replyWithFocus pending accept (state: ClientSnapshot) =

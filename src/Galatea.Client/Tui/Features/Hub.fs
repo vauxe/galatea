@@ -654,4 +654,4 @@ module internal Hub =
                 PanelList.Hub
 
         view frame browser
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "" ignore
+        |> PanelWidgets.present (PanelHeader.FilterBar header) "" ignore

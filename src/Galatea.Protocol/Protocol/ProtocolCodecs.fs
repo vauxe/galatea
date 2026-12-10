@@ -1439,31 +1439,30 @@ let groupWorkspace =
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
-let groupPresetMember: J.Codec<GroupPresetMember> =
-    J.record (fun handle role_prompt profile is_coordinator workspace provider model reasoning_effort ->
-        ({
+let private groupPresetCodec readEffort effortField : J.Codec<GroupPreset> =
+    let memberCodec =
+        J.record (fun handle role_prompt profile is_coordinator workspace provider model effort ->
+            ({
+                handle = handle
+                role_prompt = role_prompt
+                profile = profile
+                is_coordinator = is_coordinator
+                workspace = workspace
+                provider = provider
+                model = model
+                reasoning_effort = readEffort effort
+            }
+            : GroupPresetMember))
+        |> J.req "handle" handleName (fun (x: GroupPresetMember) -> x.handle)
+        |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
+        |> J.opt "profile" profileName _.profile
+        |> J.req "is_coordinator" J.bool _.is_coordinator
+        |> J.req "workspace" groupWorkspace _.workspace
+        |> J.opt "provider" identity _.provider
+        |> J.opt "model" identity _.model
+        |> effortField
+        |> J.objectCodec
 
-            handle = handle
-            role_prompt = role_prompt
-            profile = profile
-            is_coordinator = is_coordinator
-            workspace = workspace
-            provider = provider
-            model = model
-            reasoning_effort = reasoning_effort
-        }
-        : GroupPresetMember))
-    |> J.req "handle" handleName (fun (x: GroupPresetMember) -> x.handle)
-    |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
-    |> J.opt "profile" profileName _.profile
-    |> J.req "is_coordinator" J.bool _.is_coordinator
-    |> J.req "workspace" groupWorkspace _.workspace
-    |> J.opt "provider" identity _.provider
-    |> J.opt "model" identity _.model
-    |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort
-    |> J.objectCodec
-
-let groupPreset: J.Codec<GroupPreset> =
     J.record (fun name title members ->
         {
             name = name
@@ -1472,8 +1471,16 @@ let groupPreset: J.Codec<GroupPreset> =
         })
     |> J.req "name" profileName (fun (x: GroupPreset) -> x.name)
     |> J.req "title" identity _.title
-    |> J.req "members" (J.list groupPresetMember) _.members
+    |> J.req "members" (J.list memberCodec) _.members
     |> J.objectCodec
+
+let groupPreset =
+    groupPresetCodec id (J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort)
+
+let groupPresetFile =
+    groupPresetCodec
+        Change.ofOverride
+        (J.opt "reasoning_effort" (J.option identity) (_.reasoning_effort >> Change.toOverride))
 
 let groupPresetRequest: J.Codec<GroupPresetRequest> =
     let listCase, writeList =

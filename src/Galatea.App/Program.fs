@@ -73,44 +73,53 @@ let private connectTerminal (connect: unit -> Task<Result<IClientConnection, str
                 return Error detail
     }
 
+let private followPages initialCursor request receive =
+    task {
+        let mutable cursor = initialCursor
+        let mutable first = true
+        let mutable outcome = Ok()
+
+        while (first || Option.isSome cursor) && Result.isOk outcome do
+            let! reply = request cursor
+
+            match Result.bind (receive first) reply with
+            | Ok next ->
+                first <- false
+                cursor <- next
+            | Error detail -> outcome <- Error detail
+
+        return outcome
+    }
+
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
-        task {
-            let mutable cursor = None
-            let mutable outcome = None
+        let request cursor =
+            let query =
+                { SessionsQuery.empty with
+                    include_ended = true
+                    cursor = cursor
+                }
 
-            while outcome.IsNone do
-                let query =
-                    Request.Sessions(
-                        Guid.NewGuid().ToString("N"),
-                        { SessionsQuery.empty with
-                            include_ended = true
-                            cursor = cursor
-                        }
+            CliRequest.send connection CancellationToken.None (Request.Sessions(CliRequest.id (), query))
+
+        let receive _ =
+            function
+            | ServerFrame.Reply(_, HostReply.Sessions page) ->
+                for entry in page.entries do
+                    let session = entry.snapshot
+
+                    Console.WriteLine(
+                        "{0}\t{1}\t{2}\t{3}",
+                        session.selector,
+                        session.state.key,
+                        SessionDisplay.listed entry,
+                        WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)"
                     )
 
-                match! CliRequest.send connection CancellationToken.None query with
-                | Error detail -> outcome <- Some(Error detail)
-                | Ok(ServerFrame.Reply(_, HostReply.Sessions(page))) ->
-                    for entry in page.entries do
-                        let session = entry.snapshot
+                Ok page.cursor
+            | _ -> Error Response.mismatch
 
-                        Console.WriteLine(
-                            "{0}\t{1}\t{2}\t{3}",
-                            session.selector,
-                            session.state.key,
-                            SessionDisplay.listed entry,
-                            WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)"
-                        )
-
-                    cursor <- page.cursor
-
-                    if cursor.IsNone then
-                        outcome <- Some(Ok())
-                | Ok _ -> outcome <- Some(Error Response.mismatch)
-
-            return outcome.Value
-        })
+        followPages None request receive)
 
 let private stop selector =
     withHost false CancellationToken.None (fun connection ->
@@ -316,24 +325,32 @@ let private status watch json =
             withHost false cancellation (fun connection ->
                 task {
                     try
+                        let send = CliRequest.send connection cancellation
+
+                        let request cursor =
+                            send (Request.HostStatus(CliRequest.id (), cursor, None))
+
                         let mutable outcome = Ok()
                         let mutable running = true
 
                         while running && not cancellation.IsCancellationRequested do
                             let pages = ResizeArray<HostStatusSnapshot>()
-                            let mutable cursor = None
                             let mutable previous = None
-                            let mutable more = true
 
-                            while more do
-                                let query = Request.HostStatus(CliRequest.id (), cursor, None)
-
-                                match! CliRequest.send connection cancellation query with
-                                | Ok(ServerFrame.Reply(_, HostReply.HostStatus(snapshot))) ->
+                            let receive first =
+                                function
+                                | ServerFrame.Reply(_, HostReply.HostStatus snapshot) ->
                                     if json then
                                         pages.Add snapshot
+
+                                        if snapshot.cursor.IsNone then
+                                            Console.WriteLine(
+                                                Protocol.encodeStatus (
+                                                    HostStatusSnapshot.merge (pages[0], Seq.skip 1 pages)
+                                                )
+                                            )
                                     else
-                                        if cursor.IsNone then
+                                        if first then
                                             if watch && not Console.IsOutputRedirected then
                                                 Console.Write("\u001b[2J\u001b[H")
 
@@ -342,22 +359,12 @@ let private status watch json =
                                         printStatusSessions previous snapshot.sessions
                                         previous <- snapshot.sessions |> List.tryLast |> Option.map _.session
 
-                                    cursor <- snapshot.cursor
-                                    more <- cursor.IsSome
-                                | reply ->
-                                    outcome <-
-                                        match reply with
-                                        | Ok _ -> Error Response.mismatch
-                                        | Error detail -> Error detail
+                                    Ok snapshot.cursor
+                                | _ -> Error Response.mismatch
 
-                                    more <- false
-
-                            if Result.isOk outcome && json then
-                                Console.WriteLine(
-                                    Protocol.encodeStatus (HostStatusSnapshot.merge (pages[0], Seq.skip 1 pages))
-                                )
-
-                            running <- watch && Result.isOk outcome
+                            let! result = followPages None request receive
+                            outcome <- result
+                            running <- watch && Result.isOk result
 
                             if running then
                                 do! Task.Delay(TimeSpan.FromSeconds 1., cancellation)
@@ -377,57 +384,44 @@ let private status watch json =
             0)
 
 let private listWorktrees send cursor json =
-    task {
-        let jsonRows = ResizeArray<WorktreeSnapshot>()
-        let mutable cursor = cursor
-        let mutable first = true
-        let mutable sealedRows = false
-        let mutable outcome = None
+    let jsonRows = ResizeArray<WorktreeSnapshot>()
+    let mutable sealedRows = false
 
-        while outcome.IsNone do
-            match! send (WorktreeRequest.List cursor) with
-            | Ok(ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, next)))) ->
-                if json then
-                    jsonRows.AddRange rows
-                else
-                    if first then
-                        if rows.IsEmpty then
-                            Console.WriteLine("No managed worktrees.")
-                        else
-                            Console.WriteLine("id\tstate\tstatus\towner\tborrowers\tpath")
-
-                    for row in rows do
-                        Console.WriteLine(
-                            "{0}\t{1}\t{2}\t{3}\t{4}\t{5}",
-                            row.id,
-                            row.state.key,
-                            row.status.key,
-                            defaultArg row.owner_session "-",
-                            row.borrowers,
-                            row.path
-                        )
-
-                    sealedRows <-
-                        sealedRows
-                        || (rows |> List.exists (fun row -> row.state = SnapshotWorktreeState.Sealed))
-
-                first <- false
-                cursor <- next
+    let receive first =
+        function
+        | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Listed(rows, next))) ->
+            if json then
+                jsonRows.AddRange rows
 
                 if next.IsNone then
-                    if json then
-                        Console.WriteLine(
-                            Protocol.encodeWorktreeReply (WorktreeReply.Listed(List.ofSeq jsonRows, None))
-                        )
-                    elif sealedRows then
-                        Console.WriteLine("Use galatea worktrees prune to reclaim eligible sealed checkouts.")
+                    Console.WriteLine(Protocol.encodeWorktreeReply (WorktreeReply.Listed(List.ofSeq jsonRows, None)))
+            else
+                if first then
+                    if rows.IsEmpty then
+                        Console.WriteLine("No managed worktrees.")
+                    else
+                        Console.WriteLine("id\tstate\tstatus\towner\tborrowers\tpath")
 
-                    outcome <- Some(Ok())
-            | Ok _ -> outcome <- Some(Error Response.mismatch)
-            | Error reason -> outcome <- Some(Error reason)
+                for row in rows do
+                    Console.WriteLine(
+                        "{0}\t{1}\t{2}\t{3}\t{4}\t{5}",
+                        row.id,
+                        row.state.key,
+                        row.status.key,
+                        defaultArg row.owner_session "-",
+                        row.borrowers,
+                        row.path
+                    )
 
-        return outcome.Value
-    }
+                    sealedRows <- sealedRows || row.state = SnapshotWorktreeState.Sealed
+
+                if next.IsNone && sealedRows then
+                    Console.WriteLine("Use galatea worktrees prune to reclaim eligible sealed checkouts.")
+
+            Ok next
+        | _ -> Error Response.mismatch
+
+    followPages cursor (WorktreeRequest.List >> send) receive
 
 let private worktrees request json =
     withHost true CancellationToken.None (fun connection ->

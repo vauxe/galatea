@@ -72,6 +72,39 @@ let private partsText parts =
         | _ -> None)
     |> String.concat "\n"
 
+let private fixtureWithPausedAcquisition (preparing: TaskCompletionSource<unit>) (release: TaskCompletionSource<unit>) =
+    fixtureWithStore (fun store config ->
+        { config with
+            worktrees.discard =
+                fun wt ->
+                    task {
+                        do! Task.Yield()
+
+                        return
+                            store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
+                            |> Result.map (fun () ->
+                                Expect.isTrue (store.RemoveReclaimedWorktree wt.id) "registration reclaimed")
+                    }
+            worktrees.acquire =
+                fun child repo lease token ->
+                    preparing.SetResult()
+                    release.Task.WaitAsync(within).GetAwaiter().GetResult()
+                    acquireWorktree store child repo (Some lease) token
+        })
+
+let private fixtureWithPausedReclaim (entered: TaskCompletionSource<unit>) (release: TaskCompletionSource<unit>) =
+    fixture (fun config ->
+        { config with
+            worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+            worktrees.reclaim =
+                fun _ _ ->
+                    task {
+                        entered.SetResult()
+                        do! release.Task.WaitAsync within
+                        return Ok()
+                    }
+        })
+
 let private crashRecoveryTest =
     testCaseTask "after a host crash the parent inspects, reads, and resumes its child"
     <| fun () ->
@@ -1289,34 +1322,8 @@ let tests =
             testCaseTask "interrupting inline delegation discards an acquired worktree"
             <| fun () ->
                 task {
-                    let preparing =
-                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let release =
-                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    use f =
-                        fixtureWithStore (fun store config ->
-                            { config with
-                                worktrees.discard =
-                                    fun wt ->
-                                        task {
-                                            do! Task.Yield()
-
-                                            return
-                                                store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
-                                                |> Result.map (fun () ->
-                                                    Expect.isTrue
-                                                        (store.RemoveReclaimedWorktree wt.id)
-                                                        "registration reclaimed")
-                                        }
-                                worktrees.acquire =
-                                    fun child repo lease token ->
-                                        preparing.SetResult()
-                                        release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                        acquireWorktree store child repo (Some lease) token
-                            })
-
+                    let preparing, release = signal (), signal ()
+                    use f = fixtureWithPausedAcquisition preparing release
                     let root = createdIn f (settings PermissionMode.Ask)
 
                     f.model.Reply(fun _ ->
@@ -1365,34 +1372,8 @@ let tests =
             testCaseTask "delegation refuses to create a child after its parent is marked closed"
             <| fun () ->
                 task {
-                    let preparing =
-                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let release =
-                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    use f =
-                        fixtureWithStore (fun store config ->
-                            { config with
-                                worktrees.discard =
-                                    fun wt ->
-                                        task {
-                                            do! Task.Yield()
-
-                                            return
-                                                store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
-                                                |> Result.map (fun () ->
-                                                    Expect.isTrue
-                                                        (store.RemoveReclaimedWorktree wt.id)
-                                                        "registration reclaimed")
-                                        }
-                                worktrees.acquire =
-                                    fun child repo lease token ->
-                                        preparing.SetResult()
-                                        release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                        acquireWorktree store child repo (Some lease) token
-                            })
-
+                    let preparing, release = signal (), signal ()
+                    use f = fixtureWithPausedAcquisition preparing release
                     let root = createdIn f (settings PermissionMode.Ask)
 
                     f.model.Reply(fun _ ->
@@ -1421,19 +1402,7 @@ let tests =
             <| fun () ->
                 task {
                     let entered, release = signal (), signal ()
-
-                    use f =
-                        fixture (fun config ->
-                            { config with
-                                worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
-                                worktrees.reclaim =
-                                    fun _ _ ->
-                                        task {
-                                            entered.SetResult()
-                                            do! release.Task.WaitAsync within
-                                            return Ok()
-                                        }
-                            })
+                    use f = fixtureWithPausedReclaim entered release
 
                     let! acquired =
                         acquireWorktree f.store (SessionId "writer") "/repo" None CancellationToken.None
@@ -1979,19 +1948,7 @@ let tests =
             <| fun () ->
                 task {
                     let entered, release = signal (), signal ()
-
-                    use f =
-                        fixture (fun config ->
-                            { config with
-                                worktrees.seal = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
-                                worktrees.reclaim =
-                                    fun _ _ ->
-                                        task {
-                                            entered.SetResult()
-                                            do! release.Task.WaitAsync within
-                                            return Ok()
-                                        }
-                            })
+                    use f = fixtureWithPausedReclaim entered release
 
                     let parent = createdIn f (settings PermissionMode.Ask)
                     let childId = SessionId "writer"

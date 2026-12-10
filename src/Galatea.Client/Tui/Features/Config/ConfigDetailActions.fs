@@ -5,9 +5,6 @@ open Galatea.Protocol
 module internal ConfigDetailActions =
     open ClientState
 
-    let private notice text =
-        PanelRouter.notify (PanelNotice.Attention text)
-
     let private setSetup update (state: ClientSnapshot) =
         ClientConversations.change
             state.selected
@@ -22,7 +19,7 @@ module internal ConfigDetailActions =
 
             match SessionSetup.validateDetails value.instructions value.profile value.tools with
             | Ok() -> setSetup (fun _ -> value) state |> closePanel
-            | Error reason -> notice reason state
+            | Error reason -> PanelRouter.attention reason state
 
     let private openSettings detail settings (state: ClientSnapshot) =
         let next =
@@ -85,11 +82,11 @@ module internal ConfigDetailActions =
                     ->
                     state, []
                 | _ -> openSettings detail (Some settings) state, []
-            | None -> notice "Load configuration before editing defaults." state
+            | None -> PanelRouter.attention "Load configuration before editing defaults." state
 
     let private saveTo destination (snapshot: SettingsSnapshot) sections (state: ClientSnapshot) =
         if not state.connected then
-            notice "Reconnect to save configuration." state
+            PanelRouter.attention "Reconnect to save configuration." state
         else
             querySettings
                 (state.panel |> Option.map _.scope)
@@ -148,7 +145,7 @@ module internal ConfigDetailActions =
                     | _ -> None
 
                 saveSettings selection settings sections state
-            | Error reason -> notice reason state
+            | Error reason -> PanelRouter.attention reason state
         | _ -> state, []
 
     let private editEntry action detail settings state =
@@ -199,19 +196,18 @@ module internal ConfigDetailActions =
 
     let update action (panel: ClientPanel) (state: ClientSnapshot) =
         match action, panel.state, state.conversationDefaults with
-        | DetailAction.Open detail, (PanelPage.Settings _ | PanelPage.ModelPicker _), _ ->
-            if ClientRequests.savingDefaults state then
-                notice ClientRequests.saveInProgress state
-            else
-                openDetail detail state
+        | DetailAction.Open _,
+          (PanelPage.Settings _ | PanelPage.ModelPicker _ | PanelPage.SettingsDetail {
+                                                                                         detail = SettingsDetail.Collection _
+                                                                                     }),
+          _ when ClientRequests.savingDefaults state -> PanelRouter.attention ClientRequests.saveInProgress state
+        | DetailAction.Open detail, (PanelPage.Settings _ | PanelPage.ModelPicker _), _ -> openDetail detail state
         | DetailAction.Open detail,
           PanelPage.SettingsDetail {
                                        detail = SettingsDetail.Collection collection
                                    },
           _ ->
-            if ClientRequests.savingDefaults state then
-                notice ClientRequests.saveInProgress state
-            elif (PanelRouter.activeRequest state panel).IsSome then
+            if (PanelRouter.activeRequest state panel).IsSome then
                 state, []
             else
                 match detail, collection with
@@ -241,7 +237,7 @@ module internal ConfigDetailActions =
                 state
         | _, _, _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | _, PanelPage.SettingsDetail { baseVersion = Some version }, Some settings when version <> settings.version ->
-            notice "Configuration changed. Reopen this form before saving." state
+            PanelRouter.attention "Configuration changed. Reopen this form before saving." state
         | DetailAction.ChatGptSignIn,
           PanelPage.SettingsDetail {
                                        detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
@@ -251,7 +247,7 @@ module internal ConfigDetailActions =
             let read = DetailForms.read panel
 
             if not state.connected then
-                notice "Reconnect to manage ChatGPT sign-in." state
+                PanelRouter.attention "Reconnect to manage ChatGPT sign-in." state
             elif ConfigForms.providerKind read <> Galatea.App.Common.ProviderKind.ChatGpt then
                 state, []
             else
@@ -264,7 +260,7 @@ module internal ConfigDetailActions =
                         state
                 | None ->
                     match ConfigForms.sections detail settings.config read with
-                    | Error reason -> notice reason state
+                    | Error reason -> PanelRouter.attention reason state
                     | Ok sections ->
                         saveTo
                             (DetailSaveDestination.ChatGptSignIn(read ConfigForms.providerNameField))

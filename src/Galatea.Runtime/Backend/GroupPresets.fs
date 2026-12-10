@@ -1,7 +1,6 @@
 namespace Galatea.App.Backend
 
 open System
-open System.IO
 open Galatea.App
 open Galatea.Protocol
 open Galatea.App.Common
@@ -17,47 +16,6 @@ module internal GroupPresets =
             PresetFiles.folder "groups" data
             |> Result.map (PresetFiles.names ".json" >> Seq.sort >> Seq.toList))
 
-    let private memberFile: JsonCodec.Codec<GroupPresetMember> =
-        JsonCodec.record (fun handle role_prompt profile is_coordinator workspace provider model reasoning_effort ->
-            ({
-                handle = handle
-                role_prompt = role_prompt
-                profile = profile
-                is_coordinator = is_coordinator
-                workspace = workspace
-                provider = provider
-                model = model
-                reasoning_effort = Change.ofOverride reasoning_effort
-            }
-            : GroupPresetMember))
-        |> JsonCodec.req "handle" ProtocolCodecs.handleName (fun (value: GroupPresetMember) -> value.handle)
-        |> JsonCodec.opt
-            "role_prompt"
-            (ProtocolFields.boundedNonblank ClientLimits.maxInstructionsUtf8Bytes)
-            _.role_prompt
-        |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
-        |> JsonCodec.req "is_coordinator" JsonCodec.bool _.is_coordinator
-        |> JsonCodec.req "workspace" ProtocolCodecs.groupWorkspace _.workspace
-        |> JsonCodec.opt "provider" ProtocolFields.identity _.provider
-        |> JsonCodec.opt "model" ProtocolFields.identity _.model
-        |> JsonCodec.opt
-            "reasoning_effort"
-            (JsonCodec.option ProtocolFields.identity)
-            (_.reasoning_effort >> Change.toOverride)
-        |> JsonCodec.objectCodec
-
-    let private presetFile: JsonCodec.Codec<GroupPreset> =
-        JsonCodec.record (fun name title members ->
-            {
-                name = name
-                title = title
-                members = members
-            })
-        |> JsonCodec.req "name" ProtocolFields.profileName (fun (value: GroupPreset) -> value.name)
-        |> JsonCodec.req "title" ProtocolFields.identity _.title
-        |> JsonCodec.req "members" (JsonCodec.list memberFile) _.members
-        |> JsonCodec.objectCodec
-
     let private read data (name: ProfileName) =
         PresetFiles.guard (fun () ->
             result {
@@ -65,7 +23,8 @@ module internal GroupPresets =
                 let bytes = BoundedIO.readDirectFile maximumBytes "Group preset" path
 
                 let! preset =
-                    JsonCodec.decodeText presetFile (Utf8.decode bytes) |> Result.mapError string
+                    JsonCodec.decodeText ProtocolCodecs.groupPresetFile (Utf8.decode bytes)
+                    |> Result.mapError string
 
                 do! check (preset.name = name.value) "Group preset name must match its filename."
                 return preset
@@ -88,20 +47,14 @@ module internal GroupPresets =
             result {
                 let! name = ProfileName.tryCreate preset.name
                 let! folder, path = target data name
-                let text = JsonCodec.encodeToString presetFile preset
+                let text = JsonCodec.encodeToString ProtocolCodecs.groupPresetFile preset
                 do! check (Utf8.byteCount text <= maximumBytes) "Group preset exceeds the file size limit."
                 do! PresetFiles.write folder path text
                 return preset
             })
 
-    let delete data (name: ProfileName) =
-        PresetFiles.guard (fun () ->
-            result {
-                let! _, path = target data name
-                do! check (File.Exists path) "Group preset is unavailable."
-                File.Delete path
-                return name.value
-            })
+    let delete data name =
+        PresetFiles.delete target "Group preset is unavailable." data name
 
     let private fromGroup
         (readModel: Galatea.Agent.Settings -> Result<Galatea.App.Providers.ProviderConfiguration option, string>)

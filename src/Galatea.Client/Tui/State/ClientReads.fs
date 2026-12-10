@@ -13,16 +13,10 @@ module internal ClientReads =
             maximumBytes = HistoryRange.maxBytes
         }
 
-    let private copySourceField (field: CopyContent) = field.source
-
     let private pendingCopyField target source field state =
         state.pendingCopy
         |> Option.bind (fun copy ->
-            if
-                copy.target = target
-                && copy.source = source
-                && copySourceField copy.field = field
-            then
+            if copy.target = target && copy.source = source && copy.field.source = field then
                 Some copy.field
             else
                 None)
@@ -38,9 +32,7 @@ module internal ClientReads =
                 && read.source.entry = entry
                 && read.field = field
                 ->
-                state.recordProgress.TryFind(target, read.source, field)
-                |> Option.map _.nextOffset
-                |> Option.orElse (Some read.offset)
+                Some read.offset
             | _ -> None)
 
     let private automatic (pending: PendingRequest) =
@@ -48,44 +40,10 @@ module internal ClientReads =
         | RequestContext.ConversationBody _ -> true
         | _ -> false
 
-    let private loadRecordText body initiatedByUser target (read: RecordRead) state =
-        let session = state.conversations[target].session
-
-        let matching =
-            state.pending
-            |> Map.toSeq
-            |> Seq.choose (fun (id, pending) ->
-                match pending.recordRead with
-                | Some active when
-                    pending.target = target
-                    && active.source = read.source
-                    && active.field = read.field
-                    ->
-                    Some(id, pending, active.offset)
-                | _ -> None)
-            |> Seq.toList
-
-        match session with
-        | _ when
-            matching
-            |> List.exists (fun (_, pending, offset) -> pending.current && offset = read.offset)
-            ->
-            state, []
+    let private loadRecordText body initiatedByUser target (read: RecordRead) (state: ClientSnapshot) =
+        match state.conversations[target].session with
         | None -> state, []
         | Some session ->
-            let read, state =
-                if not initiatedByUser || matching.IsEmpty then
-                    read, state
-                else
-                    { read with offset = 0L },
-                    { state with
-                        pending =
-                            (state.pending, matching)
-                            ||> List.fold (fun pending (id, request, _) ->
-                                pending.Add(id, { request with current = false }))
-                        recordProgress = state.recordProgress.Remove(target, read.source, read.field)
-                    }
-
             let id, state = requestId state
 
             let request =
@@ -99,9 +57,9 @@ module internal ClientReads =
 
             let context =
                 if body then
-                    RequestContext.ConversationBody read.source.entry
+                    RequestContext.ConversationBody(read.source.entry, read.progress)
                 else
-                    RequestContext.RecordText read.source.entry
+                    RequestContext.RecordText(read.source.entry, read.progress)
 
             if initiatedByUser then
                 sendAs target None context request state
@@ -122,31 +80,38 @@ module internal ClientReads =
         | None -> state, []
         | Some(item, _) when item.fullText.ContainsKey field -> state, []
         | Some(_, Some source) ->
-            let offset =
-                state.recordProgress.TryFind(target, source, field)
-                |> Option.map _.nextOffset
-                |> Option.defaultValue 0L
+            let loading =
+                state.pending
+                |> Map.exists (fun _ pending ->
+                    pending.current
+                    && pending.target = target
+                    && (pending.recordRead
+                        |> Option.exists (fun read -> read.source = source && read.field = field)))
 
-            loadRecordText
-                false
-                true
-                target
-                {
-                    source = source
-                    field = field
-                    offset = offset
-                }
-                state
+            if loading then
+                state, []
+            else
+                loadRecordText
+                    false
+                    true
+                    target
+                    {
+                        source = source
+                        field = field
+                        offset = 0L
+                        progress = None
+                    }
+                    state
         | Some(_, None) ->
             { state with
                 feedback = localFeedback ClientOperation.RecordText "No saved text is available for this item." state
             },
             []
 
-    let copyItem displayId field (state: ClientSnapshot) =
+    let copyItem displayId (field: CopyContent) (state: ClientSnapshot) =
 
         let item = tryItem displayId state.conversations[state.selected]
-        let sourceField = copySourceField field
+        let sourceField = field.source
 
         let content =
             item
@@ -266,8 +231,14 @@ module internal ClientReads =
                             next
                         else
                             { next with
-                                pending = next.pending.Add(id, { request with current = false })
-                                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field)
+                                pending =
+                                    next.pending.Add(
+                                        id,
+                                        { request with
+                                            current = false
+                                            context = RequestContext.ConversationBody(read.source.entry, None)
+                                        }
+                                    )
                             }
                     | _ -> next)
 
@@ -329,6 +300,7 @@ module internal ClientReads =
                                         source = source
                                         field = field
                                         offset = 0L
+                                        progress = None
                                     }
                             | _ -> None))
                     |> Seq.truncate (capacity - active)
@@ -395,112 +367,87 @@ module internal ClientReads =
             | _ -> updated
 
     let textReceived (pending: PendingRequest) id (read: RecordRead) (slice: RecordTextSlice) (next: ClientSnapshot) =
-        let displayId, field = read.source.entry, read.field
-        let key = pending.target, read.source, field
-
-        let progress = next.recordProgress.TryFind key
-        let offset = progress |> Option.map _.nextOffset |> Option.defaultValue 0L
-
-        let copyField = pendingCopyField pending.target read.source field next
-
-        let copying = copyField.IsSome
-
         if not pending.current then
             next, []
-        elif
-            (currentItem pending read next).IsNone
-            || (automatic pending && not (activeBody pending next || copying))
-        then
-            { next with
-                pendingCopy = if copying then None else next.pendingCopy
-                recordProgress = next.recordProgress.Remove key
-                feedback =
-                    if copying then
-                        requestFeedback pending id "The copied item changed before its text loaded." next
-                    else
-                        next.feedback
-            },
-            []
-        elif
-            slice.record <> read.source.record
-            || slice.field <> field
-            || read.offset <> offset
-            || not (ClientProtocol.matchesTextRange (textRange offset) (progress |> Option.map _.totalBytes) slice)
-        then
-            let next = failedBody pending read next
-
-            { next with
-                pendingCopy = if copying then None else next.pendingCopy
-                recordProgress = next.recordProgress.Remove key
-                feedback =
-                    if automatic pending && not copying then
-                        next.feedback
-                    else
-                        requestFeedback pending id "Record text response did not match the requested range." next
-            },
-            []
         else
-            let previous =
-                progress
-                |> Option.map _.text
-                |> Option.defaultWith (fun () -> ClientText.ofString "")
+            let target, field = pending.target, read.field
+            let copyField = pendingCopyField target read.source field next
+            let body = automatic pending
 
-            let accumulated = ClientText.append slice.text previous
+            let refuse visible problem state =
+                if visible || copyField.IsSome then
+                    { state with
+                        pendingCopy = if copyField.IsSome then None else state.pendingCopy
+                        feedback = requestFeedback pending id problem state
+                    },
+                    []
+                else
+                    state, []
 
-            if slice.complete then
-                let combined = ClientText.materialize accumulated
+            match currentItem pending read next with
+            | Some item when not body || activeBody pending next || copyField.IsSome ->
+                let total = read.progress |> Option.map _.totalBytes
 
-                let doneState =
-                    { next with
-                        pendingCopy = if copying then None else next.pendingCopy
-                        feedback =
-                            if copying && pending.target = next.selected then
-                                { next.feedback with progress = None }
-                            else
-                                next.feedback
-                        recordProgress = next.recordProgress.Remove key
-                    }
+                if
+                    slice.record <> read.source.record
+                    || slice.field <> field
+                    || not (ClientProtocol.matchesTextRange (textRange read.offset) total slice)
+                then
+                    refuse
+                        (not body)
+                        "Record text response did not match the requested range."
+                        (failedBody pending read next)
+                else
+                    let previous =
+                        read.progress
+                        |> Option.map _.text
+                        |> Option.defaultWith (fun () -> ClientText.ofString "")
 
-                let completed =
-                    change pending.target (mapItem displayId (completeText field combined)) doneState
+                    let accumulated = ClientText.append slice.text previous
 
-                match copyField with
-                | Some requestedField ->
-                    match tryItem displayId completed.conversations[pending.target] with
-                    | Some source ->
-                        match copyFieldText source requestedField combined with
-                        | Ok copied -> completed, [ ClientEffect.Copy(pending.target, copied) ]
-                        | Error problem ->
-                            { completed with
-                                feedback = requestFeedback pending id problem completed
-                            },
-                            []
-                    | None ->
-                        { completed with
-                            feedback = requestFeedback pending id ("The copied item is no longer available.") completed
-                        },
-                        []
-                | _ -> completed, []
-            else
-                let continuing =
-                    { next with
-                        recordProgress =
-                            next.recordProgress.Add(
-                                key,
-                                {
-                                    nextOffset = slice.range_end
-                                    totalBytes = slice.total_bytes
-                                    text = accumulated
+                    if slice.complete then
+                        let combined = ClientText.materialize accumulated
+                        let item = completeText field combined item
+                        let completed = change target (mapItem item.id (fun _ -> item)) next
+
+                        match copyField with
+                        | None -> completed, []
+                        | Some requestedField ->
+                            let completed =
+                                { completed with
+                                    pendingCopy = None
+                                    feedback =
+                                        if target = completed.selected then
+                                            { completed.feedback with
+                                                progress = None
+                                            }
+                                        else
+                                            completed.feedback
                                 }
-                            )
-                    }
 
-                loadRecordText
-                    (automatic pending)
-                    false
-                    pending.target
-                    { read with offset = slice.range_end }
-                    continuing
+                            match copyFieldText item requestedField combined with
+                            | Ok copied -> completed, [ ClientEffect.Copy(target, copied) ]
+                            | Error problem ->
+                                { completed with
+                                    feedback = requestFeedback pending id problem completed
+                                },
+                                []
+                    else
+                        loadRecordText
+                            body
+                            false
+                            target
+                            { read with
+                                offset = slice.range_end
+                                progress =
+                                    Some
+                                        {
+                                            totalBytes = slice.total_bytes
+                                            text = accumulated
+                                        }
+                            }
+                            next
+            | _ -> refuse false "The copied item changed before its text loaded." next
 
     let failed (pending: PendingRequest option) (state: ClientSnapshot) =
         match
@@ -510,15 +457,12 @@ module internal ClientReads =
         with
         | None -> state
         | Some(request, read) ->
-            let copying =
-                pendingCopyField request.target read.source read.field state |> Option.isSome
-
             let next = failedBody request read state
 
-            { next with
-                pendingCopy = if copying then None else next.pendingCopy
-                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field)
-            }
+            if (pendingCopyField request.target read.source read.field state).IsSome then
+                { next with pendingCopy = None }
+            else
+                next
 
     let silentFailure (pending: PendingRequest) state =
         pending.recordRead

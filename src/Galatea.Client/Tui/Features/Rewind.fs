@@ -73,7 +73,6 @@ module internal Rewind =
                         ))
 
         {
-            surface = RewindState.surface
             header = PanelHeader.Title("Rewind", summary)
             body = [ prompts ]
             pinnedActions = []

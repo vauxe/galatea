@@ -371,4 +371,4 @@ module internal GroupEditor =
             | _ -> ()
 
         view frame detail
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts
+        |> PanelWidgets.present (PanelHeader.Title(title, "")) "" shortcuts

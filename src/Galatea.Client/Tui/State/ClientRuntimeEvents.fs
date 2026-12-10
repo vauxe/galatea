@@ -154,7 +154,6 @@ module internal ClientRuntimeEvents =
                     groupSubscription = GroupSubscription.Inactive
                     pendingCopy = None
                     compactingSessions = Set.empty
-                    recordProgress = Map.empty
                     pending = retained
                     metadataRefresh = []
                     conversations =

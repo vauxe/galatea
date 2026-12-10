@@ -84,4 +84,4 @@ module internal AlertsPanel =
                 yield button "reconnect" "Reconnect" ClientAction.Reconnect
 
         }
-        |> PanelWidgets.sheet "Alerts" "Tab actions · Enter run"
+        |> PanelWidgets.present (PanelHeader.Title("Alerts", "")) "Tab actions · Enter run" ignore

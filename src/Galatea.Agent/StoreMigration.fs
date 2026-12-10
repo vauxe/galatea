@@ -47,24 +47,15 @@ module internal StoreMigration =
             else
                 Ok(resolvedOld, resolvedNew)
 
-    let isUnderDirectory (directory: string) (candidate: string) =
-        let normalized = Path.TrimEndingDirectorySeparator candidate
-
-        String.Equals(normalized, directory, StringComparison.Ordinal)
-        || (normalized.Length > directory.Length
-            && normalized.StartsWith(directory, StringComparison.Ordinal)
-            && normalized[directory.Length] = Path.DirectorySeparatorChar)
+    let private hasDirectoryPrefix (directory: string) (path: string) =
+        path.StartsWith(directory, StringComparison.Ordinal)
+        && (path.Length = directory.Length
+            || path[directory.Length] = Path.DirectorySeparatorChar)
 
     let tryRemapPath (oldDirectory: string) (newDirectory: string) (storedPath: string) =
         let normalized = Path.TrimEndingDirectorySeparator storedPath
 
-        if String.Equals(normalized, oldDirectory, StringComparison.Ordinal) then
-            Some newDirectory
-        elif
-            normalized.Length > oldDirectory.Length
-            && normalized.StartsWith(oldDirectory, StringComparison.Ordinal)
-            && normalized[oldDirectory.Length] = Path.DirectorySeparatorChar
-        then
+        if hasDirectoryPrefix oldDirectory normalized then
             Some(newDirectory + normalized.Substring oldDirectory.Length)
         else
             None
@@ -129,7 +120,7 @@ module internal StoreMigration =
         let blockingWorktrees =
             liveWorktrees
             |> List.choose (fun (id, repoRoot, _) ->
-                if isUnderDirectory oldDirectory repoRoot then
+                if hasDirectoryPrefix oldDirectory (Path.TrimEndingDirectorySeparator repoRoot) then
                     Some id
                 else
                     None)

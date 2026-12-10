@@ -53,6 +53,10 @@ let private ok =
     | Ok value -> value
     | Error reason -> failtestf "Expected Ok, got Error: %s" reason
 
+let private migrate storeDir oldDir newDir dryRun =
+    Store.MigrateWorkspace(storeDir, oldDir, newDir, dryRun, (fun _ commit -> commit ()))
+    |> Result.map fst
+
 let private unitTests =
     testList
         "store migration/unit"
@@ -244,10 +248,10 @@ let private integrationTests =
 
                         rOpen.id, rClosed.id, sub.id, child.id, sibling.id, noWorkspace.id
 
-                    let dryPlan = Store.MigrateWorkspace(storeDir, oldDir, newDir, true) |> ok
+                    let dryPlan = migrate storeDir oldDir newDir true |> ok
                     Expect.hasLength dryPlan.sessions 4 "dry run reports all 4 matching sessions"
 
-                    let livePlan = Store.MigrateWorkspace(storeDir, oldDir, newDir, false) |> ok
+                    let livePlan = migrate storeDir oldDir newDir false |> ok
                     Expect.hasLength livePlan.sessions 4 "live migration updates all 4 matching sessions"
 
                     use reopened = Store.Open storeDir
@@ -326,7 +330,7 @@ let private integrationTests =
 
                         p.id, o.id, n.id
 
-                    let plan = Store.MigrateWorkspace(storeDir, oldDir, parentDir, false) |> ok
+                    let plan = migrate storeDir oldDir parentDir false |> ok
                     Expect.hasLength plan.sessions 2 "only sessions under /a/b matched"
 
                     use reopened = Store.Open storeDir
@@ -376,7 +380,7 @@ let private integrationTests =
                         File.Delete lockFile
 
                     let before = snapshotDirectory storeDir
-                    let plan = Store.MigrateWorkspace(storeDir, oldDir, newDir, true) |> ok
+                    let plan = migrate storeDir oldDir newDir true |> ok
                     Expect.hasLength plan.sessions 1 "dry run found matching session"
                     let after = snapshotDirectory storeDir
                     Expect.equal after before "dry run left agent/ byte-for-byte identical"
@@ -471,7 +475,7 @@ let private integrationTests =
 
                         s1.id, s2.id
 
-                    match Store.MigrateWorkspace(storeDir, oldDir, newDir, false) with
+                    match migrate storeDir oldDir newDir false with
                     | Ok _ -> failtest "Expected refusal for unsettled sessions"
                     | Error reason ->
                         Expect.stringContains reason "busy-sel" "reports selector with unfinished task"
@@ -489,7 +493,7 @@ let private integrationTests =
                         cmd.CommandText <- "UPDATE sessions SET needs_recovery = 0;"
                         cmd.ExecuteNonQuery() |> ignore
 
-                    match Store.MigrateWorkspace(storeDir, oldDir, newDir, false) with
+                    match migrate storeDir oldDir newDir false with
                     | Ok _ -> failtest "Expected refusal for unfinished task alone"
                     | Error reason ->
                         Expect.stringContains reason "busy-sel" "reports selector with unfinished task alone"
@@ -558,7 +562,7 @@ let private integrationTests =
                         store.ActivateWorktree("wt-other", now) |> ok
                         store.SealWorktree("wt-other", None, now) |> ok
 
-                    match Store.MigrateWorkspace(storeDir, oldDir, newDir, false) with
+                    match migrate storeDir oldDir newDir false with
                     | Ok _ -> failtest "Expected refusal for sealed worktree under old-dir"
                     | Error reason ->
                         Expect.stringContains reason "wt-old" "reports blocking worktree ID"
@@ -575,12 +579,12 @@ let private integrationTests =
                     Directory.CreateDirectory wtOtherSub |> ignore
 
                     for overlappingTarget in [ wtOtherPath; wtOtherSub; wtRoot ] do
-                        match Store.MigrateWorkspace(storeDir, oldDir, overlappingTarget, false) with
+                        match migrate storeDir oldDir overlappingTarget false with
                         | Ok _ -> failtestf "Expected overlap refusal for %s" overlappingTarget
                         | Error reason -> Expect.stringContains reason "wt-other" "reports overlapping worktree"
 
                     // Now migrating to clean newDir succeeds even though wt-old exists in reclaimed state.
-                    let migrated = Store.MigrateWorkspace(storeDir, oldDir, newDir, false) |> ok
+                    let migrated = migrate storeDir oldDir newDir false |> ok
                     Expect.hasLength migrated.sessions 1 "migration succeeds once old worktrees are reclaimed")
 
             testCase
@@ -594,9 +598,7 @@ let private integrationTests =
 
                     let missingStore = Path.Combine(root, "absent-agent")
 
-                    Expect.isError
-                        (Store.MigrateWorkspace(missingStore, oldDir, newDir, false))
-                        "missing store refused"
+                    Expect.isError (migrate missingStore oldDir newDir false) "missing store refused"
 
                     Expect.isFalse (Directory.Exists missingStore) "missing store directory not created"
 
@@ -604,7 +606,7 @@ let private integrationTests =
                     Directory.CreateDirectory legacyStore |> ignore
                     File.WriteAllText(Path.Combine(legacyStore, "agent.sqlite"), "legacy")
 
-                    match Store.MigrateWorkspace(legacyStore, oldDir, newDir, false) with
+                    match migrate legacyStore oldDir newDir false with
                     | Ok _ -> failtest "legacy store should be refused"
                     | Error reason -> Expect.stringContains reason "legacy" "legacy store refused cleanly"
 
@@ -624,11 +626,11 @@ let private integrationTests =
 
                         // While Store is open (holding shared store.lock), both live and dry-run must refuse.
                         Expect.isError
-                            (Store.MigrateWorkspace(storeDir, oldDir, newDir, false))
+                            (migrate storeDir oldDir newDir false)
                             "live migrate refused while store is open"
 
                         Expect.isError
-                            (Store.MigrateWorkspace(storeDir, oldDir, newDir, true))
+                            (migrate storeDir oldDir newDir true)
                             "dry-run migrate refused while store is open"
 
                         session.id
@@ -674,7 +676,7 @@ let private integrationTests =
                         |> ok
                         |> ignore
 
-                    let plan = Store.MigrateWorkspace(storeDir, oldDir, newDir, false) |> ok
+                    let plan = migrate storeDir oldDir newDir false |> ok
                     Expect.isEmpty plan.sessions "no sessions matched")
 
             testCase "dry-run inspects uncheckpointed WAL privately without creating shm or modifying store files"
@@ -708,7 +710,7 @@ let private integrationTests =
                         session.id
 
                     let before = snapshotDirectory walDir
-                    let dryPlan = Store.MigrateWorkspace(walDir, oldDir, newDir, true) |> ok
+                    let dryPlan = migrate walDir oldDir newDir true |> ok
                     Expect.hasLength dryPlan.sessions 1 "dry-run read session from uncheckpointed WAL"
                     let after = snapshotDirectory walDir
                     Expect.equal after before "dry-run did not create -shm, store.lock, or modify -wal"
@@ -718,7 +720,7 @@ let private integrationTests =
                     let shm = Path.Combine(walDir, "galatea.sqlite-shm")
                     File.CreateSymbolicLink(shm, outside) |> ignore
 
-                    match Store.MigrateWorkspace(walDir, oldDir, newDir, false) with
+                    match migrate walDir oldDir newDir false with
                     | Ok _ -> failtest "live migration accepted a symlinked -shm"
                     | Error reason ->
                         Expect.stringContains reason "regular galatea.sqlite-shm" "rejected -shm explicitly"
@@ -726,14 +728,11 @@ let private integrationTests =
                     Expect.equal (File.ReadAllText outside) "keep" "symlink target untouched"
                     Expect.equal (FileInfo(shm).LinkTarget) outside "symlink left in place"
 
-                    Expect.hasLength
-                        (Store.MigrateWorkspace(walDir, oldDir, newDir, true) |> ok).sessions
-                        1
-                        "dry-run ignores -shm"
+                    Expect.hasLength (migrate walDir oldDir newDir true |> ok).sessions 1 "dry-run ignores -shm"
 
                     File.Delete shm
 
-                    let livePlan = Store.MigrateWorkspace(walDir, oldDir, newDir, false) |> ok
+                    let livePlan = migrate walDir oldDir newDir false |> ok
                     Expect.hasLength livePlan.sessions 1 "live migration updated WAL session"
 
                     use reopened = Store.Open walDir

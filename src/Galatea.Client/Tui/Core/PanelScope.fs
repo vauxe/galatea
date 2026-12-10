@@ -58,4 +58,9 @@ module PanelMeta =
             browsing = true
         }
 
+    let internal covered =
+        { standard with
+            transcriptOverlay = TranscriptOverlay.Cover
+        }
+
 type PanelFocusRequest = { scope: PanelKeyScope; local: string }

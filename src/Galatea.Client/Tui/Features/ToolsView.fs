@@ -289,4 +289,4 @@ module internal ToolsView =
 
             yield! actions
         }
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) hint bindShortcuts
+        |> PanelWidgets.present (PanelHeader.FilterBar header) hint bindShortcuts

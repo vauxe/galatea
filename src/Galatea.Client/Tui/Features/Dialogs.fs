@@ -26,11 +26,8 @@ type BtwState =
     }
 
 module internal Dialogs =
-    let compact = PanelSurface.Dock(Some 7)
-
     let private presentation title hint body =
         {
-            surface = compact
             header = PanelHeader.Title(title, "")
             body = body
             pinnedActions = []
@@ -114,11 +111,6 @@ module internal Dialogs =
             }
 
     module Close =
-        let meta =
-            { PanelMeta.standard with
-                destructive = true
-            }
-
         let focusCandidates = [ "confirm" ]
 
         let view (context: PanelRenderContext<'msg>) (confirm: 'msg) session =
@@ -156,11 +148,6 @@ module internal Dialogs =
                 ]
 
     module Leave =
-        let meta =
-            { PanelMeta.standard with
-                destructive = true
-            }
-
         let focusCandidates = [ "keep"; "stop" ]
 
         let view (context: PanelRenderContext<'msg>) (leave: bool -> 'msg) =
@@ -178,19 +165,16 @@ module internal Dialogs =
                 ]
 
     module Btw =
-        let surface = PanelSurface.Dock None
         let init question = { question = question; answer = None }
         let update (BtwMsg.Answer answer) (state: BtwState) = { state with answer = Some answer }
         let focusCandidates = [ "scroll" ]
 
         let view (state: BtwState) =
-            { presentation
-                  "Side question"
-                  ""
-                  [
-                      yield Ui.wrapped (DisplayText.sanitize true None state.question)
-                      for answer in Option.toList state.answer do
-                          yield Ui.wrapped (DisplayText.sanitize true None answer)
-                  ] with
-                surface = surface
-            }
+            presentation
+                "Side question"
+                ""
+                [
+                    yield Ui.wrapped (DisplayText.sanitize true None state.question)
+                    for answer in Option.toList state.answer do
+                        yield Ui.wrapped (DisplayText.sanitize true None answer)
+                ]

@@ -5,16 +5,6 @@ open Galatea.Protocol
 module internal HubActions =
     open ClientState
 
-    let private notice text =
-        PanelRouter.notify (PanelNotice.Attention text)
-
-    let private send make (state: ClientSnapshot) =
-        if state.connected then
-            let id, next = ClientRequests.requestId state
-            sendPanelRequest RequestContext.Default (make id) next
-        else
-            notice "Reconnect to send." state
-
     let private setConfirmation value =
         PanelRouter.update (ClientPanel.updateSessions (fun browser -> { browser with confirmation = value }))
 
@@ -52,13 +42,8 @@ module internal HubActions =
     let private workspace action browser (panel: ClientPanel) (state: ClientSnapshot) =
         match action with
         | DetailAction.CancelHubConfirmation when (PanelRouter.activeRequest state panel).IsNone ->
-            PanelRouter.applyFocus
-                (PanelOutcome.Focus
-                    {
-                        scope = panel.keyScope
-                        local = HubModel.listKey
-                    })
-                (setConfirmation None state),
+            setConfirmation None state
+            |> PanelRouter.requestFocus (fun _ -> HubModel.listKey),
             []
         | _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
         | DetailAction.ConfirmSessionClose id
@@ -84,36 +69,35 @@ module internal HubActions =
 
             match confirmation with
             | Some _ ->
-                PanelRouter.applyFocus
-                    (PanelOutcome.Focus
-                        {
-                            scope = panel.keyScope
-                            local = HubModel.cancelKey
-                        })
-                    (setConfirmation confirmation state),
+                setConfirmation confirmation state
+                |> PanelRouter.requestFocus (fun _ -> HubModel.cancelKey),
                 []
             | None -> state, []
         | DetailAction.AcceptHubConfirmation ->
             match browser.confirmation with
             | Some(HubConfirmation.CloseSession session) when canClose session state ->
-                send (fun id -> Request.Control(id, ControlRequest.Close session)) state
+                submitPanelRequest (fun id -> Request.Control(id, ControlRequest.Close session)) state
             | Some(HubConfirmation.ApplyWorktree(session, wt, dir)) when applyTarget session state = Some(wt, dir) ->
                 match WorktreeId.tryCreate wt, AbsolutePath.tryCreate dir with
                 | Ok worktree, Ok target when Galatea.App.Common.Utf8.byteCount target.value <= 4096 ->
-                    send (fun id -> Request.Worktree(id, WorktreeRequest.Apply(worktree, target, false))) state
+                    submitPanelRequest
+                        (fun id -> Request.Worktree(id, WorktreeRequest.Apply(worktree, target, false)))
+                        state
                 | _ -> state, []
             | Some(HubConfirmation.ReclaimWorktree(session, wt)) when reclaimable session state = Some wt ->
                 match WorktreeId.tryCreate wt with
-                | Ok worktree -> send (fun id -> Request.Worktree(id, WorktreeRequest.Reclaim worktree)) state
+                | Ok worktree ->
+                    submitPanelRequest (fun id -> Request.Worktree(id, WorktreeRequest.Reclaim worktree)) state
                 | Error _ -> state, []
             | Some(HubConfirmation.DeleteSession(target, force)) when
                 session target state
                 |> Option.exists (fun s -> (s.state <> SessionRunState.Closed) = force)
                 ->
-                send (fun id -> Request.DeleteSession(id, target, force)) state
+                submitPanelRequest (fun id -> Request.DeleteSession(id, target, force)) state
             | Some(HubConfirmation.ForceSubtree target) when (session target state).IsSome ->
-                send (fun id -> Request.DeleteSession(id, target, true)) state
-            | Some _ -> notice "Session details changed. Review the action again." (setConfirmation None state)
+                submitPanelRequest (fun id -> Request.DeleteSession(id, target, true)) state
+            | Some _ ->
+                PanelRouter.attention "Session details changed. Review the action again." (setConfirmation None state)
             | None -> state, []
         | _ -> state, []
 
@@ -129,11 +113,7 @@ module internal HubActions =
                 state = PanelPage.Hub { hub with confirmation = None }
                 notice = Some(PanelNotice.Info message)
             },
-            PanelOutcome.Focus
-                {
-                    scope = panel.keyScope
-                    local = HubModel.listKey
-                }
+            PanelRouter.focusOutcome HubModel.listKey panel
         | _ -> panel, PanelOutcome.Stay
 
     let refuse (problem: ProtocolProblem) (pending: PendingRequest) (panel: ClientPanel) =
@@ -145,19 +125,11 @@ module internal HubActions =
                         confirmation = Some(HubConfirmation.ForceSubtree session)
                     })
                 panel,
-            PanelOutcome.Focus
-                {
-                    scope = panel.keyScope
-                    local = HubModel.cancelKey
-                }
+            PanelRouter.focusOutcome HubModel.cancelKey panel
         | Request.Control(_, ControlRequest.Close _), PanelPage.Hub _
         | Request.Worktree(_, (WorktreeRequest.Apply _ | WorktreeRequest.Reclaim _)), PanelPage.Hub _ ->
             ClientPanel.updateSessions (fun browser -> { browser with confirmation = None }) panel,
-            PanelOutcome.Focus
-                {
-                    scope = panel.keyScope
-                    local = HubModel.listKey
-                }
+            PanelRouter.focusOutcome HubModel.listKey panel
         | _ -> panel, PanelOutcome.Stay
 
     let private querySessions query (state: ClientSnapshot) =

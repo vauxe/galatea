@@ -9,8 +9,7 @@ open Galatea.App.ClientTransitionFixture
 open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
 
-let set field value =
-    apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(field, value)))
+let set = ClientConfigTestFixture.set
 
 let initial () =
     { ClientState.create "/project" "root" with
@@ -56,52 +55,13 @@ let frame width height dispatch (state: ClientSnapshot) =
 let find = ClientPanelScreenTestFixture.find
 let nodes = ClientConfigTestFixture.nodes
 
-let configure (node: Arranged) =
-    let focus =
-        { new IFocusControl with
-            member _.FocusNext() = ()
-            member _.FocusPrevious() = ()
-            member _.FocusVertical _ = ()
-            member _.FocusHorizontal _ = ()
-            member _.Focus _ = ()
-        }
-
-    let bindings = Bindings(focus, node.Bounds)
-
-    match node.Element.Node with
-    | ListBox spec ->
-        bindings.SelectedListIndex <- fun () -> Some spec.Selected
-        bindings.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnActivate spec.Selected), BindingRole.Activate)
-        bindings.Bind(KeyPress.Of Key.Up, ignore)
-    | Button spec -> bindings.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
-    | _ -> ()
-
-    node.Element.Configure |> List.iter (fun configure -> configure bindings)
-    bindings
+let private bindButton _ (bindings: Bindings) activate =
+    bindings.Bind(KeyPress.Of Key.Enter, activate, BindingRole.Activate)
 
 let actionsOnly = ClientConfigTestFixture.actionsOnly
 
-let press key node =
-    let chord = KeyChord.tryParse key |> Option.get
-
-    (configure node).TryFind chord
-    |> Option.defaultWith (fun () -> failtestf "No binding for %s" key)
-    |> fun run -> run ()
-
-let tryPressFocused key focusedKey tree =
-    let chord = KeyChord.tryParse key |> Option.get
-
-    let binding =
-        UiLayout.path (find focusedKey tree).Element.Key tree
-        |> Option.defaultWith (fun () -> failtestf "Missing focused control %s" focusedKey)
-        |> List.rev
-        |> List.tryPick (fun node -> (configure node).TryFind chord)
-
-    match binding with
-    | Some run ->
-        run ()
-        true
-    | None -> false
+let press = ClientPanelScreenTestFixture.press bindButton
+let tryPressFocused = ClientPanelScreenTestFixture.tryPressFocused bindButton
 
 let resolveFocused state =
     let _, tree = frame 110 40 ignore state
@@ -204,16 +164,7 @@ let clickAt column row tree state =
 
     let bounds = node.Bounds
 
-    let focus =
-        { new IFocusControl with
-            member _.FocusNext() = ()
-            member _.FocusPrevious() = ()
-            member _.FocusVertical _ = ()
-            member _.FocusHorizontal _ = ()
-            member _.Focus _ = ()
-        }
-
-    let bindings = Bindings(focus, bounds)
+    let bindings = Bindings(ClientPanelScreenTestFixture.ignoreFocus, bounds)
 
     let interaction =
         { state.interaction.terminal with

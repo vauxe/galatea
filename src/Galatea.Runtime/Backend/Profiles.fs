@@ -62,6 +62,15 @@ module internal PresetFiles =
             return folder, path
         }
 
+    let delete target unavailable data (name: ProfileName) =
+        guard (fun () ->
+            result {
+                let! _, path = target data name
+                do! check (File.Exists path) unavailable
+                File.Delete path
+                return name.value
+            })
+
     let names extension directory =
         if Directory.Exists directory then
             Directory.EnumerateFiles(directory, "*" + extension)
@@ -245,7 +254,6 @@ module internal Profiles =
 
     let private folder = PresetFiles.folder "profiles"
     let private target = PresetFiles.target "profiles" ".md"
-    let private guard body = PresetFiles.guard body
 
     let private names dir =
         PresetFiles.names ".md" dir
@@ -254,7 +262,7 @@ module internal Profiles =
         |> Seq.toList
 
     let list data =
-        guard (fun () ->
+        PresetFiles.guard (fun () ->
             result {
                 let! folder = folder data
                 let names = names folder
@@ -263,7 +271,7 @@ module internal Profiles =
             })
 
     let getNamed data (name: ProfileName) =
-        guard (fun () ->
+        PresetFiles.guard (fun () ->
             result {
                 let! _, path = target data name
                 do! check (File.Exists path) "Profile is unavailable."
@@ -275,7 +283,7 @@ module internal Profiles =
         ProfileName.tryCreate name |> Result.bind (getNamed data)
 
     let save data profile =
-        guard (fun () ->
+        PresetFiles.guard (fun () ->
             result {
                 let! profile = CollaborationChecks.profile profile
                 let! name = ProfileName.tryCreate profile.name
@@ -290,11 +298,5 @@ module internal Profiles =
                 return profile
             })
 
-    let delete data (name: ProfileName) =
-        guard (fun () ->
-            result {
-                let! _, path = target data name
-                do! check (File.Exists path) "Profile is unavailable."
-                File.Delete path
-                return name.value
-            })
+    let delete data name =
+        PresetFiles.delete target "Profile is unavailable." data name

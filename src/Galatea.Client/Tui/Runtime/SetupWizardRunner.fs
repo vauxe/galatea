@@ -256,9 +256,11 @@ module internal SetupWizardRunner =
                     })
             | Effect.Download(id, release) ->
                 cancellable (guidKey id) (fun token ->
-                    let progress value =
+                    let progress (value: CompanionDownloadProgress) =
                         token.ThrowIfCancellationRequested()
-                        tryPost (fun () -> dispatch (Msg.DownloadProgress(id, value))) |> ignore
+
+                        tryPost (fun () -> dispatch (Msg.DownloadProgress(id, value.DownloadedBytes)))
+                        |> ignore
 
                     task {
                         try

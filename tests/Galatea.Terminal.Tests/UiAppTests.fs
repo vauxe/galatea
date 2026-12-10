@@ -91,6 +91,20 @@ type private Sample() =
     member val Dialog = false with get, set
     member val Dismissed = 0 with get, set
 
+let private editorSpec editor onChange : EditSpec =
+    {
+        Editor = editor
+        OnChange = onChange
+        Prompt = ""
+        PromptStyle = Style.Default
+        Placeholder = ""
+        ShowPlaceholderWhenFocused = false
+        Wrap = false
+        Multiline = false
+        MinimumRows = 1
+        MaximumRows = 1
+    }
+
 let private view (sample: Sample) () =
     let navigation (bindings: Bindings) =
         bindings.Bind("Tab", bindings.Focus.FocusNext)
@@ -101,16 +115,11 @@ let private view (sample: Sample) () =
             [
                 Ui.text "Title"
                 Ui.editor
-                    {
-                        Editor = sample.Editor
-                        OnChange = fun editor -> sample.Editor <- editor
+                    { editorSpec sample.Editor (fun editor -> sample.Editor <- editor) with
                         Prompt = "> "
-                        PromptStyle = Style.Default
-                        ShowPlaceholderWhenFocused = false
                         Placeholder = "Type here"
                         Wrap = true
                         Multiline = true
-                        MinimumRows = 1
                         MaximumRows = 3
                     }
                 |> Ui.key "editor"
@@ -159,31 +168,27 @@ let private view (sample: Sample) () =
 
     Ui.layers layers |> Ui.bind navigation
 
-let private start (device: TestTerminalDevice) (sample: Sample) =
+let private observeView device view =
     let commitFrame, waitForFrame = observeScreen device
+    UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame), waitForFrame
 
-    let app =
-        UiApp(device, (fun () -> UiFrame.Plain(view sample ())), frameCommitted = commitFrame)
-
-    let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-    let running = app.RunAsync cancellation.Token
-    app, running, cancellation, waitForFrame
-
-let private finish (app: UiApp) (running: Task) (cancellation: CancellationTokenSource) =
+let private withRunning (app: UiApp) (running: Task) (cancellation: CancellationTokenSource) exercise =
     task {
         use _owned = cancellation
-        app.Stop()
 
-        let! awaited3 =
-            Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-        if not (awaited3) then
-            failtest "The loop did not stop."
-
+        return!
+            withAsyncCleanup exercise (fun () ->
+                task {
+                    app.Stop()
+                    let! stopped = TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
+                    Expect.isTrue stopped "loop stops"
+                })
     }
 
-let private withRunning app running cancellation action =
-    withAsyncCleanup action (fun () -> finish app running cancellation)
+let private runApp (seconds: float) (app: UiApp) exercise =
+    let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds seconds)
+    let running = app.RunAsync cancellation.Token
+    withRunning app running cancellation (fun () -> exercise cancellation.Token)
 
 type private FaultingDevice
     (
@@ -649,7 +654,6 @@ let tests =
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(24, 5)
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             use updated = new SemaphoreSlim(0)
                             let commitFrame, waitForFrame = observeScreen device
                             let mutable label = "Before"
@@ -681,10 +685,9 @@ let tests =
                                 )
 
                             composition <- fun () -> app.CompositionSequence
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 5. app (fun token ->
                                     task {
                                         let! _ = waitForFrame "Before"
                                         let initial = Volatile.Read(&layouts)
@@ -696,12 +699,12 @@ let tests =
                                             1
                                             "input and render share one layout"
 
-                                        do! updated.WaitAsync cancellation.Token
+                                        do! updated.WaitAsync token
 
                                         let move x y =
                                             task {
                                                 device.Push(sprintf "[<35;%d;%dM" x y)
-                                                do! updated.WaitAsync cancellation.Token
+                                                do! updated.WaitAsync token
                                             }
 
                                         let beforeHover = app.CompositionSequence
@@ -715,7 +718,7 @@ let tests =
                                         let hoveredLayouts = Volatile.Read(&layouts)
                                         do! move 2 1
                                         device.Push "\u001bOR"
-                                        let! layoutsAtKey, within = observed.Task.WaitAsync cancellation.Token
+                                        let! layoutsAtKey, within = observed.Task.WaitAsync token
                                         Expect.equal within entered "moving inside the button did not compose a frame"
 
                                         Expect.equal
@@ -723,7 +726,7 @@ let tests =
                                             hoveredLayouts
                                             "the next key reused the cached layout"
 
-                                        do! updated.WaitAsync cancellation.Token
+                                        do! updated.WaitAsync token
                                         let beforeSecond = app.CompositionSequence
                                         do! move 2 2
 
@@ -740,17 +743,8 @@ let tests =
 
                         let arrange prompt =
                             Ui.editor
-                                {
-                                    Editor = editor
-                                    OnChange = fun next -> editor <- next
+                                { editorSpec editor (fun next -> editor <- next) with
                                     Prompt = prompt
-                                    PromptStyle = Style.Default
-                                    ShowPlaceholderWhenFocused = false
-                                    Placeholder = ""
-                                    Wrap = false
-                                    Multiline = false
-                                    MinimumRows = 1
-                                    MaximumRows = 1
                                 }
                             |> Ui.key "editor"
                             |> fun element -> UiLayout.arrange UiViewState.Empty "editor" element bounds bounds
@@ -1465,62 +1459,50 @@ let tests =
                                 )
 
                             use posted = new ManualResetEventSlim(false)
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitScreen device "0"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitScreen device "0"
 
-                                            let observation =
-                                                onDedicatedThread (fun () ->
-                                                    try
-                                                        Expect.isTrue
-                                                            (composing.Wait(TimeSpan.FromSeconds 3.))
-                                                            "before-frame reached"
+                                        let observation =
+                                            onDedicatedThread (fun () ->
+                                                try
+                                                    Expect.isTrue
+                                                        (composing.Wait(TimeSpan.FromSeconds 3.))
+                                                        "before-frame reached"
 
-                                                        Expect.isSome
-                                                            (app.Bounds "value")
-                                                            "display queries complete while composition is paused"
-                                                    finally
-                                                        observed.Set())
+                                                    Expect.isSome
+                                                        (app.Bounds "value")
+                                                        "display queries complete while composition is paused"
+                                                finally
+                                                    observed.Set())
 
-                                            app.Post(fun () ->
-                                                for value in 1..100 do
-                                                    Volatile.Write(&latest, value)
-                                                    app.Invalidate()
+                                        app.Post(fun () ->
+                                            for value in 1..100 do
+                                                Volatile.Write(&latest, value)
+                                                app.Invalidate()
 
-                                                Expect.equal consumed 0 "notifications do not eagerly consume updates"
-                                                posted.Set())
+                                            Expect.equal consumed 0 "notifications do not eagerly consume updates"
+                                            posted.Set())
 
-                                            let! awaited19 =
-                                                Galatea.TestSupport.TestWait.ForSignal(
-                                                    posted.WaitHandle,
-                                                    TimeSpan.FromSeconds 2.
-                                                )
+                                        let! awaited19 =
+                                            Galatea.TestSupport.TestWait.ForSignal(
+                                                posted.WaitHandle,
+                                                TimeSpan.FromSeconds 2.
+                                            )
 
-                                            Expect.isTrue (awaited19) "updates reach the UI loop"
-                                            do! observation
-                                            do! waitScreen device "100"
-                                            let! redrew = TestWait.ForTask(extraFrame.Task, 150)
-                                            Expect.isFalse redrew "idle output does not call the hook"
+                                        Expect.isTrue (awaited19) "updates reach the UI loop"
+                                        do! observation
+                                        do! waitScreen device "100"
+                                        let! redrew = TestWait.ForTask(extraFrame.Task, 150)
+                                        Expect.isFalse redrew "idle output does not call the hook"
 
-                                            Expect.equal
-                                                (Volatile.Read(&callbacks))
-                                                2
-                                                "one scheduled frame consumes all pending updates"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited22 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited22) "loop stops"
-                                        }))
+                                        Expect.equal
+                                            (Volatile.Read(&callbacks))
+                                            2
+                                            "one scheduled frame consumes all pending updates"
+                                    })
                         }
 
                     testCaseTask "frame interval validates bounds and zero remains idle without changes"
@@ -1596,27 +1578,15 @@ let tests =
                             let mutable label = "before"
                             let app = UiApp(device, (fun () -> UiFrame.Plain(Ui.text label)))
                             app.Invalidate()
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitScreen device "before"
-                                            label <- "after"
-                                            app.Invalidate()
-                                            return! waitScreen device "after"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited29 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited29) "loop stops"
-                                        }))
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitScreen device "before"
+                                        label <- "after"
+                                        app.Invalidate()
+                                        return! waitScreen device "after"
+                                    })
                         }
 
                     testCaseTask "vertical editor movement keeps a cell column across short rows and reaches draft ends"
@@ -1627,16 +1597,9 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange = fun next -> editor <- next
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec editor (fun next -> editor <- next) with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
                                         MaximumRows = 3
                                     }
                                 |> Ui.key "editor"
@@ -1692,52 +1655,33 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange = fun next -> editor <- next
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec editor (fun next -> editor <- next) with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
                                         MaximumRows = 4
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 4
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitScreen device "a中"
-                                            device.Push "\u001b[B"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitScreen device "a中"
+                                        device.Push "\u001b[B"
 
-                                            do!
-                                                waitUntil "down to the same cell column after soft wrap" (fun () ->
-                                                    editor.Cursor = 7)
+                                        do!
+                                            waitUntil "down to the same cell column after soft wrap" (fun () ->
+                                                editor.Cursor = 7)
 
-                                            device.Push "\u001b[A"
+                                        device.Push "\u001b[A"
 
-                                            return!
-                                                waitUntil "up to the boundary after the wide grapheme" (fun () ->
-                                                    editor.Cursor = 2)
+                                        return!
+                                            waitUntil "up to the boundary after the wide grapheme" (fun () ->
+                                                editor.Cursor = 2)
 
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited47 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited47) "loop stops"
-                                        }))
+                                    })
                         }
 
                     testCaseTask "the runtime probes, draws, edits, and places the terminal cursor for input methods"
@@ -1747,10 +1691,10 @@ let tests =
                                 TestTerminalDevice(40, 10, background = (30uy, 37uy, 46uy), keyboard = true)
 
                             let sample = Sample()
-                            let app, running, cancellation, _ = start device sample
+                            let app, _ = observeView device (view sample)
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
 
@@ -1841,13 +1785,10 @@ let tests =
                             focusedKey <- fun () -> app.FocusedKey
                             focusNext <- app.FocusNext
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 5. app (fun token ->
                                     task {
-                                        let! screen, key = firstFrame.Task.WaitAsync cancellation.Token
+                                        let! screen, key = firstFrame.Task.WaitAsync token
 
                                         Expect.stringContains
                                             screen
@@ -1884,11 +1825,9 @@ let tests =
                                 TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             use release = new ManualResetEventSlim()
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 5. app (fun token ->
                                     task {
                                         let! _ = waitForFrame "one"
 
@@ -1896,9 +1835,9 @@ let tests =
                                             app.Post(fun () ->
                                                 state <- { state with FocusedKey = "two" }
                                                 inside.SetResult(app.FocusedKey)
-                                                release.Wait cancellation.Token)
+                                                release.Wait token)
 
-                                            let! key = inside.Task.WaitAsync cancellation.Token
+                                            let! key = inside.Task.WaitAsync token
                                             Expect.equal key "two" "the loop reads the current interaction owner"
 
                                             Expect.equal
@@ -1938,12 +1877,7 @@ let tests =
                                             state <- next)
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
-                            do!
-                                withAsyncCleanup (fun () -> waitScreen device "> ") (fun () ->
-                                    finish app running cancellation)
+                            do! runApp 5. app (fun _ -> waitScreen device "> ")
 
                             let target = app.FocusedTarget |> Option.get
 
@@ -1958,10 +1892,10 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
-                            let app, running, cancellation, _ = start device sample
+                            let app, _ = observeView device (view sample)
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "[OK]"
                                         device.Push "\t"
@@ -2033,11 +1967,8 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 8. app (fun _ ->
                                     task {
                                         let! _ = waitForFrame "[Help]"
                                         Expect.equal app.FocusedKey "first" "initial focus"
@@ -2106,11 +2037,9 @@ let tests =
                                 |> checkpoint.Bind
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 10. app (fun _ ->
                                     task {
                                         do! waitScreen device "[Bottom]"
                                         app.Focus "list"
@@ -2161,34 +2090,30 @@ let tests =
                                 |> checkpoint.Bind
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
-                                            do! checkpoint.Push "a\u001b[32;2ub\u001b[32;1uc\u001b[32;5u\u001b[32;3u"
+                                runApp 10. app (fun _ ->
+                                    task {
+                                        do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
+                                        do! checkpoint.Push "a\u001b[32;2ub\u001b[32;1uc\u001b[32;5u\u001b[32;3u"
 
-                                            Expect.equal
-                                                sample.Editor.Text
-                                                "a b c"
-                                                "only plain and shifted spaces insert text"
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "a b c"
+                                            "only plain and shifted spaces insert text"
 
-                                            app.Post(fun () -> bound <- true)
-                                            do! checkpoint.Push "\u001b[32;2u"
-                                            Expect.equal activations 1 "explicit Shift Space binding takes precedence"
-                                            Expect.equal sample.Editor.Text "a b c" "bound Space is consumed"
-                                            app.Post(fun () -> bound <- false)
-                                            do! checkpoint.Push "\t\u001b[32;1u"
+                                        app.Post(fun () -> bound <- true)
+                                        do! checkpoint.Push "\u001b[32;2u"
+                                        Expect.equal activations 1 "explicit Shift Space binding takes precedence"
+                                        Expect.equal sample.Editor.Text "a b c" "bound Space is consumed"
+                                        app.Post(fun () -> bound <- false)
+                                        do! checkpoint.Push "\t\u001b[32;1u"
 
-                                            Expect.equal
-                                                (List.ofSeq sample.Activated)
-                                                [ "ok" ]
-                                                "Space still activates a button"
-                                        })
-                                    (fun () -> finish app running cancellation)
+                                        Expect.equal
+                                            (List.ofSeq sample.Activated)
+                                            [ "ok" ]
+                                            "Space still activates a button"
+                                    })
                         }
 
                     testCaseTask "typed runs commit together and a bound character redirects the remaining batch"
@@ -2202,17 +2127,9 @@ let tests =
 
                             let editor key value change =
                                 Ui.editor
-                                    {
-                                        Editor = value
-                                        OnChange = change
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec value change with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key key
                                 |> Ui.fixedHeight 1
@@ -2231,39 +2148,23 @@ let tests =
                                     ]
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitUntil "first editor focus" (fun () -> app.FocusedKey = "first")
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitUntil "first editor focus" (fun () -> app.FocusedKey = "first")
 
-                                            device.Push "abxCD"
+                                        device.Push "abxCD"
 
-                                            do! waitUntil "batch routed across focus" (fun () -> second.Text = "CD")
+                                        do! waitUntil "batch routed across focus" (fun () -> second.Text = "CD")
 
-                                            Expect.equal first.Text "ab" "bound x does not enter the first editor"
-                                            Expect.equal firstChanges 1 "adjacent text uses one editor commit"
+                                        Expect.equal first.Text "ab" "bound x does not enter the first editor"
+                                        Expect.equal firstChanges 1 "adjacent text uses one editor commit"
 
-                                            Expect.equal
-                                                secondChanges
-                                                1
-                                                "remaining adjacent text uses one editor commit"
+                                        Expect.equal secondChanges 1 "remaining adjacent text uses one editor commit"
 
-                                            return
-                                                Expect.equal (first.Undo().Text) "" "bulk typing stays one undo step"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited63 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited63) "loop stops"
-                                        }))
+                                        return Expect.equal (first.Undo().Text) "" "bulk typing stays one undo step"
+                                    })
                         }
 
                     testCaseTask "custom text handlers still receive individual graphemes"
@@ -2274,17 +2175,9 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = TextEditor()
-                                        OnChange = ignore
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec (TextEditor()) ignore with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.bind (fun bindings ->
@@ -2294,34 +2187,22 @@ let tests =
                                             true))
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
-                                            device.Push "a中b"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
+                                        device.Push "a中b"
 
-                                            do! waitUntil "individual text callbacks" (fun () -> received.Count = 3)
+                                        do! waitUntil "individual text callbacks" (fun () -> received.Count = 3)
 
 
-                                            return
-                                                Expect.equal
-                                                    (received.ToArray())
-                                                    [| "a"; "中"; "b" |]
-                                                    "overriding Text disables bulk insertion"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited66 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited66) "loop stops"
-                                        }))
+                                        return
+                                            Expect.equal
+                                                (received.ToArray())
+                                                [| "a"; "中"; "b" |]
+                                                "overriding Text disables bulk insertion"
+                                    })
                         }
 
                     testCaseTask "large raw text uses bounded commits and one undo step"
@@ -2333,61 +2214,43 @@ let tests =
                             let mutable changes = 0
 
                             let view () =
+                                let change next =
+                                    editor <- next
+                                    changes <- changes + 1
+
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange =
-                                            fun next ->
-                                                editor <- next
-                                                changes <- changes + 1
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec editor change with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
                                         MaximumRows = 2
                                     }
                                 |> Ui.key "editor"
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
-                                            device.Push input
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
+                                        device.Push input
 
-                                            do!
-                                                waitUntil "large raw input committed" (fun () ->
-                                                    editor.Length = input.Length)
+                                        do!
+                                            waitUntil "large raw input committed" (fun () ->
+                                                editor.Length = input.Length)
 
-                                            Expect.equal editor.Text input "all input is retained in order"
+                                        Expect.equal editor.Text input "all input is retained in order"
 
+                                        Expect.equal
+                                            changes
+                                            4
+                                            "four bounded text commits replace grapheme-by-grapheme commits"
+
+                                        return
                                             Expect.equal
-                                                changes
-                                                4
-                                                "four bounded text commits replace grapheme-by-grapheme commits"
-
-                                            return
-                                                Expect.equal
-                                                    (editor.Undo().Text)
-                                                    ""
-                                                    "chunk boundaries retain typing undo coalescing"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited69 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited69) "loop stops"
-                                        }))
+                                                (editor.Undo().Text)
+                                                ""
+                                                "chunk boundaries retain typing undo coalescing"
+                                    })
                         }
 
                     testCaseTask "self-posting work presents intermediate frames"
@@ -2416,39 +2279,26 @@ let tests =
                                 completed.TrySetResult() |> ignore
 
                         task {
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do! waitScreen device "count=000000"
-                                            app.Post work
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        do! waitScreen device "count=000000"
+                                        app.Post work
 
-                                            let! awaited72 =
-                                                Galatea.TestSupport.TestWait.ForTask(
-                                                    completed.Task,
-                                                    TimeSpan.FromSeconds 5.
-                                                )
+                                        let! awaited72 =
+                                            Galatea.TestSupport.TestWait.ForTask(
+                                                completed.Task,
+                                                TimeSpan.FromSeconds 5.
+                                            )
 
-                                            Expect.isTrue (awaited72) "queued work completes"
-                                            do! waitScreen device "count=000256"
+                                        Expect.isTrue (awaited72) "queued work completes"
+                                        do! waitScreen device "count=000256"
 
-                                            return
-                                                Expect.isTrue
-                                                    sawIntermediate.Value
-                                                    "rendering proceeds while later work is queued"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited74 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited74) "loop stops"
-                                        }))
+                                        return
+                                            Expect.isTrue
+                                                sawIntermediate.Value
+                                                "rendering proceeds while later work is queued"
+                                    })
                         }
 
                     testCaseTask "input backpressure stops device reads and cancellation releases admission"
@@ -2473,17 +2323,10 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = TextEditor()
-                                        OnChange = ignore
+                                    { editorSpec (TextEditor()) ignore with
                                         Prompt = "ready"
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key "input"
                                 |> Ui.bind (fun bindings ->
@@ -3186,7 +3029,9 @@ let tests =
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(40, 10)
-                            let app, running, cancellation, _ = start device (Sample())
+                            let app, _ = observeView device (view (Sample()))
+                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+                            let running = app.RunAsync cancellation.Token
 
                             let! observed =
                                 task {
@@ -3219,10 +3064,10 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
-                            let app, running, cancellation, waitForFrame = start device sample
+                            let app, waitForFrame = observeView device (view sample)
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         let! rows = waitForFrame "[OK]"
                                         let okRow = rows |> Array.findIndex (fun row -> row.StartsWith "[OK]")
@@ -3284,53 +3129,47 @@ let tests =
                                 )
 
                             app.Focus "back"
-                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "[Back]"
+                                runApp 30. app (fun token ->
+                                    task {
+                                        let! _ = waitForFrame "[Back]"
 
-                                            Expect.isFalse
-                                                (device.Contains "[Bottom]")
-                                                "bottom starts outside the viewport"
+                                        Expect.isFalse
+                                            (device.Contains "[Bottom]")
+                                            "bottom starts outside the viewport"
 
-                                            device.Push "\u001b[<65;2;2M\u001b[<65;2;2M"
-                                            let! _ = waitForFrame "[Bottom]"
-                                            Expect.equal app.FocusedKey "back" "wheel does not change focus"
+                                        device.Push "\u001b[<65;2;2M\u001b[<65;2;2M"
+                                        let! _ = waitForFrame "[Bottom]"
+                                        Expect.equal app.FocusedKey "back" "wheel does not change focus"
 
-                                            Expect.isFalse
-                                                (device.Contains "[Back]")
-                                                "manual scroll can hide focused control"
+                                        Expect.isFalse
+                                            (device.Contains "[Back]")
+                                            "manual scroll can hide focused control"
 
-                                            Expect.isTrue
-                                                (device.Contains "Footer")
-                                                "scrolling stays inside the viewport"
+                                        Expect.isTrue (device.Contains "Footer") "scrolling stays inside the viewport"
 
-                                            app.Post(fun () -> waiting <- true)
+                                        app.Post(fun () -> waiting <- true)
 
-                                            do! redrawn.Task.WaitAsync(cancellation.Token)
+                                        do! redrawn.Task.WaitAsync(token)
 
-                                            Expect.isTrue
-                                                (device.Contains "[Bottom]")
-                                                "another frame retains the wheel offset"
+                                        Expect.isTrue
+                                            (device.Contains "[Bottom]")
+                                            "another frame retains the wheel offset"
 
-                                            device.Push "\t"
+                                        device.Push "\t"
 
-                                            do! waitUntil "Tab focuses bottom" (fun () -> app.FocusedKey = "bottom")
+                                        do! waitUntil "Tab focuses bottom" (fun () -> app.FocusedKey = "bottom")
 
-                                            device.Push "\u001b[Z"
-                                            let! _ = waitForFrame "[Back]"
+                                        device.Push "\u001b[Z"
+                                        let! _ = waitForFrame "[Back]"
 
-                                            return
-                                                Expect.equal
-                                                    app.FocusedKey
-                                                    "back"
-                                                    "reverse Tab returns to the first control"
-                                        })
-                                    (fun () -> task { return! finish app running cancellation }))
+                                        return
+                                            Expect.equal
+                                                app.FocusedKey
+                                                "back"
+                                                "reverse Tab returns to the first control"
+                                    })
                         }
 
                     testCaseTask "a modal layer takes keys and dismisses on an outside click"
@@ -3349,11 +3188,8 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         let! _ = waitForFrame "[Close]"
                                         Expect.equal app.FocusedKey "close" "focus is inside the modal layer"
@@ -3416,104 +3252,91 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "> "
-                                            do! checkpoint.Push "ab\u001b[200~中é word\u001b[201~"
-                                            Expect.equal sample.Editor.Text "ab中é word" "typed and pasted input"
-                                            let! masked = waitForFrame "> •••••••••"
+                                runApp 10. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "> "
+                                        do! checkpoint.Push "ab\u001b[200~中é word\u001b[201~"
+                                        Expect.equal sample.Editor.Text "ab中é word" "typed and pasted input"
+                                        let! masked = waitForFrame "> •••••••••"
 
-                                            Expect.isFalse
-                                                (masked |> Array.exists (fun line -> line.Contains "word"))
-                                                "screen stays masked"
+                                        Expect.isFalse
+                                            (masked |> Array.exists (fun line -> line.Contains "word"))
+                                            "screen stays masked"
 
-                                            do! checkpoint.Push "\u0007"
-                                            Expect.equal externalEdits 0 "Ctrl+G stays inside the masked editor"
+                                        do! checkpoint.Push "\u0007"
+                                        Expect.equal externalEdits 0 "Ctrl+G stays inside the masked editor"
 
-                                            do! checkpoint.Push "\u0017"
-                                            Expect.equal sample.Editor.Text "ab中é " "Ctrl+W removes the last word"
-                                            do! checkpoint.Push "\u001f"
+                                        do! checkpoint.Push "\u0017"
+                                        Expect.equal sample.Editor.Text "ab中é " "Ctrl+W removes the last word"
+                                        do! checkpoint.Push "\u001f"
 
-                                            Expect.equal
-                                                sample.Editor.Text
-                                                "ab中é "
-                                                "Ctrl+_ cannot restore the deleted word"
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "ab中é "
+                                            "Ctrl+_ cannot restore the deleted word"
 
-                                            Expect.equal
-                                                (sample.Editor.Undo().Text)
-                                                sample.Editor.Text
-                                                "history is empty"
+                                        Expect.equal (sample.Editor.Undo().Text) sample.Editor.Text "history is empty"
 
-                                            let replaced =
-                                                sample.Editor.MoveDocumentStart().MoveDocumentEnd(true).Insert
-                                                    "replacement"
-
-                                            Expect.equal
-                                                (replaced.Undo().Text)
+                                        let replaced =
+                                            sample.Editor.MoveDocumentStart().MoveDocumentEnd(true).Insert
                                                 "replacement"
-                                                "replacement has no undo history"
 
-                                            do! checkpoint.Push "word"
+                                        Expect.equal
+                                            (replaced.Undo().Text)
+                                            "replacement"
+                                            "replacement has no undo history"
 
-                                            do! checkpoint.Push "\u001b[H\u001b[3~"
+                                        do! checkpoint.Push "word"
 
-                                            Expect.equal
-                                                sample.Editor.Text
-                                                "b中é word"
-                                                "Home and Delete remove the first grapheme"
+                                        do! checkpoint.Push "\u001b[H\u001b[3~"
 
-                                            do! checkpoint.Push "a\u001b[F\u001b[D\u007f"
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "b中é word"
+                                            "Home and Delete remove the first grapheme"
 
-                                            Expect.equal
-                                                sample.Editor.Text
-                                                "ab中é wod"
-                                                "End, Left and Backspace edit at the cursor"
+                                        do! checkpoint.Push "a\u001b[F\u001b[D\u007f"
 
-                                            do! checkpoint.Push "\u0015"
-                                            Expect.equal sample.Editor.Text "d" "Ctrl+U removes text before the cursor"
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "ab中é wod"
+                                            "End, Left and Backspace edit at the cursor"
 
-                                            let! _ = waitForFrame "> • "
+                                        do! checkpoint.Push "\u0015"
+                                        Expect.equal sample.Editor.Text "d" "Ctrl+U removes text before the cursor"
 
-                                            do! checkpoint.Push "\u001f"
-                                            Expect.equal sample.Editor.Text "d" "line deletion cannot be undone"
-                                            do! checkpoint.Push "\u001b[Hab中é wo"
-                                            let! rows = waitForFrame "> ••••••••"
-                                            let row = rows |> Array.findIndex (fun line -> line.Contains "> ••••••••")
-                                            let firstGlyph = rows[row].IndexOf('•') + 1
+                                        let! _ = waitForFrame "> • "
 
-                                            let mouse code ending offset =
-                                                sprintf
-                                                    "\u001b[<%d;%d;%d%c"
-                                                    code
-                                                    (firstGlyph + offset)
-                                                    (row + 1)
-                                                    ending
+                                        do! checkpoint.Push "\u001f"
+                                        Expect.equal sample.Editor.Text "d" "line deletion cannot be undone"
+                                        do! checkpoint.Push "\u001b[Hab中é wo"
+                                        let! rows = waitForFrame "> ••••••••"
+                                        let row = rows |> Array.findIndex (fun line -> line.Contains "> ••••••••")
+                                        let firstGlyph = rows[row].IndexOf('•') + 1
 
-                                            do! checkpoint.Push(mouse 0 'M' 2 + mouse 32 'M' 4 + mouse 0 'm' 4)
+                                        let mouse code ending offset =
+                                            sprintf "\u001b[<%d;%d;%d%c" code (firstGlyph + offset) (row + 1) ending
 
-                                            Expect.equal
-                                                sample.Editor.SelectedText
-                                                "中é"
-                                                "pointer uses grapheme-width-one offsets"
+                                        do! checkpoint.Push(mouse 0 'M' 2 + mouse 32 'M' 4 + mouse 0 'm' 4)
 
-                                            Expect.isEmpty copied "drag did not copy underlying text"
+                                        Expect.equal
+                                            sample.Editor.SelectedText
+                                            "中é"
+                                            "pointer uses grapheme-width-one offsets"
 
-                                            let click = mouse 0 'M' 6 + mouse 0 'm' 6
-                                            do! checkpoint.Push(click + click)
+                                        Expect.isEmpty copied "drag did not copy underlying text"
 
-                                            Expect.equal
-                                                sample.Editor.SelectedText
-                                                "wod"
-                                                "double click still selects a word"
+                                        let click = mouse 0 'M' 6 + mouse 0 'm' 6
+                                        do! checkpoint.Push(click + click)
 
-                                            Expect.isEmpty copied "double click did not copy underlying text"
-                                        })
-                                    (fun () -> task { return! finish app running cancellation })
+                                        Expect.equal
+                                            sample.Editor.SelectedText
+                                            "wod"
+                                            "double click still selects a word"
+
+                                        Expect.isEmpty copied "double click did not copy underlying text"
+                                    })
                         }
 
                     testCaseTask "dragging selects editor text and the loop can run again with state kept"
@@ -3522,10 +3345,10 @@ let tests =
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
                             sample.Editor <- sample.Editor.Insert "hello world"
-                            let app, running, cancellation, waitForFrame = start device sample
+                            let app, waitForFrame = observeView device (view sample)
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         let! _ = waitForFrame "> hello world"
                                         device.Push "\u001b[<0;3;2M\u001b[<32;8;2M\u001b[<0;8;2m"
@@ -3534,11 +3357,8 @@ let tests =
                                         do! waitUntil "focus moved" (fun () -> app.FocusedKey = "ok")
                                     })
 
-                            let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                            let again = app.RunAsync cancellation.Token
-
                             do!
-                                withRunning app again cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
 
                                         do!
@@ -3708,10 +3528,10 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
-                            let app, running, cancellation, _ = start device sample
+                            let app, _ = observeView device (view sample)
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
                                         let bytes = Text.Encoding.UTF8.GetBytes "中"
@@ -3726,10 +3546,10 @@ let tests =
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(40, 10)
-                            let app, running, cancellation, _ = start device (Sample())
+                            let app, _ = observeView device (view (Sample()))
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
 
@@ -3756,10 +3576,10 @@ let tests =
                             let device =
                                 TestTerminalDevice(40, 10, background = (10uy, 20uy, 30uy), colorUpdateSetting = 1)
 
-                            let app, running, cancellation, _ = start device (Sample())
+                            let app, _ = observeView device (view (Sample()))
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
 
@@ -3820,11 +3640,8 @@ let tests =
                                     capabilitiesChanged = (fun caps -> theme <- themeFor caps)
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 5. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
 
@@ -3862,10 +3679,10 @@ let tests =
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(40, 10, colorUpdates = true)
-                            let app, running, cancellation, _ = start device (Sample())
+                            let app, _ = observeView device (view (Sample()))
 
                             do!
-                                withRunning app running cancellation (fun () ->
+                                runApp 30. app (fun _ ->
                                     task {
                                         do! waitScreen device "> "
 
@@ -3930,12 +3747,7 @@ let tests =
                                             })
                                     )
 
-                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                                let running = app.RunAsync cancellation.Token
-
-                                do!
-                                    withRunning app running cancellation (fun () ->
-                                        task { do! waitScreen device "ready" })
+                                do! runApp 5. app (fun _ -> waitScreen device "ready")
 
                                 Expect.equal (device.Output.Contains "\u001b]12;#010203") managed "frame submission"
                                 Expect.equal (device.Output.Contains "\u001b]112\u001b\\") managed "conditional cleanup"
@@ -3966,10 +3778,7 @@ let tests =
                                             })
                                     )
 
-                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                                let running = app.RunAsync cancellation.Token
-
-                                let exercise () =
+                                let exercise _ =
                                     task {
                                         do! waitUntil "custom cursor written" (fun () -> count setCursor = 1)
 
@@ -3993,9 +3802,7 @@ let tests =
                                         do! waitUntil "Plain restores the cursor" (fun () -> count resetCursor = resets)
                                     }
 
-                                do!
-                                    Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
-                                        finish app running cancellation)
+                                do! runApp 10. app exercise
 
                                 Expect.equal (count resetCursor) (if suspend then 2 else 1) "no extra reset on stop"
                         }
@@ -4016,11 +3823,9 @@ let tests =
                                        |> String.concat "")
 
                                 (device :> ITerminalDevice).Write(initial, CancellationToken.None)
-                                let app, running, cancellation, _ = start device (Sample())
+                                let app, _ = observeView device (view (Sample()))
 
-                                do!
-                                    withRunning app running cancellation (fun () ->
-                                        task { do! waitScreen device "Title" })
+                                do! runApp 30. app (fun _ -> task { do! waitScreen device "Title" })
 
                                 for mode in modes do
                                     Expect.equal
@@ -4039,8 +3844,8 @@ let tests =
                             (device :> ITerminalDevice)
                                 .Write("\u001b[?25l\u001b[?1003h\u001b[?2004h", CancellationToken.None)
 
-                            let app, running, cancellation, _ = start device (Sample())
-                            do! withRunning app running cancellation (fun () -> task { do! waitScreen device "Title" })
+                            let app, _ = observeView device (view (Sample()))
+                            do! runApp 30. app (fun _ -> task { do! waitScreen device "Title" })
 
                             Expect.isFalse
                                 (device.Read _.CursorVisible)
@@ -4065,54 +3870,30 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange = fun next -> editor <- next
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
+                                    { editorSpec editor (fun next -> editor <- next) with
                                         Wrap = true
                                         Multiline = true
-                                        MinimumRows = 1
                                         MaximumRows = 2
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 2
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "0123456789"
-                                            device.Push "\u001b[<0;1;1M\u001b[<32;1;4M"
-                                            do! waitUntil "drag selection" (fun () -> editor.HasSelection)
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "0123456789"
+                                        device.Push "\u001b[<0;1;1M\u001b[<32;1;4M"
+                                        do! waitUntil "drag selection" (fun () -> editor.HasSelection)
 
-                                            Expect.equal
-                                                editor.Cursor
-                                                20
-                                                "selection uses the scroll transition made by the drag"
+                                        Expect.equal
+                                            editor.Cursor
+                                            20
+                                            "selection uses the scroll transition made by the drag"
 
-                                            return
-                                                Expect.equal editor.Anchor (Some 0) "drag retains its original anchor"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited158 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited158) "loop stops"
-                                        }))
+                                        return Expect.equal editor.Anchor (Some 0) "drag retains its original anchor"
+                                    })
                         }
 
                     testCaseTask "clicking at the editor cursor does not publish it twice"
@@ -4126,22 +3907,11 @@ let tests =
                                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             let view () =
-                                Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange =
-                                            fun next ->
-                                                editor <- next
-                                                changes <- changes + 1
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
-                                        Wrap = false
-                                        Multiline = false
-                                        MinimumRows = 1
-                                        MaximumRows = 1
-                                    }
+                                let change next =
+                                    editor <- next
+                                    changes <- changes + 1
+
+                                Ui.editor (editorSpec editor change)
                                 |> Ui.key "editor"
                                 |> Ui.bind (fun bindings ->
                                     let click = bindings.Click
@@ -4152,21 +3922,15 @@ let tests =
                                             released.TrySetResult(()) |> ignore))
 
                             let app = UiApp(device, (fun () -> UiFrame.Plain(view ())))
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
 
                             do!
-                                withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            do!
-                                                waitUntil "committed editor bounds" (fun () ->
-                                                    app.Bounds("editor").IsSome)
+                                runApp 5. app (fun token ->
+                                    task {
+                                        do! waitUntil "committed editor bounds" (fun () -> app.Bounds("editor").IsSome)
 
-                                            device.Push "\u001b[<0;6;1M\u001b[<0;6;1m"
-                                            do! released.Task.WaitAsync(cancellation.Token)
-                                        })
-                                    (fun () -> finish app running cancellation)
+                                        device.Push "\u001b[<0;6;1M\u001b[<0;6;1m"
+                                        do! released.Task.WaitAsync(token)
+                                    })
 
                             Expect.equal editor.Cursor 5 "the cursor stays on the same cell"
                             Expect.equal changes 1 "the press publishes the cursor once"
@@ -4181,17 +3945,8 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange = fun next -> editor <- next
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
-                                        Wrap = false
+                                    { editorSpec editor (fun next -> editor <- next) with
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
@@ -4205,48 +3960,35 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "hello"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "editor pressed" (fun () -> editor.Cursor = 0)
-                                            device.Push "X"
-                                            do! waitUntil "typed text" (fun () -> editor.Text = "Xhello")
-                                            do! checkpoint.Push "\u001b[<0;1;1m"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "hello"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "editor pressed" (fun () -> editor.Cursor = 0)
+                                        device.Push "X"
+                                        do! waitUntil "typed text" (fun () -> editor.Text = "Xhello")
+                                        do! checkpoint.Push "\u001b[<0;1;1m"
 
+                                        Expect.equal
+                                            editor.Text
+                                            "Xhello"
+                                            "a release must not restore the editor from press"
+
+                                        device.Push "\u001b[<0;2;1M"
+                                        do! waitUntil "second editor press" (fun () -> editor.Cursor = 1)
+                                        device.Push "Y"
+
+                                        do! waitUntil "second typed text" (fun () -> editor.Text = "XYhello")
+
+                                        do! checkpoint.Push "\u001b[<32;4;1M"
+
+                                        return
                                             Expect.equal
                                                 editor.Text
-                                                "Xhello"
-                                                "a release must not restore the editor from press"
-
-                                            device.Push "\u001b[<0;2;1M"
-                                            do! waitUntil "second editor press" (fun () -> editor.Cursor = 1)
-                                            device.Push "Y"
-
-                                            do! waitUntil "second typed text" (fun () -> editor.Text = "XYhello")
-
-                                            do! checkpoint.Push "\u001b[<32;4;1M"
-
-                                            return
-                                                Expect.equal
-                                                    editor.Text
-                                                    "XYhello"
-                                                    "drag movement must preserve intervening typing"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited166 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited166) "loop stops"
-                                        }))
+                                                "XYhello"
+                                                "drag movement must preserve intervening typing"
+                                    })
                         }
 
                     testCaseTask "pointer presses and double clicks cannot replace text typed before its frame"
@@ -4257,73 +3999,49 @@ let tests =
                             let changes = ResizeArray<string>()
 
                             let view () =
+                                let change next =
+                                    editor <- next
+                                    changes.Add next.Text
+
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange =
-                                            fun next ->
-                                                editor <- next
-                                                changes.Add next.Text
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
-                                        Wrap = false
+                                    { editorSpec editor change with
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "hello"
-                                            device.Push "X\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
-                                            let! _ = waitForFrame "helloX"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "hello"
+                                        device.Push "X\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
+                                        let! _ = waitForFrame "helloX"
 
+                                        Expect.equal
+                                            editor.Text
+                                            "helloX"
+                                            "neither press nor double click restores an unpainted old draft"
+
+                                        Expect.all
+                                            changes
+                                            (fun text -> text = "helloX")
+                                            "pointer actions never publish stale text"
+
+                                        device.Push "\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
+
+                                        do!
+                                            waitUntil "current text selected" (fun () ->
+                                                editor.SelectedText = "helloX")
+
+
+                                        return
                                             Expect.equal
-                                                editor.Text
-                                                "helloX"
-                                                "neither press nor double click restores an unpainted old draft"
-
-                                            Expect.all
-                                                changes
-                                                (fun text -> text = "helloX")
-                                                "pointer actions never publish stale text"
-
-                                            device.Push "\u001b[<0;1;1M\u001b[<0;1;1m\u001b[<0;1;1M\u001b[<0;1;1m"
-
-                                            do!
-                                                waitUntil "current text selected" (fun () ->
-                                                    editor.SelectedText = "helloX")
-
-
-                                            return
-                                                Expect.equal
-                                                    (editor.Undo()).Text
-                                                    "hello"
-                                                    "selection retains the current undo history"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited170 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited170) "loop stops"
-                                        }))
+                                                (editor.Undo()).Text
+                                                "hello"
+                                                "selection retains the current undo history"
+                                    })
                         }
 
                     testCaseTask "a modal opened during pointer capture cancels the covered action"
@@ -4377,32 +4095,19 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "target"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "captured press" (fun () -> starts = 1)
-                                            app.Post(fun () -> modal <- true)
-                                            let! _ = waitForFrame "Modal"
-                                            do! checkpoint.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
-                                            Expect.equal moves 0 "drag cannot reach a control covered by a modal"
-                                            Expect.equal finishes 0 "covered drag does not finish"
-                                            return Expect.equal clicks 0 "covered click is cancelled"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited175 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited175) "loop stops"
-                                        }))
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "target"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "captured press" (fun () -> starts = 1)
+                                        app.Post(fun () -> modal <- true)
+                                        let! _ = waitForFrame "Modal"
+                                        do! checkpoint.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
+                                        Expect.equal moves 0 "drag cannot reach a control covered by a modal"
+                                        Expect.equal finishes 0 "covered drag does not finish"
+                                        return Expect.equal clicks 0 "covered click is cancelled"
+                                    })
                         }
 
                     testCaseTask "drag capture follows the same control through redraw and resize"
@@ -4433,42 +4138,26 @@ let tests =
                                                     Finish = fun args -> finishedWidth <- args.Bounds.Width
                                                 }))
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "target"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "captured press" (fun () -> starts = 1)
-                                            app.Invalidate()
-                                            device.Resize(12, 3)
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "target"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "captured press" (fun () -> starts = 1)
+                                        app.Invalidate()
+                                        device.Resize(12, 3)
 
-                                            do!
-                                                waitUntil "resized frame" (fun () ->
-                                                    app.Bounds("target")
-                                                    |> Option.exists (fun bounds -> bounds.Width = 12))
+                                        do!
+                                            waitUntil "resized frame" (fun () ->
+                                                app.Bounds("target")
+                                                |> Option.exists (fun bounds -> bounds.Width = 12))
 
-                                            device.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
-                                            do! waitUntil "drag finish" (fun () -> finishedWidth = 12)
-                                            return Expect.equal movedWidth 12 "movement uses the current bounds"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited180 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited180) "loop stops"
-                                        }))
+                                        device.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
+                                        do! waitUntil "drag finish" (fun () -> finishedWidth = 12)
+                                        return Expect.equal movedWidth 12 "movement uses the current bounds"
+                                    })
                         }
 
                     testCaseTask "right drag captures only its button"
@@ -4512,53 +4201,37 @@ let tests =
                                                         Finish = fun _ -> finishes <- finishes + 1
                                                     }))
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "target"
-                                            device.Push "\u001b[<2;1;1M"
-                                            do! waitUntil "right capture" (fun () -> starts = 1)
-                                            app.Invalidate()
-                                            device.Resize(12, 3)
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "target"
+                                        device.Push "\u001b[<2;1;1M"
+                                        do! waitUntil "right capture" (fun () -> starts = 1)
+                                        app.Invalidate()
+                                        device.Resize(12, 3)
 
-                                            do!
-                                                waitUntil "right capture resize" (fun () ->
-                                                    app.Bounds("target") |> Option.exists (fun b -> b.Width = 12))
+                                        do!
+                                            waitUntil "right capture resize" (fun () ->
+                                                app.Bounds("target") |> Option.exists (fun b -> b.Width = 12))
 
-                                            device.Push "\u001b[<32;2;1M\u001b[<0;2;1m\u001b[<34;18;3M\u001b[<2;18;3m"
+                                        device.Push "\u001b[<32;2;1M\u001b[<0;2;1m\u001b[<34;18;3M\u001b[<2;18;3m"
 
-                                            do! waitUntil "right drag finish outside control" (fun () -> finishes = 1)
+                                        do! waitUntil "right drag finish outside control" (fun () -> finishes = 1)
 
-                                            Expect.equal moves 1 "other button movement is ignored"
-                                            Expect.equal movedWidth 12 "captured right drag uses resized bounds"
-                                            device.Push "\u001b[<2;1;1M\u001b[<2;1;1m"
-                                            do! waitUntil "stationary right release" (fun () -> finishes = 2)
-                                            enabled <- false
-                                            device.Push "\u001b[<2;1;1M\u001b[<2;1;1m\u001b[<0;1;1M"
+                                        Expect.equal moves 1 "other button movement is ignored"
+                                        Expect.equal movedWidth 12 "captured right drag uses resized bounds"
+                                        device.Push "\u001b[<2;1;1M\u001b[<2;1;1m"
+                                        do! waitUntil "stationary right release" (fun () -> finishes = 2)
+                                        enabled <- false
+                                        device.Push "\u001b[<2;1;1M\u001b[<2;1;1m\u001b[<0;1;1M"
 
-                                            do! waitUntil "left drag remains independent" (fun () -> leftStarts = 1)
+                                        do! waitUntil "left drag remains independent" (fun () -> leftStarts = 1)
 
-                                            Expect.equal finishes 2 "each capture finishes once"
-                                            return Expect.equal starts 2 "left press does not start right capture"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited188 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited188) "loop stops"
-                                        }))
+                                        Expect.equal finishes 2 "each capture finishes once"
+                                        return Expect.equal starts 2 "left press does not start right capture"
+                                    })
                         }
 
                     testCaseTask "a captured click survives redraw and resize without a drag"
@@ -4595,48 +4268,29 @@ let tests =
                                                     Finish = fun args -> finishes <- args.Bounds.Width
                                                 }))
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "target"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "captured press" (fun () -> starts = 1)
-                                            app.Invalidate()
-                                            device.Resize(12, 3)
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "target"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "captured press" (fun () -> starts = 1)
+                                        app.Invalidate()
+                                        device.Resize(12, 3)
 
-                                            do!
-                                                waitUntil "resized frame" (fun () ->
-                                                    app.Bounds("target")
-                                                    |> Option.exists (fun bounds -> bounds.Width = 12))
+                                        do!
+                                            waitUntil "resized frame" (fun () ->
+                                                app.Bounds("target")
+                                                |> Option.exists (fun bounds -> bounds.Width = 12))
 
-                                            device.Push "\u001b[<0;1;1m"
-                                            do! waitUntil "captured click" (fun () -> clicks = 1)
-                                            Expect.equal finishes 12 "drag finish uses the current owner bounds"
+                                        device.Push "\u001b[<0;1;1m"
+                                        do! waitUntil "captured click" (fun () -> clicks = 1)
+                                        Expect.equal finishes 12 "drag finish uses the current owner bounds"
 
-                                            return
-                                                Expect.equal
-                                                    pressWidth
-                                                    20
-                                                    "click keeps its press coordinates and bounds"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited193 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited193) "loop stops"
-                                        }))
+                                        return
+                                            Expect.equal pressWidth 20 "click keeps its press coordinates and bounds"
+                                    })
                         }
 
                     testCaseTask "removed anonymous control cannot finish an earlier pointer capture"
@@ -4682,31 +4336,18 @@ let tests =
                                     frameCommitted = commitFrame
                                 )
 
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
-
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "target"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "anonymous capture" (fun () -> starts = 1)
-                                            app.Post(fun () -> shown <- false)
-                                            let! _ = waitForFrame "gone"
-                                            do! checkpoint.Push "\u001b[<0;1;1m"
-                                            Expect.equal finishes 0 "removed anonymous drag does not finish"
-                                            return Expect.equal clicks 0 "removed anonymous click does not fire"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited198 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited198) "loop stops"
-                                        }))
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "target"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "anonymous capture" (fun () -> starts = 1)
+                                        app.Post(fun () -> shown <- false)
+                                        let! _ = waitForFrame "gone"
+                                        do! checkpoint.Push "\u001b[<0;1;1m"
+                                        Expect.equal finishes 0 "removed anonymous drag does not finish"
+                                        return Expect.equal clicks 0 "removed anonymous click does not fire"
+                                    })
                         }
 
                     testCaseTask "a second press replaces the earlier pending click and drag"
@@ -4747,35 +4388,19 @@ let tests =
                                         |> Ui.key "second"
                                     ]
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "[second]"
-                                            device.Push "\u001b[<0;1;1M"
-                                            do! waitUntil "first captured press" (fun () -> starts = 1)
-                                            device.Push "\u001b[<0;1;2M\u001b[<0;1;2m"
-                                            do! waitUntil "second activation" (fun () -> secondClicks = 1)
-                                            Expect.equal finishes 0 "first drag was replaced"
-                                            return Expect.equal firstClicks 0 "first click was replaced"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited202 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited202) "loop stops"
-                                        }))
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "[second]"
+                                        device.Push "\u001b[<0;1;1M"
+                                        do! waitUntil "first captured press" (fun () -> starts = 1)
+                                        device.Push "\u001b[<0;1;2M\u001b[<0;1;2m"
+                                        do! waitUntil "second activation" (fun () -> secondClicks = 1)
+                                        Expect.equal finishes 0 "first drag was replaced"
+                                        return Expect.equal firstClicks 0 "first click was replaced"
+                                    })
                         }
 
                     testCaseTask "queued pointer input targets the displayed layout until the next frame"
@@ -4809,40 +4434,23 @@ let tests =
                                         |> Ui.fixedHeight 2
                                     ]
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "model"
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "model"
 
-                                            device.Push
-                                                "\u001b[<0;1;1M\u001b[<0;1;1m\u001b[B\u001b[<0;3;3M\u001b[<0;3;3m"
+                                        device.Push "\u001b[<0;1;1M\u001b[<0;1;1m\u001b[B\u001b[<0;3;3M\u001b[<0;3;3m"
 
-                                            do! waitUntil "clicked field" (fun () -> not selected.IsEmpty)
+                                        do! waitUntil "clicked field" (fun () -> not selected.IsEmpty)
 
-                                            return
-                                                Expect.equal
-                                                    (selected.ToArray())
-                                                    [| "model" |]
-                                                    "unpainted inserted row cannot retarget the click"
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited205 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited205) "loop stops"
-                                        }))
+                                        return
+                                            Expect.equal
+                                                (selected.ToArray())
+                                                [| "model" |]
+                                                "unpainted inserted row cannot retarget the click"
+                                    })
                         }
 
                     testCaseTask "a posted row removal resets list focus before another frame can draw"
@@ -5044,56 +4652,31 @@ let tests =
 
                             let view () =
                                 Ui.editor
-                                    {
-                                        Editor = editor
-                                        OnChange = fun next -> editor <- next
-                                        Prompt = ""
-                                        PromptStyle = Style.Default
-                                        ShowPlaceholderWhenFocused = false
-                                        Placeholder = ""
-                                        Wrap = false
+                                    { editorSpec editor (fun next -> editor <- next) with
                                         Multiline = true
-                                        MinimumRows = 1
-                                        MaximumRows = 1
                                     }
                                 |> Ui.key "editor"
                                 |> Ui.fixedHeight 1
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
-
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let running = app.RunAsync cancellation.Token
+                            let app, waitForFrame = observeView device view
 
                             do!
-                                (Galatea.TestSupport.withAsyncCleanup
-                                    (fun () ->
-                                        task {
-                                            let! _ = waitForFrame "e\u0301🙂z"
-                                            let row = device.Read(fun screen -> screen.RowText 0)
+                                runApp 5. app (fun _ ->
+                                    task {
+                                        let! _ = waitForFrame "e\u0301🙂z"
+                                        let row = device.Read(fun screen -> screen.RowText 0)
 
-                                            Expect.isTrue
-                                                (row.StartsWith(" e\u0301🙂z", StringComparison.Ordinal))
-                                                "partial 中 is clipped"
+                                        Expect.isTrue
+                                            (row.StartsWith(" e\u0301🙂z", StringComparison.Ordinal))
+                                            "partial 中 is clipped"
 
-                                            device.Push "\u001b[<0;1;1M"
+                                        device.Push "\u001b[<0;1;1M"
 
-                                            return!
-                                                waitUntil "hit after clipped wide grapheme" (fun () ->
-                                                    editor.Cursor = prefix.Length + 1)
+                                        return!
+                                            waitUntil "hit after clipped wide grapheme" (fun () ->
+                                                editor.Cursor = prefix.Length + 1)
 
-                                        })
-                                    (fun () ->
-                                        task {
-                                            app.Stop()
-
-                                            let! awaited208 =
-                                                Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 5.)
-
-                                            return Expect.isTrue (awaited208) "loop stops"
-                                        }))
+                                    })
                         }
 
                     testCaseTask "failed restore output still stops the terminal device"
@@ -5253,10 +4836,7 @@ let tests =
                             let view () =
                                 Ui.vertical [ control "first"; control "second"; Ui.text "outside" ]
 
-                            let commitFrame, waitForFrame = observeScreen device
-
-                            let app =
-                                UiApp(device, (fun () -> UiFrame.Plain(view ())), frameCommitted = commitFrame)
+                            let app, waitForFrame = observeView device view
 
                             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync stop.Token

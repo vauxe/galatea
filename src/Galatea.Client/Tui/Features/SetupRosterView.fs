@@ -368,23 +368,24 @@ module internal SetupRosterView =
 
             let height = rows - UiMeasure.height footer columns
 
-            let bytes job (spec: PackReleaseSpec) =
-                if (installed data spec).IsSome then
-                    spec.Bytes
-                else
-                    job.progress.TryFind spec.Id
-                    |> Option.map _.DownloadedBytes
-                    |> Option.defaultValue 0L
-                    |> min spec.Bytes
+            let activeBytes job (spec: PackReleaseSpec) =
+                job.active
+                |> Map.toSeq
+                |> Seq.tryPick (fun (_, (release, downloaded)) ->
+                    if release.Id = spec.Id then
+                        Some(min downloaded spec.Bytes)
+                    else
+                        None)
 
             let badge index spec =
-                match downloading with
-                | Some _ when (installed data spec).IsSome -> "✓"
+                let ready = (installed data spec).IsSome
+
+                match downloading, downloading |> Option.bind (fun job -> activeBytes job spec) with
+                | Some _, _ when ready -> "✓"
                 | _ when form.failures.ContainsKey spec.Id -> "! retry"
-                | Some job when job.active |> Map.exists (fun _ current -> current.Id = spec.Id) ->
-                    $"↓ %d{percent (bytes job spec) spec.Bytes}%%"
-                | Some job when job.pending |> List.exists (fun release -> release.Id = spec.Id) -> "waiting…"
-                | _ when (installed data spec).IsNone -> size spec
+                | _, Some downloaded -> $"↓ %d{percent downloaded spec.Bytes}%%"
+                | Some job, _ when job.pending |> List.exists (fun release -> release.Id = spec.Id) -> "waiting…"
+                | _ when not ready -> size spec
                 | _ when active index -> "◆ Ready"
                 | _ -> ""
 
@@ -392,13 +393,23 @@ module internal SetupRosterView =
                 let contents =
                     match downloading, (tiles |> List.tryItem form.focus |> Option.flatten) with
                     | Some job, _ ->
-                        let chosen, releases =
-                            match job.scope with
-                            | Single(_, spec) -> Some spec, [ spec ]
-                            | Batch _ -> None, CompanionReleaseCatalog.all
+                        let chosen =
+                            if job.selectWhenReady then
+                                job.active.Values |> Seq.tryHead |> Option.map fst
+                            else
+                                None
 
-                        let completed =
-                            releases |> List.filter (installed data >> Option.isSome) |> List.length
+                        let releases =
+                            chosen
+                            |> Option.map List.singleton
+                            |> Option.defaultValue CompanionReleaseCatalog.all
+
+                        let complete, incomplete =
+                            releases |> List.partition (installed data >> Option.isSome)
+
+                        let downloaded =
+                            (complete |> List.sumBy _.Bytes)
+                            + (incomplete |> List.sumBy (fun spec -> defaultArg (activeBytes job spec) 0L))
 
                         [
                             Ui.styled
@@ -406,14 +417,10 @@ module internal SetupRosterView =
                                 (if chosen.IsSome then
                                      "Waking companion"
                                  else
-                                     $"Waking %d{completed} / %d{releases.Length}")
+                                     $"Waking %d{complete.Length} / %d{releases.Length}")
                             for spec in Option.toList chosen do
                                 Ui.text (tileName spec)
-                            progressBar
-                                width
-                                palette
-                                (releases |> List.sumBy (bytes job))
-                                (releases |> List.sumBy _.Bytes)
+                            progressBar width palette downloaded (releases |> List.sumBy _.Bytes)
                         ]
                     | None, Some spec ->
                         [

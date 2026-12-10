@@ -462,7 +462,6 @@ module internal StatusPanel =
             ]
 
         {
-            surface = StatusPanelState.surface
             header = PanelHeader.Title("Status", if state.connected then "connected" else "offline")
             body = body
             pinnedActions = []

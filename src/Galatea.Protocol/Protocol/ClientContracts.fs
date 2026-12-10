@@ -64,15 +64,6 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
-    let boundedText path maximum text =
-        if
-            not (isBlank text)
-            && (utf8Length text |> Option.exists (fun length -> length <= maximum))
-        then
-            Ok text
-        else
-            Error $"%s{path} must be nonempty and at most %d{maximum} UTF-8 bytes."
-
     let instructionText path text =
         check
             (utf8Length text

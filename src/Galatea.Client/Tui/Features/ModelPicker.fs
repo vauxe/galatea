@@ -99,22 +99,17 @@ module internal ModelPicker =
                     else
                         ""
 
-                let next =
-                    PanelRouter.update
-                        (fun panel ->
-                            { panel with
-                                state =
-                                    PanelPage.ModelPicker
-                                        { local with
-                                            customModel = Some(provider, Galatea.Terminal.TextEditor value)
-                                        }
-                            })
-                        state
-
-                ClientPanelUpdate.update
-
-                    (PanelAction.SetField(FormField.CustomModel, Galatea.Terminal.TextEditor value))
-                    next,
+                PanelRouter.update
+                    (fun panel ->
+                        { panel with
+                            state =
+                                PanelPage.ModelPicker
+                                    { local with
+                                        customModel = Some(provider, TextEditor value)
+                                    }
+                        })
+                    state
+                |> ClientPanelUpdate.focusCustomModel,
                 []
             | ModelPickerAction.ApplyProvider(provider, model) -> apply provider model
         | _ -> state, []
@@ -136,7 +131,7 @@ module internal ModelPicker =
         let panel = frame.panel
         let activeProvider, activeModel, _ = modelPickerBinding frame.state
         let settings = frame.state.conversationDefaults
-        let editing = panel.settingField = Some FormField.CustomModel
+        let editing = local.customModel.IsSome
 
         let act action =
             renderDispatch frame (ClientAction.ModelPicker action)
@@ -425,5 +420,4 @@ module internal ModelPicker =
                     | _ -> bindings.Bind("R", fun () -> renderDispatch frame ClientAction.RefreshAvailableModels)
                 | _ -> ()
 
-        view frame local
-        |> PanelWidgets.present (PanelSurface.Dock None) header "" shortcuts
+        view frame local |> PanelWidgets.present header "" shortcuts

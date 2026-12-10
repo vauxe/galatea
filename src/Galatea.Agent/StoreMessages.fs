@@ -219,6 +219,8 @@ module internal StoreMessages =
 
     let invalidHead = "The rewind target must be an attached message in this Session."
 
+    let inputOffBranch = "The input is not on the active conversation path."
+
     let moveHead transaction (SessionId id as session) head detached =
         if not (validHead transaction session head) then
             invalidArg (nameof head) invalidHead
@@ -425,14 +427,6 @@ module internal StoreMessages =
             "SELECT id FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
             [ "@session", box id ]
             (fun reader -> MessageId(reader.GetString 0))
-
-    let messageByIdIn transaction (SessionId session) (MessageId id) =
-        query
-            transaction
-            $"SELECT %s{messageColumns} FROM messages WHERE id = @id AND session_id = @session;"
-            [ "@id", box id; "@session", box session ]
-            readMessage
-        |> List.tryHead
 
     let queueFromAgent transaction child origin parent prompt now =
         let body =

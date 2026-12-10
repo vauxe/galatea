@@ -11,8 +11,6 @@ module internal SettingsActions =
     open ClientRequests
     open ClientState
 
-    let private reportValidation operation reason state = validationFailed operation reason state
-
     let modelDefault provider model effort (state: ClientSnapshot) =
         match state.conversationDefaults, provider, model with
         | Some snapshot, Some provider, Some model when
@@ -120,7 +118,7 @@ module internal SettingsActions =
         | Some _ when workdir.IsNone && model.IsNone && effort.IsNone -> state, []
         | Some session ->
             match Galatea.App.Common.ResultWorkflow.traverseOption AbsolutePath.tryCreate workdir with
-            | Error reason -> reportValidation ClientOperation.Binding ("Working directory " + reason) state
+            | Error reason -> validationFailed ClientOperation.Binding ("Working directory " + reason) state
             | Ok path ->
                 let change =
                     { BindingRequest.empty with
@@ -133,7 +131,7 @@ module internal SettingsActions =
 
     let actSetBinding workdir model effort state =
         if workdir |> Option.exists String.IsNullOrWhiteSpace then
-            reportValidation ClientOperation.Binding "Enter a working directory." state
+            validationFailed ClientOperation.Binding "Enter a working directory." state
         else
             setBinding None workdir model (Option.map Some effort) None state
 
@@ -258,7 +256,7 @@ module internal SettingsActions =
             ClientState.savingPreferences state
         else
             match AvatarSettingFields.applyModel value state.preferences with
-            | Error reason -> reportValidation ClientOperation.Preferences reason state
+            | Error reason -> validationFailed ClientOperation.Preferences reason state
             | Ok updated ->
                 if updated = state.preferences then
                     let retry =
@@ -282,7 +280,7 @@ module internal SettingsActions =
             { state with preferences = preferences }, [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
         | Error problem ->
             let next, effects =
-                reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
+                validationFailed ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
 
             next, ClientEffect.ReloadThemes :: effects
 
@@ -415,7 +413,7 @@ module internal SettingsActions =
 
         match Int64.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
-        | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
+        | _ -> validationFailed ClientOperation.Budget "Enter a nonnegative integer total token budget." state
 
     let applyPickedPath target value state =
         match target with
@@ -447,7 +445,7 @@ module internal SettingsActions =
             && current <> SessionPermissionMode.Plan
             && (session.stepping || session.state = SessionRunState.Waiting)
             ->
-            reportValidation ClientOperation.Binding "Stop the current turn before entering Plan mode." state
+            validationFailed ClientOperation.Binding "Stop the current turn before entering Plan mode." state
         | _ ->
             let remember (view: ConversationState) =
                 if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
@@ -698,14 +696,7 @@ module internal SettingsActions =
                 )
             with
             | true, value when ClientPreferences.validBackdropDim value -> saveBackdropDim value state
-            | _ ->
-                PanelRouter.update
-                    (fun panel ->
-                        { panel with
-                            notice = Some(PanelNotice.Attention ClientPreferences.backdropDimError)
-                        })
-                    state,
-                []
+            | _ -> PanelRouter.attention ClientPreferences.backdropDimError state
         | _ -> state, []
 
     let actStepSetting field delta (state: ClientSnapshot) =
@@ -865,7 +856,7 @@ module internal SettingsActions =
         | None -> state |> dismissCoveredThemePicker |> openChoice ChoiceDestination.ThemeShortcut
         | Some raw ->
             match VsCodeTheme.parseArgument state.customThemes raw with
-            | Error reason -> reportValidation ClientOperation.Preferences reason state
+            | Error reason -> validationFailed ClientOperation.Preferences reason state
             | Ok _ when state.preferencesPending.IsSome -> savingPreferences state
             | Ok theme when theme = state.preferences.theme ->
                 let next = resolveLocal ClientOperation.Preferences state
@@ -882,8 +873,7 @@ module internal SettingsActions =
             | Ok theme -> saveConfigPreferences { state.preferences with theme = theme } state
 
     let completeChoice outcome (state: ClientSnapshot) =
-        let rejected message =
-            PanelRouter.notify (PanelNotice.Attention message) state
+        let rejected message = PanelRouter.attention message state
 
         match outcome with
         | ChoiceOutcome.Cancelled -> closePanel state
@@ -936,9 +926,7 @@ module internal SettingsActions =
                     elif unchanged && not defaultDiffers && not pinPermission then
                         closePanel state
                     else
-                        let parent, cleanup = closePanel state
-
-                        let next, effects =
+                        let apply parent =
                             match state.panel |> Option.map _.state, value with
                             | Some(PanelPage.ChoicePicker {
                                                               destination = ChoiceDestination.ThemeShortcut
@@ -953,19 +941,7 @@ module internal SettingsActions =
                                     parent
                             | _ -> applyChoice field value parent
 
-                        let refusal =
-                            next.feedback.actionOwner
-                            |> Option.bind (fun owner ->
-                                match next.feedback.conditions.TryFind owner with
-                                | Some current when parent.feedback.conditions.TryFind owner <> Some current ->
-                                    Some current.text
-                                | _ -> None)
-
-                        match effects, refusal with
-                        | [], Some text -> rejected text
-                        | [], None when obj.ReferenceEquals(next, parent) ->
-                            rejected "This setting cannot be updated right now."
-                        | _ -> next, cleanup @ effects
+                        applyPickerSetting "This setting cannot be updated right now." apply rejected state
             | None -> rejected "This setting is no longer available."
 
     let actChoicePicker action (state: ClientSnapshot) =

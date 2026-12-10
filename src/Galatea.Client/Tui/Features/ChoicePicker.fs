@@ -31,7 +31,6 @@ module internal ChoicePickerView =
                 []
 
         {
-            surface = PanelSurface.Dock None
             header = PanelHeader.Title(picker.title, "")
             body =
                 [

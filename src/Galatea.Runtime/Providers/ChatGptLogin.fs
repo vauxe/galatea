@@ -547,18 +547,14 @@ module internal ChatGptLogin =
                             let! name = required "display_name" model
 
                             return
-                                Some
-                                    {
-                                        available =
-                                            {
-                                                slug = slug
-                                                display_name = name
-                                                reasoning_levels = ProviderJson.advertisedLevels model
-                                                context_window = ProviderJson.totalWindow model
-                                                default_reasoning_level = ProviderJson.defaultLevel model
-                                            }
-                                        supportsImages = ProviderJson.supportsImages model
-                                    }
+                                Some(
+                                    ProviderJson.discoveredModel
+                                        model
+                                        slug
+                                        name
+                                        (ProviderJson.advertisedLevels model)
+                                        (ProviderJson.defaultLevel model)
+                                )
                         else
                             return None
                     })

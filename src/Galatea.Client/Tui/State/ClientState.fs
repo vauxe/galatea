@@ -129,7 +129,6 @@ module internal ClientState =
             drafts = Map.empty
             metadataRefresh = []
             compactingSessions = Set.empty
-            recordProgress = Map.empty
             pendingCopy = None
             availableModels = Map.empty
             conversationDefaults = None
@@ -867,6 +866,13 @@ module internal ClientState =
     let sendPanelRequest context request (state: ClientSnapshot) =
         sendRequest (state.panel |> Option.map _.scope) context request state
 
+    let submitPanelRequest create (state: ClientSnapshot) =
+        if state.connected then
+            let id, next = requestId state
+            sendPanelRequest RequestContext.Default (create id) next
+        else
+            PanelRouter.attention "Reconnect to send." state
+
     let requestGroupCandidates cursor state =
         let id, next = requestId state
 
@@ -905,7 +911,7 @@ module internal ClientState =
             let id, next = requestId state
             sendPanelRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
         else
-            PanelRouter.notify (PanelNotice.Attention "Reconnect to load profiles.") state
+            PanelRouter.attention "Reconnect to load profiles." state
 
     let requestContext (state: ClientSnapshot) =
         match state.panel, (conversation state).session with
@@ -1610,7 +1616,7 @@ module internal ClientState =
     let refreshCapabilities query (state: ClientSnapshot) =
         match state.panel with
         | Some { state = PanelPage.Tools _ } when not state.connected ->
-            PanelRouter.notify (PanelNotice.Attention "Reconnect to refresh tools.") state
+            PanelRouter.attention "Reconnect to refresh tools." state
         | _ -> requestCapabilityPage true query None state
 
     let capabilityRequestView (pending: PendingRequest) (query: CapabilityQuery) (state: ClientSnapshot) =
@@ -1988,6 +1994,22 @@ module internal ClientState =
             loaded, effects @ read
         | _ -> next, effects
 
+    let applyPickerSetting unavailable apply rejected (state: ClientSnapshot) =
+        let parent, cleanup = closePanel state
+        let next, effects = apply parent
+
+        let refusal =
+            next.feedback.actionOwner
+            |> Option.bind (fun owner ->
+                match next.feedback.conditions.TryFind owner with
+                | Some current when parent.feedback.conditions.TryFind owner <> Some current -> Some current.text
+                | _ -> None)
+
+        match effects, refusal with
+        | [], Some text -> rejected text
+        | [], None when obj.ReferenceEquals(next, parent) -> rejected unavailable
+        | _ -> next, cleanup @ effects
+
     let openChatGptCredentials name settings (state: ClientSnapshot) =
         match providerDefinition (Some settings) name with
         | Some dto when dto.kind = ProviderKind.ChatGpt ->
@@ -2018,7 +2040,7 @@ module internal ClientState =
                     PanelRouter.selectRow ("provider:" + name) panel
                 | _ -> panel),
             List.map ClientEffect.Setup work
-        | _ -> PanelRouter.notify (PanelNotice.Attention "The saved ChatGPT provider is unavailable.") state
+        | _ -> PanelRouter.attention "The saved ChatGPT provider is unavailable." state
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =

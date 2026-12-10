@@ -1045,12 +1045,6 @@ type internal AgentService
                             session.id, deleted.Length)
         }
 
-    member _.Observe(id) =
-        store.Observe id
-        |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
-        |> ofOption "Session is unavailable."
-
-
     member _.PublishSession id = publishSession id
 
     member _.ReadDetail id =

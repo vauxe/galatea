@@ -580,4 +580,4 @@ module internal SettingsPanel =
                 slot
             |> PanelHeader.FilterBar
 
-        view frame local rows |> present PanelSurface.Sheet header "" ignore
+        view frame local rows |> present header "" ignore

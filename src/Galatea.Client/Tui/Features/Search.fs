@@ -106,7 +106,6 @@ module internal Search =
                 result.id, label, activate)
 
         {
-            surface = PanelSurface.Sheet
             header = PanelHeader.Title("Search", "")
             body =
                 [

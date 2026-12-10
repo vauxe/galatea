@@ -519,7 +519,6 @@ module internal ItemPanel =
                 yield! renderItemLinks frame local (itemLinks selectedText)
         }
         |> PanelWidgets.present
-            frame.panel.state.surface
             (PanelHeader.Title((if diagnostics then "Diagnostics" else "Message actions"), ""))
             (if diagnostics then
                  "↑↓ scroll · Tab actions"

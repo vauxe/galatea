@@ -297,6 +297,22 @@ let private fixtureServices baseline : Services =
                 )
     }
 
+let private unexpectedCopy _ _ = failtest "Unexpected copy"
+
+let private immediateWorker services copy track lifetime =
+    let writer = new ClientPreferences.Writer()
+
+    SetupWizardRunner.Worker(
+        services,
+        (fun action _ -> task { action () }),
+        (fun _ -> false),
+        copy,
+        track,
+        lifetime,
+        writer
+    ),
+    writer
+
 let private waitFor (device: TestTerminalDevice) text (cancellation: CancellationToken) =
     task {
         let timer = Stopwatch.StartNew()
@@ -1605,7 +1621,7 @@ let private unitTests =
                 | Companion { activity = Downloading job } ->
                     Expect.equal job.active.Count (min 4 (8 - index)) "fill all available slots"
                     Expect.equal wizard.packs.Length index "each completion is visible immediately"
-                    let id = job.active |> Map.findKey (fun _ release -> release.Id = spec.Id)
+                    let id = job.active |> Map.findKey (fun _ (release, _) -> release.Id = spec.Id)
                     let cancelling, commands, _ = advanceWizard Msg.Escape wizard
 
                     Expect.equal
@@ -1706,31 +1722,15 @@ let private unitTests =
 
             let partial =
                 pending
-                |> step (
-                    Msg.DownloadProgress(
-                        claude,
-                        {
-                            DownloadedBytes = failedSpec.Bytes
-                            TotalBytes = None
-                        }
-                    )
-                )
+                |> step (Msg.DownloadProgress(claude, failedSpec.Bytes))
                 |> step (Msg.DownloadFinished(claude, Error "offline"))
                 |> step (Msg.DownloadFinished(glm, Ok { fixture.Load() with Id = "glm" }))
-                |> step (
-                    Msg.DownloadProgress(
-                        gemini,
-                        {
-                            DownloadedBytes = spec.Bytes / 2L
-                            TotalBytes = None
-                        }
-                    )
-                )
+                |> step (Msg.DownloadProgress(gemini, spec.Bytes / 2L))
 
             match partial.step with
             | Companion { activity = Downloading job } ->
-                Expect.isFalse (job.progress.ContainsKey failedSpec.Id) "discard bytes from the failed download"
-                Expect.equal job.progress[spec.Id].DownloadedBytes (spec.Bytes / 2L) "retain the active download"
+                Expect.isFalse (job.active.ContainsKey claude) "discard bytes from the failed download"
+                Expect.equal (snd job.active[gemini]) (spec.Bytes / 2L) "retain the active download"
             | _ -> failtest "Expected parallel downloads to continue"
 
             let drawn = ResizeArray<_>()
@@ -3968,7 +3968,7 @@ let private unitTests =
                 }
                 |> PanelRouter.openPanel (PanelPage.Setup wizard.model)
 
-            let id, spec = job.active |> Map.toSeq |> Seq.head
+            let id, (spec, _) = Map.minKeyValue job.active
             let pack = { fixture.Load() with Id = spec.Id }
 
             let complete = ClientEvent.Setup(Msg.DownloadFinished(id, Ok pack))
@@ -4300,18 +4300,8 @@ let private unitTests =
                             let replies = ResizeArray<Msg>()
                             let tasks = ResizeArray<Task>()
 
-                            let preferenceWriter = new ClientPreferences.Writer()
-
-                            let worker =
-                                SetupWizardRunner.Worker(
-                                    services,
-                                    (fun apply _ -> task { apply () }),
-                                    (fun _ -> false),
-                                    (fun _ _ -> failtest "Unexpected copy"),
-                                    tasks.Add,
-                                    CancellationToken.None,
-                                    preferenceWriter
-                                )
+                            let worker, _ =
+                                immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
 
                             let checking =
                                 enter initial |> step (choose ProviderPresets.chatGpt) |> step Msg.Advance
@@ -4348,18 +4338,8 @@ let private unitTests =
                 let replies = ResizeArray<Msg>()
                 let tasks = ResizeArray<Task>()
 
-                let preferenceWriter = new ClientPreferences.Writer()
-
-                let worker =
-                    SetupWizardRunner.Worker(
-                        services,
-                        (fun apply _ -> task { apply () }),
-                        (fun _ -> false),
-                        (fun _ _ -> failtest "Unexpected copy"),
-                        tasks.Add,
-                        CancellationToken.None,
-                        preferenceWriter
-                    )
+                let worker, _ =
+                    immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
 
                 worker.Run(Effect.Save(id, version, sections, Some path), replies.Add)
                 do! Task.WhenAll tasks
@@ -4386,18 +4366,8 @@ let private unitTests =
                             Error "Clipboard unavailable."
                     )
 
-                let preferenceWriter = new ClientPreferences.Writer()
-
-                let worker =
-                    SetupWizardRunner.Worker(
-                        fixtureServices initial,
-                        (fun action _ -> task { action () }),
-                        (fun _ -> false),
-                        copy,
-                        tasks.Add,
-                        CancellationToken.None,
-                        preferenceWriter
-                    )
+                let worker, _ =
+                    immediateWorker (fixtureServices initial) copy tasks.Add CancellationToken.None
 
                 let id = Guid.NewGuid()
 
@@ -4482,18 +4452,11 @@ let private unitTests =
                         }
 
                     let clipboardWriter = new ClientClipboard.ClipboardWriter(copy, lifetime.Token)
-                    let preferenceWriter = new ClientPreferences.Writer()
 
-                    let worker =
-                        SetupWizardRunner.Worker(
-                            fixtureServices initial,
-                            (fun action _ -> task { action () }),
-                            (fun _ -> false),
-                            (fun text token -> clipboardWriter.Write(text, token)),
-                            tasks.Add,
-                            lifetime.Token,
-                            preferenceWriter
-                        )
+                    let copy text token = clipboardWriter.Write(text, token)
+
+                    let worker, _ =
+                        immediateWorker (fixtureServices initial) copy tasks.Add lifetime.Token
 
                     worker.Run(Effect.Copy(Guid.NewGuid(), "first"), ignore)
                     do! firstStarted.Task.WaitAsync(timeout.Token)
@@ -4633,18 +4596,8 @@ let private unitTests =
 
                     let tasks = ResizeArray<Task>()
 
-                    let preferenceWriter = new ClientPreferences.Writer()
-
-                    let worker =
-                        SetupWizardRunner.Worker(
-                            services,
-                            (fun action _ -> task { action () }),
-                            (fun _ -> false),
-                            (fun _ _ -> failtest "unexpected copy"),
-                            tasks.Add,
-                            timeout.Token,
-                            preferenceWriter
-                        )
+                    let worker, preferenceWriter =
+                        immediateWorker services unexpectedCopy tasks.Add timeout.Token
 
                     worker.Run(Effect.SaveCompanion(Guid.NewGuid(), CompanionOptions.defaults, first), ignore)
                     do! started.Task.WaitAsync(timeout.Token)
@@ -4773,18 +4726,8 @@ let private unitTests =
                     let tasks = ResizeArray<Task>()
                     let replies = ResizeArray<Msg>()
 
-                    let preferenceWriter = new ClientPreferences.Writer()
-
-                    let worker =
-                        SetupWizardRunner.Worker(
-                            services,
-                            (fun apply _ -> task { apply () }),
-                            (fun _ -> false),
-                            (fun _ _ -> failtest "unexpected copy"),
-                            tasks.Add,
-                            CancellationToken.None,
-                            preferenceWriter
-                        )
+                    let worker, _ =
+                        immediateWorker services unexpectedCopy tasks.Add CancellationToken.None
 
                     worker.Run(Effect.DiscoverPacks start.packScan.Value, replies.Add)
                     do! Task.WhenAll tasks
@@ -5280,18 +5223,7 @@ let private unitTests =
 
             let wizard =
                 job.active
-                |> Map.fold
-                    (fun state id spec ->
-                        step
-                            (Msg.DownloadProgress(
-                                id,
-                                {
-                                    DownloadedBytes = spec.Bytes / 2L
-                                    TotalBytes = None
-                                }
-                            ))
-                            state)
-                    pending
+                |> Map.fold (fun state id (spec, _) -> step (Msg.DownloadProgress(id, spec.Bytes / 2L)) state) pending
 
             let frame = renderScenario palette ignore wizard 50 18 SetupWizardView.Compact None
 

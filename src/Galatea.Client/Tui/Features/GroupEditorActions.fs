@@ -6,9 +6,6 @@ open Galatea.App.Common.ResultWorkflow
 module internal GroupEditorActions =
     open ClientRequests
 
-    let private notice text =
-        PanelRouter.notify (PanelNotice.Attention text)
-
     let private edit editor (panel: ClientPanel) =
         { panel with
             state = PanelPage.GroupEditor(GroupDetail.Edit editor)
@@ -43,11 +40,11 @@ module internal GroupEditorActions =
     let private submit operation state =
         match checkForm ProtocolCodecs.groupRequest GroupRequest.validate operation with
         | Ok request -> ClientGroups.manage request state
-        | Error reason -> notice reason state
+        | Error reason -> PanelRouter.attention reason state
 
     let private save (editor: GroupEditorModel) panel (state: ClientSnapshot) =
         match traverse (fun i -> GroupForms.groupMember i panel ||> GroupPreset.withWorkdir) editor.drafts with
-        | Error reason -> notice reason state
+        | Error reason -> PanelRouter.attention reason state
         | Ok drafts ->
             let additions =
                 drafts
@@ -92,7 +89,7 @@ module internal GroupEditorActions =
 
     let private presetRequest operation state =
         match checkForm ProtocolCodecs.groupPresetRequest GroupPresetRequest.validate operation with
-        | Error reason -> notice reason state
+        | Error reason -> PanelRouter.attention reason state
         | Ok operation ->
             let id, next = requestId state
             ClientState.sendPanelRequest RequestContext.Default (Request.GroupPreset(id, operation)) next
@@ -100,13 +97,15 @@ module internal GroupEditorActions =
     let private namedPreset make name state =
         match ProfileName.tryCreate name with
         | Ok name -> presetRequest (make name) state
-        | Error reason -> notice ("Preset name " + reason) state
+        | Error reason -> PanelRouter.attention ("Preset name " + reason) state
 
     let private savePreset (editor: GroupEditorModel) panel state =
         let title, _ = GroupForms.groupValues panel
 
         if not editor.existing.IsEmpty then
-            notice "A preset requires inline member definitions. Remove existing Session references to save." state
+            PanelRouter.attention
+                "A preset requires inline member definitions. Remove existing Session references to save."
+                state
         else
             let members =
                 editor.drafts
@@ -141,7 +140,7 @@ module internal GroupEditorActions =
 
                 match AbsolutePath.tryCreate path with
                 | Ok workdir -> submit (GroupRequest.CreateFromPreset(ProfileName.create preset.name, workdir)) state
-                | Error reason -> notice ("Working directory " + reason) state
+                | Error reason -> PanelRouter.attention ("Working directory " + reason) state
             | None -> state, []
         | GroupAction.DeletePreset, GroupEditorMode.Create creation ->
             match creation.selectedPreset with

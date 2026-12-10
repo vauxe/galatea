@@ -23,13 +23,6 @@ module internal StatusPanelState =
             selected = Map.empty
         }
 
-    let surface = PanelSurface.Sheet
-
-    let meta =
-        { PanelMeta.standard with
-            transcriptOverlay = TranscriptOverlay.Cover
-        }
-
     let listKey =
         function
         | StatusList.Sessions -> "sessions"

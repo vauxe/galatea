@@ -326,36 +326,21 @@ module FrameOutput =
         | Palette16, Indexed index -> Indexed(ColorPalette.to16 (ColorPalette.rgbOfIndex index))
 
     let private appendColor (builder: StringBuilder) (sep: bool) ground color =
-        match color with
-        | Default -> false
-        | Indexed index when index < 8uy ->
-            if sep then
-                builder.Append(';') |> ignore
+        if sep then
+            builder.Append(';') |> ignore
 
+        match color with
+        | Default -> builder.Append(invariant (ground + 1)) |> ignore
+        | Indexed index when index < 8uy ->
             builder.Append(invariant ((if ground = 38 then 30 else 40) + int index))
             |> ignore
-
-            true
         | Indexed index when index < 16uy ->
-            if sep then
-                builder.Append(';') |> ignore
-
             builder.Append(invariant ((if ground = 38 then 90 else 100) + int index - 8))
             |> ignore
-
-            true
         | Indexed index ->
-            if sep then
-                builder.Append(';') |> ignore
-
             builder.Append(invariant ground).Append(";5;").Append(invariant (int index))
             |> ignore
-
-            true
         | Rgb(r, g, b) ->
-            if sep then
-                builder.Append(';') |> ignore
-
             builder
                 .Append(invariant ground)
                 .Append(";2;")
@@ -365,8 +350,6 @@ module FrameOutput =
                 .Append(';')
                 .Append(invariant (int b))
             |> ignore
-
-            true
 
     /// A complete SGR sequence: reset, then every attribute of the style.
     let private appendStyle options (builder: StringBuilder) (style: Style) =
@@ -391,11 +374,11 @@ module FrameOutput =
         if has TextAttributes.Strikethrough then
             builder.Append(";9") |> ignore
 
-        appendColor builder true 38 (reduce options.ColorDepth style.Foreground)
-        |> ignore
+        if style.Foreground <> Default then
+            appendColor builder true 38 (reduce options.ColorDepth style.Foreground)
 
-        appendColor builder true 48 (reduce options.ColorDepth style.Background)
-        |> ignore
+        if style.Background <> Default then
+            appendColor builder true 48 (reduce options.ColorDepth style.Background)
 
         builder.Append('m') |> ignore
 
@@ -410,23 +393,12 @@ module FrameOutput =
 
             if foregroundChanged || backgroundChanged then
                 builder.Append(escape).Append('[') |> ignore
-                let mutable hasParam = false
 
                 if foregroundChanged then
-                    if foreground = Default then
-                        builder.Append("39") |> ignore
-                        hasParam <- true
-                    else
-                        hasParam <- appendColor builder false 38 foreground
+                    appendColor builder false 38 foreground
 
                 if backgroundChanged then
-                    if background = Default then
-                        if hasParam then
-                            builder.Append(';') |> ignore
-
-                        builder.Append("49") |> ignore
-                    else
-                        appendColor builder hasParam 48 background |> ignore
+                    appendColor builder foregroundChanged 48 background
 
                 builder.Append('m') |> ignore
         else
@@ -641,7 +613,6 @@ module FrameOutput =
 
             match previousGraphics, activeGraphics with
             | ValueSome old, ValueNone -> deleteKitty old
-            | ValueSome old, ValueSome next when hasBefore && old = next && not sixelNeedsUpdate -> ()
             | prevOpt, ValueSome next ->
                 match prevOpt with
                 | ValueSome old when next.Format <> GraphicsFormat.KittyPng || old.Id <> next.Id -> deleteKitty old
@@ -741,7 +712,7 @@ module FrameOutput =
             | Default, Rgb _ -> output.Append("\u001b]112\u001b\\") |> ignore
             | _ -> ()
 
-        if not hasBody && (not hasBefore || previousCursor <> next.Cursor) then
+        if not hasBody && previousCursor <> next.Cursor then
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026h") |> ignore
 
@@ -758,7 +729,7 @@ module FrameOutput =
 
             match next.Cursor with
             | ValueSome(struct (x, y)) -> showCursor x y
-            | ValueNone when (styled && style <> Style.Default) || previousCursor.IsSome ->
+            | ValueNone when style <> Style.Default || previousCursor.IsSome ->
                 output.Append(escape).Append("[0m") |> ignore
             | ValueNone -> ()
 

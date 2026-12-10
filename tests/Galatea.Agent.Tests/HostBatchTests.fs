@@ -124,7 +124,7 @@ let tests =
                     let prompt =
                         TaskCompletionSource<TaskRecord>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let mutable admitted = 0
+                    let admitted = ConcurrentQueue<string>()
 
                     let read =
                         { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun args cancellation ->
@@ -133,8 +133,8 @@ let tests =
                                   return Outcome.Returned [ Part.Text args ]
                               }) with
                             inlineWait =
-                                fun _ ->
-                                    Interlocked.Increment(&admitted) |> ignore
+                                fun args ->
+                                    admitted.Enqueue args
                                     ToolInlineWait.Infinite
                         }
 
@@ -172,13 +172,15 @@ let tests =
 
                     try
                         let! question = prompt.Task.WaitAsync within
-                        Expect.equal (Volatile.Read(&admitted)) 2 "the control bypasses a full leaf window"
+                        Expect.sequenceEqual (admitted.ToArray()) [ "0"; "1" ] "the control bypasses a full leaf window"
                         gates[1].SetResult()
 
-                        do!
-                            eventually
-                                (fun () -> Volatile.Read(&admitted) = 3)
-                                "one replacement admitted while first is blocked"
+                        do! eventually (fun () -> admitted.Count = 3) "one replacement admitted while first is blocked"
+
+                        Expect.sequenceEqual
+                            (admitted.ToArray())
+                            [ "0"; "1"; "2" ]
+                            "the free waiter takes the first deferred call"
 
                         Expect.isOk (f.host.Respond(question.id, "yes")) "the control is answerable"
                     finally

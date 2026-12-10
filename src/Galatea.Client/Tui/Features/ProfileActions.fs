@@ -5,22 +5,12 @@ open Galatea.Protocol
 module internal ProfileActions =
     open ClientState
 
-    let private notice text =
-        PanelRouter.notify (PanelNotice.Attention text)
-
-    let private send make (state: ClientSnapshot) =
-        if state.connected then
-            let id, next = ClientRequests.requestId state
-            sendPanelRequest RequestContext.Default (make id) next
-        else
-            notice "Reconnect to send." state
-
     let private profile request =
-        send (fun id -> Request.Profile(id, request))
+        submitPanelRequest (fun id -> Request.Profile(id, request))
 
     let private saveProfile original panel state =
         match DetailForms.profile original (DetailForms.read panel) with
-        | Error reason -> notice reason state
+        | Error reason -> PanelRouter.attention reason state
         | Ok value ->
             let exists =
                 PanelRouter.exists
@@ -31,7 +21,7 @@ module internal ProfileActions =
                     state
 
             if original.IsNone && exists then
-                notice "That profile name is already in use." state
+                PanelRouter.attention "That profile name is already in use." state
             else
                 profile (ProfileRequest.Save value) state
 
