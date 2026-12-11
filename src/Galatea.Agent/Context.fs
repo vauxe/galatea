@@ -16,6 +16,7 @@ type ModelRequest =
         instructions: string
         tools: ToolSpec list
         messages: Message list
+        responseSchema: string option
     }
 
 type ContextLimits =
@@ -206,6 +207,7 @@ module Context =
             instructions = instructions
             tools = tools
             messages = path
+            responseSchema = None
         }
 
     let private partChars =
@@ -424,7 +426,12 @@ module Context =
         (usableInput - baseline - 1L) * charsPerToken
 
     let estimate anchor (request: ModelRequest) =
-        estimateInput anchor request.instructions.Length request.tools request.messages
+        let anchor, instructionLength =
+            match request.responseSchema with
+            | Some schema -> None, request.instructions.Length + schema.Length
+            | None -> anchor, request.instructions.Length
+
+        estimateInput anchor instructionLength request.tools request.messages
 
     let internal preview
         current

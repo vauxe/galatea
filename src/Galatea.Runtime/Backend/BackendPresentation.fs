@@ -128,7 +128,7 @@ module internal Presentation =
 
 module internal Controls =
     /// Settings after a binding change. `directory` is the resolved working directory of a changed workdir.
-    let bind (toolNames: Set<string>) (change: BindingRequest) (directory: string option) =
+    let bind (toolNames: Set<string>) (change: BindingRequest) (directory: string option) extraDirs =
         result {
             let! tools =
                 match change.tools with
@@ -147,7 +147,10 @@ module internal Controls =
                             match directory, settings.workspace with
                             | None, current -> current
                             | Some path, Workspace.Dir(_, access) -> Workspace.Dir(path, access)
+                            | Some path, Workspace.Worktree(tree, _) when HostFilePath.samePath path tree.path ->
+                                settings.workspace
                             | Some path, _ -> Workspace.Dir(path, WorkspaceAccess.ReadWrite)
+                        extraDirs = defaultArg extraDirs settings.extraDirs
                         tools = tools |> Option.defaultValue settings.tools
                         mode =
                             change.permission_mode

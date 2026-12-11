@@ -15,6 +15,8 @@ let private directory =
         directory = Some "/work"
         sessionDirectory = "/data/sessions/s"
         readablePaths = []
+        extraDirs = []
+        readOnlyExtraPaths = []
         worktreeRoot = None
         protectedPaths = [ "/work/.git/hooks"; "/work/state" ]
         home = "/home/user"
@@ -266,10 +268,196 @@ let tests =
                                 "protected directory identity"
                         finally
                             temp.Delete true
+
+                    testCase "a read-only extra attenuates nested grants at case aliases"
+                    <| fun () ->
+                        let temp = Directory.CreateTempSubdirectory()
+
+                        try
+                            let reference = Directory.CreateDirectory(Path.Combine(temp.FullName, "Reference"))
+                            let variant = Path.Combine(temp.FullName, "reference")
+                            let aliases = Directory.Exists variant
+                            let nested = Path.Combine(variant, "nested")
+
+                            let settings =
+                                { ModelFixture.settings "model" [] PermissionMode.Ask with
+                                    workspace = Workspace.Dir(temp.FullName, WorkspaceAccess.ReadWrite)
+                                    extraDirs =
+                                        [
+                                            {
+                                                path = reference.FullName
+                                                access = WorkspaceAccess.ReadOnly
+                                            }
+                                            {
+                                                path = nested
+                                                access = WorkspaceAccess.ReadWrite
+                                            }
+                                        ]
+                                }
+
+                            let check access message =
+                                Expect.equal
+                                    (settings.effectiveExtraDirs |> List.map _.access)
+                                    [ WorkspaceAccess.ReadOnly; access ]
+                                    message
+
+                            check WorkspaceAccess.ReadOnly "an unproven alias cannot inherit write access"
+
+                            Directory.CreateDirectory nested |> ignore
+
+                            check
+                                (if aliases then
+                                     WorkspaceAccess.ReadOnly
+                                 else
+                                     WorkspaceAccess.ReadWrite)
+                                "effective access follows the volume's case identity"
+                        finally
+                            temp.Delete true
+
+                    testCase "a nonresolving read-only extra protects its bound subtree"
+                    <| fun () ->
+                        let temp = Directory.CreateTempSubdirectory()
+
+                        try
+                            let bound = Path.Combine(temp.FullName, "reference")
+                            Directory.CreateSymbolicLink(bound, bound) |> ignore
+
+                            let scope =
+                                { directory with
+                                    directory = Some temp.FullName
+                                    readOnlyExtraPaths = [ bound ]
+                                }
+
+                            let decide path =
+                                Permissions.decide PermissionMode.Ask Permissions.empty scope (edit path)
+
+                            Expect.equal
+                                (decide (Path.Combine(bound, "file")))
+                                (Decision.Deny "This extra directory is read-only.")
+                                "the bound path is protected even when it cannot resolve"
+
+                            Expect.equal
+                                (decide (Path.Combine(temp.FullName, "file")))
+                                Decision.Allow
+                                "an unrelated path remains editable"
+                        finally
+                            temp.Delete true
                 ]
             testList
                 "unit"
                 [
+                    testCase "extra directories scope reads and writes while preserving explicit rules"
+                    <| fun () ->
+                        let extraDirs =
+                            [
+                                {
+                                    path = "/work/readonly"
+                                    access = WorkspaceAccess.ReadOnly
+                                }
+                                {
+                                    path = "/mount"
+                                    access = WorkspaceAccess.ReadWrite
+                                }
+                                {
+                                    path = "/mount/vendor"
+                                    access = WorkspaceAccess.ReadOnly
+                                }
+                            ]
+
+                        let scope =
+                            { directory with
+                                extraDirs = extraDirs
+                                readOnlyExtraPaths = ExtraDir.readOnlyPaths extraDirs
+                                protectedPaths = [ "/mount/.git/hooks" ]
+                            }
+
+                        let decide mode rules subject =
+                            Permissions.decide mode rules scope subject
+
+                        let ask =
+                            { Permissions.empty with
+                                ask = [ rule "read" ]
+                            }
+
+                        let deny = { ask with deny = [ rule "read" ] }
+
+                        let readDecisions =
+                            [
+                                PermissionMode.Ask, Decision.Ask
+                                PermissionMode.Auto, Decision.Ask
+                                PermissionMode.Plan, Decision.Ask
+                                PermissionMode.Bypass, Decision.Allow
+                            ]
+
+                        for path in [ "/mount/file"; "/mount/vendor/file"; "/work/readonly/file" ] do
+                            Expect.equal
+                                (decide PermissionMode.Ask Permissions.empty (read path))
+                                Decision.Allow
+                                $"read {path} is in scope"
+
+                            for mode, expected in readDecisions do
+                                Expect.equal
+                                    (decide mode ask (read path))
+                                    expected
+                                    $"the explicit ask in {mode} for {path}"
+
+                                Expect.equal
+                                    (decide mode deny (read path))
+                                    (Decision.Deny "A deny rule blocks read.")
+                                    $"the explicit deny in {mode} for {path}"
+
+                        Expect.equal
+                            (decide PermissionMode.Ask Permissions.empty (edit "/mount/file"))
+                            Decision.Allow
+                            "a read-write extra expands edits"
+
+                        Expect.equal
+                            (decide PermissionMode.Ask Permissions.empty (edit "/mount/.git/hooks/pre-commit"))
+                            Decision.Ask
+                            "a writable extra does not expand edits inside protected hooks"
+
+                        let allow =
+                            { Permissions.empty with
+                                allow = [ rule "edit" ]
+                            }
+
+                        for path in [ "/mount/vendor/file"; "/work/readonly/file" ] do
+                            for mode, _ in readDecisions do
+                                let reason =
+                                    if mode = PermissionMode.Plan then
+                                        "Plan mode is read-only. Switch out of Plan mode to modify files."
+                                    else
+                                        "This extra directory is read-only."
+
+                                Expect.equal
+                                    (decide mode allow (edit path))
+                                    (Decision.Deny reason)
+                                    $"the nested read-only grant protects {path} in {mode}"
+
+                        Expect.equal
+                            (decide PermissionMode.Ask Permissions.empty (read "/mounting/file"))
+                            Decision.Ask
+                            "a shared path prefix does not expand scope"
+
+                    testCase "delegation restricts to the stronger permission mode"
+                    <| fun () ->
+                        let modes =
+                            [
+                                PermissionMode.Plan
+                                PermissionMode.Ask
+                                PermissionMode.Auto
+                                PermissionMode.Bypass
+                            ]
+
+                        for parent in modes do
+                            for requested in modes do
+                                let stronger = modes |> List.find (fun mode -> mode = parent || mode = requested)
+
+                                Expect.equal
+                                    (PermissionMode.restrict parent requested)
+                                    stronger
+                                    $"{parent} and {requested}"
+
                     testCase "Plan applies its read-only boundary before allow rules"
                     <| fun () ->
                         let rules =

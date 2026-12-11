@@ -26,7 +26,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  Local: drafts, scroll, selection    | |  stream-json;      | |  restore,   |
 |  Avatar: 2D in-proc / 3D wgpu IPC    | |  list/status/del   | |  setup/auth |
 +------------------+-------------------+ +---------+----------+ +------+------+
-                   | host.sock (NDJSON, v6)        |                   |
+                   | host.sock (NDJSON, v7)        |                   |
                    +--------------+----------------+                   |
                                   v                                    |
 +===================================================================+  |
@@ -61,7 +61,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 | STORAGE  (Single Source of Truth, survives Host crash or exit)              |
 |  - <GALATEA_HOME>/: supervisor.lock, host.sock, config.json, keys/,         |
 |      profiles/, groups/, skills/, memory/, themes/                          |
-|  - agent/galatea.sqlite (WAL, split R/W conns, store.lock, schema v3):      |
+|  - agent/galatea.sqlite (WAL, split R/W conns, store.lock, schema v4):      |
 |      sessions, session_cleanup, messages, messages_fts, tasks, worktrees,   |
 |      groups, group_members, group_messages, group_wakes, group_positions    |
 |  - agent/sessions/<id>/: attachments, saved results, task output files      |
@@ -102,7 +102,7 @@ A **task** represents one finite tool invocation, recording its call, permission
 
 A **profile** is a reusable single-Session role template, and a **Group preset** saves a multi-member team template as JSON under `<GALATEA_HOME>/groups/`. Each Session owns its own frozen model binding, instructions, `Workspace` (`None`, `Dir` read-only or read-write, or host-managed `Worktree` owned read-write or borrowed read-only), tool set, and (for `Root` Sessions) single-level private children. Private hub-and-spoke coding delegation runs directly from any `Root` Session (including Group members) through child agents (`agent_spawn`, `agent_send`, and `agent_manage`), supporting fresh or forked context, heterogeneous model/profile bindings, and host-managed Git worktrees that stay `Active` while the child Session is open and transition to `Sealed` (or auto-reclaim to `Reclaimed` when completely clean with no open borrowers) upon close. A **Group** is a human-managed shared append-only timeline spanning one or more `Root` Sessions—either idle standalone root Sessions (including across separate repositories) or inline root agents created with the Group. Child Sessions can never join a Group, each `Root` Session belongs to at most one Group, and direct private human chat (including `/btw`) is refused while a Session belongs to a Group so users inspect and approve inside the member Session while posting through the Group.
 
-Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v3), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
+Group tables (`groups`, `group_members`, `group_messages`, `group_wakes`, `group_positions`) live alongside Session tables in the single SQLite store (`galatea.sqlite`, schema v4), and Group scheduling plus built-in Group tools (`group_post`, `group_read`) run directly inside `Galatea.Agent.Host`. Group wake turns attach atomically in SQLite as `Source.Peer(PeerOrigin.Group _)` (never entering the `Auto` classifier's trusted `Source.User` context), advancing `delivered_seq` only through delivered messages while preserving separate private destinations for background task and child completions.
 
 Message visibility is separate from wakes, with minimal default limits (no artificial member count or Group count caps; `maxTasks` queueing, `maxActiveWorktrees` default 16, `maxGroupAutoHops` default 24 consecutive automatic agent relays before pausing for human input or `Continue`, and wire pagination bound runtime resources). A post wakes each selected member independently, coalescing its pending wakes by delivered sequence. A Group may optionally designate one **Coordinator** (`is_coordinator` on `group_members`) as the user's default recipient for unmentioned posts. Without a Coordinator, unmentioned user posts default to `@all`; explicit `NoteOnly` records without waking, and `Continue` advances the next eligible speaker in any Group. Prose `@mentions` from agents never implicitly trigger wakes. Committed `group_post(wait = true)` calls yield terminally in the same transaction as tool settlement, and startup recovery settles interrupted attached wakes idempotently without replaying external side effects. See [Groups](docs/client.md#groups) for wire operations and isolation rules.
 
@@ -147,7 +147,7 @@ Microcompaction pins its cutoff in memory to preserve the model request prefix a
 
 Tools declare their kind and target. A command target carries its execution scope through permission review. The built-in shell emits offline sandbox, network-enabled sandbox, or—for root Sessions when `permissions.allow_unsandboxed` is enabled—unsandboxed host command targets. Static deny rules apply in every mode. In `Plan`, edits and shell targets outside the offline sandbox are denied, writable child delegation is refused, and external tools always require one-time approval. `Bypass` allows every call that passes deny rules and the tool's own boundary. In `Auto`, `Ask`, and `Plan`, explicit ask and allow rules apply before the mode default.
 
-`Auto` and `Ask` allow in-scope file operations and offline sandboxed shell calls by default. Outside that scope, `Auto` runs the model classifier and falls back to the user on a block or failure, whereas `Ask` prompts the user directly. Project files can never grant authority.
+`Auto` and `Ask` allow in-scope file operations (including authorized read/write extra directories) and offline sandboxed shell calls by default. Outside that scope, `Auto` runs the model classifier (optionally guided by `permissions.classifier_environment`, `classifier_allow`, and `classifier_block`) and falls back to the user on a block or failure, while `Ask` prompts the user directly. Project files can never grant authority.
 
 The App resolves named providers and snapshots the chosen main binding and permission mode when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings.
 

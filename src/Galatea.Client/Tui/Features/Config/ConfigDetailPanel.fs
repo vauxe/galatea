@@ -201,11 +201,29 @@ module internal ConfigDetailPanel =
                     ]
                 | _ -> []
 
-            ConfigFormView.form
-                frame
-                (ConfigForms.visible detail (DetailForms.read frame.panel))
-                (ConfigForms.fieldsFor settings (DetailForms.read frame.panel) detail)
-                actions
+            let read = DetailForms.read frame.panel
+
+            PanelContent.build {
+                match detail, settings with
+                | SettingsDetail.Mount index, Some snapshot when
+                    frame.request.IsNone && read (ConfigFieldId.Mount MountField.Transport) = "http"
+                    ->
+                    let headers =
+                        ConfigForms.savedMount index snapshot.config
+                        |> Option.bind _.headers
+                        |> Option.defaultValue []
+
+                    if not headers.IsEmpty then
+                        yield mutedNote frame $"Custom headers ({headers.Length}) · edit in config.json"
+                | _ -> ()
+
+                yield
+                    ConfigFormView.form
+                        frame
+                        (ConfigForms.visible detail read)
+                        (ConfigForms.fieldsFor settings read detail)
+                        actions
+            }
 
     let presentation frame (local: ConfigDetailModel) =
         let detail = local.detail

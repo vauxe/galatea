@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 3L
+    let schemaVersion = 4L
 
     let auxiliaryIndexes =
         """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
@@ -25,6 +25,7 @@ module internal StoreSchema =
             worktree_id TEXT REFERENCES worktrees(id),
             workspace_path TEXT,
             workspace_access TEXT CHECK(workspace_access IN ('read_only', 'read_write')),
+            extra_dirs TEXT NOT NULL DEFAULT '[]',
             spent TEXT NOT NULL,
             budget INTEGER,
             closed INTEGER NOT NULL DEFAULT 0,
@@ -36,7 +37,8 @@ module internal StoreSchema =
             first_user_id TEXT,
             activated_tools TEXT NOT NULL DEFAULT '[]',
             CHECK(NOT (worktree_id IS NOT NULL AND workspace_path IS NOT NULL)),
-            CHECK((workspace_access IS NULL) = (worktree_id IS NULL AND workspace_path IS NULL))
+            CHECK((workspace_access IS NULL) = (worktree_id IS NULL AND workspace_path IS NULL)),
+            CHECK(workspace_access IS NOT NULL OR extra_dirs = '[]')
         ) STRICT;
         CREATE INDEX sessions_worktree ON sessions(worktree_id);
         CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;

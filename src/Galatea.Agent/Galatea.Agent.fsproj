@@ -15,6 +15,7 @@
     <Compile Include="Permissions.fs" />
     <Compile Include="Transcript.fs" />
     <Compile Include="JsonOutput.fs" />
+    <Compile Include="JsonSchema.fs" />
     <Compile Include="StoreJson.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="StoreSchema.fs" />

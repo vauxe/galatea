@@ -1297,6 +1297,69 @@ let historyRead: J.Codec<HistoryRead> =
 
     J.codec write read
 
+let snapshotAccess =
+    [ SnapshotAccess.ReadOnly; SnapshotAccess.ReadWrite ]
+    |> List.map (fun value -> value, value.key)
+    |> J.enumeration
+
+let extraDirDto: J.Codec<ExtraDirDto> =
+    let name0 = JsonEncodedText.Encode "path"
+    let name1 = JsonEncodedText.Encode "access"
+    let fieldCodec0 = AbsolutePath.codec
+    let fieldCodec1 = snapshotAccess
+
+    let write (w: Utf8JsonWriter) (value: ExtraDirDto) =
+        w.WriteStartObject()
+        J.writeName w "path" name0
+        J.encode fieldCodec0 w value.path
+        J.writeName w "access" name1
+        J.encode fieldCodec1 w value.access
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "path" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "access" property.Value &slot1
+                else
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match firstUnknown with
+                | null ->
+                    let value1 = J.readPresent path "access" fieldCodec1 slot1 &failure
+                    let value0 = J.readPresent path "path" fieldCodec0 slot0 &failure
+                    J.checkRequired path "path" slot0 &failure
+                    J.checkRequired path "access" slot1 &failure
+
+                    match failure with
+                    | ValueSome detail -> Error detail
+                    | ValueNone -> Ok { path = value0; access = value1 }
+                | name -> J.fieldError path name "is not a known field"
+
+    J.codec write read
+
+let extraDirs =
+    J.arrayLength 0 ClientLimits.maxExtraDirs extraDirDto
+    |> J.imap Array.toList List.toArray
+
 let bindingRequest: J.Codec<BindingRequest> =
     let name0 = JsonEncodedText.Encode "provider"
     let name1 = JsonEncodedText.Encode "model"
@@ -1304,6 +1367,7 @@ let bindingRequest: J.Codec<BindingRequest> =
     let name3 = JsonEncodedText.Encode "workdir"
     let name4 = JsonEncodedText.Encode "tools"
     let name5 = JsonEncodedText.Encode "permission_mode"
+    let name6 = JsonEncodedText.Encode "extra_dirs"
     let fieldCodec0 = identity
     let fieldCodec1 = identity
     let fieldCodec2 = effortChange
@@ -1311,6 +1375,7 @@ let bindingRequest: J.Codec<BindingRequest> =
     let fieldCodec3 = AbsolutePath.codec
     let fieldCodec4 = toolNames
     let fieldCodec5 = sessionPermissionMode
+    let fieldCodec6 = extraDirs
 
     let write (w: Utf8JsonWriter) (value: BindingRequest) =
         w.WriteStartObject()
@@ -1349,6 +1414,12 @@ let bindingRequest: J.Codec<BindingRequest> =
             J.encode fieldCodec5 w item
         | None -> ()
 
+        match value.extra_dirs with
+        | Some item ->
+            J.writeName w "extra_dirs" name6
+            J.encode fieldCodec6 w item
+        | None -> ()
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -1361,6 +1432,7 @@ let bindingRequest: J.Codec<BindingRequest> =
             let mutable slot3 = ValueNone
             let mutable slot4 = ValueNone
             let mutable slot5 = ValueNone
+            let mutable slot6 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -1383,6 +1455,8 @@ let bindingRequest: J.Codec<BindingRequest> =
                     failure <- J.storeField path "tools" property.Value &slot4
                 elif property.NameEquals name5.EncodedUtf8Bytes then
                     failure <- J.storeField path "permission_mode" property.Value &slot5
+                elif property.NameEquals name6.EncodedUtf8Bytes then
+                    failure <- J.storeField path "extra_dirs" property.Value &slot6
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -1391,6 +1465,7 @@ let bindingRequest: J.Codec<BindingRequest> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value6 = J.readOptional path "extra_dirs" fieldCodec6 slot6 &failure
                     let value5 = J.readOptional path "permission_mode" fieldCodec5 slot5 &failure
                     let value4 = J.readOptional path "tools" fieldCodec4 slot4 &failure
                     let value3 = J.readOptional path "workdir" fieldCodec3 slot3 &failure
@@ -1412,6 +1487,7 @@ let bindingRequest: J.Codec<BindingRequest> =
                                 workdir = value3
                                 tools = value4
                                 permission_mode = value5
+                                extra_dirs = value6
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -3533,6 +3609,114 @@ let mcpAuthDto: J.Codec<CredentialSource> =
     |> J.tryMap (fun (env, file) -> CredentialSource.tryOfFields env file) (fun source ->
         CredentialSource.environment source, CredentialSource.file source)
 
+let mcpHeaderDto: J.Codec<McpHeaderDto> =
+    let name0 = JsonEncodedText.Encode "name"
+    let name1 = JsonEncodedText.Encode "value"
+    let name2 = JsonEncodedText.Encode "env"
+    let name3 = JsonEncodedText.Encode "file"
+    let fieldCodec0 = J.string
+    let fieldCodec1 = J.string
+    let fieldCodec2 = J.string
+    let fieldCodec3 = J.string
+
+    let write (w: Utf8JsonWriter) (value0, value1, value2, value3) =
+        w.WriteStartObject()
+        J.writeName w "name" name0
+        J.encode fieldCodec0 w value0
+
+        match value1 with
+        | Some item ->
+            J.writeName w "value" name1
+            J.encode fieldCodec1 w item
+        | None -> ()
+
+        match value2 with
+        | Some item ->
+            J.writeName w "env" name2
+            J.encode fieldCodec2 w item
+        | None -> ()
+
+        match value3 with
+        | Some item ->
+            J.writeName w "file" name3
+            J.encode fieldCodec3 w item
+        | None -> ()
+
+        w.WriteEndObject()
+
+    let read path (element: JsonElement) =
+        if element.ValueKind <> JsonValueKind.Object then
+            J.error path "must be an object"
+        else
+            let mutable slot0 = ValueNone
+            let mutable slot1 = ValueNone
+            let mutable slot2 = ValueNone
+            let mutable slot3 = ValueNone
+            let mutable firstUnknown = null
+            let mutable otherUnknown = null
+            let mutable failure = ValueNone
+            let mutable properties = element.EnumerateObject()
+
+            while failure.IsNone && properties.MoveNext() do
+                let property = properties.Current
+
+                if not (StrictJson.validPropertyName property) then
+                    failure <- J.invalidPropertyName path
+                elif property.NameEquals name0.EncodedUtf8Bytes then
+                    failure <- J.storeField path "name" property.Value &slot0
+                elif property.NameEquals name1.EncodedUtf8Bytes then
+                    failure <- J.storeField path "value" property.Value &slot1
+                elif property.NameEquals name2.EncodedUtf8Bytes then
+                    failure <- J.storeField path "env" property.Value &slot2
+                elif property.NameEquals name3.EncodedUtf8Bytes then
+                    failure <- J.storeField path "file" property.Value &slot3
+                else
+                    failure <- J.storeUnknown path property &firstUnknown &otherUnknown
+
+            match failure with
+            | ValueSome detail -> Error detail
+            | ValueNone ->
+                match firstUnknown with
+                | null ->
+                    let value3 = J.readOptional path "file" fieldCodec3 slot3 &failure
+                    let value2 = J.readOptional path "env" fieldCodec2 slot2 &failure
+                    let value1 = J.readOptional path "value" fieldCodec1 slot1 &failure
+                    let value0 = J.readPresent path "name" fieldCodec0 slot0 &failure
+                    J.checkRequired path "name" slot0 &failure
+
+                    match failure with
+                    | ValueSome detail -> Error detail
+                    | ValueNone -> Ok(value0, value1, value2, value3)
+                | name -> J.fieldError path name "is not a known field"
+
+    J.codec write read
+    |> J.tryMap
+        (function
+        | name, Some value, None, None ->
+            Ok
+                {
+                    name = name
+                    value = McpHeaderValueDto.Value value
+                }
+        | name, None, Some env, None ->
+            Ok
+                {
+                    name = name
+                    value = McpHeaderValueDto.Environment env
+                }
+        | name, None, None, Some file ->
+            Ok
+                {
+                    name = name
+                    value = McpHeaderValueDto.File file
+                }
+        | _ -> Error "requires exactly one of value, env, and file.")
+        (fun header ->
+            match header.value with
+            | McpHeaderValueDto.Value value -> header.name, Some value, None, None
+            | McpHeaderValueDto.Environment env -> header.name, None, Some env, None
+            | McpHeaderValueDto.File file -> header.name, None, None, Some file)
+
 let mcpMountDto: J.Codec<McpMountDto> =
     let name0 = JsonEncodedText.Encode "prefix"
     let name1 = JsonEncodedText.Encode "required"
@@ -3541,6 +3725,7 @@ let mcpMountDto: J.Codec<McpMountDto> =
     let name4 = JsonEncodedText.Encode "args"
     let name5 = JsonEncodedText.Encode "env"
     let name6 = JsonEncodedText.Encode "url"
+    let name7 = JsonEncodedText.Encode "headers"
     let fieldCodec0 = J.string
     let fieldCodec1 = J.bool
     let fieldCodec2 = mcpAuthDto
@@ -3548,8 +3733,9 @@ let mcpMountDto: J.Codec<McpMountDto> =
     let fieldCodec4 = (J.list J.string)
     let fieldCodec5 = (J.list J.string)
     let fieldCodec6 = J.string
+    let fieldCodec7 = (J.list mcpHeaderDto)
 
-    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6) =
+    let write (w: Utf8JsonWriter) (value0, value1, value2, value3, value4, value5, value6, value7) =
         w.WriteStartObject()
         J.writeName w "prefix" name0
         J.encode fieldCodec0 w value0
@@ -3590,6 +3776,12 @@ let mcpMountDto: J.Codec<McpMountDto> =
             J.encode fieldCodec6 w item
         | None -> ()
 
+        match value7 with
+        | Some item ->
+            J.writeName w "headers" name7
+            J.encode fieldCodec7 w item
+        | None -> ()
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -3603,6 +3795,7 @@ let mcpMountDto: J.Codec<McpMountDto> =
             let mutable slot4 = ValueNone
             let mutable slot5 = ValueNone
             let mutable slot6 = ValueNone
+            let mutable slot7 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -3627,6 +3820,8 @@ let mcpMountDto: J.Codec<McpMountDto> =
                     failure <- J.storeField path "env" property.Value &slot5
                 elif property.NameEquals name6.EncodedUtf8Bytes then
                     failure <- J.storeField path "url" property.Value &slot6
+                elif property.NameEquals name7.EncodedUtf8Bytes then
+                    failure <- J.storeField path "headers" property.Value &slot7
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -3635,6 +3830,7 @@ let mcpMountDto: J.Codec<McpMountDto> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value7 = J.readOptional path "headers" fieldCodec7 slot7 &failure
                     let value6 = J.readOptional path "url" fieldCodec6 slot6 &failure
                     let value5 = J.readOptional path "env" fieldCodec5 slot5 &failure
                     let value4 = J.readOptional path "args" fieldCodec4 slot4 &failure
@@ -3646,20 +3842,23 @@ let mcpMountDto: J.Codec<McpMountDto> =
 
                     match failure with
                     | ValueSome detail -> Error detail
-                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6)
+                    | ValueNone -> Ok(value0, value1, value2, value3, value4, value5, value6, value7)
                 | name -> J.fieldError path name "is not a known field"
 
     J.codec write read
     |> J.tryMap
         (function
-        | prefix, required, None, Some command, args, env, None ->
+        | prefix, required, None, Some command, args, env, None, None ->
             Ok(McpMountDto.Stdio(prefix, required, command, args, env))
-        | prefix, required, auth, None, None, None, Some url -> Ok(McpMountDto.Http(prefix, required, url, auth))
-        | _, _, Some _, Some _, _, _, None -> Error "auth is only supported for HTTP MCP."
-        | _, _, _, None, Some _, _, Some _ -> Error "args is not accepted by HTTP MCP."
-        | _, _, _, None, _, Some _, Some _ -> Error "env is not accepted by HTTP MCP."
+        | prefix, required, auth, None, None, None, Some url, headers ->
+            Ok(McpMountDto.Http(prefix, required, url, auth, headers))
+        | _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
+        | _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
+        | _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
+        | _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
         | _ -> Error "needs exactly one of command or url.")
-        (fun value -> value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url)
+        (fun value ->
+            value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url, value.headers)
 
 let permissionsDto: J.Codec<PermissionsDto> =
     let name0 = JsonEncodedText.Encode "mode"
@@ -3667,11 +3866,17 @@ let permissionsDto: J.Codec<PermissionsDto> =
     let name2 = JsonEncodedText.Encode "allow"
     let name3 = JsonEncodedText.Encode "ask"
     let name4 = JsonEncodedText.Encode "deny"
+    let name5 = JsonEncodedText.Encode "classifier_environment"
+    let name6 = JsonEncodedText.Encode "classifier_allow"
+    let name7 = JsonEncodedText.Encode "classifier_block"
     let fieldCodec0 = sessionPermissionMode
     let fieldCodec1 = J.bool
     let fieldCodec2 = (J.list J.string)
     let fieldCodec3 = (J.list J.string)
     let fieldCodec4 = (J.list J.string)
+    let fieldCodec5 = (J.list J.string)
+    let fieldCodec6 = (J.list J.string)
+    let fieldCodec7 = (J.list J.string)
 
     let write (w: Utf8JsonWriter) (value: PermissionsDto) =
         w.WriteStartObject()
@@ -3706,6 +3911,24 @@ let permissionsDto: J.Codec<PermissionsDto> =
             J.encode fieldCodec4 w item
         | None -> ()
 
+        match value.classifier_environment with
+        | Some item ->
+            J.writeName w "classifier_environment" name5
+            J.encode fieldCodec5 w item
+        | None -> ()
+
+        match value.classifier_allow with
+        | Some item ->
+            J.writeName w "classifier_allow" name6
+            J.encode fieldCodec6 w item
+        | None -> ()
+
+        match value.classifier_block with
+        | Some item ->
+            J.writeName w "classifier_block" name7
+            J.encode fieldCodec7 w item
+        | None -> ()
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -3717,6 +3940,9 @@ let permissionsDto: J.Codec<PermissionsDto> =
             let mutable slot2 = ValueNone
             let mutable slot3 = ValueNone
             let mutable slot4 = ValueNone
+            let mutable slot5 = ValueNone
+            let mutable slot6 = ValueNone
+            let mutable slot7 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -3737,6 +3963,12 @@ let permissionsDto: J.Codec<PermissionsDto> =
                     failure <- J.storeField path "ask" property.Value &slot3
                 elif property.NameEquals name4.EncodedUtf8Bytes then
                     failure <- J.storeField path "deny" property.Value &slot4
+                elif property.NameEquals name5.EncodedUtf8Bytes then
+                    failure <- J.storeField path "classifier_environment" property.Value &slot5
+                elif property.NameEquals name6.EncodedUtf8Bytes then
+                    failure <- J.storeField path "classifier_allow" property.Value &slot6
+                elif property.NameEquals name7.EncodedUtf8Bytes then
+                    failure <- J.storeField path "classifier_block" property.Value &slot7
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -3745,6 +3977,9 @@ let permissionsDto: J.Codec<PermissionsDto> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value7 = J.readOptional path "classifier_block" fieldCodec7 slot7 &failure
+                    let value6 = J.readOptional path "classifier_allow" fieldCodec6 slot6 &failure
+                    let value5 = J.readOptional path "classifier_environment" fieldCodec5 slot5 &failure
                     let value4 = J.readOptional path "deny" fieldCodec4 slot4 &failure
                     let value3 = J.readOptional path "ask" fieldCodec3 slot3 &failure
                     let value2 = J.readOptional path "allow" fieldCodec2 slot2 &failure
@@ -3761,6 +3996,9 @@ let permissionsDto: J.Codec<PermissionsDto> =
                                 allow = value2
                                 ask = value3
                                 deny = value4
+                                classifier_environment = value5
+                                classifier_allow = value6
+                                classifier_block = value7
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -6350,11 +6588,6 @@ let todoItemSnapshot: J.Codec<TodoItemSnapshot> =
 
     J.codec write read
 
-let snapshotAccess =
-    [ SnapshotAccess.ReadOnly; SnapshotAccess.ReadWrite ]
-    |> List.map (fun value -> value, value.key)
-    |> J.enumeration
-
 let snapshotWorktreeState =
     [
         SnapshotWorktreeState.Creating
@@ -6581,6 +6814,7 @@ let sessionDetail: J.Codec<SessionDetail> =
     let name17 = JsonEncodedText.Encode "budget_limit"
     let name18 = JsonEncodedText.Encode "tokens_charged"
     let name19 = JsonEncodedText.Encode "context"
+    let name20 = JsonEncodedText.Encode "extra_dirs"
     let fieldCodec0 = J.string
     let fieldCodec1 = nonnegative
     let fieldCodec2 = J.string
@@ -6601,6 +6835,8 @@ let sessionDetail: J.Codec<SessionDetail> =
     let fieldCodec17 = J.int64
     let fieldCodec18 = J.int64
     let fieldCodec19 = contextSnapshot
+    let fieldCodec20 = extraDirs
+    let fallback20 = J.validatedFallback fieldCodec20 []
 
     let write (w: Utf8JsonWriter) (value: SessionDetail) =
         w.WriteStartObject()
@@ -6683,6 +6919,11 @@ let sessionDetail: J.Codec<SessionDetail> =
         J.encode fieldCodec18 w value.tokens_charged
         J.writeName w "context" name19
         J.encode fieldCodec19 w value.context
+
+        if value.extra_dirs <> fallback20 then
+            J.writeName w "extra_dirs" name20
+            J.encode fieldCodec20 w value.extra_dirs
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -6709,6 +6950,7 @@ let sessionDetail: J.Codec<SessionDetail> =
             let mutable slot17 = ValueNone
             let mutable slot18 = ValueNone
             let mutable slot19 = ValueNone
+            let mutable slot20 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -6759,6 +7001,8 @@ let sessionDetail: J.Codec<SessionDetail> =
                     failure <- J.storeField path "tokens_charged" property.Value &slot18
                 elif property.NameEquals name19.EncodedUtf8Bytes then
                     failure <- J.storeField path "context" property.Value &slot19
+                elif property.NameEquals name20.EncodedUtf8Bytes then
+                    failure <- J.storeField path "extra_dirs" property.Value &slot20
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -6767,6 +7011,9 @@ let sessionDetail: J.Codec<SessionDetail> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value20 =
+                        J.readDefault path "extra_dirs" fieldCodec20 fallback20 slot20 &failure
+
                     let value19 = J.readPresent path "context" fieldCodec19 slot19 &failure
                     let value18 = J.readPresent path "tokens_charged" fieldCodec18 slot18 &failure
                     let value17 = J.readOptional path "budget_limit" fieldCodec17 slot17 &failure
@@ -6825,6 +7072,7 @@ let sessionDetail: J.Codec<SessionDetail> =
                                 budget_limit = value17
                                 tokens_charged = value18
                                 context = value19
+                                extra_dirs = value20
                             }
                 | name -> J.fieldError path name "is not a known field"
 
@@ -11048,6 +11296,9 @@ let sessionSetup: J.Codec<SessionSetup> =
     let name7 = JsonEncodedText.Encode "tools"
     let name8 = JsonEncodedText.Encode "permission_mode"
     let name9 = JsonEncodedText.Encode "max_budget"
+    let name10 = JsonEncodedText.Encode "worktree"
+    let name11 = JsonEncodedText.Encode "extra_dirs"
+    let name12 = JsonEncodedText.Encode "title"
     let fieldCodec0 = AbsolutePath.codec
     let fieldCodec1 = identity
     let fieldCodec2 = identity
@@ -11059,6 +11310,9 @@ let sessionSetup: J.Codec<SessionSetup> =
     let fieldCodec7 = toolNames
     let fieldCodec8 = sessionPermissionMode
     let fieldCodec9 = positive
+    let fieldCodec10 = J.bool
+    let fieldCodec11 = extraDirs
+    let fieldCodec12 = (displayText |> J.stringPattern @"\S")
 
     let write (w: Utf8JsonWriter) (value: SessionSetup) =
         w.WriteStartObject()
@@ -11121,6 +11375,24 @@ let sessionSetup: J.Codec<SessionSetup> =
             J.encode fieldCodec9 w item
         | None -> ()
 
+        match value.worktree with
+        | Some item ->
+            J.writeName w "worktree" name10
+            J.encode fieldCodec10 w item
+        | None -> ()
+
+        match value.extra_dirs with
+        | Some item ->
+            J.writeName w "extra_dirs" name11
+            J.encode fieldCodec11 w item
+        | None -> ()
+
+        match value.title with
+        | Some item ->
+            J.writeName w "title" name12
+            J.encode fieldCodec12 w item
+        | None -> ()
+
         w.WriteEndObject()
 
     let read path (element: JsonElement) =
@@ -11137,6 +11409,9 @@ let sessionSetup: J.Codec<SessionSetup> =
             let mutable slot7 = ValueNone
             let mutable slot8 = ValueNone
             let mutable slot9 = ValueNone
+            let mutable slot10 = ValueNone
+            let mutable slot11 = ValueNone
+            let mutable slot12 = ValueNone
             let mutable firstUnknown = null
             let mutable otherUnknown = null
             let mutable failure = ValueNone
@@ -11167,6 +11442,12 @@ let sessionSetup: J.Codec<SessionSetup> =
                     failure <- J.storeField path "permission_mode" property.Value &slot8
                 elif property.NameEquals name9.EncodedUtf8Bytes then
                     failure <- J.storeField path "max_budget" property.Value &slot9
+                elif property.NameEquals name10.EncodedUtf8Bytes then
+                    failure <- J.storeField path "worktree" property.Value &slot10
+                elif property.NameEquals name11.EncodedUtf8Bytes then
+                    failure <- J.storeField path "extra_dirs" property.Value &slot11
+                elif property.NameEquals name12.EncodedUtf8Bytes then
+                    failure <- J.storeField path "title" property.Value &slot12
                 else
                     failure <- J.storeUnknown path property &firstUnknown &otherUnknown
 
@@ -11175,6 +11456,9 @@ let sessionSetup: J.Codec<SessionSetup> =
             | ValueNone ->
                 match firstUnknown with
                 | null ->
+                    let value12 = J.readOptional path "title" fieldCodec12 slot12 &failure
+                    let value11 = J.readOptional path "extra_dirs" fieldCodec11 slot11 &failure
+                    let value10 = J.readOptional path "worktree" fieldCodec10 slot10 &failure
                     let value9 = J.readOptional path "max_budget" fieldCodec9 slot9 &failure
                     let value8 = J.readOptional path "permission_mode" fieldCodec8 slot8 &failure
                     let value7 = J.readOptional path "tools" fieldCodec7 slot7 &failure
@@ -11204,6 +11488,9 @@ let sessionSetup: J.Codec<SessionSetup> =
                                 tools = value7
                                 permission_mode = value8
                                 max_budget = value9
+                                worktree = value10
+                                extra_dirs = value11
+                                title = value12
                             }
                 | name -> J.fieldError path name "is not a known field"
 

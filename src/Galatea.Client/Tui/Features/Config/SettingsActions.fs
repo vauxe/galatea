@@ -405,8 +405,7 @@ module internal SettingsActions =
         let section =
             defaults
             |> Option.map (fun snapshot ->
-                let permissions =
-                    defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
+                let permissions = defaultArg snapshot.config.permissions PermissionsDto.empty
 
                 snapshot.version, ConfigurationSection.Permissions(Some { permissions with mode = Some mode }))
 
@@ -574,8 +573,7 @@ module internal SettingsActions =
         | FormField.SettingsRow SettingsRowId.AllowUnsandboxed, SettingChoice.AllowUnsandboxed enabled ->
             match state.conversationDefaults with
             | Some snapshot ->
-                let permissions =
-                    defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
+                let permissions = defaultArg snapshot.config.permissions PermissionsDto.empty
 
                 let section =
                     ConfigurationSection.Permissions(

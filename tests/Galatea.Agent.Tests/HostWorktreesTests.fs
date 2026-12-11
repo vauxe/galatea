@@ -323,6 +323,11 @@ let worktreeReclamationTests =
 
                 try
                     do! entered.Task.WaitAsync within
+
+                    let! reclaim =
+                        f.host.ReclaimWorktree("first", CancellationToken.None).WaitAsync within
+
+                    Expect.equal reclaim (Error "The worktree is busy.") "registered checkout excludes reclaim"
                     let! second = acquire "second"
                     Expect.isOk second "one more physical checkout fits"
                     let! third = acquire "third"
@@ -332,6 +337,88 @@ let worktreeReclamationTests =
 
                 let! resumed = first
                 Expect.isOk resumed "first checkout activates"
+            }
+
+        testCaseTask "checkout admission covers ownership commit and rollback"
+        <| fun () ->
+            task {
+                for commit in [ true; false ] do
+                    let committing, complete = signal (), signal ()
+                    let rollingBack, cleanup = signal (), signal ()
+
+                    use f =
+                        fixtureWithStore (fun store c ->
+                            { c with
+                                worktrees.acquire = fun id repo slot ct -> acquireWorktree store id repo (Some slot) ct
+                            })
+
+                    let finish wt _ =
+                        task {
+                            committing.SetResult()
+                            do! complete.Task.WaitAsync within
+
+                            if commit then
+                                return
+                                    f.host.CreateSession(
+                                        f.store,
+                                        { settings PermissionMode.Auto with
+                                            workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                                        }
+                                    )
+                                    |> Result.map _.id
+                            else
+                                Expect.isOk
+                                    (f.store.MarkUnclaimedWorktreeForReclaim(wt.id, f.config.clock ()))
+                                    "rollback reserved"
+
+                                rollingBack.SetResult()
+                                do! cleanup.Task.WaitAsync within
+                                Expect.isTrue (f.store.RemoveReclaimedWorktree wt.id) "rollback removed row"
+                                return Error "creation refused"
+                        }
+
+                    let id = "creating-root"
+
+                    let creating =
+                        f.host.WithWorktreeCheckout(SessionId id, "/repo", CancellationToken.None, finish)
+
+                    let reclaim () =
+                        f.host.ReclaimWorktree(id, CancellationToken.None).WaitAsync within
+
+                    let assertBusy state =
+                        task {
+                            Expect.equal (f.store.GetWorktree id).Value.state state "checkout is paused"
+                            let! attempted = reclaim ()
+                            Expect.equal attempted (Error "The worktree is busy.") "exclusive until completion"
+                            Expect.isTrue (f.host.Busy()) "checkout is tracked"
+                        }
+
+                    try
+                        do! committing.Task.WaitAsync within
+                        do! assertBusy WorktreeState.Active
+                        complete.SetResult()
+
+                        if not commit then
+                            do! rollingBack.Task.WaitAsync within
+                            do! assertBusy WorktreeState.ReclaimPending
+                    finally
+                        complete.TrySetResult() |> ignore
+                        cleanup.TrySetResult() |> ignore
+
+                    let! created = creating.WaitAsync within
+                    let! afterward = reclaim ()
+
+                    if commit then
+                        let owner = created |> Result.defaultWith failtest
+                        Expect.equal (f.store.GetWorktree id).Value.ownerSession (Some owner) "ownership committed"
+
+                        Expect.equal
+                            afterward
+                            (Error "Cannot reclaim an active worktree. Close its Session first.")
+                            "reclaim now checks durable ownership"
+                    else
+                        Expect.equal created (Error "creation refused") "rollback preserves the create refusal"
+                        Expect.equal afterward (Error "The worktree is unavailable.") "rollback removed the checkout"
             }
 
         testCaseTask "host admission limits concurrent spawns through an uncapped custom reservation hook"
@@ -501,6 +588,54 @@ let worktreeReclamationTests =
                 Expect.isFalse (child.closed || child.autoClose) "writable worker stays open by default"
                 Expect.equal (f.store.ActiveWorktreeCount()) 1 "replacement active"
             }
+
+        testCase "an unclaimed checkout and an overlapping read-only directory cannot be admitted together"
+        <| fun () ->
+            use f = fixture id
+
+            let wt =
+                {
+                    id = "unclaimed"
+                    repoRoot = "/repo"
+                    path = "/managed/unclaimed"
+                    baseCommit = "base"
+                }
+
+            let now = f.config.clock ()
+
+            let mount =
+                { settings PermissionMode.Auto with
+                    workspace = Workspace.Dir("/managed", WorkspaceAccess.ReadOnly)
+                }
+
+            let mounted = createdIn f mount
+            let other = createdIn f (settings PermissionMode.Auto)
+
+            Expect.isError (f.store.ReserveWorktree(wt, now)) "an open read-only directory blocks reservation"
+            f.host.Close mounted.id
+            Expect.isOk (f.store.ReserveWorktree(wt, now)) "a closed directory does not block reservation"
+
+            let assertBlocked () =
+                Expect.isError (f.host.CreateSession(f.store, mount)) "a new reader cannot borrow the checkout"
+                Expect.isError (f.store.Bind(other.id, fun _ -> mount)) "rebinding cannot borrow the checkout"
+
+            assertBlocked ()
+            Expect.isOk (f.store.ActivateWorktree(wt.id, now)) "checkout activates before it has an owner"
+            assertBlocked ()
+
+            Expect.isOk (f.store.MarkUnclaimedWorktreeForReclaim(wt.id, now)) "failed creation can discard the checkout"
+
+            Expect.isError
+                (f.store.MarkUnclaimedWorktreeForReclaim(wt.id, now))
+                "a second discard cannot take over pending reclamation"
+
+            Expect.equal
+                (f.store.GetWorktree wt.id).Value.state
+                WorktreeState.ReclaimPending
+                "the first discard owns it"
+
+            Expect.isTrue (f.store.RemoveReclaimedWorktree wt.id) "the unclaimed reservation is removed"
+            Expect.isOk (f.host.CreateSession(f.store, mount)) "the read-only directory is available after cleanup"
 
         testCaseTask "directory-mounted Group member blocks auto reclaim, explicit reclaim and delete"
         <| fun () ->

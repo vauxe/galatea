@@ -73,6 +73,7 @@ module CommandCompletion =
 
             match name with
             | "btw"
+            | "add-dir"
             | "compact"
             | "theme" -> Some(name, if split < 0 then "" else token.Substring(split).Trim())
             | _ -> None

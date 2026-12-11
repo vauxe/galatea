@@ -177,6 +177,14 @@ module CommandRegistry =
             command
                 Root
                 "Command"
+                "add-dir"
+                "Add a workspace directory ([--ro] <path>)"
+                (ClientAction.AddDirectory "")
+                available
+                (fun _ -> ClientExtraDirs.reason)
+            command
+                Root
+                "Command"
                 "reload"
                 "Reload MCP servers and Skills"
                 (ClientAction.ReloadSettings)
@@ -232,6 +240,17 @@ module CommandRegistry =
                 (ClientAction.OpenExternalEditor)
                 available
                 (fun _ -> ClientState.externalEditorReason)
+            command
+                Root
+                "Command"
+                "memory"
+                "Edit project MEMORY.md in $EDITOR"
+                ClientAction.EditProjectMemory
+                available
+                (fun _ state ->
+                    match ClientState.projectMemoryWorkspace state with
+                    | Ok _ -> None
+                    | Error reason -> Some reason)
             command
                 Root
                 "Command"
@@ -369,6 +388,7 @@ module CommandRegistry =
     let private commandKey =
         function
         | ClientAction.AskSideQuestion _ -> ClientAction.AskSideQuestion ""
+        | ClientAction.AddDirectory _ -> ClientAction.AddDirectory ""
         | ClientAction.CompactContext _ -> ClientAction.CompactContext None
         | ClientAction.OpenThemePicker _ -> ClientAction.OpenThemePicker None
         | ClientAction.NewSession _ -> ClientAction.NewSession ""
@@ -520,6 +540,7 @@ module CommandRegistry =
                                 let action =
                                     match choice.action with
                                     | ClientAction.AskSideQuestion _ -> ClientAction.AskSideQuestion argument
+                                    | ClientAction.AddDirectory _ -> ClientAction.AddDirectory argument
                                     | ClientAction.CompactContext _ when argument <> "" ->
                                         ClientAction.CompactContext(Some argument)
                                     | ClientAction.OpenThemePicker _ when argument <> "" ->

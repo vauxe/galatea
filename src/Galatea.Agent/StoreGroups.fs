@@ -8,6 +8,12 @@ open GroupRows
 
 /// Pure Group post bounds and timeline text for wake delivery.
 module internal GroupTimeline =
+    let normalizeHandle (value: string) =
+        if String.IsNullOrWhiteSpace value then
+            ""
+        else
+            value.Trim().TrimStart('@').ToLowerInvariant()
+
     let bytes (s: string) = Encoding.UTF8.GetByteCount s
 
     let bounded maxBytes (text: string) =
@@ -259,12 +265,6 @@ module internal GroupStore =
             [ group id ]
             memberRow
 
-    let private normalize (s: string) =
-        if String.IsNullOrWhiteSpace s then
-            ""
-        else
-            s.Trim().TrimStart('@').ToLowerInvariant()
-
     let private resolve (members: GroupMemberRecord list) dispatch =
         match dispatch with
         | GroupDispatch.NoteOnly -> Ok []
@@ -278,7 +278,11 @@ module internal GroupStore =
             | None -> Error "The Group coordinator is unavailable."
             | Some m -> Ok [ m ]
         | GroupDispatch.Handles handles ->
-            let byName = members |> List.map (fun m -> normalize m.handle, m) |> Map.ofList
+            let byName =
+                members
+                |> List.map (fun m -> GroupTimeline.normalizeHandle m.handle, m)
+                |> Map.ofList
+
             let found = handles |> List.choose (fun name -> Map.tryFind name byName)
 
             if found.Length <> handles.Length then
@@ -442,7 +446,9 @@ module internal GroupStore =
                 let dispatch =
                     match dispatch with
                     | GroupDispatch.Handles names ->
-                        GroupDispatch.Handles(names |> List.map normalize |> List.distinct |> List.sort)
+                        GroupDispatch.Handles(
+                            names |> List.map GroupTimeline.normalizeHandle |> List.distinct |> List.sort
+                        )
                     | other -> other
 
                 let client =

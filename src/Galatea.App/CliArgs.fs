@@ -12,6 +12,13 @@ type internal SessionSelection =
     | New
     | ContinueWorkdir of AbsolutePath
     | Resume of selector: string
+    | Fork of source: SessionSelection * title: string option
+
+    member this.continuationDirectory =
+        match this with
+        | SessionSelection.ContinueWorkdir directory
+        | SessionSelection.Fork(SessionSelection.ContinueWorkdir directory, _) -> Some directory
+        | _ -> None
 
 [<RequireQualifiedAccess>]
 type internal PrintFormat =
@@ -27,6 +34,8 @@ type internal PrintOptions =
         binding: BindingRequest
         workdir: AbsolutePath
         budget: int64 option
+        creation: SessionSetup
+        jsonSchema: string option
     }
 
 type internal MigrateOptions =
@@ -47,7 +56,7 @@ type internal AuthAction =
 type internal CliInvocation =
     | Help
     | Usage
-    | Open
+    | Open of SessionSetup
     | Setup
     | Attach of SessionSelection
     | Print of PrintOptions
@@ -76,16 +85,23 @@ module internal CliArgs =
             print: bool
             continuing: bool
             resume: string option
+            fork: bool
             format: PrintFormat option
             prompt: string option
             binding: BindingRequest
             workdir: string option
             budget: int64 option
+            creation: SessionSetup
+            jsonSchema: string option
         }
 
-    let private value (option: string) action =
-        function
-        | value :: rest when not (isOption value) -> action value |> Result.map (fun parsed -> parsed, rest)
+    let private value option inlineValue rest action =
+        let parse text tail =
+            action text |> Result.map (fun parsed -> parsed, tail)
+
+        match inlineValue, rest with
+        | Some text, tail -> parse text tail
+        | None, text :: tail when not (isOption text) -> parse text tail
         | _ -> Error(option + " requires a value.")
 
     let private printFormat =
@@ -105,80 +121,206 @@ module internal CliArgs =
         | "-p" -> "--print"
         | "-c" -> "--continue"
         | "-r" -> "--resume"
+        | "-w" -> "--worktree"
+        | "-n" -> "--name"
         | option -> option
 
-    let private parseOption option (parsed: Parsed) rest =
+    let private repeatableOption =
+        function
+        | "--add-dir"
+        | "--add-dir-ro" -> true
+        | _ -> false
+
+    let private existingDirectory cwd label path =
+        result {
+            let! path = HostFilePath.fullPathFrom cwd path
+            do! check (Directory.Exists path) ($"{label} does not exist: {path}")
+            let! resolved = HostFilePath.resolveRealPath path
+            return! AbsolutePath.tryCreate resolved
+        }
+
+    let private parseOption cwd argument option inlineValue (parsed: Parsed) rest =
+        let optionValue = value option inlineValue rest
+
+        let switch next =
+            match inlineValue with
+            | Some _ -> Error(option + " does not take a value.")
+            | None -> Ok(next, rest)
+
         let setting action =
-            value
-                option
-                (fun text ->
-                    Ok
-                        { parsed with
-                            binding = action parsed.binding text
-                        })
-                rest
+            optionValue (fun text ->
+                Ok
+                    { parsed with
+                        binding = action parsed.binding text
+                    })
+
+        let setSessionPrompt raw text =
+            result {
+                do!
+                    check
+                        parsed.creation.instructions.IsNone
+                        "--system-prompt and --append-system-prompt cannot be combined."
+
+                do! RequestChecks.instructionText option text
+
+                return
+                    { parsed with
+                        creation =
+                            { parsed.creation with
+                                instructions = Some text
+                                raw_prompt = Some raw
+                            }
+                    }
+            }
 
         match option with
-        | "--print" -> Ok({ parsed with print = true }, rest)
-        | "--continue" -> Ok({ parsed with continuing = true }, rest)
+        | "--print" -> switch { parsed with print = true }
+        | "--continue" -> switch { parsed with continuing = true }
+        | "--fork" -> switch { parsed with fork = true }
+        | "--name" ->
+            optionValue (fun title ->
+                result {
+                    let! title = RequestChecks.nonBlank "--name" title
+
+                    do!
+                        check
+                            (RequestChecks.utf8Length title
+                             |> Option.exists (fun length -> length <= SessionSummary.maxDisplayBytes))
+                            $"--name must be valid UTF-8 and at most {SessionSummary.maxDisplayBytes} bytes."
+
+                    return
+                        { parsed with
+                            creation =
+                                { parsed.creation with
+                                    title = Some title
+                                }
+                        }
+                })
+        | "--worktree" ->
+            switch
+                { parsed with
+                    creation =
+                        { parsed.creation with
+                            worktree = Some true
+                        }
+                }
         | "--resume" ->
-            value
-                option
-                (fun text ->
-                    RequestChecks.identity "--resume" text
-                    |> Result.map (fun selector -> { parsed with resume = Some selector }))
-                rest
+            optionValue (fun text ->
+                RequestChecks.identity "--resume" text
+                |> Result.map (fun selector -> { parsed with resume = Some selector }))
         | "--output-format" ->
-            value
-                option
-                (fun text ->
-                    printFormat text
-                    |> Result.map (fun format -> { parsed with format = Some format }))
-                rest
-        | "--workdir" -> value option (fun text -> Ok { parsed with workdir = Some text }) rest
+            optionValue (fun text ->
+                printFormat text
+                |> Result.map (fun format -> { parsed with format = Some format }))
+        | "--workdir" -> optionValue (fun text -> Ok { parsed with workdir = Some text })
+        | "--add-dir"
+        | "--add-dir-ro" ->
+            let access =
+                if option = "--add-dir" then
+                    WorkspaceAccessDto.ReadWrite
+                else
+                    WorkspaceAccessDto.ReadOnly
+
+            optionValue (fun text ->
+                result {
+                    let extraDirs = defaultArg parsed.creation.extra_dirs []
+
+                    do!
+                        check
+                            (extraDirs.Length < ClientLimits.maxExtraDirs)
+                            $"Specify at most {ClientLimits.maxExtraDirs} extra directories."
+
+                    let! text = RequestChecks.nonBlank option text
+                    let! path = existingDirectory cwd "Extra directory" text
+
+                    do!
+                        check
+                            (not (isNull (Path.GetDirectoryName path.value)))
+                            $"Extra directory '{path.value}' must be a non-root path."
+
+                    do!
+                        check
+                            (extraDirs
+                             |> List.forall (fun { path = other } ->
+                                 not (HostFilePath.samePath path.value other.value)))
+                            $"Extra directory '{path.value}' duplicates another extra directory."
+
+                    return
+                        { parsed with
+                            creation =
+                                { parsed.creation with
+                                    extra_dirs = Some({ path = path; access = access } :: extraDirs)
+                                }
+                        }
+                })
         | "--provider" -> setting (fun binding text -> { binding with provider = Some text })
         | "--model" -> setting (fun binding text -> { binding with model = Some text })
+        | "--json-schema" -> optionValue (fun text -> Ok { parsed with jsonSchema = Some text })
         | "--effort" ->
             setting (fun binding text ->
                 { binding with
                     reasoning_effort = Change.Set text
                 })
-        | "--permission-mode" ->
-            value
-                option
-                (fun text ->
-                    SessionPermissionMode.tryOfKey text
-                    |> ofOption "--permission-mode must be auto, ask, plan, or bypass."
-                    |> Result.map (fun mode ->
-                        { parsed with
-                            binding =
-                                { parsed.binding with
-                                    permission_mode = Some mode
-                                }
-                        }))
-                rest
-        | "--max-budget" ->
-            value
-                option
-                (fun text -> budget text |> Result.map (fun tokens -> { parsed with budget = Some tokens }))
-                rest
-        | _ -> Error("Unknown option: " + option)
+        | "--profile" ->
+            optionValue (fun text ->
+                RequestChecks.profileName option text
+                |> Result.map (fun profile ->
+                    { parsed with
+                        creation =
+                            { parsed.creation with
+                                profile = Some profile
+                            }
+                    }))
+        | "--system-prompt" -> optionValue (setSessionPrompt true)
+        | "--append-system-prompt" -> optionValue (setSessionPrompt false)
+        | "--tools" ->
+            optionValue (fun text ->
+                let names =
+                    if text = "" then
+                        []
+                    else
+                        text.Split(',') |> Array.map _.Trim() |> Array.toList
 
-    let rec private collect (seen: Set<string>) (parsed: Parsed) =
+                let tools = Some names
+
+                RequestChecks.toolNames option tools
+                |> Result.map (fun () ->
+                    { parsed with
+                        binding = { parsed.binding with tools = tools }
+                    }))
+        | "--permission-mode" ->
+            optionValue (fun text ->
+                SessionPermissionMode.tryOfKey text
+                |> ofOption "--permission-mode must be auto, ask, plan, or bypass."
+                |> Result.map (fun mode ->
+                    { parsed with
+                        binding =
+                            { parsed.binding with
+                                permission_mode = Some mode
+                            }
+                    }))
+        | "--max-budget" ->
+            optionValue (fun text -> budget text |> Result.map (fun tokens -> { parsed with budget = Some tokens }))
+        | _ -> Error("Unknown option: " + argument)
+
+    let rec private collect cwd (seen: Set<string>) (parsed: Parsed) =
         function
         | []
         | [ "--" ] -> Ok parsed
         | [ "--"; prompt ] when parsed.prompt.IsNone -> Ok { parsed with prompt = Some prompt }
         | "--" :: _ -> Error "Supply at most one positional prompt."
         | argument :: rest when isOption argument ->
-            let option = optionName argument
+            let option, inlineValue =
+                match argument.Split('=', 2) with
+                | [| option; text |] -> optionName option, Some text
+                | _ -> optionName argument, None
 
-            if seen.Contains option then
+            if seen.Contains option && not (repeatableOption option) then
                 Error("Duplicate option: " + argument)
             else
-                parseOption option parsed rest
-                |> Result.bind (fun (next, tail) -> collect (seen.Add option) next tail)
-        | prompt :: rest when parsed.prompt.IsNone -> collect seen { parsed with prompt = Some prompt } rest
+                parseOption cwd argument option inlineValue parsed rest
+                |> Result.bind (fun (next, tail) -> collect cwd (seen.Add option) next tail)
+        | prompt :: rest when parsed.prompt.IsNone -> collect cwd seen { parsed with prompt = Some prompt } rest
         | _ -> Error "Supply at most one positional prompt."
 
     let private validateWorktreeId label id =
@@ -195,7 +337,7 @@ module internal CliArgs =
             | "--all-sealed" :: rest when request = WorktreeRequest.Prune false ->
                 prune (WorktreeRequest.Prune true) json rest
             | "--id" :: rest when request = WorktreeRequest.Prune false ->
-                value "--id" (validateWorktreeId "--id") rest
+                value "--id" None rest (validateWorktreeId "--id")
                 |> Result.bind (fun (id, rest) -> prune (WorktreeRequest.Reclaim id) json rest)
             | _ -> Error usage
 
@@ -209,7 +351,7 @@ module internal CliArgs =
                     else
                         Ok(WorktreeRequest.Apply(id, path, reclaim), json))
             | "--workdir" :: rest when workdir.IsNone ->
-                value "--workdir" (RequestChecks.nonBlank "--workdir" >> Result.bind HostFilePath.fullPath) rest
+                value "--workdir" None rest (RequestChecks.nonBlank "--workdir" >> Result.bind HostFilePath.fullPath)
                 |> Result.bind (fun (dir, rest) -> apply id (Some dir) reclaim json rest)
             | "--json" :: rest when not json -> apply id workdir reclaim true rest
             | "--reclaim" :: rest when not reclaim -> apply id workdir true json rest
@@ -217,7 +359,7 @@ module internal CliArgs =
 
         match Array.toList arguments with
         | "worktrees" :: "apply" :: rest ->
-            value "apply" (validateWorktreeId "id") rest
+            value "apply" None rest (validateWorktreeId "id")
             |> Result.bind (fun (id, rest) -> apply id None false false rest)
         | [ "worktrees" ]
         | [ "worktrees"; "list" ] -> Ok(WorktreeRequest.List None, false)
@@ -262,74 +404,150 @@ module internal CliArgs =
         result {
             let! parsed =
                 collect
+                    cwd
                     Set.empty
                     {
                         print = false
                         continuing = false
                         resume = None
+                        fork = false
                         format = None
                         prompt = None
                         binding = BindingRequest.empty
                         workdir = None
                         budget = None
+                        creation = SessionSetup.empty
+                        jsonSchema = None
                     }
                     (Array.toList arguments)
 
+            let headless = parsed.print
+            let reusing = parsed.continuing || parsed.resume.IsSome
+            let worktree = parsed.creation.worktree = Some true
+
+            let creationOptions =
+                parsed.creation.profile.IsSome || parsed.creation.instructions.IsSome
+
             do! check (not parsed.continuing || parsed.resume.IsNone) "--continue and --resume cannot be combined."
-            do! check (parsed.print || parsed.format.IsNone) "--output-format requires --print."
+
+            do! check (not parsed.fork || reusing) "--fork requires --continue or --resume."
+            do! check (not parsed.fork || not worktree) "--fork cannot be combined with --worktree."
+            do! check (not worktree || not reusing) "--worktree cannot be combined with --continue or --resume."
 
             do!
                 check
-                    (parsed.print
+                    (not reusing || parsed.fork || parsed.creation.title.IsNone)
+                    "--name with --continue or --resume requires --fork. To rename an existing Session, use /rename."
+
+            do!
+                check
+                    (not creationOptions || not reusing)
+                    "--profile, --system-prompt, and --append-system-prompt require a new Session."
+
+            do!
+                check
+                    (headless || not reusing || parsed.creation.extra_dirs.IsNone)
+                    "--add-dir and --add-dir-ro with --continue or --resume require --print."
+
+            do! check (headless || parsed.format.IsNone) "--output-format requires --print."
+            do! check (headless || parsed.jsonSchema.IsNone) "--json-schema requires --print."
+
+            do!
+                parsed.jsonSchema
+                |> traverseOption (
+                    Galatea.Agent.JsonSchema.validateSchema
+                    >> Result.mapError (fun reason -> "--json-schema: " + reason)
+                )
+                |> Result.map ignore
+
+            do!
+                check
+                    (headless
                      || (parsed.prompt.IsNone
                          && parsed.budget.IsNone
+                         && not creationOptions
                          && parsed.binding = BindingRequest.empty))
                     "A prompt and execution overrides require --print."
 
             do!
                 check
-                    (parsed.workdir.IsNone || parsed.print || parsed.continuing)
+                    (parsed.workdir.IsNone || headless || parsed.continuing)
                     "--workdir requires --print or --continue."
 
+            let extraDirs = defaultArg parsed.creation.extra_dirs []
+
             let! workdir =
-                if parsed.print || parsed.continuing then
-                    result {
-                        let! path = HostFilePath.fullPathFrom cwd (defaultArg parsed.workdir cwd)
-                        do! check (Directory.Exists path) ("Working directory does not exist: " + path)
-                        let! resolved = HostFilePath.resolveRealPath path
-                        return! AbsolutePath.tryCreate resolved
-                    }
+                if headless || parsed.continuing || worktree || not extraDirs.IsEmpty then
+                    existingDirectory cwd "Working directory" (defaultArg parsed.workdir cwd)
                 else
                     AbsolutePath.tryCreate cwd
 
-            let selection =
-                match parsed.resume with
-                | Some selector -> SessionSelection.Resume selector
-                | None when parsed.continuing -> SessionSelection.ContinueWorkdir workdir
-                | None -> SessionSelection.New
+            if
+                not reusing
+                && not worktree
+                && (extraDirs
+                    |> List.exists (fun { path = path } -> HostFilePath.samePath workdir.value path.value))
+            then
+                return! Error $"An extra directory duplicates the working directory '{workdir.value}'."
 
-            if parsed.print then
+            let selection =
+                let source =
+                    match parsed.resume with
+                    | Some selector -> SessionSelection.Resume selector
+                    | None when parsed.continuing -> SessionSelection.ContinueWorkdir workdir
+                    | None -> SessionSelection.New
+
+                if parsed.fork then
+                    SessionSelection.Fork(source, parsed.creation.title)
+                else
+                    source
+
+            let creation =
+                { parsed.creation with
+                    extra_dirs = parsed.creation.extra_dirs |> Option.map List.rev
+                }
+
+            if headless then
                 do!
                     RequestChecks.modelOptions
                         parsed.binding.provider
                         parsed.binding.model
                         (Change.apply None parsed.binding.reasoning_effort)
 
-                return
-                    CliInvocation.Print
-                        {
-                            selection = selection
-                            format = defaultArg parsed.format PrintFormat.Text
-                            prompt = parsed.prompt
-                            binding =
-                                { parsed.binding with
-                                    workdir = parsed.workdir |> Option.map (fun _ -> workdir)
-                                }
-                            workdir = workdir
-                            budget = parsed.budget
-                        }
+                let options =
+                    {
+                        selection = selection
+                        format = defaultArg parsed.format PrintFormat.Text
+                        prompt = parsed.prompt
+                        binding =
+                            { parsed.binding with
+                                workdir =
+                                    if parsed.continuing then
+                                        None
+                                    else
+                                        parsed.workdir |> Option.map (fun _ -> workdir)
+                                extra_dirs = if reusing then creation.extra_dirs else None
+                            }
+                        workdir = workdir
+                        budget = parsed.budget
+                        creation = if reusing then SessionSetup.empty else creation
+                        jsonSchema = parsed.jsonSchema
+                    }
+
+                return CliInvocation.Print options
+            elif selection = SessionSelection.New then
+                do!
+                    check
+                        (worktree || creation.extra_dirs.IsSome || creation.title.IsSome)
+                        "Specify --print, --continue, --resume, --worktree, --name, or an extra directory."
+
+                let setup =
+                    { creation with
+                        workdir = if worktree then Some workdir else None
+                    }
+
+                return CliInvocation.Open setup
             else
-                do! check (selection <> SessionSelection.New) "Specify --print, --continue, or --resume."
                 return CliInvocation.Attach selection
         }
 
@@ -357,7 +575,7 @@ module internal CliArgs =
         | [ "help" ]
         | [ "auth" ] -> Ok CliInvocation.Help
         | _ when isHelp arguments -> Ok CliInvocation.Help
-        | [] -> Ok CliInvocation.Open
+        | [] -> Ok(CliInvocation.Open SessionSetup.empty)
         | [ "setup" ] -> Ok CliInvocation.Setup
         | "setup" :: _ -> Error "Usage: galatea setup"
         | [ "auth"; action ] -> auth action None
@@ -388,5 +606,6 @@ module internal CliArgs =
         | "stop" :: _ -> Error "Usage: galatea stop [session]"
         | [ "host" ] -> Ok(CliInvocation.Host false)
         | [ "host"; "--background" ] -> Ok(CliInvocation.Host true)
+        | "host" :: _ -> Error "Usage: galatea host [--background]"
         | args when List.exists isOption args -> parse (Directory.GetCurrentDirectory()) arguments
         | _ -> Ok CliInvocation.Usage

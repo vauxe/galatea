@@ -19,7 +19,10 @@ type internal ToolCatalog(config: HostConfig, activeWorktree: WorktreeRef -> boo
         tools
         |> List.filter (fun t ->
             not (BuiltInTool.automatic.Contains t.spec.name)
-            && (not caps.isChild || (t.kind <> ToolKind.External && t.source.Group.IsNone))
+            && (not caps.isChild
+                || (t.kind <> ToolKind.External
+                    && t.source.Group.IsNone
+                    && not (BuiltInTool.rootOnly.Contains t.spec.name)))
             && (caps.workspace <> Workspace.None
                 || t.kind = ToolKind.Harness
                 || t.kind = ToolKind.ReadWithoutWorkspace)
@@ -55,7 +58,7 @@ type internal ToolCatalog(config: HostConfig, activeWorktree: WorktreeRef -> boo
 
         ToolCatalog.SelectAdapters(config.toolSnapshot (), caps)
 
-    member this.RootAdapters settings = this.Select(settings, false)
+    member this.RootAdapters(settings) = this.Select(settings, false)
 
     member this.NewChildAdapters(settings) = this.Select(settings, true)
 
@@ -279,6 +282,12 @@ module internal HostTools =
                     File.Delete temporary
 
     let private permissionScope (config: HostConfig) (current: Session) sessionDirectory cancellation =
+        let extraDirs =
+            if current.parent.IsSome then
+                []
+            else
+                current.settings.effectiveExtraDirs
+
         config.permissionScope
             current
             {
@@ -286,6 +295,8 @@ module internal HostTools =
                 sessionDirectory = sessionDirectory
                 worktreeRoot = None
                 readablePaths = []
+                extraDirs = extraDirs
+                readOnlyExtraPaths = ExtraDir.readOnlyPaths extraDirs
                 protectedPaths = []
                 home = config.home
             }
@@ -396,6 +407,7 @@ module internal HostTools =
                             adapter.target
                                 {
                                     directory = current.settings.directory
+                                    workspace = current.settings.workspace
                                     sessionDirectory = store.SessionDirectory current.id
                                 }
                                 call.arguments
@@ -492,17 +504,24 @@ module internal HostTools =
                                         scope.protectedPaths
                                     ->
                                     Error "Child file writes must stay within its workdir and outside protected paths."
-                                | _ -> Ok(Permissions.decide current.settings.mode (config.rules ()) scope subject)),
+                                | _ ->
+                                    Ok(
+                                        Permissions.decide current.settings.mode (config.rules ()) scope subject,
+                                        scope.extraDirs
+                                    )),
                             classifier
                         with
-                        | Ok Decision.Classify, None -> return Decision.Ask
-                        | Ok Decision.Classify, Some classify ->
+                        | Ok(Decision.Classify, _), None -> return Decision.Ask
+                        | Ok(Decision.Classify, extraDirs), Some classify ->
                             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             timeout.CancelAfter config.classifierTimeout
 
                             let request =
                                 {
-                                    settings = current.settings
+                                    settings =
+                                        { current.settings with
+                                            extraDirs = extraDirs
+                                        }
                                     userMessages = Loop.recentUserRequests 5 (store.Path current.id)
                                     call = call
                                     subject = subject
@@ -550,7 +569,7 @@ module internal HostTools =
                                 | Ok(Verdict.Allow, _) -> Decision.Allow
                                 | Ok(Verdict.Block, _)
                                 | Error _ -> Decision.Ask
-                        | Ok decision, _ -> return decision
+                        | Ok(decision, _), _ -> return decision
                         | Error reason, _ -> return Decision.Deny reason
                     }
 
@@ -574,10 +593,11 @@ module internal HostTools =
                 | None -> TaskReply.Started(record.id, record.output)
         }
 
-    let recentPaths (adapters: Map<string, ToolAdapter>) directory sessionDirectory path =
+    let recentPaths (adapters: Map<string, ToolAdapter>) workspace sessionDirectory path =
         let scope =
             {
-                directory = directory
+                directory = Workspace.directory workspace
+                workspace = workspace
                 sessionDirectory = sessionDirectory
             }
 

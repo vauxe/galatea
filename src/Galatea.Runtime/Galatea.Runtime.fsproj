@@ -32,8 +32,10 @@
     <Compile Include="Tools/Skills.fs" />
     <Compile Include="Tools/ToolInput.fs" />
     <Compile Include="Tools/FileTools.fs" />
+    <Compile Include="Tools/MemoryTool.fs" />
     <Compile Include="Tools/ShellTool.fs" />
     <Compile Include="Tools/HttpPool.fs" />
+    <Compile Include="Tools/McpHttpSettings.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />
     <Compile Include="Tools/SkillTool.fs" />
     <Compile Include="Tools/HtmlToMarkdown.fs" />

@@ -1,6 +1,7 @@
 namespace Galatea.Agent
 
 open System
+open System.IO
 open System.Text.Json
 
 /// SQLite v2 uses external union tags with positional fields. Fieldless cases and single-case
@@ -64,6 +65,57 @@ module internal StoreJson =
 
     let strings values = items text values |> render
     let readStrings json = read (list stringValue) json
+
+    let workspaceAccessKey =
+        function
+        | WorkspaceAccess.ReadOnly -> "read_only"
+        | WorkspaceAccess.ReadWrite -> "read_write"
+
+    let readWorkspaceAccess =
+        function
+        | "read_only" -> WorkspaceAccess.ReadOnly
+        | "read_write" -> WorkspaceAccess.ReadWrite
+        | value -> raise (InvalidDataException $"Invalid workspace access '{value}'.")
+
+    let encodeExtraDirs extraDirs =
+        extraDirs
+        |> items (fun (directory: ExtraDir) ->
+            fields
+                [
+                    "path", text directory.path
+                    "access", text (workspaceAccessKey directory.access)
+                ])
+        |> render
+
+    let decodeExtraDirs json =
+        let extraDir (value: JsonElement) : ExtraDir =
+            if
+                value.ValueKind <> JsonValueKind.Object
+                || Seq.length (value.EnumerateObject()) <> 2
+            then
+                invalid "extra directory"
+
+            match value.TryGetProperty "path", value.TryGetProperty "access" with
+            | (true, path), (true, access) ->
+                {
+                    path = stringValue path
+                    access = readWorkspaceAccess (stringValue access)
+                }
+            | _ -> invalid "extra directory"
+
+        if json = "[]" then
+            []
+        else
+            read
+                (fun value ->
+                    if
+                        value.ValueKind <> JsonValueKind.Array
+                        || value.GetArrayLength() > Galatea.ContentLimits.maxExtraDirs
+                    then
+                        invalid "extra directories"
+
+                    list extraDir value)
+                json
 
     let private status =
         function
@@ -361,7 +413,7 @@ module internal StoreJson =
                 "mode", mode value.mode
             ]
 
-    let private readSettings workspace (e: JsonElement) : Settings =
+    let private readSettings workspace extraDirs (e: JsonElement) : Settings =
         let mutable providerProfile = ValueNone
         let mutable instructions = ValueNone
         let mutable model = ValueNone
@@ -389,6 +441,7 @@ module internal StoreJson =
             model = required "model" model
             effort = required "effort" effort
             workspace = workspace
+            extraDirs = extraDirs
             profile = required "profile" profile
             rawPrompt = required "rawPrompt" rawPrompt
             tools = required "tools" tools
@@ -416,7 +469,10 @@ module internal StoreJson =
     let encodeBody value = render (body value)
     let decodeBody json = read readBody json
     let encodeSettings value = render (settings value)
-    let decodeSettings workspace json = read (readSettings workspace) json
+
+    let decodeSettings workspace extraDirs json =
+        read (readSettings workspace extraDirs) json
+
     let encodeUsage value = render (usage value)
     let decodeUsage json = read readUsage json
     let encodeTaskState value = render (taskState value)

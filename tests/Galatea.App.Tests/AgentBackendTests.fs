@@ -1213,6 +1213,7 @@ let private projectionTests =
                             permission_mode = Some SessionPermissionMode.Ask
                         }
                         None
+                        None
                     |> Result.defaultWith failtest
 
                 let latest = { settings with model = "new model" }
@@ -1988,6 +1989,7 @@ let private message id selector workdir text =
             attachments = []
             admission = MessageAdmission.Default
             context_only = false
+            json_schema = None
         }
 
 let private toSession id session text =
@@ -1999,6 +2001,7 @@ let private toSession id session text =
             attachments = []
             admission = MessageAdmission.Default
             context_only = false
+            json_schema = None
         }
 
 let private acceptedOf =
@@ -3067,13 +3070,24 @@ let private e2eTests =
                                             reasoning_effort = Some "medium"
                                         }
 
+                                    let guidance =
+                                        { PermissionsDto.empty with
+                                            classifier_environment =
+                                                Some [ "  The adapter targets a local fixture.  " ]
+                                            classifier_allow = Some [ "Allow the requested fixture check." ]
+                                            classifier_block = Some [ "Block inspection across fixture boundaries." ]
+                                        }
+
                                     let! configured =
                                         askSettings
                                             client
                                             "small"
                                             (SettingsRequest.Update(
                                                 version,
-                                                [ ConfigurationSection.ClassifierModel(Some classifier) ]
+                                                [
+                                                    ConfigurationSection.ClassifierModel(Some classifier)
+                                                    ConfigurationSection.Permissions(Some guidance)
+                                                ]
                                             ))
 
                                     Expect.isFalse configured.restart_required "classifier is live"
@@ -3096,6 +3110,21 @@ let private e2eTests =
                                     Expect.equal review.settings.effort (Some "medium") "review effort"
                                     Expect.isEmpty review.tools "review has no tool authority"
 
+                                    Expect.stringContains
+                                        review.instructions
+                                        "- The adapter targets a local fixture.\n"
+                                        "trimmed live environment"
+
+                                    Expect.stringContains
+                                        review.instructions
+                                        "- Allow the requested fixture check."
+                                        "live allow guidance"
+
+                                    Expect.stringContains
+                                        review.instructions
+                                        "- Block inspection across fixture boundaries."
+                                        "live block guidance"
+
                                     Expect.isFalse
                                         (Seq.contains ModelThinking.Suppressed thinking)
                                         "dedicated model uses configured thinking"
@@ -3115,11 +3144,8 @@ let private e2eTests =
                                                     ConfigurationSection.ClassifierModel None
                                                     ConfigurationSection.Permissions(
                                                         Some
-                                                            {
+                                                            { guidance with
                                                                 mode = Some SessionPermissionMode.Ask
-                                                                allow_unsandboxed = None
-                                                                allow = None
-                                                                ask = None
                                                                 deny = Some [ "run" ]
                                                             }
                                                     )
@@ -3148,7 +3174,15 @@ let private e2eTests =
                                             "restore"
                                             (SettingsRequest.Update(
                                                 restricted.version,
-                                                [ ConfigurationSection.Permissions None ]
+                                                [
+                                                    ConfigurationSection.Permissions(
+                                                        Some
+                                                            { PermissionsDto.empty with
+                                                                classifier_environment =
+                                                                    Some [ "New fixture environment." ]
+                                                            }
+                                                    )
+                                                ]
                                             ))
 
                                     reply true
@@ -3158,6 +3192,19 @@ let private e2eTests =
                                     let! _ = client.Idle(session, position + 1L)
                                     let review = model.Requests[before + 1]
                                     Expect.isEmpty review.tools "fallback still sends a review request"
+
+                                    Expect.stringContains
+                                        review.instructions
+                                        "- New fixture environment."
+                                        "fallback uses current guidance"
+
+                                    Expect.isFalse
+                                        (review.instructions.Contains "The adapter targets a local fixture.")
+                                        "previous guidance was replaced"
+
+                                    Expect.isFalse
+                                        (review.instructions.Contains "Classifier block guidance:")
+                                        "cleared block guidance is omitted"
 
                                     Expect.equal
                                         (thinking |> Seq.filter ((=) ModelThinking.Suppressed) |> Seq.length)
@@ -3254,6 +3301,7 @@ let private e2eTests =
                                                     attachments = []
                                                     admission = MessageAdmission.Default
                                                     context_only = false
+                                                    json_schema = None
                                                 }
                                         )
 
@@ -3306,6 +3354,7 @@ let private e2eTests =
                                             text = "check history"
                                             admission = MessageAdmission.Default
                                             context_only = true
+                                            json_schema = None
                                             attachments = []
                                         }
 
@@ -3554,6 +3603,7 @@ let private e2eTests =
                                 attachments = []
                                 admission = MessageAdmission.Default
                                 context_only = true
+                                json_schema = None
                             }
 
                         let! receipt = client.Ask(Request.Message submitted)
@@ -6324,8 +6374,8 @@ let private instructionTests =
                     let inlineText = String('w', budget - byteCount (header work))
                     let user = String('u', budget)
                     let session = "会话\r\n" + String('s', budget)
-                    let memory = String('m', AgentInstructions.maximumMemoryBytes)
-                    let memoryPath = AgentInstructions.memoryPath root work
+                    let memory = String('m', ProjectMemory.maximumBytes)
+                    let memoryPath = ProjectMemory.path root work
                     Directory.CreateDirectory(Path.GetDirectoryName memoryPath |> nonNull) |> ignore
                     File.WriteAllText(memoryPath, memory)
                     File.WriteAllText(file root, user)
@@ -6354,12 +6404,9 @@ let private instructionTests =
                     let alias = Path.Combine(root, "alias")
                     Directory.CreateSymbolicLink(alias, workdir) |> ignore
                     let data = Path.Combine(root, "data")
-                    let path = AgentInstructions.memoryPath data workdir
+                    let path = ProjectMemory.path data workdir
 
-                    Expect.equal
-                        (AgentInstructions.memoryPath data (alias + "/"))
-                        path
-                        "an alias shares persistent notes"
+                    Expect.equal (ProjectMemory.path data (alias + "/")) path "an alias shares persistent notes"
 
                     Expect.equal (Path.GetFileName path) "MEMORY.md" "memory file name"
                     let folder = Path.GetFileName(Path.GetDirectoryName path |> nonNull)
@@ -6367,10 +6414,7 @@ let private instructionTests =
 
                     let other = Path.Combine(root, "other", Path.GetFileName workdir)
 
-                    Expect.notEqual
-                        (AgentInstructions.memoryPath data other)
-                        path
-                        "same names in different paths are isolated"
+                    Expect.notEqual (ProjectMemory.path data other) path "same names in different paths are isolated"
 
                     Expect.stringContains
                         (instructionsFor data workdir Set.empty false None)
@@ -6380,9 +6424,9 @@ let private instructionTests =
             testCase "workspace memory is limited to 200 lines and 16 KiB of whole UTF-8 characters"
             <| fun () ->
                 Fixtures.withDirectorySync "galatea-memory-bounds-" (fun root ->
-                    let directory = AgentInstructions.memoryDirectory root root
+                    let directory = ProjectMemory.directory root root
                     Directory.CreateDirectory directory |> ignore
-                    let path = AgentInstructions.memoryPath root root
+                    let path = ProjectMemory.path root root
                     let note = "[Project memory truncated at 200 lines / 16 KiB.]"
                     let prefix = "Project memory (" + path + "):\n"
 
@@ -6411,9 +6455,9 @@ let private instructionTests =
                     let target = Path.Combine(outside, "MEMORY.md")
                     File.WriteAllText(target, "external contents")
 
-                    let directory = AgentInstructions.memoryDirectory data root
+                    let directory = ProjectMemory.directory data root
                     Directory.CreateDirectory directory |> ignore
-                    let path = AgentInstructions.memoryPath data root
+                    let path = ProjectMemory.path data root
                     File.CreateSymbolicLink(path, target) |> ignore
 
                     let skipped () =
@@ -6429,18 +6473,14 @@ let private instructionTests =
                     Directory.CreateSymbolicLink(directory, outside) |> ignore
                     skipped ()
 
-                    Expect.isError
-                        (AgentInstructions.resolveMemoryDirectory data root)
-                        "a link cannot extend the read scope")
+                    Expect.isError (ProjectMemory.resolveDirectory data root) "a link cannot extend the read scope")
 
             testCase "project memory has an explicit read scope"
             <| fun () ->
                 Fixtures.withDirectorySync "galatea-memory-permission-" (fun root ->
                     let data = Path.Combine(root, "user-data")
 
-                    let memory =
-                        AgentInstructions.resolveMemoryDirectory data root
-                        |> Result.defaultWith failtest
+                    let memory = ProjectMemory.resolveDirectory data root |> Result.defaultWith failtest
 
                     let scope =
                         {
@@ -6448,11 +6488,13 @@ let private instructionTests =
                             directory = Some root
                             sessionDirectory = Path.Combine(data, "session")
                             readablePaths = [ memory ]
+                            extraDirs = []
+                            readOnlyExtraPaths = []
                             protectedPaths = [ data ]
                             home = root
                         }
 
-                    let path = AgentInstructions.memoryPath data root
+                    let path = ProjectMemory.path data root
 
                     let decide scope tool kind =
                         Permissions.decide
@@ -7713,16 +7755,7 @@ let private updateShellPolicy client enabled otherEdits =
     task {
         let! current = shellHostSettings client (SettingsRequest.Get None)
 
-        let permissions =
-            defaultArg
-                current.config.permissions
-                {
-                    mode = None
-                    allow = None
-                    ask = None
-                    deny = None
-                    allow_unsandboxed = None
-                }
+        let permissions = defaultArg current.config.permissions PermissionsDto.empty
 
         return!
             shellHostSettings
@@ -8217,6 +8250,7 @@ let private planModeTests =
                                                     attachments = []
                                                     admission = MessageAdmission.Default
                                                     context_only = false
+                                                    json_schema = None
                                                 }
                                         )
 
@@ -8446,6 +8480,791 @@ let private planModeTests =
                                 CancellationToken.None
 
                         Expect.isOk result "the composed backend ran"
+                    })
+        ]
+
+let private rootWorktreeTests =
+    let withRepository name run =
+        Fixtures.withDirectory name (fun directory ->
+            let data = Directory.CreateDirectory(Path.Combine(directory, "data")).FullName
+            let repo = Directory.CreateDirectory(Path.Combine(directory, "repo")).FullName
+            let git = Galatea.GitFixture.run repo
+            git [ "init"; "-q" ]
+            File.WriteAllText(Path.Combine(repo, "baseline"), "initial\n")
+            git [ "add"; "baseline" ]
+
+            git
+                [
+                    "-c"
+                    "user.name=Fixture"
+                    "-c"
+                    "user.email=fixture@example.invalid"
+                    "commit"
+                    "-qm"
+                    "baseline"
+                ]
+
+            let configPath = Path.Combine(data, "config.json")
+            File.WriteAllText(configPath, "{}")
+            let config = Config.parse "{}" |> Result.defaultWith failtest
+            let model = FakeModel()
+            let services = fakeServices config [] (fun _ _ -> model.Adapter)
+
+            withService data config services (fun store service ->
+                let send request =
+                    ClientHandlers.respond (AgentRequests.handle service) request CancellationToken.None
+
+                run repo configPath store service send))
+
+    let setup repo =
+        { SessionSetup.empty with
+            workdir = Some(AbsolutePath.create repo)
+            worktree = Some true
+        }
+
+    let message id selector setup attachments =
+        Request.Message
+            {
+                id = id
+                target = MessageTarget.Selector(selector, setup)
+                text = "Inspect the baseline."
+                attachments = attachments
+                admission = MessageAdmission.Default
+                context_only = true
+                json_schema = None
+            }
+
+    let leaveWorkInCheckout workspace =
+        let wt = Workspace.ownedWorktree workspace |> Option.get
+        File.WriteAllText(Path.Combine(wt.path, "unclaimed-change"), "preserve this file")
+
+    testList
+        "root worktrees/integration"
+        [
+            testCaseTask "creates one owned checkout and applies its sealed changes to the source"
+            <| fun () ->
+                withRepository "root-worktree-lifecycle" (fun repo _ store service send ->
+                    task {
+                        let subdir = Directory.CreateDirectory(Path.Combine(repo, "subdir")).FullName
+                        File.WriteAllText(Path.Combine(subdir, "source-only.txt"), "source attachment")
+
+                        let initial =
+                            { setup subdir with
+                                extra_dirs =
+                                    Some
+                                        [
+                                            {
+                                                path = AbsolutePath.create subdir
+                                                access = SnapshotAccess.ReadOnly
+                                            }
+                                        ]
+                            }
+
+                        let request = message "opening" "isolated" initial [ "source-only.txt" ]
+                        let! first = send request
+                        let canonical, _, _ = acceptedOf first
+                        let id = SessionId canonical
+
+                        let session =
+                            store.Session id
+                            |> Option.defaultWith (fun () -> failtest "Missing root Session.")
+
+                        let checkout =
+                            match session.settings.workspace with
+                            | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) -> wt
+                            | workspace -> failtestf "Expected a writable checkout, got %O" workspace
+
+                        let worktree = store.ListWorktrees() |> List.exactlyOne
+                        Expect.equal worktree.reference checkout "the root uses the registered checkout"
+                        Expect.equal worktree.ownerSession (Some id) "the root owns the checkout"
+                        Expect.equal worktree.state WorktreeState.Active "the checkout starts active"
+
+                        Expect.equal
+                            (service.ReadDetail id).Value.extra_dirs
+                            [
+                                {
+                                    path =
+                                        HostFilePath.resolveRealPath subdir
+                                        |> Result.defaultWith failtest
+                                        |> AbsolutePath.create
+                                    access = SnapshotAccess.ReadOnly
+                                }
+                            ]
+                            "the original source is an explicit read-only extra for the actual checkout"
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(checkout.path, "baseline")))
+                            "initial\n"
+                            "source HEAD"
+
+                        let attachment =
+                            Directory.GetFiles(Path.Combine(store.SessionDirectory id, "files"))
+                            |> Array.exactlyOne
+
+                        Expect.equal
+                            (File.ReadAllText attachment)
+                            "source attachment"
+                            "relative attachment uses workdir"
+
+                        File.Delete(Path.Combine(subdir, "source-only.txt"))
+
+                        let! replay = send request
+
+                        Expect.equal
+                            replay
+                            first
+                            "redelivery uses the original receipt without reading attachments again"
+
+                        let! existing = send (message "new-message" "isolated" (setup repo) [])
+
+                        Expect.stringContains
+                            (problemOf existing)
+                            "new root selector"
+                            "cannot recreate an existing selector"
+
+                        Expect.hasLength (store.ListWorktrees()) 1 "only one checkout"
+
+                        let! forked =
+                            send (Request.Control("fork", ControlRequest.Fork(canonical, "blind-fork", None)))
+
+                        let review, _, _ = acceptedOf forked
+                        let detail = (service.ReadDetail(SessionId review)).Value
+                        Expect.isEmpty detail.extra_dirs "the blind fork receives only its worktree"
+
+                        let! closedReview =
+                            send (Request.Control("close-review", ControlRequest.Close review))
+
+                        acceptedOf closedReview |> ignore
+
+                        File.WriteAllText(Path.Combine(checkout.path, "baseline"), "isolated change\n")
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(repo, "baseline")))
+                            "initial\n"
+                            "source before apply"
+
+                        let! closed = send (Request.Control("close", ControlRequest.Close canonical))
+                        acceptedOf closed |> ignore
+
+                        let! sealedTree = service.Host.AwaitClosedWorktree id
+                        let sealedTree = sealedTree |> Result.defaultWith failtest |> Option.get
+                        Expect.equal sealedTree.state WorktreeState.Sealed "dirty checkout stays available for apply"
+
+                        let! applied =
+                            send (
+                                Request.Worktree(
+                                    "apply",
+                                    WorktreeRequest.Apply(
+                                        WorktreeId.create checkout.id,
+                                        AbsolutePath.create repo,
+                                        true
+                                    )
+                                )
+                            )
+
+                        match applied with
+                        | ServerFrame.Reply(_, HostReply.Worktree(WorktreeReply.Applied _)) -> ()
+                        | other -> failtestf "Expected apply and reclaim, got %O" other
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(repo, "baseline")))
+                            "isolated change\n"
+                            "source after apply"
+
+                        Expect.isFalse (Directory.Exists checkout.path) "the checkout was removed"
+
+                        Expect.equal
+                            (store.GetWorktree checkout.id).Value.state
+                            WorktreeState.Reclaimed
+                            "durable reclaim"
+
+                        Expect.isFalse (store.Log id).IsEmpty "the root retains its history"
+                    })
+
+            testCaseTask "requires a Git workdir and refuses Plan from explicit or default permissions"
+            <| fun () ->
+                withRepository "root-worktree-validation" (fun repo configPath store _ send ->
+                    task {
+                        let selector = "validation"
+
+                        let attempt setup =
+                            send (message "validate" selector setup [])
+
+                        let! missing = attempt { setup repo with workdir = None }
+                        Expect.stringContains (problemOf missing) "explicit workdir" "workdir is required"
+
+                        let! notGit = attempt (setup (Path.GetDirectoryName repo |> nonNull))
+                        Expect.stringContains (problemOf notGit) "Git working tree" "a repository is required"
+
+                        let! explicitPlan =
+                            attempt
+                                { setup repo with
+                                    permission_mode = Some SessionPermissionMode.Plan
+                                }
+
+                        Expect.stringContains (problemOf explicitPlan) "Plan mode" "explicit Plan is refused"
+
+                        File.WriteAllText(configPath, """{"permissions":{"mode":"plan"}}""")
+                        let! defaultPlan = attempt (setup repo)
+                        Expect.stringContains (problemOf defaultPlan) "Plan mode" "the resolved default is refused"
+                        Expect.isEmpty (store.ListWorktrees()) "invalid requests never keep a checkout"
+
+                        Expect.isNone
+                            (store.Session(SessionId(SessionTarget.ofSelector selector)))
+                            "no root is created"
+
+                        let! overridePlan =
+                            attempt
+                                { setup repo with
+                                    permission_mode = Some SessionPermissionMode.Auto
+                                }
+
+                        acceptedOf overridePlan |> ignore
+                        Expect.equal (store.ActiveWorktreeCount()) 1 "explicit Auto overrides the default"
+                    })
+
+            testCaseTask "failed session creation or first input leaves no checkout and allows retry"
+            <| fun () ->
+                withRepository "root-worktree-rollback" (fun repo _ store service send ->
+                    task {
+                        let selector = "worktree-rollback"
+                        let id = SessionId(SessionTarget.ofSelector selector)
+                        let request = message "staged" selector (setup repo) []
+
+                        let assertRolledBack () =
+                            Expect.isNone (store.Session id) "no root Session"
+                            Expect.isEmpty (store.ListWorktrees()) "no registered checkout or held capacity"
+
+                            for folder in
+                                [
+                                    WorktreeHost.root service.Directory |> Result.defaultWith failtest
+                                    Path.Combine(repo, ".git", "worktrees")
+                                ] do
+                                if Directory.Exists folder then
+                                    Expect.isEmpty
+                                        (Directory.GetFileSystemEntries folder)
+                                        "no checkout files or Git registration"
+
+                        let path = store.SessionDirectory id
+                        Directory.CreateDirectory path |> ignore
+                        let! refused = send request
+                        problemOf refused |> ignore
+                        assertRolledBack ()
+                        Directory.Delete path
+
+                        let database = Path.Combine(store.Directory, "galatea.sqlite")
+
+                        use connection =
+                            new Microsoft.Data.Sqlite.SqliteConnection($"Data Source=%s{database};Pooling=False")
+
+                        connection.Open()
+                        use command = connection.CreateCommand()
+
+                        command.CommandText <-
+                            "CREATE TRIGGER refuse_root_input BEFORE INSERT ON messages WHEN NEW.client_id = 'staged' BEGIN SELECT RAISE(ABORT, 'simulated root input failure'); END;"
+
+                        command.ExecuteNonQuery() |> ignore
+
+                        try
+                            let! reply = send request
+                            failtestf "Expected an input failure, got %O" reply
+                        with :? Microsoft.Data.Sqlite.SqliteException as error ->
+                            Expect.stringContains error.Message "simulated root input failure" "failed first input"
+
+                        assertRolledBack ()
+                        Expect.isFalse (Directory.Exists path) "no staged Session files"
+
+                        command.CommandText <- "DROP TRIGGER refuse_root_input;"
+                        command.ExecuteNonQuery() |> ignore
+
+                        let! retried = send request
+                        let canonical, _, _ = acceptedOf retried
+                        Expect.equal (SessionId canonical) id "the same root and request ID succeed on retry"
+                        Expect.equal (store.ActiveWorktreeCount()) 1 "one checkout after retry"
+                    })
+
+            testCaseTask "a root create refusal stays primary when rollback preserves a dirty checkout"
+            <| fun () ->
+                withRepository "root-worktree-dirty-rollback" (fun repo _ store service _ ->
+                    task {
+                        let id = SessionId "refused"
+                        let refusal = "Root creation refused."
+
+                        let! outcome =
+                            service.CreateWorktreeRoot(
+                                id,
+                                repo,
+                                CancellationToken.None,
+                                fun workspace ->
+                                    leaveWorkInCheckout workspace
+                                    (Error refusal: Result<unit, string>)
+                            )
+
+                        let tree = store.ListWorktrees() |> List.exactlyOne
+
+                        Expect.equal
+                            outcome
+                            (Error(
+                                refusal
+                                + " Worktree cleanup failed: Preserved modified unclaimed worktree: "
+                                + tree.path
+                            ))
+                            "the result preserves the refusal with the cleanup diagnostic"
+
+                        Expect.isNone (store.Session id) "there is no root"
+                        Expect.isNone tree.ownerSession "checkout stays unclaimed"
+                        Expect.equal tree.state WorktreeState.ReclaimPending "reclaim is available for retry"
+
+                        Expect.isTrue
+                            (File.Exists(Path.Combine(tree.path, "unclaimed-change")))
+                            "changes are preserved"
+                    })
+
+            testCaseTask "a root create exception survives a failure in the rollback transaction"
+            <| fun () ->
+                withRepository "root-worktree-failed-rollback" (fun repo _ store service _ ->
+                    task {
+                        let database = Path.Combine(store.Directory, "galatea.sqlite")
+
+                        use connection =
+                            new Microsoft.Data.Sqlite.SqliteConnection($"Data Source=%s{database};Pooling=False")
+
+                        connection.Open()
+                        use command = connection.CreateCommand()
+
+                        command.CommandText <-
+                            "CREATE TRIGGER refuse_rollback BEFORE UPDATE ON worktrees WHEN NEW.state = 'reclaim_pending' BEGIN SELECT RAISE(ABORT, 'simulated rollback failure'); END;"
+
+                        command.ExecuteNonQuery() |> ignore
+
+                        let failure = InvalidOperationException "Root creation failed."
+
+                        try
+                            let! outcome =
+                                service.CreateWorktreeRoot(
+                                    SessionId "failed",
+                                    repo,
+                                    CancellationToken.None,
+                                    fun _ -> (raise failure: Result<unit, string>)
+                                )
+
+                            failtestf "Expected the original creation exception, got %O" outcome
+                        with :? InvalidOperationException as error ->
+                            Expect.isTrue (Object.ReferenceEquals(error, failure)) "the original exception is rethrown"
+
+                            match error.Data["Worktree cleanup"] with
+                            | :? Microsoft.Data.Sqlite.SqliteException as cleanup ->
+                                Expect.stringContains
+                                    cleanup.Message
+                                    "simulated rollback failure"
+                                    "cleanup diagnostics"
+                            | cleanup -> failtestf "Expected a cleanup exception, got %O" cleanup
+
+                        let tree = store.ListWorktrees() |> List.exactlyOne
+                        Expect.equal tree.state WorktreeState.Active "failed rollback transaction left an active row"
+                        Expect.isNone tree.ownerSession "checkout remains unclaimed"
+
+                        command.CommandText <- "DROP TRIGGER refuse_rollback;"
+                        command.ExecuteNonQuery() |> ignore
+                        let! reclaimed = service.Host.ReclaimWorktree(tree.id, CancellationToken.None)
+                        Expect.isOk reclaimed "cleanup failure releases the lease for explicit reclaim"
+                    })
+
+            testCaseTask "a cancelled root create remains cancelled when checkout cleanup refuses"
+            <| fun () ->
+                withRepository "root-worktree-cancelled-rollback" (fun repo _ store service _ ->
+                    task {
+                        use cancellation = new CancellationTokenSource()
+
+                        try
+                            let! outcome =
+                                service.CreateWorktreeRoot(
+                                    SessionId "cancelled",
+                                    repo,
+                                    cancellation.Token,
+                                    fun workspace ->
+                                        leaveWorkInCheckout workspace
+                                        cancellation.Cancel()
+                                        cancellation.Token.ThrowIfCancellationRequested()
+                                        Ok()
+                                )
+
+                            failtestf "Expected cancellation, got %O" outcome
+                        with :? OperationCanceledException as error ->
+                            Expect.equal
+                                error.CancellationToken
+                                cancellation.Token
+                                "the original cancellation survives"
+
+                            match error.Data["Worktree cleanup"] with
+                            | :? string as cleanup ->
+                                Expect.stringContains
+                                    cleanup
+                                    "Preserved modified unclaimed worktree"
+                                    "cleanup diagnostic"
+                            | cleanup -> failtestf "Expected a cleanup refusal, got %O" cleanup
+
+                        let tree = store.ListWorktrees() |> List.exactlyOne
+                        Expect.equal tree.state WorktreeState.ReclaimPending "the checkout needs explicit reclaim"
+                    })
+        ]
+
+let private extraDirectoryTests =
+    let mount access path : ExtraDirDto =
+        {
+            path = AbsolutePath.create path
+            access = access
+        }
+
+    let createDirectory root name =
+        Directory.CreateDirectory(Path.Combine(root, name)).FullName
+        |> HostFilePath.resolveRealPath
+        |> Result.defaultWith failtest
+
+    let withExtraDirectoryTools adapters (model: FakeModel) run =
+        Fixtures.withDirectory "extra-directories" (fun root ->
+            let data = createDirectory root "data"
+            let primary = createDirectory root "primary"
+            let extra = createDirectory root "extra"
+            let config = Config.parse "{}" |> Result.defaultWith failtest
+            let services = fakeServices config adapters (fun _ _ -> model.Adapter)
+            File.WriteAllText(Path.Combine(data, "config.json"), "{}")
+
+            withService data config services (fun store service ->
+                let send request =
+                    ClientHandlers.respond (AgentRequests.handle service) request CancellationToken.None
+
+                run root data primary extra store service send))
+
+    let withExtraDirectories run =
+        withExtraDirectoryTools [] (FakeModel()) run
+
+    let opening primary extras mode contextOnly =
+        Request.Message
+            {
+                id = "opening"
+                target =
+                    MessageTarget.Selector(
+                        "extra-directories",
+                        { SessionSetup.empty with
+                            workdir = Some(AbsolutePath.create primary)
+                            extra_dirs = Some extras
+                            permission_mode = mode
+                        }
+                    )
+                text = "Read the mounted reference."
+                attachments = []
+                admission = MessageAdmission.Default
+                context_only = contextOnly
+                json_schema = None
+            }
+
+    let create primary extras = opening primary extras None true
+
+    let openInAskMode primary extras =
+        opening primary extras (Some SessionPermissionMode.Ask) false
+
+    testList
+        "extra directories/integration"
+        [
+            testCaseTask "first messages reject invalid grants and project a canonical directory alias"
+            <| fun () ->
+                withExtraDirectories (fun root data primary extra store service send ->
+                    task {
+                        let extraAlias = Path.Combine(root, "reference-alias")
+                        Directory.CreateSymbolicLink(extraAlias, extra) |> ignore
+
+                        let primaryAlias = Path.Combine(root, "primary-alias")
+                        Directory.CreateSymbolicLink(primaryAlias, primary) |> ignore
+
+                        let mounted = WorktreeHost.root data |> Result.defaultWith failtest
+                        let active = createDirectory mounted "example"
+                        let dataChild = createDirectory data "private"
+                        let regularFile = Path.Combine(extra, "reference.txt")
+                        File.WriteAllText(regularFile, "reference")
+
+                        let ro = mount SnapshotAccess.ReadOnly
+
+                        for invalid in
+                            [
+                                [ ro (Path.GetPathRoot primary |> nonNull) ]
+                                [ ro primaryAlias ]
+                                [ ro extra; ro extraAlias ]
+                                [ ro regularFile ]
+                                [ ro (Path.Combine(root, "missing")) ]
+                                [ ro dataChild ]
+                                [ ro root ]
+                                [ ro active ]
+                                List.replicate 17 (ro extra)
+                                for path in Sandbox.reservedMountPaths do
+                                    [ ro path ]
+                            ] do
+                            let! refused = send (create primary invalid)
+                            Expect.isNotEmpty (problemOf refused) "invalid authority is refused"
+                            Expect.isEmpty (store.Sessions()) "no Session was admitted"
+
+                        let! created = send (create primary [ ro extraAlias ])
+                        let id, _, _ = acceptedOf created
+                        let actual = HostFilePath.resolveRealPath extra |> Result.defaultWith failtest
+
+                        Expect.equal
+                            (service.ReadDetail(SessionId id)).Value.extra_dirs
+                            [ ro actual ]
+                            "canonical persisted path and configured access"
+                    })
+
+            testCaseTask "extra bindings replace grants only on open idle roots, including require-idle admission"
+            <| fun () ->
+                withExtraDirectories (fun _ _ primary extra store service send ->
+                    task {
+                        let rw = mount SnapshotAccess.ReadWrite extra
+                        let! created = send (create primary [ rw ])
+                        let root, _, _ = acceptedOf created
+                        let id = SessionId root
+
+                        let binding extras =
+                            { BindingRequest.empty with
+                                extra_dirs = Some extras
+                            }
+
+                        let bind request session change =
+                            send (Request.Control(request, ControlRequest.Bind(session, change)))
+
+                        let! busy = bind "busy" root (binding [])
+                        Expect.stringContains (problemOf busy) "busy" "pending input prevents changes"
+                        Expect.equal (service.ReadDetail id).Value.extra_dirs [ rw ] "old grant survived refusal"
+
+                        let origin = (store.AttachQueued id |> List.exactlyOne).message.id
+
+                        let! collision =
+                            bind
+                                "workdir-collision"
+                                root
+                                { BindingRequest.empty with
+                                    workdir = Some rw.path
+                                }
+
+                        Expect.stringContains
+                            (problemOf collision)
+                            "duplicates"
+                            "retained grants validate against new workdir"
+
+                        let child =
+                            store.SeedAgentChild(
+                                { settings with
+                                    workspace = Workspace.readOnlyDirectory (Some primary)
+                                },
+                                id,
+                                origin,
+                                "Inspect only the primary.",
+                                at,
+                                SpawnContext.Fresh
+                            )
+                            |> Result.defaultWith failtest
+
+                        let! childBind = bind "child" (BackendProjection.sessionText child.id) (binding [])
+                        Expect.stringContains (problemOf childBind) "root" "explicit empty is itself a grant edit"
+
+                        let! cleared = bind "clear" root (binding [])
+                        acceptedOf cleared |> ignore
+                        Expect.isEmpty (service.ReadDetail id).Value.extra_dirs "the replacement cleared all grants"
+
+                        let! idle =
+                            send (
+                                Request.Message
+                                    {
+                                        id = "idle-admit"
+                                        target = MessageTarget.Session root
+                                        text = "Restore the grant with a note."
+                                        attachments = []
+                                        admission =
+                                            MessageAdmission.RequireIdle(
+                                                Some
+                                                    {
+                                                        binding = Some(binding [ rw ])
+                                                        max_budget = None
+                                                    }
+                                            )
+                                        context_only = true
+                                        json_schema = None
+                                    }
+                            )
+
+                        acceptedOf idle |> ignore
+
+                        Expect.equal
+                            (service.ReadDetail id).Value.extra_dirs
+                            [ rw ]
+                            "binding and receipt committed together"
+
+                        service.Host.Close id |> ignore
+                        let! closed = bind "closed" root (binding [])
+                        Expect.stringContains (problemOf closed) "closed" "closed roots reject an explicit edit"
+                    })
+
+            testCaseTask "a relocated extra loses automatic read permission while the primary remains usable"
+            <| fun () ->
+                Fixtures.withDirectory "extra-directory-drift" (fun root ->
+                    let data = createDirectory root "data"
+                    let primary = createDirectory root "primary"
+                    let extra = createDirectory root "extra"
+                    let reference = Path.Combine(extra, "reference.txt")
+                    let model = FakeModel()
+                    model.Reply("Reading the reference", [ call "reference" "probe" reference ])
+                    model.Reply("Read the reference", [])
+
+                    backendWithWorkspace id data primary model (fun client _ ->
+                        task {
+                            let! _ = client.Subscribe(Some "extra-directories")
+
+                            let! opened =
+                                client.Ask(openInAskMode primary [ mount SnapshotAccess.ReadOnly extra ])
+
+                            let session, _, sequence = acceptedOf opened
+                            let! _ = client.Idle(session, sequence + 3L)
+
+                            let moved = Path.Combine(root, "moved")
+                            Directory.Move(extra, moved)
+                            Directory.CreateSymbolicLink(extra, moved) |> ignore
+
+                            model.Reply(
+                                "Reading the primary",
+                                [ call "primary" "probe" (Path.Combine(primary, "file")) ]
+                            )
+
+                            model.Reply("Read the primary", [])
+
+                            let! primaryRead = client.Ask(toSession "primary" session "Read the primary file.")
+                            let _, _, sequence = acceptedOf primaryRead
+                            let! _ = client.Idle(session, sequence + 3L)
+                            let! history = historyOf client "drift-history" session
+
+                            Expect.hasLength
+                                (history
+                                 |> List.filter (fun item ->
+                                     item.kind = ItemKind.Tool && item.state = ItemState.Returned))
+                                2
+                                "the original extra and the primary both ran without approval"
+
+                            model.Reply("Reading the relocated reference", [ call "stale" "probe" reference ])
+
+                            let! requested =
+                                client.Ask(toSession "stale" session "Read the relocated reference.")
+
+                            acceptedOf requested |> ignore
+
+                            let! _ =
+                                client.WaitFor(
+                                    (function
+                                    | ServerFrame.Event(HostEvent.Session state) when
+                                        state.session = session && state.question.IsSome
+                                        ->
+                                        Some state
+                                    | _ -> None),
+                                    "the relocated reference requires approval"
+                                )
+
+                            return ()
+                        }))
+
+            for parentLabel, insideExtra in [ "primary workspace", false; "writable extra", true ] do
+                testCaseTask $"deleted and replaced read-only extras still block edits inside the {parentLabel}"
+                <| fun () ->
+                    let editName = "edit_fixture"
+
+                    let edit =
+                        { tool editName ToolKind.Edit Target.Path with
+                            target = fun _ raw -> HostFilePath.resolveRealPath raw |> Result.map Target.Path
+                        }
+
+                    let model = FakeModel()
+
+                    withExtraDirectoryTools [ edit ] model (fun _ _ primary writableExtra store _ send ->
+                        task {
+                            let parent, parentGrants =
+                                if insideExtra then
+                                    writableExtra, [ mount SnapshotAccess.ReadWrite writableExtra ]
+                                else
+                                    primary, []
+
+                            let extra = createDirectory parent "readonly"
+                            let destination = createDirectory parent "destination"
+                            let protectedFile = Path.Combine(extra, "reference.txt")
+                            let writableFile = Path.Combine(parent, "writable.txt")
+                            let grants = mount SnapshotAccess.ReadOnly extra :: parentGrants
+
+                            model.Reply("Ready", [])
+                            let! opened = send (openInAskMode primary grants)
+                            let session, _, sequence = acceptedOf opened
+                            let id = SessionId session
+
+                            let waitForSequence sequence =
+                                waitUntil
+                                    within
+                                    (fun _ -> Task.FromResult(store.LatestSequence id >= sequence))
+                                    "the turn completed"
+
+                            do! waitForSequence (sequence + 1L)
+
+                            let reviewEdit label =
+                                task {
+                                    let protectedCall = call (label + "-protected") editName protectedFile
+                                    let writableCall = call (label + "-writable") editName writableFile
+                                    model.Reply("Editing files", [ protectedCall; writableCall ])
+                                    model.Reply("Done", [])
+
+                                    let! requested = send (toSession label session "Edit the files.")
+                                    let _, _, sequence = acceptedOf requested
+                                    do! waitForSequence (sequence + 4L)
+
+                                    let outcome (call: ToolCall) =
+                                        store.Path id
+                                        |> List.pick (fun message ->
+                                            match message.body with
+                                            | MessageBody.Result(id, TaskReply.Finished outcome) when id = call.id ->
+                                                Some outcome
+                                            | _ -> None)
+
+                                    Expect.equal
+                                        (outcome protectedCall)
+                                        (Outcome.Denied "This extra directory is read-only.")
+                                        "the original extra remains write-protected"
+
+                                    Expect.equal
+                                        (outcome writableCall)
+                                        (toolText (editName + " " + writableFile))
+                                        "an unrelated edit inside the same writable directory still runs"
+                                }
+
+                            Directory.Delete extra
+                            do! reviewEdit "deleted"
+
+                            Directory.CreateSymbolicLink(extra, destination) |> ignore
+                            do! reviewEdit "replaced"
+                        })
+
+            testCaseTask "directory forks revalidate inherited extras before creating a new Session"
+            <| fun () ->
+                withExtraDirectories (fun _ _ primary extra store service send ->
+                    task {
+                        let grant = mount SnapshotAccess.ReadWrite extra
+                        let! opened = send (create primary [ grant ])
+                        let session, _, _ = acceptedOf opened
+
+                        let fork id =
+                            send (Request.Control(id, ControlRequest.Fork(session, "copied-extras", None)))
+
+                        Directory.Delete extra
+
+                        let! refused = fork "refused-fork"
+                        Expect.stringContains (problemOf refused) "no longer resolves" "unavailable extra is refused"
+                        Expect.hasLength (store.Sessions()) 1 "the refused fork created no Session"
+
+                        Directory.CreateDirectory extra |> ignore
+
+                        let! copied = fork "successful-fork"
+                        let session, _, _ = acceptedOf copied
+                        Expect.equal (service.ReadDetail(SessionId session)).Value.extra_dirs [ grant ] "copied grant"
                     })
         ]
 
@@ -8972,6 +9791,7 @@ let private batchStorageTests =
                                         attachments = attachments
                                         admission = MessageAdmission.Default
                                         context_only = true
+                                        json_schema = None
                                     }
 
                             let! invalid = send (request attachments)
@@ -9018,6 +9838,7 @@ let private batchStorageTests =
                                     attachments = [ attachment ]
                                     admission = MessageAdmission.Default
                                     context_only = false
+                                    json_schema = None
                                 }
 
                         let database = Path.Combine(store.Directory, "galatea.sqlite")
@@ -9087,6 +9908,7 @@ let private batchStorageTests =
                                         attachments = [ attachment ]
                                         admission = MessageAdmission.Default
                                         context_only = false
+                                        json_schema = None
                                     }
                             )
 
@@ -9113,6 +9935,8 @@ let tests =
             projectionTests
             summaryTests
             configTests
+            rootWorktreeTests
+            extraDirectoryTests
             instructionTests
             e2eTests
             planModeTests

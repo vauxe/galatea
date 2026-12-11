@@ -41,8 +41,9 @@ type ModelAdapter =
 /// Where a call's relative paths resolve, for its permission target.
 type ToolScope =
     {
-        /// The Session working directory.
+        /// The working directory bound to this call, which may come from a permission prompt.
         directory: string option
+        workspace: Workspace
         /// The Session's storage directory, where task outputs and saved files live.
         sessionDirectory: string
     }
@@ -240,7 +241,8 @@ type WorktreeCheckout internal (register: WorktreeRef * DateTimeOffset -> Result
 
 type InstructionKey =
     {
-        directory: string option
+        workspace: Workspace
+        extraDirs: ExtraDir list
         mode: PermissionMode
         instructions: string option
         profile: string option
@@ -248,10 +250,13 @@ type InstructionKey =
         offeredTools: Set<string>
     }
 
+    member this.directory = Workspace.directory this.workspace
+
 module InstructionKey =
     let create (settings: Settings) offeredTools =
         {
-            directory = settings.directory
+            workspace = settings.workspace
+            extraDirs = settings.effectiveExtraDirs
             mode = settings.mode
             instructions = settings.instructions
             profile = settings.profile

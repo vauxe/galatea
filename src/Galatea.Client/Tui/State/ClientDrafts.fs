@@ -200,9 +200,23 @@ module internal ClientDrafts =
             drafts = state.drafts.Add(id, PromptDraft.Submitted(surface, submission))
         }
 
+    let creatingSession target (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ pending ->
+            pending.target = target
+            && match pending.request with
+               | Request.Message { target = MessageTarget.Selector _ } -> true
+               | _ -> false)
+
+    let private resolvingDraftDirectory target (state: ClientSnapshot) =
+        state.interaction.extraDirectoryRead
+        |> Option.exists (fun read -> read.target = target && read.session.IsNone)
+
     let messageReason target (state: ClientSnapshot) =
         if not state.connected then
             Some "Reconnect to send."
+        elif resolvingDraftDirectory target state then
+            Some "Wait for the extra directory to resolve before sending the first message."
         elif
             selectedSession
                 { state with
@@ -236,6 +250,8 @@ module internal ClientDrafts =
 
         match view, messageReason target state, workdir with
         | None, _, _ -> validationFailed ClientOperation.Message "This chat is no longer available." state
+        | Some _, Some reason, _ when state.connected && resolvingDraftDirectory target state ->
+            progress reason state, []
         | Some _, Some reason, _ -> validationFailed ClientOperation.Message reason state
         | Some view, None, _ when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) ->
             state, []
@@ -270,13 +286,7 @@ module internal ClientDrafts =
         | Some _, None, Error _ ->
             validationFailed ClientOperation.Message "Enter an absolute working directory. Your draft was kept." state
         | Some view, None, Ok workdir ->
-            let creating =
-                state.pending
-                |> Map.exists (fun _ pending ->
-                    pending.target = target
-                    && match pending.request with
-                       | Request.Message { target = MessageTarget.Selector _ } -> true
-                       | _ -> false)
+            let creating = creatingSession target state
 
             let message =
                 {
@@ -289,6 +299,7 @@ module internal ClientDrafts =
                                 target,
                                 {
                                     workdir = workdir
+                                    worktree = draft.setup.worktree
                                     provider = draft.provider
                                     model = draft.model
                                     reasoning_effort = draft.effort
@@ -298,6 +309,8 @@ module internal ClientDrafts =
                                     instructions = draft.setup.instructions
                                     permission_mode = draft.setup.permissionMode
                                     max_budget = None
+                                    extra_dirs = draft.setup.extraDirs
+                                    title = draft.setup.title
                                 }
                             )
                     text = text
@@ -308,6 +321,7 @@ module internal ClientDrafts =
                             (view.attachments |> List.map _.path)
                     admission = MessageAdmission.Default
                     context_only = contextOnly
+                    json_schema = None
                 }
 
             let label =

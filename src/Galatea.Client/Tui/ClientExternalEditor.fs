@@ -12,13 +12,13 @@ open Galatea.App.Common
 open Galatea.Protocol
 
 module internal ClientExternalEditor =
-    let private startInfo (editor: string) (path: string) =
-        let bare =
-            editor
-            |> Seq.forall (fun c -> not (Char.IsWhiteSpace c) && "!|&;<>()$`\\\"'~*?[]{}#".IndexOf(c) = -1)
+    let private bareCommand (editor: string) =
+        editor
+        |> Seq.forall (fun c -> not (Char.IsWhiteSpace c) && "!|&;<>()$`\\\"'~*?[]{}#".IndexOf(c) = -1)
 
+    let private startInfo (editor: string) (path: string) =
         let executable, arguments =
-            if bare then
+            if bareCommand editor then
                 editor, [ path ]
             else
                 "/bin/sh", [ "-c"; editor + " \"$1\""; "--"; path ]
@@ -38,7 +38,45 @@ module internal ClientExternalEditor =
             |> Option.filter (String.IsNullOrWhiteSpace >> not))
         |> Option.defaultValue "vi"
 
-    let run (initialText: string, extension: string) (cancellation: CancellationToken) =
+    let private executableAvailable (name: string) =
+        if name.Contains(Path.DirectorySeparatorChar) then
+            HostFilePath.linuxExecutable name
+        else
+            let path =
+                Environment.GetEnvironmentVariable "PATH"
+                |> Option.ofObj
+                |> Option.defaultValue ""
+
+            path.Split Path.PathSeparator
+            |> Array.exists (fun directory -> HostFilePath.linuxExecutable (Path.Combine(directory, name)))
+
+    let canLaunch (editor: string) =
+        if bareCommand editor then
+            executableAvailable editor
+        else
+            let first = editor.Split([| ' '; '\t' |], 2, StringSplitOptions.RemoveEmptyEntries)
+
+            // Shell assignments, control syntax, quoted names, and expansions resolve when launched.
+            let simple =
+                first.Length > 0
+                && bareCommand first[0]
+                && not (first[0].Contains '=')
+                && first[0] <> "exec"
+                && first[0] <> "command"
+                && editor.IndexOfAny([| '!'; '|'; '&'; ';'; '<'; '>'; '('; ')'; '\r'; '\n' |]) = -1
+
+            HostFilePath.linuxExecutable "/bin/sh"
+            && (not simple || executableAvailable first[0])
+
+    let available () = configuredEditor () |> canLaunch
+
+    let private edit
+        readOutput
+        subject
+        unchanged
+        (initialText: string, extension: string)
+        (cancellation: CancellationToken)
+        =
         task {
             try
                 let directory = Directory.CreateTempSubdirectory("galatea-editor-")
@@ -85,21 +123,52 @@ module internal ClientExternalEditor =
                             cancellation.ThrowIfCancellationRequested()
 
                         if editor.ExitCode <> 0 then
-                            return Error $"External editor exited with code %d{editor.ExitCode}. Draft unchanged."
+                            return Error $"External editor exited with code %d{editor.ExitCode}. {unchanged}"
                         else
-                            let text =
-                                BoundedIO.readUtf8File
-                                    (int ClientLimits.maxMessageUtf8Bytes)
-                                    "External editor draft"
-                                    path
-
-                            return Ok text
+                            return Ok(readOutput path)
                 finally
                     directory.Delete(true)
             with
-            | :? DecoderFallbackException -> return Error "External editor draft is not valid UTF-8."
+            | :? DecoderFallbackException -> return Error $"{subject} is not valid UTF-8."
             | :? Win32Exception
             | :? IOException
             | :? InvalidDataException
             | :? UnauthorizedAccessException as failure -> return Error failure.Message
+        }
+
+    let run =
+        let subject = "External editor draft"
+        edit (BoundedIO.readUtf8File (int ClientLimits.maxMessageUtf8Bytes) subject) subject "Draft unchanged."
+
+    let runProjectMemory runEditor (memory: ProjectMemory.File) cancellation =
+        task {
+            match memory.ReadForEdit() with
+            | Error reason -> return Error reason
+            | Ok existing ->
+                let subject = "Project memory"
+
+                let readOutput =
+                    BoundedIO.readDirectFile ProjectMemory.maximumEditReadBytes subject
+                    >> Utf8.decode
+
+                let editor =
+                    defaultArg runEditor (edit readOutput subject "Project memory unchanged.")
+
+                let! edited = editor (defaultArg existing "", ".md") cancellation
+
+                cancellation.ThrowIfCancellationRequested()
+
+                return
+                    edited
+                    |> Result.bind (fun content ->
+                        if (content = "" && existing.IsNone) || (content <> "" && existing = Some content) then
+                            Ok "Project memory unchanged."
+                        else
+                            let confirmation =
+                                if content = "" then
+                                    "Project memory cleared."
+                                else
+                                    "Project memory saved."
+
+                            memory.SaveEdit(existing, content) |> Result.map (fun () -> confirmation))
         }

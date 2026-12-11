@@ -143,6 +143,24 @@ module internal ClientRuntimeEvents =
                     | Request.Group(_, GroupRequest.Post _) -> { pending with unconfirmed = true }
                     | _ -> pending)
 
+            let extraDirectoryRead, directoryNotice =
+                match state.interaction.extraDirectoryRead with
+                | Some read when read.session.IsSome -> None, " " + ClientExtraDirs.reconnectReason
+                | read -> read, ""
+
+            let connectionNotice =
+                if
+                    pendingMessages.IsEmpty
+                    && not (
+                        retained
+                        |> Map.exists (fun _ pending ->
+                            pending.unconfirmed && pending.operation = ClientOperation.GroupPost)
+                    )
+                then
+                    "Connection dropped. " + reason
+                else
+                    "Connection dropped before confirmation. Check or retry your message."
+
             let next =
                 { state with
                     connection = ConnectionState.Disconnected
@@ -152,6 +170,10 @@ module internal ClientRuntimeEvents =
                     compactingSessions = Set.empty
                     pending = retained
                     metadataRefresh = []
+                    interaction =
+                        { state.interaction with
+                            extraDirectoryRead = extraDirectoryRead
+                        }
                     conversations =
                         state.conversations
                         |> Map.map (fun _ view ->
@@ -175,17 +197,7 @@ module internal ClientRuntimeEvents =
                             FeedbackOwner.Connection
                             (string<int64>(state.feedback.sequence + 1L))
                             None
-                            (if
-                                 pendingMessages.IsEmpty
-                                 && not (
-                                     retained
-                                     |> Map.exists (fun _ pending ->
-                                         pending.unconfirmed && pending.operation = ClientOperation.GroupPost)
-                                 )
-                             then
-                                 "Connection dropped. " + reason
-                             else
-                                 "Connection dropped before confirmation. Check or retry your message.")
+                            (connectionNotice + directoryNotice)
                             (state.pending
                              |> Map.fold
                                  (fun feedback id pending ->

@@ -406,17 +406,7 @@ module internal ClientSettings =
             write (fun ((configuration, _, _) as observed) ->
                 let saved = configuration.document
 
-                let existing =
-                    defaultArg
-                        saved.permissions
-                        {
-                            mode = None
-                            allow_unsandboxed = None
-                            allow = None
-                            ask = None
-                            deny = None
-                        }
-
+                let existing = defaultArg saved.permissions PermissionsDto.empty
                 let allow = defaultArg existing.allow []
 
                 let permissions =

@@ -81,9 +81,16 @@ Conversation conversation | conversation_query conversationQuery
 #record historyRead : HistoryRead
 session (J.string |> J.stringPattern @"\S"); view historyReadView
 
+#enum snapshotAccess : SnapshotAccess ReadOnly ReadWrite
+#record extraDirDto : ExtraDirDto
+path AbsolutePath.codec; access snapshotAccess
+#raw
+let extraDirs =
+    J.arrayLength 0 ClientLimits.maxExtraDirs extraDirDto
+    |> J.imap Array.toList List.toArray
 #record bindingRequest : BindingRequest
 ?provider identity; ?model identity; ?reasoning_effort!Change.Keep effortChange; ?workdir AbsolutePath.codec
-?tools toolNames; ?permission_mode sessionPermissionMode
+?tools toolNames; ?permission_mode sessionPermissionMode; ?extra_dirs extraDirs
 #record idleOverrides : IdleOverrides
 ?binding bindingRequest; ?max_budget positive
 #union controlRequest : ControlRequest kind
@@ -151,23 +158,54 @@ provider J.string; model J.string; ?max_tokens J.int64; ?context_window J.int64;
 ?env J.string; ?file J.string
 |> J.tryMap (fun (env, file) -> CredentialSource.tryOfFields env file) (fun source ->
     CredentialSource.environment source, CredentialSource.file source)
-#tuple mcpMountDto : McpMountDto
-prefix J.string; ?required J.bool; ?auth mcpAuthDto; ?command J.string; ?args (J.list J.string)
-?env (J.list J.string); ?url J.string
+#tuple mcpHeaderDto : McpHeaderDto
+name J.string; ?value J.string; ?env J.string; ?file J.string
 |> J.tryMap
     (function
-    | prefix, required, None, Some command, args, env, None ->
+    | name, Some value, None, None ->
+        Ok
+            {
+                name = name
+                value = McpHeaderValueDto.Value value
+            }
+    | name, None, Some env, None ->
+        Ok
+            {
+                name = name
+                value = McpHeaderValueDto.Environment env
+            }
+    | name, None, None, Some file ->
+        Ok
+            {
+                name = name
+                value = McpHeaderValueDto.File file
+            }
+    | _ -> Error "requires exactly one of value, env, and file.")
+    (fun header ->
+        match header.value with
+        | McpHeaderValueDto.Value value -> header.name, Some value, None, None
+        | McpHeaderValueDto.Environment env -> header.name, None, Some env, None
+        | McpHeaderValueDto.File file -> header.name, None, None, Some file)
+#tuple mcpMountDto : McpMountDto
+prefix J.string; ?required J.bool; ?auth mcpAuthDto; ?command J.string; ?args (J.list J.string)
+?env (J.list J.string); ?url J.string; ?headers (J.list mcpHeaderDto)
+|> J.tryMap
+    (function
+    | prefix, required, None, Some command, args, env, None, None ->
         Ok(McpMountDto.Stdio(prefix, required, command, args, env))
-    | prefix, required, auth, None, None, None, Some url -> Ok(McpMountDto.Http(prefix, required, url, auth))
-    | _, _, Some _, Some _, _, _, None -> Error "auth is only supported for HTTP MCP."
-    | _, _, _, None, Some _, _, Some _ -> Error "args is not accepted by HTTP MCP."
-    | _, _, _, None, _, Some _, Some _ -> Error "env is not accepted by HTTP MCP."
+    | prefix, required, auth, None, None, None, Some url, headers ->
+        Ok(McpMountDto.Http(prefix, required, url, auth, headers))
+    | _, _, Some _, Some _, _, _, None, _ -> Error "auth is only supported for HTTP MCP."
+    | _, _, _, Some _, _, _, None, Some _ -> Error "headers are only supported for HTTP MCP."
+    | _, _, _, None, Some _, _, Some _, _ -> Error "args is not accepted by HTTP MCP."
+    | _, _, _, None, _, Some _, Some _, _ -> Error "env is not accepted by HTTP MCP."
     | _ -> Error "needs exactly one of command or url.")
-    (fun value -> value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url)
+    (fun value ->
+        value.prefix, value.required, value.auth, value.command, value.args, value.env, value.url, value.headers)
 
 #record permissionsDto : PermissionsDto
 ?mode sessionPermissionMode; ?allow_unsandboxed J.bool; ?allow (J.list J.string); ?ask (J.list J.string)
-?deny (J.list J.string)
+?deny (J.list J.string); ?classifier_environment (J.list J.string); ?classifier_allow (J.list J.string); ?classifier_block (J.list J.string)
 #record hookCommandDto : HookCommandDto
 ?matcher J.string; command J.string; ?timeout_ms J.int64
 #record hooksDto : HooksDto
@@ -272,7 +310,6 @@ id J.string; kind questionKind; text J.string; options (J.list J.string)
 #record todoItemSnapshot : TodoItemSnapshot
 title J.string; status todoStatus
 
-#enum snapshotAccess : SnapshotAccess ReadOnly ReadWrite
 #enum snapshotWorktreeState : SnapshotWorktreeState Creating Active Sealed ReclaimPending Reclaimed
 #union workspaceSnapshot : WorkspaceSnapshot kind
 None none
@@ -290,7 +327,7 @@ Worktree worktree
 instance J.string; revision nonnegative; session J.string; ?group_id J.string; selector J.string; ?title J.string
 preview J.string; ?parent J.string; root J.string; ?profile J.string; workspace workspaceSnapshot; ?head J.string
 state sessionRunState; stepping J.bool; ?question questionSnapshot; ?todos (J.list todoItemSnapshot)
-binding bindingSnapshot; ?budget_limit J.int64; tokens_charged J.int64; context contextSnapshot
+binding bindingSnapshot; ?budget_limit J.int64; tokens_charged J.int64; context contextSnapshot; ?extra_dirs![] extraDirs
 #record sessionSummary : SessionSummary
 session J.string; ?group_id J.string; selector J.string; ?title displayText; preview displayText
 ?parent J.string; state sessionRunState; workspace workspaceSnapshot
@@ -523,7 +560,8 @@ Pruned pruned | reclaimed_ids (J.list J.string); skipped_ids (J.list J.string); 
 #record sessionSetup : SessionSetup
 ?workdir AbsolutePath.codec; ?provider identity; ?model identity; ?reasoning_effort!Change.Keep effortChange
 ?instructions (J.utf8String ClientLimits.maxInstructionsUtf8Bytes); ?profile profileName; ?raw_prompt J.bool
-?tools toolNames; ?permission_mode sessionPermissionMode; ?max_budget positive
+?tools toolNames; ?permission_mode sessionPermissionMode; ?max_budget positive; ?worktree J.bool; ?extra_dirs extraDirs
+?title (displayText |> J.stringPattern @"\S")
 #union messageTarget : MessageTarget kind
 Selector selector | selector identity; setup sessionSetup
 Session session | id identity

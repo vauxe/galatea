@@ -8,12 +8,14 @@ open System.Net
 open System.Net.Http
 open System.Net.Http.Headers
 open System.Runtime.ExceptionServices
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Media
+open Galatea.Protocol
 open ModelContextProtocol
 open ModelContextProtocol.Client
 open ModelContextProtocol.Protocol
@@ -21,7 +23,7 @@ open ModelContextProtocol.Protocol
 [<RequireQualifiedAccess>]
 type McpMountTransport =
     | Stdio of maximumMessageBytes: int * command: string * arguments: string list * environment: Set<string>
-    | Http of maximumResponseBytes: int * url: string * auth: CredentialSource option
+    | Http of maximumResponseBytes: int * url: string * auth: CredentialSource option * headers: McpHeaderDto list
 
 type McpMountOptions =
     {
@@ -34,6 +36,8 @@ type McpMountOptions =
 
 module McpToolAdapters =
     let private maximumMediaBytes = 20 * 1024 * 1024
+
+    exception private HttpConfigurationFailure of string
 
     let internal credential auth =
         BoundedIO.tryFile (fun () ->
@@ -59,6 +63,23 @@ module McpToolAdapters =
             | _ -> Error "MCP credential must contain 1 to 16,384 visible ASCII characters.")
         |> Result.mapError (fun _ -> "Cannot read the MCP credential file.")
         |> Result.bind id
+
+    let private headerValue (header: McpHeaderDto) =
+        let value =
+            match header.value with
+            | McpHeaderValueDto.Value value -> value
+            | McpHeaderValueDto.Environment name ->
+                match Environment.GetEnvironmentVariable name with
+                | NonNull value -> value
+                | Null -> raise (HttpConfigurationFailure "An MCP header environment variable is missing.")
+            | McpHeaderValueDto.File path ->
+                match ApiKeyStore.readOwnerOnlyUtf8File "MCP header file" path with
+                | Ok value -> value
+                | Error _ -> raise (HttpConfigurationFailure "Cannot read the MCP header file as owner-only UTF-8.")
+
+        match McpHttpSettings.validateHeaderValue "MCP header value" value with
+        | Ok() -> value
+        | Error reason -> raise (HttpConfigurationFailure reason)
 
     let private limitError maximum =
         InvalidDataException $"MCP response exceeds the %d{maximum}-byte limit."
@@ -132,9 +153,27 @@ module McpToolAdapters =
 
             base.Dispose disposing
 
-    type internal ResponseHandler(maximum: int, endpoint: Uri, auth: CredentialSource option, inner: HttpMessageHandler)
-        =
+    type internal ResponseHandler
+        (
+            maximum: int,
+            endpoint: Uri,
+            auth: CredentialSource option,
+            headers: McpHeaderDto list,
+            inner: HttpMessageHandler
+        ) =
         inherit DelegatingHandler(inner)
+
+        let checkLength maximum (body: HttpContent) =
+            let length = body.Headers.ContentLength
+
+            if length.HasValue && length.Value > int64 maximum then
+                raise (limitError maximum)
+
+        let replaceContent (response: HttpResponseMessage) (replacement: HttpContent) =
+            for header in response.Content.Headers do
+                replacement.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+
+            response.Content <- replacement
 
         member private _.Send(request, cancellation) = base.SendAsync(request, cancellation)
 
@@ -154,25 +193,21 @@ module McpToolAdapters =
                 | Ok(Some token) -> request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
                 | Ok None -> ()
 
+                for header in headers do
+                    if not (request.Headers.TryAddWithoutValidation(header.name, headerValue header)) then
+                        raise (HttpConfigurationFailure "An MCP header cannot be used on this HTTP request.")
+
                 let! response = this.Send(request, cancellation)
 
                 try
                     let body = response.Content
-                    let length = body.Headers.ContentLength
 
-                    if length.HasValue && length.Value > int64 maximum then
-                        raise (limitError maximum)
+                    checkLength maximum body
 
                     let! stream = body.ReadAsStreamAsync cancellation
-
-                    let bounded =
-                        new StreamContent(new BoundedStream(stream, maximum, false, body.Dispose))
-
-                    for header in body.Headers do
-                        bounded.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
-
-                    response.Content <- bounded
+                    replaceContent response (new StreamContent(new BoundedStream(stream, maximum, false, body.Dispose)))
                     return response
+                // boundary: failed resource body preparation releases the response.
                 with failure ->
                     response.Dispose()
                     ExceptionDispatchInfo.Throw failure
@@ -212,61 +247,30 @@ module McpToolAdapters =
                     do! client.DisposeAsync()
             }
 
-    let private connect environment (options: McpMountOptions) (cancellation: CancellationToken) =
+    let private httpTransport options maximum endpoint auth (headers: McpHeaderDto list) =
+        let inner = HttpPool.CreateHandler()
+
+        if not headers.IsEmpty then
+            let names =
+                HashSet<string>(headers |> Seq.map (fun header -> header.name), StringComparer.OrdinalIgnoreCase)
+
+            inner.RequestHeaderEncodingSelector <- fun name _ -> if names.Contains name then Encoding.UTF8 else null
+
+        let handler = new ResponseHandler(maximum, endpoint, auth, headers, inner)
+        let http = new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+
+        let settings =
+            HttpClientTransportOptions(
+                Name = options.prefix,
+                Endpoint = endpoint,
+                ConnectionTimeout = options.discoveryTimeout
+            )
+
+        let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
+        transport, (fun () -> transport.DisposeAsync().AsTask()), Http http
+
+    let private initialize options transport release owner cancellation =
         task {
-            cancellation.ThrowIfCancellationRequested()
-
-            let transport, release, owner =
-                match options.transport with
-                | McpMountTransport.Stdio(maximum, command, args, passed) ->
-                    let child, input =
-                        CommandProcess.StartWithInput(
-                            command,
-                            args,
-                            Environment.CurrentDirectory,
-                            keepEnvironment = environment passed
-                        )
-
-                    let output =
-                        new BoundedStream(child.StandardOutput, maximum, true, child.StandardOutput.Dispose)
-
-                    let stderr = child.StandardError.CopyToAsync Stream.Null
-                    let exited = child.WaitForExitAsync CancellationToken.None
-
-                    let release () =
-                        task {
-                            use _child = child
-                            use _output = output
-
-                            try
-                                child.Stop()
-                                input.Dispose()
-                                let! _ = exited.WaitAsync ResourceCleanup.timeout
-                                do! stderr.WaitAsync ResourceCleanup.timeout
-                            finally
-                                TaskSignal.observeFault stderr
-                        }
-                        :> Task
-
-                    StreamClientTransport(input, output) :> IClientTransport, release, Stdio child
-                | McpMountTransport.Http(maximum, url, auth) ->
-                    let endpoint = Uri url
-
-                    let inner = HttpPool.CreateHandler()
-
-                    let handler = new ResponseHandler(maximum, endpoint, auth, inner)
-                    let http = new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
-
-                    let settings =
-                        HttpClientTransportOptions(
-                            Name = options.prefix,
-                            Endpoint = endpoint,
-                            ConnectionTimeout = options.discoveryTimeout
-                        )
-
-                    let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
-                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask()), Http http
-
             try
                 let clientOptions =
                     McpClientOptions(InitializationTimeout = options.discoveryTimeout)
@@ -284,6 +288,47 @@ module McpToolAdapters =
                 do! release ()
                 ExceptionDispatchInfo.Throw failure
                 return raise failure
+        }
+
+    let private connect environment (options: McpMountOptions) (cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+
+            match options.transport with
+            | McpMountTransport.Stdio(maximum, command, args, passed) ->
+                let child, input =
+                    CommandProcess.StartWithInput(
+                        command,
+                        args,
+                        Environment.CurrentDirectory,
+                        keepEnvironment = environment passed
+                    )
+
+                let output =
+                    new BoundedStream(child.StandardOutput, maximum, true, child.StandardOutput.Dispose)
+
+                let stderr = child.StandardError.CopyToAsync Stream.Null
+                let exited = child.WaitForExitAsync CancellationToken.None
+
+                let release () =
+                    task {
+                        use _child = child
+                        use _output = output
+
+                        try
+                            child.Stop()
+                            input.Dispose()
+                            let! _ = exited.WaitAsync ResourceCleanup.timeout
+                            do! stderr.WaitAsync ResourceCleanup.timeout
+                        finally
+                            TaskSignal.observeFault stderr
+                    }
+                    :> Task
+
+                return! initialize options (StreamClientTransport(input, output)) release (Stdio child) cancellation
+            | McpMountTransport.Http(maximum, url, auth, headers) ->
+                let transport, release, owner = httpTransport options maximum (Uri url) auth headers
+                return! initialize options transport release owner cancellation
         }
 
     type private MountConnection(environment, options: McpMountOptions, first: Connection) =
@@ -368,6 +413,7 @@ module McpToolAdapters =
 
     let private failureReason maximum (failure: exn) =
         match failure.GetBaseException() with
+        | HttpConfigurationFailure reason -> reason
         | :? McpException as error when
             error.Message.StartsWith("Server protocol version mismatch.", StringComparison.Ordinal)
             ->
@@ -400,7 +446,7 @@ module McpToolAdapters =
     let private responseLimit =
         function
         | McpMountTransport.Stdio(maximum, _, _, _)
-        | McpMountTransport.Http(maximum, _, _) -> maximum
+        | McpMountTransport.Http(maximum, _, _, _) -> maximum
 
     let private describe (content: ContentBlock) =
         match content with

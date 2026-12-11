@@ -134,7 +134,7 @@ module internal ExecutionEnvironment =
         |> List.tryFind isExecutable
         |> ofOption "setsid is required for process-group execution on Linux and WSL2."
 
-    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory worktrees command =
+    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory worktrees extraDirs command =
         result {
             do!
                 check
@@ -162,7 +162,7 @@ module internal ExecutionEnvironment =
                         (basePlan.program :: basePlan.arguments)
 
                 let! program, arguments, realWorkdir, filter =
-                    Sandbox.command sandbox access workingDirectory tempDirectory worktrees invocation
+                    Sandbox.command sandbox access workingDirectory tempDirectory worktrees extraDirs invocation
 
                 return
                     { basePlan with

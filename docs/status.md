@@ -2,11 +2,11 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
-The current [client protocol](client.md) (version 6) requires a matching client and host. SQLite uses the version 3 storage baseline.
+The current [client protocol](client.md) (version 7) requires a matching client and host. SQLite uses the version 4 storage baseline.
 
 ## Compatibility
 
-- `galatea.sqlite` uses SQLite `user_version` 3. Earlier and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
+- `galatea.sqlite` uses SQLite `user_version` 4. Earlier (v1–v3) and unknown future schema versions are rejected without modification. Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh.
 - Legacy inline provider configurations must be converted to named `providers` entries.
 - Legacy permission rules and hook matchers referencing the removed `edit` or `write` tools no longer match any built-in tool; update existing `config.json` entries to match `read`, `shell`, or MCP tools as appropriate.
 
@@ -25,6 +25,7 @@ The current [client protocol](client.md) (version 6) requires a matching client 
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - Wizard fixtures cover Step 3 sign-in with a copyable URL, an SSH tunnel command for remote sessions, and cancellation with `Esc` while the TUI stays active. They also exercise saved multi-account `auth_file` paths managed through `config.json` or **Providers** in `/config`. The separate `galatea auth login` flow prints its prompt to stderr.
 - Unlisted models without live capability metadata use best-effort image input and default context windows until discovered or configured explicitly. Anthropic `pause_turn` server-tool continuation is not implemented.
+- Local `--json-schema` validation uses a bounded zero-reflection NativeAOT-safe subset (`type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`/`maxItems`, `enum`, `const`, numeric bounds, `minLength`/`maxLength`, `pattern`, `anyOf`/`oneOf`/`allOf`/`not`) and refuses unsupported keywords such as `$ref`; `pattern` uses .NET `RegexOptions.NonBacktracking` (culture-invariant) for linear-time ReDoS safety rather than full ECMA-262 regex semantics.
 
 ## Client
 
@@ -62,7 +63,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
 
-The Linux artifact gate opens the frozen v3 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+The Linux artifact gate opens the frozen v4 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
 
 Local Linux x64 / WSL2 measurements from one Release run:
 

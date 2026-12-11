@@ -63,6 +63,9 @@ type Scope =
         sessionDirectory: string
         worktreeRoot: string option
         readablePaths: string list
+        extraDirs: ExtraDir list
+        /// Read-only bindings remain restrictive when unavailable as grants.
+        readOnlyExtraPaths: string list
         protectedPaths: string list
         home: string
     }
@@ -537,21 +540,27 @@ module Permissions =
            | Some pattern, Target.Url url -> urlMatches pattern url
            | Some _, Target.Nothing -> false
 
+    let private under (subject: Subject) contains directory =
+        match subject.target with
+        | Target.Path path -> contains directory path
+        | Target.Command _
+        | Target.Url _
+        | Target.Nothing -> false
+
     let private modeDefault (mode: PermissionMode) (scope: Scope) (subject: Subject) =
-        let under contains directory =
-            match subject.target with
-            | Target.Path path -> contains directory path
-            | Target.Command _
-            | Target.Url _
-            | Target.Nothing -> false
+        let under = under subject
 
         let readable =
             (Option.exists (under within) scope.directory)
             || under within scope.sessionDirectory
             || List.exists (under within) scope.readablePaths
+            || List.exists (fun (extra: ExtraDir) -> under within extra.path) scope.extraDirs
 
         let editable =
-            (Option.exists (under within) scope.directory)
+            ((Option.exists (under within) scope.directory)
+             || List.exists
+                 (fun (extra: ExtraDir) -> extra.access = WorkspaceAccess.ReadWrite && under within extra.path)
+                 scope.extraDirs)
             && not (List.exists (under Galatea.HostPaths.protects) scope.protectedPaths)
 
         match mode, subject.kind with
@@ -638,6 +647,10 @@ module Permissions =
         | PermissionMode.Plan, _, Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) ->
             Decision.Deny "Plan mode keeps shell commands offline and read-only."
         | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
+        | _, ToolKind.Edit, Target.Path _ when
+            List.exists (under subject ExtraDir.protectsPath) scope.readOnlyExtraPaths
+            ->
+            Decision.Deny "This extra directory is read-only."
         | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo && subject.tool <> BuiltInTool.ToolSearch ->
             Decision.Allow
         | _ when subject.tool <> BuiltInTool.AskUser && any true rules.ask -> Decision.Ask

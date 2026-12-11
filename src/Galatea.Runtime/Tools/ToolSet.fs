@@ -118,7 +118,15 @@ module internal ToolSet =
 
         let build skills external =
             {
-                adapters = options.fileRead :: web :: (skills @ external) |> List.map decorate
+                adapters =
+                    [
+                        options.fileRead
+                        web
+                        MemoryTool.create options.directory
+                        yield! skills
+                        yield! external
+                    ]
+                    |> List.map decorate
                 shell =
                     Some(fun caps ->
                         ShellTool.forSession options.shell options.shellEnvironment options.allowUnsandboxed caps

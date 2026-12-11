@@ -2,12 +2,15 @@ namespace Galatea.App
 
 open System
 open System.Collections.Generic
+open System.Diagnostics
 open System.IO
 open System.Runtime.ExceptionServices
 open System.Text
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 open Galatea.App.Transport
 open Galatea.Protocol
 
@@ -125,8 +128,18 @@ module internal CliRequest =
         }
 
 module internal PrintClient =
-    let resolveWith observe connection cancellation selection =
+    let rec private resolveSelection observe headlessFork connection cancellation selection =
         let send = CliRequest.exchange connection cancellation cancellation observe
+
+        let read session =
+            task {
+                match! send (Request.GetSession(CliRequest.id (), session)) with
+                | Ok(ServerFrame.Reply(_, HostReply.SessionDetail detail)) when detail.state <> SessionRunState.Closed ->
+                    return Ok(Some detail)
+                | Ok(ServerFrame.Reply(_, HostReply.SessionDetail _)) -> return Error "The Session is closed."
+                | Ok _ -> return Error Response.mismatch
+                | Error reason -> return Error reason
+            }
 
         task {
             match selection with
@@ -140,18 +153,49 @@ module internal PrintClient =
             | SessionSelection.Resume selector ->
                 match! CliRequest.namedSession observe connection cancellation selector with
                 | Error reason -> return Error reason
-                | Ok session ->
-                    match! send (Request.GetSession(CliRequest.id (), session)) with
-                    | Ok(ServerFrame.Reply(_, HostReply.SessionDetail(detail))) when
-                        detail.state <> SessionRunState.Closed
-                        ->
-                        return Ok(Some detail)
-                    | Ok(ServerFrame.Reply(_, HostReply.SessionDetail _)) -> return Error "The Session is closed."
-                    | Ok _ -> return Error("No open Session matches " + selector + ".")
+                | Ok session -> return! read session
+            | SessionSelection.Fork(source, title) ->
+                match! resolveSelection observe headlessFork connection cancellation source with
+                | Error reason -> return Error reason
+                | Ok None -> return Error "Select a Session to fork."
+                | Ok(Some detail) ->
+                    let selector = "fork-" + CliRequest.id ()
+
+                    let request =
+                        Request.Control(CliRequest.id (), ControlRequest.Fork(detail.session, selector, None))
+
+                    let! created =
+                        task {
+                            match headlessFork with
+                            | None -> return! send request
+                            | Some(timeout, _) ->
+                                use receipt = new CancellationTokenSource()
+
+                                // Give an in-flight fork time to return its identity after interruption.
+                                use _interruption =
+                                    cancellation.Register(fun () -> receipt.CancelAfter(timeout: TimeSpan))
+
+                                cancellation.ThrowIfCancellationRequested()
+                                return! CliRequest.exchange connection receipt.Token receipt.Token observe request
+                        }
+
+                    match created with
+                    | Ok(ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Control, fork, _, _))) ->
+                        headlessFork |> Option.iter (fun (_, onFork) -> onFork fork)
+
+                        match title with
+                        | None -> return! read fork
+                        | Some title ->
+                            match! send (Request.Rename(CliRequest.id (), { session_id = fork; title = title })) with
+                            | Ok(ServerFrame.Reply(_, HostReply.Renamed _)) -> return! read fork
+                            | Ok _ -> return Error Response.mismatch
+                            | Error reason -> return Error $"Could not name fork {fork}. {reason}"
+                    | Ok _ -> return Error Response.mismatch
                     | Error reason -> return Error reason
         }
 
-    let resolve = resolveWith ignore
+    let resolveWith observe connection cancellation selection =
+        resolveSelection observe None connection cancellation selection
 
     let readPrompt (input: Stream option) positional cancellation =
         task {
@@ -195,12 +239,15 @@ module internal PrintClient =
         let mutable needsNewline = false
         let mutable target: (string * string) option = None
         let mutable tokens = 0L
+        let mutable structuredOutput: JsonElement option = None
 
         member _.ReadsText = format <> PrintFormat.StreamJson
 
         member _.Target(id, selected) = target <- Some(id, selected)
 
         member _.Tokens(total) = tokens <- total
+
+        member _.StructuredOutput(value) = structuredOutput <- Some value
 
         member _.Notification notification =
             if format = PrintFormat.StreamJson then
@@ -243,7 +290,8 @@ module internal PrintClient =
                     | Error reason -> "error", (reason: string | null)
 
                 output.WriteLine(
-                    JsonCodec.writeString JsonCodec.compact (fun w ->
+                    // The validated JSON value can use the full document depth inside this envelope.
+                    JsonCodec.writeString (JsonWriterOptions()) (fun w ->
                         w.WriteStartObject()
                         w.WriteString("error", error)
                         w.WriteString("selector", target |> Option.map snd |> Option.toObj)
@@ -251,6 +299,13 @@ module internal PrintClient =
                         w.WriteString("status", status)
                         w.WriteString("text", textBuffer.ToString())
                         w.WriteNumber("tokens_charged", tokens)
+
+                        match outcome, structuredOutput with
+                        | Ok(), Some value ->
+                            w.WritePropertyName "structured_output"
+                            value.WriteTo w
+                        | _ -> ()
+
                         w.WriteEndObject())
                 )
             | PrintFormat.Text when needsNewline -> output.WriteLine()
@@ -357,6 +412,7 @@ module internal PrintClient =
         (connection: IClientConnection)
         (cancellation: CancellationToken)
         (output: RunOutput)
+        (schema: string option)
         session
         receipt
         (buffer: TurnBuffer)
@@ -367,15 +423,19 @@ module internal PrintClient =
             let mutable stepDelta = false
             let mutable failure = None
             let mutable settled = false
+            let mutable finalAssistantText = None
 
             let commit text =
                 stepDelta <- false
 
-                match output.Commit text with
-                | Ok() -> ()
-                | Error reason ->
-                    failure <- Some reason
-                    settled <- true
+                if schema.IsSome then
+                    finalAssistantText <- Some text
+                else
+                    match output.Commit text with
+                    | Ok() -> ()
+                    | Error reason ->
+                        failure <- Some reason
+                        settled <- true
 
             let recordPending notification =
                 buffer.Add notification
@@ -422,7 +482,7 @@ module internal PrintClient =
                         disarm ()
                         output.Notification notification
 
-                        if stepDelta && output.ReadsText then
+                        if stepDelta && (output.ReadsText || schema.IsSome) then
                             failure <- Some "The Session settled after streaming without a committed reply."
 
                         settled <- true
@@ -440,15 +500,16 @@ module internal PrintClient =
                         | ServerFrame.Event(HostEvent.Delta(_, _, reasoning, text)) when text.Length > 0 ->
                             stepDelta <- true
 
-                            if not reasoning then
+                            if not reasoning && schema.IsNone then
                                 output.Delta text
                         | ServerFrame.Event(HostEvent.Message {
                                                                   id = id
-                                                                  body = MessageContent.Assistant(content, _, _)
+                                                                  body = MessageContent.Assistant(content, _, calls)
                                                               }) ->
                             stepDelta <- false
+                            finalAssistantText <- None
 
-                            if output.ReadsText then
+                            if (schema.IsNone && output.ReadsText) || (schema.IsSome && calls.IsEmpty) then
                                 if content.complete then
                                     content.parts
                                     |> List.choose (function
@@ -475,33 +536,24 @@ module internal PrintClient =
                 | Ok _ -> ()
 
             return
-                match failure with
-                | Some reason -> Error reason
-                | None -> Ok()
+                match failure, schema, finalAssistantText with
+                | Some reason, _, _ -> Error reason
+                | None, None, _ -> Ok()
+                | None, Some _, None -> Error "No final assistant reply was committed for JSON schema validation."
+                | None, Some schema, Some text ->
+                    result {
+                        let! value =
+                            Galatea.Agent.JsonSchema.validateOutput schema text
+                            |> Result.mapError (fun reason ->
+                                "The final assistant reply failed JSON schema validation: " + reason)
+
+                        do! output.Commit text
+                        output.StructuredOutput value
+                    }
         }
 
-    let private turn
-        admissionTimeout
-        (connection: IClientConnection)
-        (output: RunOutput)
-        cancellation
-        session
-        target
-        text
-        overrides
-        =
+    let private turn admit connection (output: RunOutput) schema cancellation session message =
         task {
-            let message =
-                Request.Message
-                    {
-                        id = CliRequest.id ()
-                        target = target
-                        text = text
-                        attachments = []
-                        context_only = false
-                        admission = MessageAdmission.RequireIdle overrides
-                    }
-
             let buffered = TurnBuffer(session)
 
             let buffer notification =
@@ -516,13 +568,8 @@ module internal PrintClient =
             let! outcome =
                 task {
                     try
-                        use admission = new CancellationTokenSource(admissionTimeout: TimeSpan)
-
-                        use receive =
-                            CancellationTokenSource.CreateLinkedTokenSource(cancellation, admission.Token)
-
-                        match! CliRequest.exchangeTracked connection receive.Token admission.Token buffer message with
-                        | Ok(ServerFrame.Reply(_, HostReply.Accepted(_, _, receipt, _)) as reply) ->
+                        match! admit buffer message with
+                        | Ok(reply, _, receipt) ->
                             buffered.Follow receipt
 
                             if not buffered.Ended then
@@ -532,17 +579,8 @@ module internal PrintClient =
                                 return Error "The turn produced too much output before the host acknowledged it."
                             else
                                 output.Notification reply
-                                return! awaitTurn connection cancellation output session receipt buffered disarm
-                        | Ok _ -> return Error "The turn produced too much output before the host acknowledged it."
-                        | Error CliRequest.ExchangeError.Interrupted ->
-                            let reason =
-                                if cancellation.IsCancellationRequested then
-                                    "The headless turn was interrupted."
-                                else
-                                    "The host did not acknowledge the turn."
-
-                            return Error reason
-                        | Error failure -> return Error failure.text
+                                return! awaitTurn connection cancellation output schema session receipt buffered disarm
+                        | Error reason -> return Error reason
                     with
                     | :? OperationCanceledException -> return Error "The headless turn was interrupted."
                     | :? IOException as failure ->
@@ -573,22 +611,14 @@ module internal PrintClient =
             | _ -> return outcome
         }
 
-    let internal runWithAdmissionTimeout
-        admissionTimeout
-        (options: PrintOptions)
-        text
-        (output: RunOutput)
-        (connection: IClientConnection)
-        cancellation
-        =
+    let private resolveTarget connection cancellation headlessFork selection =
         task {
-            match! resolve connection cancellation options.selection with
+            match! resolveSelection ignore (Some headlessFork) connection cancellation selection with
             | Error reason -> return Error reason
             | Ok(Some { group_id = Some _ }) ->
                 return Error "This Session belongs to a Group. Post in the Group instead."
             | Ok(Some { state = SessionRunState.Running }) ->
-                return
-                    Error "Session is currently running; wait for it to finish or stop it before running -p against it."
+                return Error "Session is currently running. Wait for it to finish or stop it before submitting input."
             | Ok(Some {
                           state = SessionRunState.Waiting
                           question = question
@@ -605,6 +635,168 @@ module internal PrintClient =
                     |> Option.map _.selector
                     |> Option.defaultWith (fun () -> "session-" + CliRequest.id ())
 
+                return Ok(current, selector)
+        }
+
+    let private message (options: PrintOptions) (current: SessionDetail option) selector text =
+        let target, overrides =
+            match current with
+            | Some detail ->
+                let binding = Some options.binding |> Option.filter ((<>) BindingRequest.empty)
+
+                let overrides =
+                    if binding.IsSome || options.budget.IsSome then
+                        Some
+                            {
+                                binding = binding
+                                max_budget = options.budget
+                            }
+                    else
+                        None
+
+                MessageTarget.Session detail.session, overrides
+            | None ->
+                MessageTarget.Selector(
+                    selector,
+                    { options.creation with
+                        workdir = Some options.workdir
+                        provider = options.binding.provider
+                        model = options.binding.model
+                        reasoning_effort = options.binding.reasoning_effort
+                        permission_mode = options.binding.permission_mode
+                        tools = options.binding.tools
+                        max_budget = options.budget
+                    }
+                ),
+                None
+
+        Request.Message
+            {
+                id = CliRequest.id ()
+                target = target
+                text = text
+                attachments = []
+                context_only = false
+                admission = MessageAdmission.RequireIdle overrides
+                json_schema = options.jsonSchema
+            }
+
+    let private admissionTimeout = TimeSpan.FromSeconds 15.
+
+    type private PendingFork =
+        | Unsubmitted of session: string
+        | CheckHead of session: string * initialHead: string option
+
+    let private withTarget timeout connection (cancellation: CancellationToken) selection submit =
+        task {
+            let mutable pendingFork = None
+
+            let onFork session =
+                pendingFork <- Some(Unsubmitted session)
+
+            let admit (current: SessionDetail option) observe request =
+                task {
+                    use admission = new CancellationTokenSource(timeout: TimeSpan)
+                    let unsubmitted = pendingFork
+
+                    // Once sent, a fork's message can commit even if the foreground is interrupted.
+                    let wait =
+                        if unsubmitted.IsSome then
+                            CancellationToken.None
+                        else
+                            cancellation
+
+                    use receive = CancellationTokenSource.CreateLinkedTokenSource(wait, admission.Token)
+
+                    cancellation.ThrowIfCancellationRequested()
+
+                    match unsubmitted, current with
+                    | Some(Unsubmitted session), Some detail -> pendingFork <- Some(CheckHead(session, detail.head))
+                    | _ -> ()
+
+                    match! CliRequest.exchangeTracked connection receive.Token admission.Token observe request with
+                    | Ok(ServerFrame.Reply(_, HostReply.Accepted(AdmissionKind.Message, session, input, _)) as reply) ->
+                        pendingFork <- None
+                        return Ok(reply, session, input)
+                    | Ok _ -> return Error Response.mismatch
+                    | Error(CliRequest.ExchangeError.NotSent _ as failure)
+                    | Error(CliRequest.ExchangeError.HostProblem { code = ProblemCode.Refused } as failure) ->
+                        pendingFork <- unsubmitted
+                        return Error failure.text
+                    | Error(CliRequest.ExchangeError.Disconnected reason) ->
+                        pendingFork <- None
+                        return Error reason
+                    | Error CliRequest.ExchangeError.Interrupted ->
+                        if cancellation.IsCancellationRequested then
+                            return Error "The headless turn was interrupted."
+                        else
+                            return Error "The host did not acknowledge the turn."
+                    | Error failure -> return Error failure.text
+                }
+
+            let discardFork () =
+                task {
+                    match pendingFork with
+                    | None -> ()
+                    | Some pending ->
+                        use cleanup = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let send = CliRequest.send connection cleanup.Token
+
+                        let remove session =
+                            task {
+                                match! send (Request.DeleteSession(CliRequest.id (), session, true)) with
+                                | Ok _ -> ()
+                                | Error reason -> Trace.TraceWarning($"Could not remove fork {session}. {reason}")
+                            }
+
+                        try
+                            match pending with
+                            | Unsubmitted session -> do! remove session
+                            | CheckHead(session, initialHead) ->
+                                // This read follows Message on the same connection. Isolated admission attaches its input.
+                                match! send (Request.GetSession(CliRequest.id (), session)) with
+                                | Ok(ServerFrame.Reply(_, HostReply.SessionDetail detail)) when
+                                    detail.head = initialHead
+                                    ->
+                                    do! remove session
+                                | Error reason ->
+                                    Trace.TraceWarning($"Could not check admission for fork {session}. {reason}")
+                                | Ok _ -> ()
+                        // boundary: Best-effort cleanup must preserve the headless launch failure.
+                        with failure ->
+                            Trace.TraceWarning($"Could not clean up the headless fork. {failure.Message}")
+                }
+
+            let! outcome =
+                task {
+                    try
+                        match! resolveTarget connection cancellation (timeout, onFork) selection with
+                        | Error reason -> return Error reason
+                        | Ok(current, selector) -> return! submit current selector (admit current)
+                    with
+                    | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        return Error "The headless turn was interrupted."
+                    // boundary: Release the unadmitted fork before propagating an unexpected failure.
+                    | failure ->
+                        do! discardFork ()
+                        ExceptionDispatchInfo.Throw failure
+                        return raise failure
+                }
+
+            do! discardFork ()
+            return outcome
+        }
+
+    let internal runWithAdmissionTimeout
+        admissionTimeout
+        (options: PrintOptions)
+        text
+        (output: RunOutput)
+        connection
+        cancellation
+        =
+        withTarget admissionTimeout connection cancellation options.selection (fun current selector admit ->
+            task {
                 let subscription =
                     match current with
                     | Some detail -> Request.SubscribeSession(CliRequest.id (), detail.session)
@@ -616,40 +808,9 @@ module internal PrintClient =
                     output.Target(session, selector)
                     current |> Option.iter (fun snapshot -> output.Tokens snapshot.tokens_charged)
 
-                    cancellation.ThrowIfCancellationRequested()
-
-                    let target, overrides =
-                        match current with
-                        | Some _ ->
-                            let binding = Some options.binding |> Option.filter ((<>) BindingRequest.empty)
-
-                            let overrides =
-                                if binding.IsSome || options.budget.IsSome then
-                                    Some
-                                        {
-                                            binding = binding
-                                            max_budget = options.budget
-                                        }
-                                else
-                                    None
-
-                            MessageTarget.Session session, overrides
-                        | None ->
-                            MessageTarget.Selector(
-                                selector,
-                                { SessionSetup.empty with
-                                    workdir = Some options.workdir
-                                    provider = options.binding.provider
-                                    model = options.binding.model
-                                    reasoning_effort = options.binding.reasoning_effort
-                                    permission_mode = options.binding.permission_mode
-                                    max_budget = options.budget
-                                }
-                            ),
-                            None
-
-                    return! turn admissionTimeout connection output cancellation session target text overrides
-        }
+                    let request = message options current selector text
+                    return! turn admit connection output options.jsonSchema cancellation session request
+            })
 
     let run options text output connection cancellation =
-        runWithAdmissionTimeout (TimeSpan.FromSeconds 15.) options text output connection cancellation
+        runWithAdmissionTimeout admissionTimeout options text output connection cancellation

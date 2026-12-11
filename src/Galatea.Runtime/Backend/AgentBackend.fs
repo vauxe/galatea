@@ -41,6 +41,16 @@ module internal AgentRequests =
     let private prepareSession (service: AgentService) (setup: SessionSetup) =
         result {
             let! full = traverseOption existingDirectory setup.workdir
+            let! extraDirs = service.NormalizeExtraDirs(defaultArg setup.extra_dirs [])
+
+            let workspace =
+                full
+                |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
+                |> Option.defaultValue Workspace.None
+
+            if setup.worktree <> Some true then
+                do! ExtraDir.validate workspace extraDirs
+
             let! profile = traverseOption service.GetProfile setup.profile
             let! config = service.RefreshConfiguration()
 
@@ -78,10 +88,8 @@ module internal AgentRequests =
                     instructions = choose setup.instructions (fun role -> Some role.system_prompt)
                     model = ""
                     effort = None
-                    workspace =
-                        full
-                        |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
-                        |> Option.defaultValue Workspace.None
+                    workspace = workspace
+                    extraDirs = extraDirs
                     profile = setup.profile
                     rawPrompt = choose setup.raw_prompt _.raw_prompt |> Option.defaultValue false
                     tools = defaultArg whitelist available
@@ -91,7 +99,8 @@ module internal AgentRequests =
                         |> Option.defaultValue config.permissions.mode
                 }
 
-            return applyModel settings, (profile |> Option.bind _.display_name), whitelist.IsNone
+            let title = choose setup.title _.display_name
+            return applyModel settings, title, whitelist.IsNone
         }
 
     let private prepareMember (service: AgentService) spec =
@@ -189,6 +198,20 @@ module internal AgentRequests =
                     JsonCodec.encode (JsonCodec.list JsonCodec.string) writer tools)
 
                 text "permission_mode" (binding.permission_mode |> Option.map _.key)
+
+                binding.extra_dirs
+                |> Option.iter (fun extras ->
+                    writer.WriteStartArray "extra_dirs"
+
+                    for extra in extras do
+                        let path = extra.path
+                        writer.WriteStartObject()
+                        writer.WriteString("path", path.value)
+                        writer.WriteString("access", extra.access.key)
+                        writer.WriteEndObject()
+
+                    writer.WriteEndArray())
+
                 writer.WriteEndObject())
 
             overrides.max_budget
@@ -264,6 +287,36 @@ module internal AgentRequests =
 
         | _ -> ()
 
+        match request.target with
+        | MessageTarget.Selector(_, { worktree = Some enabled }) ->
+            stringValue "worktree"
+            flag enabled
+        | _ -> ()
+
+        match request.target with
+        | MessageTarget.Selector(_, { extra_dirs = Some extras }) ->
+            stringValue "extra_dirs"
+            number extras.Length
+
+            for extra in extras do
+                let path = extra.path
+                stringValue path.value
+                stringValue extra.access.key
+        | _ -> ()
+
+        request.json_schema
+        |> Option.iter (fun schema ->
+            stringValue "json_schema"
+            stringValue schema)
+
+        match request.target with
+        | MessageTarget.Selector(_, setup) ->
+            setup.title
+            |> Option.iter (fun title ->
+                stringValue "title"
+                stringValue title)
+        | MessageTarget.Session _ -> ()
+
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
     /// The Session a message names, without checking whether it may receive input.
@@ -274,7 +327,13 @@ module internal AgentRequests =
 
     let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
         result {
+            do!
+                check
+                    (change.extra_dirs.IsNone || session.parent.IsNone)
+                    "Only root Sessions can change extra directories."
+
             let! directory = change.workdir |> traverseOption existingDirectory
+            let! extraDirs = change.extra_dirs |> traverseOption service.NormalizeExtraDirs
 
             let! applyBinding =
                 Controls.bind
@@ -289,6 +348,7 @@ module internal AgentRequests =
                      |> Set.ofSeq)
                     change
                     directory
+                    extraDirs
 
             let! config =
                 change.provider |> traverseOption (fun _ -> service.RefreshConfiguration())
@@ -296,37 +356,55 @@ module internal AgentRequests =
             let apply current =
                 let updated = applyBinding current
 
-                match change.provider, change.model with
-                | None, None -> Ok updated
-                | _ ->
-                    SessionBindings.rebind
-                        service.Configuration
-                        current
-                        (fun () -> config |> Option.defaultWith (fun () -> service.Configuration.Current))
-                        {
-                            provider = change.provider
-                            model = change.model
-                            effort = Change.toOverride change.reasoning_effort
-                        }
-                    |> Result.map (fun applyModel ->
-                        match applyModel with
-                        | Some apply -> apply updated
-                        | None -> updated)
+                result {
+                    if change.workdir.IsSome && change.extra_dirs.IsNone then
+                        do! service.ValidateExtraDirs updated.extraDirs
+
+                    match change.provider, change.model with
+                    | None, None -> return updated
+                    | _ ->
+                        return!
+                            SessionBindings.rebind
+                                service.Configuration
+                                current
+                                (fun () -> config |> Option.defaultWith (fun () -> service.Configuration.Current))
+                                {
+                                    provider = change.provider
+                                    model = change.model
+                                    effort = Change.toOverride change.reasoning_effort
+                                }
+                            |> Result.map (fun applyModel ->
+                                match applyModel with
+                                | Some apply -> apply updated
+                                | None -> updated)
+                }
 
             return directory, apply
         }
 
-    let private admit (service: AgentService) id (request: Galatea.Protocol.Message) (client: ClientRequest) =
+    let private prepareAdmission
+        (service: AgentService)
+        id
+        (request: Galatea.Protocol.Message)
+        (client: ClientRequest)
+        =
         result {
             do!
                 check
                     (not (String.IsNullOrEmpty request.text) || not request.attachments.IsEmpty)
                     "A message needs text or an attachment."
 
+            let responseSchema = request.json_schema
+
+            do!
+                check
+                    (not (request.context_only && responseSchema.IsSome))
+                    "A response schema requires an isolated user turn."
+
             let requireIdle, overrides =
                 match request.admission with
                 | MessageAdmission.RequireIdle overrides -> true, overrides
-                | _ -> false, None
+                | _ -> responseSchema.IsSome, None
 
             let existing session =
                 result {
@@ -362,9 +440,31 @@ module internal AgentRequests =
                         |> Result.bind (fun () -> existing session)
                     | None when overrides.IsSome -> Error "Idle overrides require an existing Session."
                     | None ->
-                        prepareSession service setup
-                        |> Result.map (fun (settings, title, _) ->
-                            settings.directory, None, Some(settings, selector, title, setup.max_budget))
+                        result {
+                            let! settings, title, _ = prepareSession service setup
+
+                            for schema in Option.toList responseSchema do
+                                do! JsonSchema.validateSchema schema
+
+                            let! checkout =
+                                if setup.worktree = Some true then
+                                    result {
+                                        let! path =
+                                            settings.directory
+                                            |> ofOption "A managed worktree requires an explicit workdir."
+
+                                        do!
+                                            check
+                                                (settings.mode <> PermissionMode.Plan)
+                                                "Plan mode cannot create a managed worktree."
+
+                                        return Some path
+                                    }
+                                else
+                                    Ok None
+
+                            return settings.directory, None, Some(settings, selector, title, setup.max_budget, checkout)
+                        }
 
             let! attached = BackendFiles.read workdir request.attachments
             let! plans = BackendContent.plan attached
@@ -376,65 +476,98 @@ module internal AgentRequests =
                     Source.User
 
 
-            let! stored =
+            let sendExisting () =
+                let owned = ResizeArray<string>()
+                let mutable committed = false
+
                 try
-                    match newRoot with
-                    | Some(settings, selector, title, budget) ->
-                        use stage = service.Store.StageSession()
-                        let files = BackendFiles.save stage.Path (ResizeArray()) plans
-                        let parts = BackendContent.messageParts request.text files
-                        let length = service.RootInstructionLength(settings, Set.empty)
+                    let files = BackendFiles.save (service.Store.SessionDirectory id) owned plans
+                    let parts = BackendContent.messageParts request.text files
 
-                        service.Host.CreateRootInput(
-                            settings,
-                            id,
-                            selector,
-                            title,
-                            budget,
-                            stage,
-                            source,
-                            parts,
-                            client,
-                            requireIdle,
-                            length
-                        )
-                    | None ->
-                        let owned = ResizeArray<string>()
-                        let mutable committed = false
+                    let sent =
+                        if requireIdle then
+                            let budget = overrides |> Option.bind _.max_budget
 
-                        try
-                            let files = BackendFiles.save (service.Store.SessionDirectory id) owned plans
-                            let parts = BackendContent.messageParts request.text files
+                            service.Host.SendWhenIdle(
+                                id,
+                                source,
+                                parts,
+                                client,
+                                binding,
+                                budget,
+                                ?responseSchema = responseSchema
+                            )
+                        elif request.context_only then
+                            service.Host.SendContext(id, source, parts, client)
+                        else
+                            service.Host.Send(id, parts, client)
 
-                            let sent =
-                                if requireIdle then
-                                    let budget = overrides |> Option.bind _.max_budget
-                                    service.Host.SendWhenIdle(id, source, parts, client, binding, budget)
-                                elif request.context_only then
-                                    service.Host.SendContext(id, source, parts, client)
-                                else
-                                    service.Host.Send(id, parts, client)
-
-                            sent
-                            |> Result.map (fun stored ->
-                                committed <- true
-                                stored)
-                        finally
-                            if not committed then
-                                BackendFiles.discard owned |> Option.iter ExceptionDispatchInfo.Throw
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException as error -> Error error.Message
-
-            service.PublishSession id
+                    sent
+                    |> Result.map (fun stored ->
+                        committed <- true
+                        stored)
+                finally
+                    if not committed then
+                        BackendFiles.discard owned |> Option.iter ExceptionDispatchInfo.Throw
 
             return
-                accepted
-                    AdmissionKind.Message
-                    request.id
-                    id
-                    (BackendProjection.messageText stored.message.id)
-                    stored.sequence
+                fun cancellation ->
+                    match newRoot with
+                    | Some(settings, selector, title, budget, checkout) ->
+                        let createRoot workspace =
+                            let settings = { settings with workspace = workspace }
+                            use stage = service.Store.StageSession()
+                            let files = BackendFiles.save stage.Path (ResizeArray()) plans
+                            let parts = BackendContent.messageParts request.text files
+
+                            let length = service.RootInstructionLength(settings, Set.empty)
+
+                            service.Host.CreateRootInput(
+                                settings,
+                                id,
+                                selector,
+                                title,
+                                budget,
+                                stage,
+                                source,
+                                parts,
+                                client,
+                                requireIdle,
+                                length,
+                                ?responseSchema = responseSchema
+                            )
+
+                        match checkout with
+                        | Some path -> service.CreateWorktreeRoot(id, path, cancellation, createRoot)
+                        | None -> createRoot settings.workspace |> Task.FromResult
+                    | None -> sendExisting () |> Task.FromResult
+        }
+
+    let private admit service id (request: Galatea.Protocol.Message) client cancellation =
+        task {
+            match prepareAdmission service id request client with
+            | Error reason -> return Error reason
+            | Ok store ->
+                let! stored =
+                    task {
+                        try
+                            return! store cancellation
+                        with
+                        | :? IOException
+                        | :? UnauthorizedAccessException as error -> return Error error.Message
+                    }
+
+                return
+                    stored
+                    |> Result.map (fun stored ->
+                        service.PublishSession id
+
+                        accepted
+                            AdmissionKind.Message
+                            request.id
+                            id
+                            (BackendProjection.messageText stored.message.id)
+                            stored.sequence)
         }
 
     /// Redelivery is decided before any state check, so an accepted request keeps its receipt
@@ -477,11 +610,14 @@ module internal AgentRequests =
             | Error reason -> Some(Error reason)
             | Ok None -> None
 
-        service.ChangeSessions(
+        service.ChangeSessionsAsync(
             [ target ],
-            (fun () -> replay () |> Option.defaultWith (fun () -> admit service target request client)),
+            (fun () ->
+                match replay () with
+                | Some outcome -> Task.FromResult outcome
+                | None -> admit service target request client cancellation),
             cancellation = cancellation,
-            duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal))
+            duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal) |> Task.FromResult)
         )
 
     /// Copies the kept messages and stored files of a Session into a new root Session.
@@ -489,18 +625,21 @@ module internal AgentRequests =
         result {
             do! check (service.Store.Session id).IsNone "The fork selector already names a Session."
 
-            let settings =
+            let! settings =
                 match source.settings.workspace with
                 | Workspace.Worktree(wt, _) ->
-                    { source.settings with
-                        workspace =
-                            service.Store.GetWorktree wt.id
-                            |> Workspace.reviewMount "Worktree unavailable."
-                            |> Result.defaultValue Workspace.None
-                    }
-                | _ -> source.settings
-
-            let length = service.RootInstructionLength(settings, source.activatedTools)
+                    Ok
+                        { source.settings with
+                            workspace =
+                                service.Store.GetWorktree wt.id
+                                |> Workspace.reviewMount "Worktree unavailable."
+                                |> Result.defaultValue Workspace.None
+                            extraDirs = []
+                        }
+                | Workspace.Dir _ ->
+                    service.ValidateExtraDirs source.settings.extraDirs
+                    |> Result.map (fun () -> source.settings)
+                | Workspace.None -> Ok source.settings
 
             let! created =
                 try
@@ -511,8 +650,7 @@ module internal AgentRequests =
                         source.title,
                         source.activatedTools,
                         source.id,
-                        kept,
-                        length
+                        kept
                     )
                 with
                 | :? InvalidDataException
@@ -582,7 +720,7 @@ module internal AgentRequests =
                 result {
                     do! usable session
                     let! _, apply = prepareBinding service session binding
-                    return! service.Host.Bind(session.id, apply)
+                    return! service.Host.Bind(session.id, apply, requiresIdle = binding.extra_dirs.IsSome)
                 })
 
     let private answer (service: AgentService) id selected question reply =

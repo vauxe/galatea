@@ -470,15 +470,16 @@ module ComposerTray =
         let finished, added = act action next
         finished, effects @ added
 
-    let acceptSlash act action (state: ClientSnapshot) =
+    let acceptSlash act (action: CommandSuggestion<ClientAction>) (state: ClientSnapshot) =
         let setComposer editor =
             act (ClientAction.SetEditor(composerKey state, editor)) state
 
-        match action.disabledReason with
-        | Some reason -> act (ClientAction.Notice reason) state
-        | None when action.action = ClientAction.AskSideQuestion "" ->
-            setComposer ((TextEditor "/btw ").MoveDocumentEnd())
-        | None -> setComposer (TextEditor()) |> thenAct act action.action
+        match action.action, action.disabledReason with
+        | ClientAction.AddDirectory "", _
+        | ClientAction.AddDirectory _, Some _ -> act action.action state
+        | _, Some reason -> act (ClientAction.Notice reason) state
+        | ClientAction.AskSideQuestion "", None -> setComposer ((TextEditor "/btw ").MoveDocumentEnd())
+        | _, None -> setComposer (TextEditor()) |> thenAct act action.action
 
     let route act finish setEditor event (state: ClientSnapshot) =
         let referenceOpen = state.interaction.reference.IsSome

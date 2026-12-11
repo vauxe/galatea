@@ -1,9 +1,11 @@
 module Galatea.App.McpHttpTests
 
 open System
+open System.Collections.Concurrent
 open System.IO
 open System.Net
 open System.Net.Http
+open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -11,6 +13,7 @@ open Expecto
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Tools
+open Galatea.Protocol
 open Galatea.TestSupport
 
 let private maximum = 4 * 1024 * 1024
@@ -36,6 +39,7 @@ let private context: ToolContext =
                 model = ""
                 effort = None
                 workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+                extraDirs = []
                 profile = None
                 rawPrompt = false
                 tools = Set.empty
@@ -55,6 +59,35 @@ let private noImages _ = failtest "This fixture returns text."
 
 let private bearer value =
     Some(CredentialSource.Environment value)
+
+let private headerFixtures variable file : McpHeaderDto list =
+    [
+        {
+            name = "X-Fixture-Static"
+            value = McpHeaderValueDto.Value "static value"
+        }
+        {
+            name = "X-Fixture-Env"
+            value = McpHeaderValueDto.Environment variable
+        }
+        {
+            name = "X-Fixture-File"
+            value = McpHeaderValueDto.File file
+        }
+    ]
+
+let private writeHeaderFile file =
+    File.WriteAllText(file, "from-file")
+    File.SetUnixFileMode(file, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+
+let private expectHeaders present (request: HttpListenerRequest) =
+    for name, value in
+        [
+            "X-Fixture-Static", "static value"
+            "X-Fixture-Env", "from-environment"
+            "X-Fixture-File", "from-file"
+        ] do
+        Expect.equal request.Headers[name] (if present then value else null) $"header {name} on {request.RawUrl}"
 
 let private credentials =
     testCase "MCP bearer credentials require a nonempty visible ASCII token"
@@ -88,6 +121,25 @@ let private credentials =
             Environment.SetEnvironmentVariable(variable, null)
             File.Delete file
 
+let private credentialFilePaths =
+    testCase "MCP credential file paths must name an absolute file"
+    <| fun () ->
+        for field, config in
+            [
+                "auth.file", fun file -> $""""auth":{{"file":{file}}}"""
+                "headers[0].file", fun file -> $""""headers":[{{"name":"X-Fixture","file":{file}}}]"""
+            ] do
+            let parse (file: string) =
+                let options = TestJson.text file |> config
+                Config.parse $"""{{"mcp":[{{"prefix":"fixture","url":"https://example.test/mcp",{options}}}]}}"""
+
+            Expect.isOk (parse "/folder/../secret") $"{field} accepts an absolute file path"
+
+            for file in [ "/"; "/folder/"; "/folder/.." ] do
+                match parse file with
+                | Error reason -> Expect.stringContains reason $"$.mcp[0].{field}" file
+                | Ok _ -> failtestf "Accepted %s as %s." file field
+
 let private responseLimit =
     testCaseTask "MCP HTTP enforces the 4 MiB limit with and without Content-Length"
     <| fun () ->
@@ -111,7 +163,9 @@ let private responseLimit =
                             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content))
                     }
 
-                use handler = new McpToolAdapters.ResponseHandler(maximum, endpoint, None, inner)
+                use handler =
+                    new McpToolAdapters.ResponseHandler(maximum, endpoint, None, [], inner)
+
                 use http = new HttpClient(handler, false)
 
                 do!
@@ -126,6 +180,25 @@ let private responseLimit =
                         "oversized content is refused"
 
         }
+
+let private contentHeaders =
+    testCase "MCP configuration rejects content headers"
+    <| fun () ->
+        for name in
+            [
+                "Content-Type"
+                "Content-Language"
+                "cOnTeNt-Fixture"
+                "Allow"
+                "Expires"
+                "Last-Modified"
+            ] do
+            let options =
+                $"""{{"mcp":[{{"prefix":"fixture","url":"https://example.test/mcp","headers":[{{"name":"{name}","value":"fixture"}}]}}]}}"""
+
+            match Config.parse options with
+            | Error reason -> Expect.stringContains reason "$.mcp[0].headers[0].name is reserved" name
+            | Ok _ -> failtestf "Accepted %s as an MCP request header." name
 
 let private declaration =
     """{"name":"echo","description":"Echo.","inputSchema":{ "type": "object" }}"""
@@ -364,6 +437,7 @@ let private serveSessions
                         "Bearer fixture-token"
                         "configured bearer header"
 
+                    expectHeaders true request.Request
                     response.ContentLength64 <- 0L
                     let id = request.Request.Headers["Mcp-Session-Id"]
 
@@ -383,7 +457,7 @@ let private serveSessions
                         response.Close()
                 with failure ->
                     response.Abort()
-                    return Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+                    return ExceptionDispatchInfo.Throw failure
 
             Expect.equal calls 3 "no tool call was replayed"
             Expect.equal session 2 "an expired session is initialized once, on the next call"
@@ -398,12 +472,19 @@ let private streamableHttp withholdDelete =
         use listener = httpListener
         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
         let authorization = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
+        let headerVariable = "GALATEA_MCP_HEADER_" + Guid.NewGuid().ToString("N")
         let storage = Directory.CreateTempSubdirectory("mcp-http-")
+        let headerFile = Path.Combine(storage.FullName, "header")
         Environment.SetEnvironmentVariable(authorization, "fixture-token")
+        Environment.SetEnvironmentVariable(headerVariable, "from-environment")
 
         try
+            writeHeaderFile headerFile
+
             let options =
-                mountOptions (McpMountTransport.Http(maximum, url, bearer authorization))
+                mountOptions (
+                    McpMountTransport.Http(maximum, url, bearer authorization, headerFixtures headerVariable headerFile)
+                )
 
             let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
 
@@ -456,17 +537,174 @@ let private streamableHttp withholdDelete =
                 return raise (nonNull joined.Exception)
         finally
             Environment.SetEnvironmentVariable(authorization, null)
+            Environment.SetEnvironmentVariable(headerVariable, null)
             storage.Delete(true)
     }
+
+let private runHost environment data root =
+    task {
+        let executable =
+            Environment.GetEnvironmentVariable "GALATEA_TEST_MCP_EXECUTABLE" |> Option.ofObj
+
+        use child = Fixtures.startAppWith executable environment data root [ "host" ]
+        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+        let output = child.StandardOutput.ReadToEndAsync stop.Token
+        let errors = child.StandardError.ReadToEndAsync stop.Token
+        child.StandardInput.Close()
+
+        try
+            do! child.WaitForExitAsync stop.Token
+            let! _ = output
+            let! stderr = errors
+            return child.ExitCode, stderr
+        with :? OperationCanceledException when stop.IsCancellationRequested ->
+            if not child.HasExited then
+                child.Kill true
+                do! TestWait.Exit child
+
+            return failtest "The MCP fixture host exceeded its subprocess deadline."
+    }
+
+let private startServing (listener: HttpListener) handle =
+    let stop = new CancellationTokenSource()
+
+    let serve =
+        task {
+            try
+                while not stop.IsCancellationRequested do
+                    let! request = listener.GetContextAsync().WaitAsync stop.Token
+
+                    try
+                        handle request
+                        request.Response.ContentLength64 <- 0L
+                        request.Response.Close()
+                    // boundary: propagate fixture failures after releasing the HTTP request.
+                    with failure ->
+                        request.Response.Abort()
+                        ExceptionDispatchInfo.Throw failure
+            with :? OperationCanceledException when stop.IsCancellationRequested ->
+                ()
+        }
+
+    { new IAsyncDisposable with
+        member _.DisposeAsync() =
+            ValueTask(
+                task {
+                    use _stop = stop
+                    stop.Cancel()
+                    do! serve
+                }
+            )
+    }
+
+let private headerBoundaries =
+    testCaseTask "MCP HTTP headers stay on the original request and refuse unsafe values"
+    <| fun () ->
+        Fixtures.withDirectory "mcp-headers-" (fun root ->
+            task {
+                let data = Path.Combine(root, "data")
+                let headerFile = Path.Combine(root, "header")
+                let headerVariable = "GALATEA_MCP_HEADER_FIXTURE"
+                let bearerVariable = "GALATEA_FIXTURE_MCP_BEARER"
+
+                let variables =
+                    [ bearerVariable, "fixture-bearer"; headerVariable, "from-environment" ]
+
+                Fixtures.createPrivateDirectory data
+                writeHeaderFile headerFile
+                let destinationListener, destination = Fixtures.listenHttp ()
+                use destinationListener = destinationListener
+                let originListener, origin = Fixtures.listenHttp ()
+                use originListener = originListener
+                let originalRequests = ConcurrentQueue<string>()
+                let unexpectedRequests = ConcurrentQueue<string>()
+
+                let redirected (request: HttpListenerContext) =
+                    unexpectedRequests.Enqueue(nonNull request.Request.RawUrl)
+                    expectHeaders false request.Request
+                    Expect.isNull request.Request.Headers["Authorization"] "redirect targets receive no bearer"
+                    request.Response.StatusCode <- 404
+
+                let original (request: HttpListenerContext) =
+                    match (nonNull request.Request.Url).AbsolutePath with
+                    | "/same"
+                    | "/cross" as path ->
+                        originalRequests.Enqueue path
+                        expectHeaders true request.Request
+
+                        Expect.equal
+                            request.Request.Headers["Authorization"]
+                            "Bearer fixture-bearer"
+                            "MCP origin receives the bearer"
+
+                        request.Response.RedirectLocation <-
+                            (if path = "/same" then origin else destination) + "redirected"
+
+                        request.Response.StatusCode <- 307
+                    | _ -> redirected request
+
+                use _originalServer = startServing originListener original
+                use _redirectServer = startServing destinationListener redirected
+
+                let configure suffix headers =
+                    let mount =
+                        TestJson.objectValue
+                            [
+                                "prefix", box "fixture"
+                                "url", box (origin + suffix)
+                                "required", box true
+                                "auth", box (TestJson.objectValue [ "env", box bearerVariable ])
+                                "headers",
+                                box (
+                                    JsonCodec.encodeToString (JsonCodec.list ProtocolCodecs.mcpHeaderDto) headers
+                                    |> Fixtures.parseJson
+                                )
+                            ]
+
+                    File.WriteAllText(
+                        Config.configurationPath data,
+                        TestJson.text (TestJson.objectValue [ "mcp", box [ mount ] ])
+                    )
+
+                for suffix in [ "same"; "cross" ] do
+                    configure suffix (headerFixtures headerVariable headerFile)
+                    let! code, errors = runHost variables data root
+                    Expect.notEqual code 0 (suffix + " redirects fail the required mount")
+                    Expect.stringContains errors "MCP" "HTTP startup explains the failed mount"
+                    Expect.contains originalRequests ("/" + suffix) "the original request was sent"
+                    Expect.isEmpty unexpectedRequests "the redirect is not followed"
+
+                let count = originalRequests.Count
+                File.WriteAllText(headerFile, "from-file\n")
+                let! malformed, malformedError = runHost variables data root
+                Expect.notEqual malformed 0 "a newline in a header file is refused"
+                Expect.stringContains malformedError "MCP header" "runtime refusal identifies the header"
+                Expect.equal originalRequests.Count count "malformed values stop the request"
+
+                configure
+                    "cross"
+                    [
+                        {
+                            name = "authorization"
+                            value = McpHeaderValueDto.Value "conflict"
+                        }
+                    ]
+
+                let! conflict, conflictError = runHost variables data root
+                Expect.notEqual conflict 0 "custom Authorization conflicts with bearer configuration"
+                Expect.stringContains conflictError ".headers[0].name" "the invalid configuration points to the header"
+                Expect.equal originalRequests.Count count "conflicting authorization stops the request"
+            })
 
 let tests =
     testList
         "MCP SDK adapters"
         [
-            testList "unit" [ credentials; responseLimit ]
+            testList "unit" [ credentials; credentialFilePaths; responseLimit; contentHeaders ]
             testList
                 "integration"
                 [
+                    headerBoundaries
                     testCaseTask
                         "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
                         (fun () -> streamableHttp false)

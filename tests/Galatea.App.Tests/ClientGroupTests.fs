@@ -194,6 +194,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                                 attachments = []
                                 admission = MessageAdmission.Default
                                 context_only = false
+                                json_schema = None
                             }
                     unconfirmed = true
                     current = true

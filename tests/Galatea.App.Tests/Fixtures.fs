@@ -183,20 +183,30 @@ let internal services: ServiceFactory =
                     })
         }
 
-let internal startApp dataDirectory work arguments =
+let internal startAppWith executable environment dataDirectory work arguments =
     let info =
-        ProcessStartInfo("dotnet", WorkingDirectory = work, UseShellExecute = false)
+        ProcessStartInfo(defaultArg executable "dotnet", WorkingDirectory = work, UseShellExecute = false)
 
     // Short-lived diagnostic sockets can disappear while another fixture mounts its offline sandbox.
     info.Environment["DOTNET_EnableDiagnostics"] <- "0"
-    info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
+
+    if Option.isNone executable then
+        info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
+
     arguments |> List.iter info.ArgumentList.Add
     info.Environment["GALATEA_HOME"] <- dataDirectory
     info.Environment["GALATEA_FIXTURE_KEY"] <- "local-fixture"
+
+    for name, value in environment do
+        info.Environment[name] <- value
+
     info.RedirectStandardInput <- true
     info.RedirectStandardOutput <- true
     info.RedirectStandardError <- true
     Process.Start info |> Option.ofObj |> Option.get
+
+let internal startApp dataDirectory work arguments =
+    startAppWith None [] dataDirectory work arguments
 
 let internal fixedToolCatalog snapshot : ToolSet =
     {

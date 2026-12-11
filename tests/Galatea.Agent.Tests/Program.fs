@@ -9,6 +9,7 @@ let private suite () =
         [
             StoreGoldenTests.tests
             ContextTests.tests
+            JsonSchemaTests.tests
             PermissionsTests.tests
             StoreTests.tests
             StoreMigrationTests.tests

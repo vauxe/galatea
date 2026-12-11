@@ -124,34 +124,33 @@ type internal AgentService
                 maxInput = None
             }
 
-    let classify =
-        let review = AutoClassifier.ofModel model
+    let classify (request: ClassifyRequest) cancellation =
+        let current = configuration.Current
+        let policy = current.permissions.classifier
 
-        let reviewWithoutThinking =
-            AutoClassifier.ofModel (services.model ModelThinking.Suppressed)
+        match
+            current.classifierModel
+            |> traverseOption (Config.refreshWindow configuration.LookupWindow)
+        with
+        | Error reason -> Task.FromResult(Error reason)
+        | Ok(Some classifier) ->
+            let binding =
+                { request.settings with
+                    providerProfile = configuration.Bindings.Snapshot(Some classifier)
+                    model = classifier.model
+                    effort = classifier.reasoningEffort
+                }
 
-        fun (request: ClassifyRequest) cancellation ->
-            match
-                configuration.Current.classifierModel
-                |> traverseOption (Config.refreshWindow configuration.LookupWindow)
-            with
-            | Error reason -> Task.FromResult(Error reason)
-            | Ok(Some classifier) ->
-                let binding =
-                    { request.settings with
-                        providerProfile = configuration.Bindings.Snapshot(Some classifier)
-                        model = classifier.model
-                        effort = classifier.reasoningEffort
-                    }
-
-                review { request with settings = binding } cancellation
-            | Ok None when request.settings.providerProfile.IsSome ->
-                reviewWithoutThinking
-                    { request with
-                        settings = { request.settings with effort = None }
-                    }
-                    cancellation
-            | Ok None -> Task.FromResult(Error "No classifier model is configured for this Session.")
+            AutoClassifier.ofModelWithPolicy policy model { request with settings = binding } cancellation
+        | Ok None when request.settings.providerProfile.IsSome ->
+            AutoClassifier.ofModelWithPolicy
+                policy
+                (services.model ModelThinking.Suppressed)
+                { request with
+                    settings = { request.settings with effort = None }
+                }
+                cancellation
+        | Ok None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
     let instructions (settings: InstructionKey) =
         let prompt = AgentInstructions.buildKey directory settings
@@ -217,6 +216,17 @@ type internal AgentService
                 })
             reader
 
+    let extraDirAvailable (extra: ExtraDir) =
+        match HostFilePath.resolveRealPath extra.path with
+        | Error _ -> false
+        | Ok actual -> Directory.Exists actual && HostFilePath.samePath extra.path actual
+
+    let extraDirOverlaps protectedPaths (extra: ExtraDir) =
+        protectedPaths
+        |> List.exists (fun path ->
+            Galatea.HostPaths.protects path extra.path
+            || Galatea.HostPaths.protects extra.path path)
+
     let hostConfig =
         let snapshot = currentTools ()
 
@@ -258,19 +268,45 @@ type internal AgentService
                                 let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
                                 let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
                                 let! home = HostFilePath.resolveRealPath scope.home
+                                let! root = WorktreeHost.root directory
 
                                 let! protectedPaths =
                                     match workdir with
                                     | Some path -> Sandbox.protectedPaths directory path
                                     | None -> Ok [ directory ]
 
-                                let readablePaths =
-                                    workdir
-                                    |> Option.bind (fun path ->
-                                        AgentInstructions.resolveMemoryDirectory directory path |> Result.toOption)
-                                    |> Option.toList
+                                let masked = directory :: root :: Sandbox.reservedMountPaths
 
-                                let! root = WorktreeHost.root directory
+                                let extraDirs =
+                                    scope.extraDirs
+                                    |> List.filter (fun extra ->
+                                        extraDirAvailable extra && not (extraDirOverlaps masked extra))
+
+                                let extraDirs, extraGitPaths =
+                                    (([], []), extraDirs)
+                                    ||> List.fold (fun (usable, gitPaths) extra ->
+                                        let target =
+                                            try
+                                                Sandbox.protectedGit extra.path |> HostFilePath.resolveRealPath
+                                            with
+                                            | :? IOException
+                                            | :? UnauthorizedAccessException as failure -> Error failure.Message
+
+                                        match target with
+                                        | Ok path -> extra :: usable, path :: gitPaths
+                                        | Error _ -> usable, Path.Combine(extra.path, ".git") :: gitPaths)
+                                    |> fun (usable, gitPaths) -> List.rev usable, List.rev gitPaths
+
+                                let readablePaths =
+                                    let workspace = session.settings.workspace
+
+                                    if Workspace.isBlindReview workspace then
+                                        []
+                                    else
+                                        Workspace.projectMemoryDirectory workspace
+                                        |> Option.map (ProjectMemory.forBoundWorkspace directory)
+                                        |> Option.bind (fun file -> file.ResolveDirectory() |> Result.toOption)
+                                        |> Option.toList
 
                                 return
                                     {
@@ -278,8 +314,10 @@ type internal AgentService
                                         directory = workdir
                                         sessionDirectory = sessionDirectory
                                         readablePaths = readablePaths
+                                        extraDirs = extraDirs
+                                        readOnlyExtraPaths = scope.readOnlyExtraPaths
                                         home = home
-                                        protectedPaths = protectedPaths
+                                        protectedPaths = protectedPaths @ extraGitPaths
                                     }
                             }
 
@@ -347,6 +385,7 @@ type internal AgentService
             adapter.target
                 {
                     directory = directory
+                    workspace = session.settings.workspace
                     sessionDirectory = store.SessionDirectory session.id
                 }
                 arguments
@@ -630,6 +669,66 @@ type internal AgentService
 
     member _.Directory = directory
 
+    member _.ValidateExtraDirs(extras: ExtraDir list) =
+        result {
+            do! ExtraDir.validatePaths extras
+
+            if not extras.IsEmpty then
+                let! root = WorktreeHost.root directory
+
+                for extra in extras do
+                    do!
+                        check
+                            (extraDirAvailable extra)
+                            $"Extra directory '{extra.path}' no longer resolves to its bound directory."
+
+                    do!
+                        check
+                            (not (extraDirOverlaps [ directory; root ] extra))
+                            $"Extra directory '{extra.path}' overlaps Galatea data or the managed worktree root."
+
+                    do!
+                        check
+                            (not (extraDirOverlaps Sandbox.reservedMountPaths extra))
+                            $"Extra directory '{extra.path}' overlaps a reserved sandbox mount."
+        }
+
+    member this.NormalizeExtraDirs(requested: ExtraDirDto list) =
+        result {
+            do!
+                check
+                    (requested.Length <= ClientLimits.maxExtraDirs)
+                    $"A Session can mount at most {ClientLimits.maxExtraDirs} extra directories."
+
+            let! extras =
+                requested
+                |> traverse (fun requested ->
+                    result {
+                        let requestedPath = requested.path
+                        let spelling = requestedPath.value
+                        let! path = HostFilePath.resolveRealPath spelling
+
+                        do!
+                            check
+                                (Directory.Exists spelling && Directory.Exists path)
+                                $"Extra directory '{spelling}' must be an existing directory."
+
+                        let! _ = AbsolutePath.tryCreate path
+
+                        return
+                            {
+                                path = path
+                                access =
+                                    match requested.access with
+                                    | SnapshotAccess.ReadOnly -> WorkspaceAccess.ReadOnly
+                                    | SnapshotAccess.ReadWrite -> WorkspaceAccess.ReadWrite
+                            }
+                    })
+
+            do! this.ValidateExtraDirs extras
+            return extras
+        }
+
     member _.Context = context
 
     member _.TrySealIfDrained(seal) = not (agent.Value.Busy()) && seal ()
@@ -830,7 +929,7 @@ type internal AgentService
         [
             yield! worktreeNotices
             if configuration.Current.model.IsNone then
-                SettingsSnapshot.noModelNotice
+                yield SettingsSnapshot.noModelNotice
             yield! configuration.EffortNotices()
             yield! services.tools.notices
         ]
@@ -851,6 +950,47 @@ type internal AgentService
             ?duringCheckout = (duringCheckout |> Option.map (fun onBusy -> onBusy >> Task.FromResult)),
             ?cancellation = cancellation
         )
+
+    member _.CreateWorktreeRoot(id, path, cancellation: CancellationToken, create) =
+        let finish (wt: WorktreeRef) (ct: CancellationToken) =
+            let rollback () =
+                task {
+                    try
+                        match store.GetWorktree wt.id with
+                        | Some row when row.ownerSession.IsNone && row.state <> WorktreeState.Reclaimed ->
+                            let! result = hostConfig.worktrees.discard wt
+                            return result |> Result.mapError (fun reason -> reason, box reason)
+                        | _ -> return Ok()
+                    // boundary: Keep cleanup diagnostics alongside the original create outcome.
+                    with cleanup ->
+                        return Error(cleanup.Message, box cleanup)
+                }
+
+            task {
+                let! created =
+                    task {
+                        try
+                            ct.ThrowIfCancellationRequested()
+                            return create (Workspace.Worktree(wt, WorkspaceAccess.ReadWrite))
+                        // boundary: Complete rollback before rethrowing the original creation failure.
+                        with failure ->
+                            match! rollback () with
+                            | Ok() -> ()
+                            | Error(_, cleanup) -> failure.Data["Worktree cleanup"] <- cleanup
+
+                            ExceptionDispatchInfo.Throw failure
+                            return Unchecked.defaultof<_>
+                    }
+
+                match created with
+                | Ok _ -> return created
+                | Error reason ->
+                    match! rollback () with
+                    | Ok() -> return created
+                    | Error(cleanup, _) -> return Error(reason + " Worktree cleanup failed: " + cleanup)
+            }
+
+        agent.Value.WithWorktreeCheckout(id, path, cancellation, finish)
 
     member _.GroupRequest(id, command, prepareMember, cancellation: CancellationToken) =
         let existing specs =
@@ -1057,9 +1197,9 @@ type internal AgentService
 
     member _.PublishSession id = publishSession id
 
-    member _.ReadDetail id =
+    member _.ReadDetail(id, ?liveInstructions) =
         transport.ReadDetail(fun () ->
-            agent.Value.ObserveSession(id, liveInstructions = true)
+            agent.Value.ObserveSession(id, liveInstructions = defaultArg liveInstructions true)
             |> Option.map observedDetail)
 
     member this.SubscribeSession request target =
@@ -1085,7 +1225,9 @@ type internal AgentService
                 store.LatestStandaloneRoot(SessionDetail.matchesContinuationDirectory workdir, cancellation)
                 |> ofOption ("No open Session in " + workdir + " to continue.")
 
-            return! this.ReadDetail id |> SessionDetail.verifyContinuation workdir
+            return!
+                this.ReadDetail(id, liveInstructions = false)
+                |> SessionDetail.verifyContinuation workdir
         }
 
     /// Page size is a host-side bound. Tests lower it to exercise continuation.

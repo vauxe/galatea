@@ -120,7 +120,14 @@ and skip it for quick tasks.
 ## read
 
 Use read to inspect files and follow a short preview to the full saved result.
-Find the optional project MEMORY.md at the path in the instruction prefix.
+
+## memory
+
+Use memory to maintain concise, durable project notes that help future Sessions.
+Record established decisions, project-specific conventions, and verified facts.
+Keep secrets, private data, and short-lived task status out of MEMORY.md. Use
+`read` on the memory tool for the current file. Its contents in the instruction
+prefix may reflect an earlier snapshot.
 
 ## shell
 

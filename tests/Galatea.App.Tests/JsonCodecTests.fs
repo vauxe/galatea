@@ -222,6 +222,7 @@ let tests =
                             model = "m"
                             effort = None
                             workspace = Galatea.Agent.Workspace.None
+                            extraDirs = []
                             profile = None
                             rawPrompt = false
                             tools = Set.empty
@@ -524,17 +525,16 @@ let tests =
                                         "tool",
                                         Some false,
                                         "https://example.test",
-                                        Some(CredentialSource.Environment "A")
+                                        Some(CredentialSource.Environment "A"),
+                                        None
                                     )
                                 ]
                         permissions =
                             Some
-                                {
+                                { PermissionsDto.empty with
                                     mode = Some SessionPermissionMode.Ask
                                     allow_unsandboxed = Some false
                                     allow = Some []
-                                    ask = None
-                                    deny = None
                                 }
                         hooks =
                             Some

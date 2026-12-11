@@ -540,8 +540,10 @@ module internal ClientNotifications =
             | Request.Control(_, ControlRequest.Fork _) when activeSessionRequest pending next ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
-            | Request.Control(_, ControlRequest.Bind(_, binding)) ->
+            | Request.Control(_, ControlRequest.Bind(source, binding)) ->
                 match pending.context with
+                | RequestContext.AddDirectory directory when pending.current ->
+                    ClientExtraDirs.accepted pending.target source directory next
                 | RequestContext.SaveDefaultAfterBind(version, section) ->
                     saveChatDefault pending.target true version section next
                 | RequestContext.Default when

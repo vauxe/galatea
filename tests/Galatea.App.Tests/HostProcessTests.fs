@@ -150,6 +150,7 @@ type private Client(data, work) =
                         text = message
                         attachments = []
                         context_only = false
+                        json_schema = None
                         admission = MessageAdmission.Default
                         target = MessageTarget.Selector(selector, setup)
                     }
@@ -540,6 +541,16 @@ let private cliTests =
                         Expect.equal workdir.value (Path.GetFullPath cwd) "target directory is canonical"
                     | _ -> failtest "Expected an interactive continue."
 
+                match parsed [ "-p"; "-c"; "--workdir"; "." ] with
+                | CliInvocation.Print options ->
+                    Expect.equal
+                        options.selection
+                        (SessionSelection.ContinueWorkdir(AbsolutePath.create cwd))
+                        "working directory selects the Session"
+
+                    Expect.isNone options.binding.workdir "continuation preserves the selected workspace"
+                | _ -> failtest "Expected a headless continuation."
+
                 for flag in [ "-r"; "--resume" ] do
                     Expect.equal
                         (parsed [ flag; "saved" ])
@@ -601,6 +612,298 @@ let private cliTests =
                     ] do
                     Expect.isError (parse bad) (sprintf "refused arguments %O" bad)
 
+            testCase "CLI options accept inline values and refuse values on switches"
+            <| fun () ->
+                let cwd = Directory.GetCurrentDirectory()
+                let parse args = CliArgs.parse cwd (List.toArray args)
+
+                for flag, text in
+                    [
+                        "--resume", "saved"
+                        "--output-format", "json"
+                        "--workdir", "."
+                        "--provider", "mock"
+                        "--model", "chosen=alias"
+                        "--effort", "high"
+                        "--profile", "review"
+                        "--tools", ""
+                        "--permission-mode", "plan"
+                        "--max-budget", "123"
+                        "--json-schema", """{"type":"object"}"""
+                    ] do
+                    let separate = parse [ "-p"; flag; text ] |> Result.defaultWith failtest
+                    Expect.equal (parse [ "-p"; $"{flag}={text}" ]) (Ok separate) flag
+
+                for flag in [ "--print"; "--continue"; "--fork"; "--worktree" ] do
+                    Expect.equal (parse [ $"{flag}=false" ]) (Error $"{flag} does not take a value.") flag
+
+                for args, diagnostic in
+                    [
+                        [ "-p"; "--model"; "--worktree" ], "--model requires a value."
+                        [ "-p"; "--output-format"; "--"; "json" ], "--output-format requires a value."
+                        [ "-r"; "saved"; "--resume=other" ], "Duplicate option: --resume=other"
+                        [ "-p"; "--unknown=value" ], "Unknown option: --unknown=value"
+                    ] do
+                    Expect.equal (parse args) (Error diagnostic) diagnostic
+
+            testCase "headless launch flags preserve creation settings and typed tool overrides"
+            <| fun () ->
+                let cwd = Directory.GetCurrentDirectory()
+                let parse args = CliArgs.parse cwd (List.toArray args)
+
+                let parsed args =
+                    parse args |> Result.defaultWith failtest
+
+                match
+                    parsed
+                        [
+                            "-p"
+                            "--output-format"
+                            "json"
+                            "--worktree"
+                            "--profile"
+                            "review"
+                            "--system-prompt=- Stay in scope."
+                            "--tools"
+                            " read, shell "
+                            "--permission-mode"
+                            "ask"
+                            "--"
+                            "-prompt"
+                        ]
+                with
+                | CliInvocation.Print options ->
+                    Expect.equal options.selection SessionSelection.New "a worktree starts with a new Session"
+                    Expect.equal options.format PrintFormat.Json "JSON output format"
+                    Expect.equal options.prompt (Some "-prompt") "positional prompt"
+                    Expect.equal options.creation.worktree (Some true) "request worktree isolation"
+                    Expect.equal options.creation.profile (Some "review") "use the selected profile"
+                    Expect.equal options.creation.instructions (Some "- Stay in scope.") "raw instructions"
+                    Expect.equal options.creation.raw_prompt (Some true) "replace the system prompt"
+                    Expect.equal options.binding.tools (Some [ "read"; "shell" ]) "trim tool names"
+                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Ask) "permission mode"
+                | _ -> failtest "Expected print execution."
+
+                match parsed [ "-p"; "--append-system-prompt=--help"; "--permission-mode"; "plan" ] with
+                | CliInvocation.Print options ->
+                    Expect.equal options.creation.instructions (Some "--help") "additional instructions"
+                    Expect.equal options.creation.raw_prompt (Some false) "keep the standard system instructions"
+                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Plan) "permission mode"
+                | _ -> failtest "Expected print execution."
+
+                match parsed [ "-p"; "-r"; "saved"; "--tools"; ""; "--permission-mode"; "auto" ] with
+                | CliInvocation.Print options ->
+                    Expect.equal options.selection (SessionSelection.Resume "saved") "reuse a stored Session"
+                    Expect.equal options.format PrintFormat.Text "default output format"
+                    Expect.equal options.binding.tools (Some []) "explicitly disable every tool"
+                    Expect.equal options.binding.permission_mode (Some SessionPermissionMode.Auto) "permission mode"
+                | _ -> failtest "Expected print execution."
+
+                for flag in [ "-w"; "--worktree" ] do
+                    match parsed [ flag ] with
+                    | CliInvocation.Open setup ->
+                        Expect.equal setup.worktree (Some true) "request worktree isolation"
+
+                        Expect.equal
+                            setup.workdir
+                            (Some(AbsolutePath.create (Path.GetFullPath cwd)))
+                            "the draft starts from the launch directory"
+                    | _ -> failtest "Expected an interactive worktree draft."
+
+                for bad in
+                    [
+                        [ "-w"; "-c" ]
+                        [ "--print"; "-r"; "saved"; "--worktree" ]
+                        [ "-p"; "--system-prompt"; "replace"; "--append-system-prompt"; "append" ]
+                        [ "-p"; "--system-prompt"; "--worktree" ]
+                        [ "-p"; "--system-prompt=x"; "--system-prompt"; "duplicate" ]
+                        [ "-p"; "-c"; "--profile"; "review" ]
+                        [ "-p"; "-r"; "saved"; "--system-prompt"; "replace" ]
+                        [ "-p"; "-r"; "saved"; "--append-system-prompt"; "append" ]
+                        [ "--profile"; "review" ]
+                        [ "-w"; "--tools"; "read" ]
+                        [ "-p"; "--tools"; "read,,shell" ]
+                        [ "-p"; "--tools"; "read, read" ]
+                        [ "-p"; "--tools"; " " ]
+                    ] do
+                    Expect.isError (parse bad) (sprintf "refused arguments %O" bad)
+
+            testCase "name and fork flags parse and enforce their scope"
+            <| fun () ->
+                let cwd = Directory.GetCurrentDirectory()
+                let parse args = CliArgs.parse cwd (List.toArray args)
+
+                let parsed args =
+                    parse args |> Result.defaultWith failtest
+
+                match parsed [ "--name=Draft title" ] with
+                | CliInvocation.Open setup ->
+                    Expect.equal setup.title (Some "Draft title") "initial interactive Session title"
+                | _ -> failtest "Expected an interactive draft."
+
+                match parsed [ "-p"; "-n"; "Print title" ] with
+                | CliInvocation.Print options ->
+                    Expect.equal options.selection SessionSelection.New "a new print Session"
+                    Expect.equal options.creation.title (Some "Print title") "short name option"
+                | _ -> failtest "Expected a print invocation."
+
+                match parsed [ "-p"; "--continue"; "--fork"; "--name"; "Branch" ] with
+                | CliInvocation.Print options ->
+                    Expect.equal
+                        options.selection
+                        (SessionSelection.Fork(SessionSelection.ContinueWorkdir(AbsolutePath.create cwd), Some "Branch"))
+                        "the Session title applies to the fork"
+
+                | _ -> failtest "Expected a print fork."
+
+                Expect.equal
+                    (parsed [ "--resume"; "saved"; "--fork" ])
+                    (CliInvocation.Attach(SessionSelection.Fork(SessionSelection.Resume "saved", None)))
+                    "interactive resume attaches to the fork"
+
+                for bad in
+                    [
+                        [ "-p"; "--resume"; "saved"; "-n"; "Name" ]
+                        [ "-p"; "--continue"; "--name"; "Name" ]
+                        [ "--resume"; "saved"; "--name"; "Name" ]
+                        [ "--fork" ]
+                        [ "-p"; "-n"; " " ]
+                        [ "-p"; "-n"; String('é', 257) ]
+                        [ "-p"; "-n"; "First"; "--name=Second" ]
+                    ] do
+                    Expect.isError (parse bad) (sprintf "refused arguments %O" bad)
+
+            testCase "extra directory flags resolve from launch cwd and bind only to the selected target"
+            <| fun () ->
+                Fixtures.withDirectorySync "cli-extra-dirs-" (fun root ->
+                    let launch = Directory.CreateDirectory(Path.Combine(root, "launch")).FullName
+                    let primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName
+                    let writable = Directory.CreateDirectory(Path.Combine(root, "writable")).FullName
+                    let readOnly = Directory.CreateDirectory(Path.Combine(root, "read only")).FullName
+                    let other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName
+                    Directory.CreateSymbolicLink(Path.Combine(launch, "alias"), readOnly) |> ignore
+
+                    let canonical path =
+                        HostFilePath.resolveRealPath path
+                        |> Result.defaultWith failtest
+                        |> AbsolutePath.create
+
+                    let parse args =
+                        CliArgs.parse launch (Array.ofList args)
+
+                    let parsed args =
+                        parse args |> Result.defaultWith failtest
+
+                    let flags = [ "--add-dir=../writable/."; "--add-dir-ro=alias"; "--add-dir"; other ]
+
+                    let expected: ExtraDirDto list option =
+                        Some
+                            [
+                                {
+                                    path = canonical writable
+                                    access = WorkspaceAccessDto.ReadWrite
+                                }
+                                {
+                                    path = canonical readOnly
+                                    access = WorkspaceAccessDto.ReadOnly
+                                }
+                                {
+                                    path = canonical other
+                                    access = WorkspaceAccessDto.ReadWrite
+                                }
+                            ]
+
+                    for prefix in [ []; [ "-w" ] ] do
+                        match parsed (prefix @ flags) with
+                        | CliInvocation.Open setup ->
+                            Expect.equal setup.extra_dirs expected "the interactive draft carries the grants"
+                        | _ -> failtest "Expected a new interactive draft."
+
+                    match parsed ([ "-p"; "--workdir"; primary ] @ flags) with
+                    | CliInvocation.Print options ->
+                        Expect.equal options.creation.extra_dirs expected "the new Session carries the grants"
+                        Expect.isNone options.binding.extra_dirs "no binding override for creation"
+                    | _ -> failtest "Expected a new headless Session."
+
+                    for selection in [ [ "-c" ]; [ "-r"; "saved" ] ] do
+                        match parsed ("-p" :: selection @ flags) with
+                        | CliInvocation.Print options ->
+                            Expect.equal options.binding.extra_dirs expected "idle admission updates the grants"
+                            Expect.isNone options.creation.extra_dirs "the target is an existing Session"
+                        | _ -> failtest "Expected a headless continuation."
+
+                    Expect.isError (parse ("-c" :: flags)) "interactive continuation has no binding override"
+                    Expect.isError (parse ([ "-r"; "saved" ] @ flags)) "interactive resume has no binding override"
+
+                    let tooMany =
+                        [
+                            for index in 0 .. ClientLimits.maxExtraDirs do
+                                let dir = Directory.CreateDirectory(Path.Combine(root, $"extra-{index}")).FullName
+                                if index % 2 = 0 then "--add-dir" else "--add-dir-ro"
+                                dir
+                        ]
+
+                    Expect.isOk (parse (List.take (2 * ClientLimits.maxExtraDirs) tooMany)) "up to 16 grants"
+                    Expect.isError (parse tooMany) "the limit spans both flags"
+
+                    File.WriteAllText(Path.Combine(launch, "file"), "not a directory")
+
+                    for bad in
+                        [
+                            [ "--add-dir" ]
+                            [ "--add-dir"; "--add-dir-ro"; other ]
+                            [ "--add-dir-ro"; "" ]
+                            [ "--add-dir-ro"; "missing" ]
+                            [ "--add-dir"; "file" ]
+                        ] do
+                        Expect.isError (parse bad) (sprintf "refused arguments %O" bad))
+
+            testCase "extra directory flags reject root and duplicate directories after resolving aliases"
+            <| fun () ->
+                Fixtures.withDirectorySync "cli-extra-validation-" (fun root ->
+                    let launch = Directory.CreateDirectory(Path.Combine(root, "launch")).FullName
+                    let primary = Directory.CreateDirectory(Path.Combine(launch, "primary")).FullName
+                    let launchAlias = Path.Combine(root, "launch-alias")
+                    let filesystemRoot = Path.GetPathRoot launch |> nonNull
+                    Directory.CreateSymbolicLink(launchAlias, launch) |> ignore
+
+                    Directory.CreateSymbolicLink(Path.Combine(launch, "primary-alias"), primary)
+                    |> ignore
+
+                    Directory.CreateSymbolicLink(Path.Combine(launch, "root-alias"), filesystemRoot)
+                    |> ignore
+
+                    let parse args =
+                        CliArgs.parse launchAlias (Array.ofList args)
+
+                    for args, diagnostic in
+                        [
+                            [ "--add-dir"; filesystemRoot ], "non-root"
+                            [ "--add-dir-ro"; "root-alias" ], "non-root"
+                            [ "--add-dir"; "primary"; "--add-dir"; primary ], "duplicates another extra directory"
+                            [ "--add-dir"; "primary"; "--add-dir-ro"; "primary-alias" ],
+                            "duplicates another extra directory"
+                            [ "--add-dir"; "." ], "duplicates the working directory"
+                            [ "-p"; "--add-dir-ro"; "primary-alias"; "--workdir"; primary ],
+                            "duplicates the working directory"
+                        ] do
+                        let arguments = String.concat " " args
+
+                        match parse args with
+                        | Error reason -> Expect.stringContains reason diagnostic $"refused arguments {arguments}"
+                        | Ok _ -> failtest $"Expected refusal for {arguments}."
+
+                    for args in
+                        [
+                            [ "-w"; "--add-dir-ro"; "." ]
+                            [ "-p"; "-w"; "--workdir"; primary; "--add-dir-ro"; "primary-alias" ]
+                            [ "-p"; "-r"; "saved"; "--add-dir"; "." ]
+                            [ "-p"; "-c"; "--add-dir-ro"; "." ]
+                            [ "-p"; "--workdir"; primary; "--add-dir"; "." ]
+                        ] do
+                        let arguments = String.concat " " args
+                        Expect.isOk (parse args) $"accepted arguments {arguments}")
+
             testCase "existing directories with control characters are refused before encoding"
             <| fun () ->
                 Fixtures.withDirectorySync "cli-path-" (fun root ->
@@ -610,7 +913,11 @@ let private cliTests =
                     for flag in [ "-p"; "-c" ] do
                         Expect.isError
                             (CliArgs.parse root [| flag; "--workdir"; directory |])
-                            "absolute path validation returns an expected refusal")
+                            "absolute path validation returns an expected refusal"
+
+                    Expect.isError
+                        (CliArgs.parse root [| "--add-dir"; directory |])
+                        "an extra directory must also be an encodable absolute path")
 
             testCase "migrate CLI parses --dry-run positions, end-of-options, help, and rejects invalid arguments"
             <| fun () ->
@@ -819,6 +1126,161 @@ let private printAdmissionTests =
                     "no Cancel was sent"
         }
 
+type private ForkAdmissionScenario =
+    | InterruptWhileForking
+    | InterruptBeforeMessage
+    | InterruptAfterMessage
+    | InvalidReceipt of admitted: bool
+
+let private forkAdmissionTests =
+    testList
+        "fork admission"
+        [
+            for scenario, label in
+                [
+                    InterruptWhileForking, "interruption during the fork exchange removes the confirmed fork"
+                    InterruptBeforeMessage, "interruption before sending the message removes the fork"
+                    InterruptAfterMessage, "interruption after sending the message retains the admitted fork"
+                    InvalidReceipt true, "an invalid receipt retains the fork when the head has advanced"
+                    InvalidReceipt false, "an invalid receipt removes the fork when the head is unchanged"
+                ] do
+                testCaseTask label
+                <| fun () ->
+                    task {
+                        use stop = new CancellationTokenSource()
+                        use output = new StringWriter()
+                        let source = SessionTarget.ofSelector "source"
+                        let sent = ConcurrentQueue<Request>()
+                        let incoming = Channel.CreateUnbounded<ServerFrame>()
+
+                        let emit frame =
+                            incoming.Writer.TryWrite frame |> ignore
+
+                        let mutable fork = ""
+                        let mutable forkHead = None
+
+                        let connection =
+                            { new IClientConnection with
+                                member _.Read token =
+                                    task {
+                                        let! frame = incoming.Reader.ReadAsync token
+
+                                        match frame with
+                                        | ServerFrame.Reply(_, HostReply.Subscribed _) when
+                                            scenario = InterruptBeforeMessage
+                                            ->
+                                            stop.Cancel()
+                                        | _ -> ()
+
+                                        return Some(Ok frame)
+                                    }
+
+                                member _.Reconnect _ =
+                                    Task.FromResult(Error "unexpected reconnect")
+
+                                member _.Close() = Task.CompletedTask
+
+                                member _.Send(request, token) =
+                                    token.ThrowIfCancellationRequested()
+                                    sent.Enqueue request
+
+                                    match request with
+                                    | Request.GetSession(id, session) ->
+                                        let detail =
+                                            { QueryResponseFixtures.snapshot session with
+                                                head = forkHead
+                                            }
+
+                                        emit (ServerFrame.Reply(id, HostReply.SessionDetail detail))
+                                    | Request.Control(id, ControlRequest.Fork(_, selector, _)) ->
+                                        fork <- SessionTarget.ofSelector selector
+
+                                        if scenario = InterruptWhileForking then
+                                            stop.Cancel()
+
+                                        emit (
+                                            ServerFrame.Reply(
+                                                id,
+                                                HostReply.Accepted(AdmissionKind.Control, fork, "", 0L)
+                                            )
+                                        )
+                                    | Request.SubscribeSession(id, session) ->
+                                        emit (ServerFrame.Reply(id, HostReply.Subscribed(Some session)))
+                                    | Request.Message message ->
+                                        match scenario with
+                                        | InterruptAfterMessage ->
+                                            stop.Cancel()
+
+                                            emit (
+                                                ServerFrame.Reply(
+                                                    message.id,
+                                                    HostReply.Accepted(AdmissionKind.Message, fork, "input", 1L)
+                                                )
+                                            )
+                                        | InvalidReceipt admitted ->
+                                            forkHead <- if admitted then Some "input" else None
+                                            emit (ServerFrame.Reply(message.id, HostReply.Quitting))
+                                        | _ -> failtest "interruption was supposed to prevent sending the message"
+                                    | Request.Control(id, ControlRequest.Cancel(session, _)) ->
+                                        emit (
+                                            ServerFrame.Reply(
+                                                id,
+                                                HostReply.Accepted(AdmissionKind.Control, session, "", 0L)
+                                            )
+                                        )
+                                    | Request.DeleteSession(id, session, _) ->
+                                        emit (ServerFrame.Reply(id, HostReply.Deleted(session, 1)))
+                                    | _ -> failtestf "Unexpected request ID %s" (Request.id request)
+
+                                    Task.FromResult(Ok())
+                            }
+
+                        let options =
+                            match
+                                CliArgs.parse
+                                    (Directory.GetCurrentDirectory())
+                                    [| "-p"; "--resume"; source; "--fork"; "prompt" |]
+                            with
+                            | Ok(CliInvocation.Print options) -> options
+                            | _ -> failtest "expected print options"
+
+                        let! outcome =
+                            PrintClient.runWithAdmissionTimeout
+                                (TimeSpan.FromSeconds 2.)
+                                options
+                                "prompt"
+                                (PrintClient.RunOutput(options.format, output))
+                                connection
+                                stop.Token
+
+                        let reason =
+                            match scenario with
+                            | InvalidReceipt _ -> Response.mismatch
+                            | _ -> "The headless turn was interrupted."
+
+                        Expect.equal outcome (Error reason) "preserve the headless error"
+
+                        let prefix = if scenario = InterruptWhileForking then 2 else 4
+
+                        match scenario, (sent |> Seq.skip prefix |> Seq.toList) with
+                        | (InterruptWhileForking | InterruptBeforeMessage), [ Request.DeleteSession(_, session, true) ] ->
+                            Expect.equal session fork "forced cleanup targets the fork before message submission"
+                        | InterruptAfterMessage,
+                          [ Request.Message _; Request.Control(_, ControlRequest.Cancel(session, Some "input")) ] ->
+                            Expect.equal session fork "the admitted turn is cancelled and keeps its Session"
+                        | InvalidReceipt true, [ Request.Message _; Request.GetSession(_, session) ] ->
+                            Expect.equal session fork "admission is checked on the fork"
+                        | InvalidReceipt false,
+                          [ Request.Message _; Request.GetSession(_, observed); Request.DeleteSession(_, removed, true) ] ->
+                            Expect.equal observed fork "admission is checked on the fork"
+                            Expect.equal removed fork "forced cleanup targets the unadmitted fork"
+                        | _, requests ->
+                            failtestf
+                                "Unexpected tail request IDs %s"
+                                (requests |> List.map Request.id |> String.concat ", ")
+                    }
+        ]
+
 let private printOptions (format: PrintFormat) =
     match CliArgs.parse (Directory.GetCurrentDirectory()) [| "-p"; "prompt" |] with
     | Ok(CliInvocation.Print options) ->
@@ -873,6 +1335,9 @@ let private scriptedPrintFor (snapshot: SessionDetail) observe handle =
 
 let private scriptedPrint =
     scriptedPrintFor (QueryResponseFixtures.snapshot "session")
+
+let private answerSchema =
+    """{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}"""
 
 let private printOutputTests =
     let input =
@@ -1202,6 +1667,89 @@ let private printOutputTests =
                                 "the divergent commit is not emitted"
                     }
 
+            testCaseTask "print checks the committed text against its schema before reporting success"
+            <| fun () ->
+                task {
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    use writer = new StringWriter()
+
+                    let handle emit =
+                        function
+                        | Request.Message message ->
+                            Expect.equal message.json_schema (Some answerSchema) "the Host receives the schema"
+
+                            [
+                                ServerFrame.Reply(
+                                    message.id,
+                                    HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
+                                )
+                                input
+                                delta """{"answer":"from the stream"}"""
+                                committed "invalid" """{"answer":123}""" []
+                                finished
+                            ]
+                            |> List.iter emit
+                        | _ -> failtest "unexpected request"
+
+                    let connection, _ = scriptedPrint ignore handle
+                    let output = PrintClient.RunOutput(PrintFormat.Json, writer)
+
+                    let options =
+                        { printOptions PrintFormat.Json with
+                            jsonSchema = Some answerSchema
+                        }
+
+                    let! result = PrintClient.run options "prompt" output connection deadline.Token
+
+                    match result with
+                    | Error reason ->
+                        Expect.stringContains reason "JSON schema validation" "print catches the invalid commit"
+                    | Ok() -> failtest "print accepted text that doesn't match its schema"
+
+                    output.Finish result
+                    let json = parse (writer.ToString())
+                    Expect.equal (text "status" json) "error" "print reports failure after the turn settles"
+                    Expect.equal (text "text" json) "" "unvalidated text does not become the result"
+                    Expect.isFalse (fst (json.TryGetProperty "structured_output")) "no structured result"
+                }
+
+            testCaseTask "the JSON envelope can hold a validated reply at the output depth limit"
+            <| fun () ->
+                task {
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    use writer = new StringWriter()
+                    let answer = String.replicate 64 "[" + "0" + String.replicate 64 "]"
+
+                    let handle emit =
+                        function
+                        | Request.Message message ->
+                            [
+                                ServerFrame.Reply(
+                                    message.id,
+                                    HostReply.Accepted(AdmissionKind.Message, "session", "input", 1L)
+                                )
+                                input
+                                committed "valid" answer []
+                                finished
+                            ]
+                            |> List.iter emit
+                        | _ -> failtest "unexpected request"
+
+                    let connection, _ = scriptedPrint ignore handle
+                    let output = PrintClient.RunOutput(PrintFormat.Json, writer)
+
+                    let options =
+                        { printOptions PrintFormat.Json with
+                            jsonSchema = Some """{"type":"array"}"""
+                        }
+
+                    let! result = PrintClient.run options "prompt" output connection deadline.Token
+                    Expect.isOk result "the output meets the depth limit"
+                    output.Finish result
+                    use json = JsonDocument.Parse(writer.ToString(), JsonDocumentOptions(MaxDepth = 65))
+                    Expect.equal (json.RootElement.GetProperty("structured_output").GetRawText()) answer "nested arrays"
+                }
+
             testCaseTask "stream-json ends at its own receipt even when the next reply is available"
             <| fun () ->
                 task {
@@ -1429,6 +1977,8 @@ let private printProcessTests =
             <| fun () ->
                 Fixtures.withDirectory "galatea-host-" (fun root ->
                     task {
+                        Directory.CreateDirectory(Path.Combine(root, "extra")) |> ignore
+
                         for busy in [ "waiting"; "running" ] do
                             let data = Path.Combine(root, busy)
 
@@ -1470,15 +2020,25 @@ let private printProcessTests =
                             let! original = client.Detail "original-state" (SessionTarget.ofSelector "shared")
 
                             for selection in [ [ "-c" ]; [ "-r"; "shared" ] ] do
-                                let! code, _, errors =
+                                let! code, body, errors =
                                     command
                                         data
                                         root
-                                        ([ "-p" ]
-                                         @ selection
-                                         @ [ "--model"; "changed"; "--max-budget"; "17"; "do not queue" ])
+                                        ("-p" :: selection
+                                         @ [
+                                             "--model"
+                                             "changed"
+                                             "--max-budget"
+                                             "17"
+                                             "--tools"
+                                             ""
+                                             "--add-dir"
+                                             "extra"
+                                             "do not queue"
+                                         ])
 
                                 Expect.equal code 2 errors
+                                Expect.isEmpty body "refusal prints no reply"
 
                                 Expect.stringContains
                                     errors
@@ -1504,7 +2064,309 @@ let private printProcessTests =
                             use store = agentStore data
                             let session = store.OpenRootSessions() |> List.exactlyOne
 
+                            Expect.contains session.settings.tools "shell" "no tool override"
+                            Expect.isEmpty session.settings.extraDirs "no extra directory override"
                             Expect.isEmpty (store.Log session.id |> List.filter _.queued) "no orphaned input"
+                    })
+
+            testCaseTask "print uses a profile, tool overrides, and redirected context on a new Session"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        use provider = new MockProviderServer()
+                        provider.Configure data
+                        use _host = stopBackgroundHostOnExit data root
+                        let docs = Directory.CreateDirectory(Path.Combine(root, "docs")).FullName
+                        let profiles = Directory.CreateDirectory(Path.Combine(data, "profiles"))
+
+                        File.WriteAllText(
+                            Path.Combine(profiles.FullName, "reviewer.md"),
+                            "---\nname: reviewer\npermission_mode: ask\ntools: [shell]\n---\nReview the proposed change."
+                        )
+
+                        let! code, body, errors =
+                            commandWithInput
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "--output-format"
+                                    "json"
+                                    "--profile"
+                                    "reviewer"
+                                    "--tools"
+                                    "read, todo"
+                                    "--add-dir-ro"
+                                    "docs"
+                                    "review"
+                                ]
+                                "redirected context"
+
+                        Expect.equal code 0 errors
+
+                        use store = agentStore data
+                        let session = store.OpenRootSessions() |> List.exactlyOne
+                        let (SessionId sessionId) = session.id
+                        let result = parse body
+                        Expect.equal (text "session_id" result) sessionId "canonical Session ID"
+                        Expect.equal (text "selector" result |> Option.ofObj) session.selector "Session selector"
+                        Expect.equal (text "text" result) "Mock reply: redirected context\n\nreview" "completed reply"
+                        Expect.equal session.settings.profile (Some "reviewer") "profile selected"
+
+                        Expect.equal
+                            session.settings.instructions
+                            (Some "Review the proposed change.")
+                            "profile prompt"
+
+                        Expect.equal session.settings.mode PermissionMode.Ask "profile permission inherited"
+                        Expect.equal session.settings.tools (set [ "read"; "todo" ]) "CLI whitelist takes precedence"
+
+                        Expect.equal
+                            session.settings.extraDirs
+                            [
+                                {
+                                    path = docs
+                                    access = WorkspaceAccess.ReadOnly
+                                }
+                            ]
+                            "the read-only extra directory is persisted"
+
+                        let history = store.Path session.id
+                        Expect.hasLength history 2 "the completed turn has input and output"
+
+                        Expect.equal
+                            (List.head history).body
+                            (MessageBody.Input(Source.User, [ Part.Text "redirected context\n\nreview" ]))
+                            "admitted input"
+                    })
+
+            testCaseTask "print sends the configured raw or appended system prompt to the provider"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        let requests = ConcurrentQueue<JsonElement>()
+
+                        use provider =
+                            new MockProviderServer(observeRequest = fun request -> requests.Enqueue(request.Clone()))
+
+                        provider.Configure data
+                        File.WriteAllText(Path.Combine(data, "AGENTS.md"), "Host instructions marker.")
+                        use _host = stopBackgroundHostOnExit data root
+
+                        for flag in [ "--system-prompt"; "--append-system-prompt" ] do
+                            let instructions = "CLI instructions marker."
+
+                            let! code, body, errors =
+                                command data root [ "-p"; flag; instructions; "--tools"; ""; "configured" ]
+
+                            Expect.equal code 0 errors
+                            Expect.equal body "Mock reply: configured\n" "the configured turn completes"
+
+                            let request =
+                                match requests.TryDequeue() with
+                                | true, request -> request
+                                | _ -> failtest "The provider did not receive the turn."
+
+                            let system =
+                                TestJson.fieldArray "input" request
+                                |> List.find (fun item -> text "role" item = "developer")
+                                |> TestJson.fieldArray "content"
+                                |> List.exactlyOne
+                                |> text "text"
+                                |> nonNull
+
+                            if flag = "--system-prompt" then
+                                Expect.equal system instructions "replacement system prompt"
+                            else
+                                Expect.stringContains system "Host instructions marker." "normal prefix retained"
+                                Expect.stringContains system instructions "CLI instructions appended"
+
+                        use store = agentStore data
+                        let sessions = store.OpenRootSessions()
+                        Expect.hasLength sessions 2 "each one-shot call creates a Session"
+
+                        for session in sessions do
+                            Expect.isEmpty session.settings.tools "an empty CLI whitelist is explicit"
+                    })
+
+            testCaseTask "print continues a root in its registered worktree"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        let repo = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName
+                        let docs = Directory.CreateDirectory(Path.Combine(root, "docs")).FullName
+                        let output = Directory.CreateDirectory(Path.Combine(root, "output")).FullName
+                        Galatea.GitFixture.run repo [ "init"; "-q" ]
+                        File.WriteAllText(Path.Combine(repo, "base.txt"), "base checkout")
+                        Galatea.GitFixture.run repo [ "add"; "base.txt" ]
+
+                        Galatea.GitFixture.run
+                            repo
+                            [
+                                "-c"
+                                "user.name=Fixture"
+                                "-c"
+                                "user.email=test@example.invalid"
+                                "commit"
+                                "-qm"
+                                "base"
+                            ]
+
+                        use provider = new MockProviderServer()
+                        provider.Configure data
+                        use _host = stopBackgroundHostOnExit data root
+
+                        let! code, body, errors =
+                            command
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "-w"
+                                    "--workdir"
+                                    repo
+                                    "--add-dir"
+                                    "output"
+                                    "--add-dir-ro"
+                                    docs
+                                    "checkout"
+                                ]
+
+                        Expect.equal code 0 errors
+                        Expect.equal body "Mock reply: checkout\n" "the worktree turn completes"
+
+                        use store = agentStore data
+                        let session = store.OpenRootSessions() |> List.exactlyOne
+                        let (SessionId sessionId) = session.id
+
+                        let assertExtraDirs expected message =
+                            let persisted =
+                                store.Session session.id
+                                |> Option.defaultWith (fun () -> failtest "Session missing")
+
+                            Expect.equal (Set.ofList persisted.settings.extraDirs) (Set.ofList expected) message
+
+                        let initialExtras: ExtraDir list =
+                            [
+                                {
+                                    path = output
+                                    access = WorkspaceAccess.ReadWrite
+                                }
+                                {
+                                    path = docs
+                                    access = WorkspaceAccess.ReadOnly
+                                }
+                            ]
+
+                        assertExtraDirs initialExtras "the new print Session records both grants"
+
+                        let checkout =
+                            match session.settings.workspace with
+                            | Workspace.Worktree(checkout, WorkspaceAccess.ReadWrite) -> checkout
+                            | other -> failtestf "Expected an owned writable worktree, got %O." other
+
+                        Expect.notEqual checkout.path repo "dedicated checkout"
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(checkout.path, "base.txt")))
+                            "base checkout"
+                            "branch content"
+
+                        let! code, body, errors =
+                            command
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "-c"
+                                    "--workdir"
+                                    checkout.path
+                                    "--output-format"
+                                    "json"
+                                    "print continue"
+                                ]
+
+                        Expect.equal code 0 errors
+                        let result = parse body
+                        Expect.equal (text "session_id" result) sessionId "print continues the original Session"
+                        Expect.equal (text "text" result) "Mock reply: print continue" "print completes"
+                        assertExtraDirs initialExtras "omitting both flags preserves the saved grants"
+
+                        let! code, body, errors =
+                            command
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "-r"
+                                    sessionId
+                                    "--workdir"
+                                    checkout.path
+                                    "--add-dir"
+                                    "docs"
+                                    "resume"
+                                ]
+
+                        Expect.equal code 0 errors
+
+                        Expect.equal
+                            body
+                            "Mock reply: resume\n"
+                            "binding to the current checkout preserves the worktree"
+
+                        assertExtraDirs
+                            [
+                                {
+                                    path = docs
+                                    access = WorkspaceAccess.ReadWrite
+                                }
+                            ]
+                            "print resume replaces all grants"
+
+                        let! code, body, errors =
+                            command
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "-c"
+                                    "--workdir"
+                                    checkout.path
+                                    "--output-format"
+                                    "json"
+                                    "--add-dir-ro"
+                                    "output"
+                                    "replace grants"
+                                ]
+
+                        Expect.equal code 0 errors
+                        let result = parse body
+                        Expect.equal (text "session_id" result) sessionId "continues the original Session"
+                        Expect.equal (text "text" result) "Mock reply: replace grants" "print completes"
+
+                        assertExtraDirs
+                            [
+                                {
+                                    path = output
+                                    access = WorkspaceAccess.ReadOnly
+                                }
+                            ]
+                            "print continue replaces all grants"
+
+                        let continued = store.OpenRootSessions() |> List.exactlyOne
+                        Expect.equal continued.id session.id "the same root remains open"
+
+                        Expect.equal
+                            continued.settings.workspace
+                            session.settings.workspace
+                            "worktree workspace retained"
+
+                        Expect.equal continued.settings.tools session.settings.tools "tools retained"
+
+                        let entry = store.ListWorktrees() |> List.exactlyOne
+                        Expect.equal entry.reference checkout "registered checkout"
+                        Expect.equal entry.ownerSession (Some session.id) "root ownership"
+                        Expect.equal entry.state WorktreeState.Active "checkout remains active"
                     })
 
             testCaseTask "print starts the shared host and supports text JSON NDJSON continue and resume"
@@ -1564,7 +2426,7 @@ let private printProcessTests =
                             commandWithInput
                                 data
                                 other
-                                [ "-p"; "--resume"; selector; "--output-format"; "stream-json" ]
+                                [ "-p"; "--resume"; selector; "--output-format"; "stream-json"; "--tools"; "" ]
                                 "resume stdin"
 
                         Expect.equal code 0 errors
@@ -1585,6 +2447,16 @@ let private printProcessTests =
 
                         Expect.equal (text "input" finished) (text "input" events[0]) "the receipt matches"
 
+                        use store = agentStore data
+
+                        let resumed =
+                            store.Session(SessionId id)
+                            |> Option.defaultWith (fun () -> failtest "Session missing")
+
+                        Expect.isEmpty
+                            resumed.settings.tools
+                            "resume applies the tool override to the original Session"
+
                         let empty = Directory.CreateDirectory(Path.Combine(root, "empty")).FullName
                         let! code, body, errors = command data empty [ "-p"; "--continue"; "missing" ]
                         Expect.equal code 2 errors
@@ -1598,6 +2470,159 @@ let private printProcessTests =
                         let! code, _, errors = command data root [ "-p" ]
                         Expect.equal code 2 errors
                         Expect.stringContains errors "Provide a prompt" "blank prompt and EOF refused"
+                    })
+
+            testCaseTask "print validates structured JSON after one Host correction"
+            <| fun () ->
+                task {
+                    for finalReply, expectedCode in [ """{"answer":"ready"}""", 0; """{"answer":123}""", 2 ] do
+                        do!
+                            withHostDirectory (fun root data ->
+                                task {
+                                    use provider =
+                                        new MockProviderServer(
+                                            reply = (fun step -> if step = 1 then "invalid JSON" else finalReply)
+                                        )
+
+                                    provider.Configure data
+                                    use _host = stopBackgroundHostOnExit data root
+
+                                    let! code, body, errors =
+                                        command
+                                            data
+                                            root
+                                            [
+                                                "-p"
+                                                "--output-format"
+                                                "json"
+                                                "--json-schema"
+                                                answerSchema
+                                                "Provide an answer."
+                                            ]
+
+                                    Expect.equal code expectedCode errors
+                                    Expect.equal provider.RequestCount 2 "the Host made exactly one correction attempt"
+
+                                    use store = agentStore data
+                                    let session = store.OpenRootSessions() |> List.exactlyOne
+                                    let (SessionId sessionId) = session.id
+                                    let json = parse body
+                                    Expect.equal (text "session_id" json) sessionId "one Session for both attempts"
+
+                                    Expect.equal
+                                        (json.GetProperty("tokens_charged").GetInt64())
+                                        40L
+                                        "both attempts are charged"
+
+                                    let bodies = store.Path session.id |> List.map _.body
+
+                                    let corrections =
+                                        bodies
+                                        |> List.choose (function
+                                            | MessageBody.Input(Source.System "json-schema", [ Part.Text text ]) ->
+                                                Some text
+                                            | _ -> None)
+
+                                    Expect.hasLength corrections 1 "only one system correction is persisted"
+
+                                    let answers =
+                                        bodies
+                                        |> List.choose (function
+                                            | MessageBody.Assistant turn -> Some turn.parts
+                                            | _ -> None)
+
+                                    if expectedCode = 0 then
+                                        Expect.equal (text "status" json) "ok" body
+
+                                        Expect.equal
+                                            (text "text" json)
+                                            finalReply
+                                            "the envelope contains the corrected text"
+
+                                        Expect.equal
+                                            (json.GetProperty("error").ValueKind)
+                                            JsonValueKind.Null
+                                            "no error"
+
+                                        Expect.equal
+                                            (text "answer" (json.GetProperty "structured_output"))
+                                            "ready"
+                                            "parsed output"
+
+                                        Expect.equal
+                                            answers
+                                            [ [ Part.Text finalReply ] ]
+                                            "only the valid reply is committed"
+                                    else
+                                        Expect.equal (text "status" json) "error" body
+                                        let diagnostic = text "error" json |> nonNull
+
+                                        Expect.stringContains
+                                            diagnostic
+                                            "invalid structured output"
+                                            "structured failure"
+
+                                        Expect.stringContains
+                                            diagnostic
+                                            "answer"
+                                            "schema error names the invalid field"
+
+                                        Expect.stringContains errors diagnostic "stderr reports the failure"
+
+                                        Expect.isFalse
+                                            (fst (json.TryGetProperty "structured_output"))
+                                            "no structured result on failure"
+
+                                        Expect.isEmpty answers "invalid replies do not become assistant messages"
+                                })
+                }
+
+            testCaseTask "structured stream-json delivers the entire validated reply"
+            <| fun () ->
+                withHostDirectory (fun root data ->
+                    task {
+                        let prefix = "{\"answer\":\""
+
+                        let answer =
+                            prefix
+                            + String.replicate (4_095 - prefix.Length) "x"
+                            + "😀"
+                            + String.replicate 4_096 "y"
+                            + "\"}"
+
+                        use provider =
+                            new MockProviderServer(reply = (fun step -> if step = 1 then "invalid JSON" else answer))
+
+                        provider.Configure data
+                        use _host = stopBackgroundHostOnExit data root
+
+                        let! code, body, errors =
+                            command
+                                data
+                                root
+                                [
+                                    "-p"
+                                    "--output-format"
+                                    "stream-json"
+                                    "--json-schema"
+                                    answerSchema
+                                    "Answer."
+                                ]
+
+                        Expect.equal code 0 errors
+                        Expect.equal provider.RequestCount 2 "the Host corrected the first reply"
+
+                        let events =
+                            body.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map parse
+
+                        let streamed =
+                            events
+                            |> Array.filter (fun event -> TestJson.operation event = "session.delta")
+                            |> Array.map (text "text" >> nonNull)
+                            |> String.concat ""
+
+                        Expect.equal streamed answer "the stream carries only the full validated answer"
+                        Expect.equal (TestJson.operation (Array.last events)) "turn_finished" "the same turn settles"
                     })
 
             testCaseTask "print ends at its own receipt while another client queues work on the real Host"
@@ -1635,6 +2660,7 @@ let private printProcessTests =
                                     text = "other client's prompt"
                                     attachments = []
                                     context_only = false
+                                    json_schema = None
                                     admission = MessageAdmission.Default
                                     target = MessageTarget.Session sessionId
                                 }
@@ -1842,6 +2868,117 @@ let private printProcessTests =
                     })
         ]
 
+let private namedSessionProcessTests =
+    testCaseTask "named print Sessions fork through continue and resume without changing their sources"
+    <| fun () ->
+        withHostDirectory (fun root data ->
+            task {
+                let continueWork =
+                    Directory.CreateDirectory(Path.Combine(root, "continue")).FullName
+
+                use provider = new MockProviderServer()
+                provider.Configure data
+                use host = start data root [ "host" ]
+                use _shutdown = stopHostOnExit host
+                do! waitForHost host
+
+                let submit work arguments =
+                    task {
+                        let! code, body, errors =
+                            command data work ("-p" :: "--output-format" :: "json" :: arguments)
+
+                        Expect.equal code 0 errors
+                        let receipt = parse body
+                        return SessionId(nonNull (text "session_id" receipt)), nonNull (text "selector" receipt)
+                    }
+
+                let! resumeSource, resumeSelector =
+                    submit root [ "-n"; "Original resume"; "source resume" ]
+
+                let! continueSource, _ =
+                    submit continueWork [ "--name"; "Original continue"; "source continue" ]
+
+                use store = agentStore data
+
+                let session id =
+                    store.Session id
+                    |> Option.defaultWith (fun () -> failtestf "Missing Session %O" id)
+
+                for work, source, originalTitle, selection, title in
+                    [
+                        root, resumeSource, "Original resume", [ "--resume"; resumeSelector ], "Resume branch"
+                        continueWork, continueSource, "Original continue", [ "--continue" ], "Continue branch"
+                    ] do
+                    let history = store.Path source
+                    Expect.equal (session source).title (Some originalTitle) "print sets the Session title"
+                    let! fork, _ = submit work (selection @ [ "--fork"; "--name"; title; "fork prompt" ])
+
+                    Expect.notEqual fork source "the command targets a distinct Session"
+                    Expect.equal (session fork).title (Some title) "title is applied to the new Session"
+                    Expect.equal (store.Path source) history "the source's active path is unchanged"
+
+                    let forkHistory = store.Path fork
+                    Expect.hasLength forkHistory (history.Length + 2) "fork adds a user input and assistant reply"
+
+                    Expect.equal
+                        (forkHistory |> List.take history.Length |> List.map _.body)
+                        (history |> List.map _.body)
+                        "fork begins with the source conversation"
+
+                    match (List.last forkHistory).body with
+                    | MessageBody.Assistant turn ->
+                        Expect.equal turn.parts [ Part.Text "Mock reply: fork prompt" ] "the fork receives the reply"
+                    | body -> failtestf "Expected a fork reply, got %O" body
+            })
+
+let private rejectedForkProcessTest =
+    testCaseTask "headless admission refusal removes only the new fork"
+    <| fun () ->
+        withHostDirectory (fun root data ->
+            task {
+                use provider = new MockProviderServer()
+                provider.Configure data
+                use host = start data root [ "host" ]
+                use _shutdown = stopHostOnExit host
+                do! waitForHost host
+
+                let! code, body, errors =
+                    command data root [ "-p"; "--name"; "Original"; "--output-format"; "json"; "source" ]
+
+                Expect.equal code 0 errors
+                let receipt = parse body
+                let source = SessionId(nonNull (text "session_id" receipt))
+                let selector = nonNull (text "selector" receipt)
+                use store = agentStore data
+                let original = store.Session source
+                let history = store.Path source
+
+                let! code, body, errors =
+                    command
+                        data
+                        root
+                        [
+                            "-p"
+                            "--resume"
+                            selector
+                            "--fork"
+                            "--name"
+                            "Rejected fork"
+                            "--provider"
+                            "missing"
+                            "rejected prompt"
+                        ]
+
+                Expect.equal code 2 errors
+                Expect.stringContains errors "must name a configured provider" "the original host refusal is reported"
+                Expect.isEmpty body "the rejected prompt produces no reply"
+                Expect.equal (store.Sessions() |> List.map _.id) [ source ] "the new fork is gone"
+                Expect.equal (store.Session source) original "the source Session is unchanged"
+                Expect.equal (store.Path source) history "the source history is unchanged"
+
+                Expect.equal provider.RequestCount 1 "only the source reached the provider"
+            })
+
 let private suspendedRetirementTest =
     testCaseTask "host shutdown releases retired MCP mounts held by a suspended permission turn"
     <| fun () ->
@@ -2000,6 +3137,7 @@ let private forcedRetirementTest =
                                 model = "fixture"
                                 effort = None
                                 workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
@@ -2154,6 +3292,7 @@ let private reloadProcessTests =
                                             text = "setup"
                                             attachments = []
                                             context_only = true
+                                            json_schema = None
                                             admission = MessageAdmission.Default
                                             target = MessageTarget.Selector(selector, setup)
                                         }
@@ -2532,15 +3671,29 @@ let tests =
         [
             helperProcessTests
             cliTests
-            testList "print admission/unit" [ printAdmissionTests ]
+            testList "print admission/unit" [ printAdmissionTests; forkAdmissionTests ]
             printOutputTests
             printCancelGatingTests
             printProcessTests
+            testList "named Sessions/e2e" [ namedSessionProcessTests; rejectedForkProcessTest ]
             reloadProcessTests
             testList
                 "integration"
                 [
                     guideTest
+                    testCaseTask "host rejects unsupported options with host usage"
+                    <| fun () ->
+                        withHostDirectory (fun root data ->
+                            task {
+                                let! code, body, errors = command data root [ "host"; "--unknown" ]
+                                Expect.equal code 2 errors
+                                Expect.isEmpty body "no standard output"
+
+                                Expect.equal
+                                    errors
+                                    "galatea: Usage: galatea host [--background]\n"
+                                    "unsupported option"
+                            })
                     testCaseTask "worktree CLI lists every page and exits two after a Git removal failure"
                     <| fun () ->
                         withHostDirectory (fun root data ->
@@ -2733,6 +3886,14 @@ let tests =
                                                     "The background host exits once all clients leave and running work drains."
                                                     "help describes when the background host exits"
 
+                                                Expect.stringContains output "--add-dir <dir>" "read-write grant"
+                                                Expect.stringContains output "--add-dir-ro <dir>" "read-only grant"
+
+                                                Expect.stringContains
+                                                    output
+                                                    "the flags replace all extra directories"
+                                                    "headless continuation replacement is explicit"
+
                                             Expect.isFalse
                                                 (Directory.Exists data)
                                                 "help creates no configuration or store"
@@ -2784,6 +3945,77 @@ let tests =
                                     "commands leave the workdir untouched"
                             })
 
+                    testCaseTask "migrate reports a Session whose extra directory moves"
+                    <| fun () ->
+                        withHostDirectory (fun root data ->
+                            task {
+                                let primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName
+                                let oldPath = Directory.CreateDirectory(Path.Combine(root, "old")).FullName
+                                let newPath = Directory.CreateDirectory(Path.Combine(root, "new")).FullName
+
+                                do
+                                    use store = agentStore data
+
+                                    let settings: Settings =
+                                        {
+                                            providerProfile = None
+                                            instructions = None
+                                            model = "fixture"
+                                            effort = None
+                                            workspace = Workspace.Dir(primary, WorkspaceAccess.ReadWrite)
+                                            extraDirs =
+                                                [
+                                                    {
+                                                        path = oldPath
+                                                        access = WorkspaceAccess.ReadOnly
+                                                    }
+                                                ]
+                                            profile = None
+                                            rawPrompt = false
+                                            tools = Set.empty
+                                            mode = PermissionMode.Ask
+                                        }
+
+                                    store.CreateSession(
+                                        settings,
+                                        SessionLineage.Root(Some "relocated"),
+                                        None,
+                                        DateTimeOffset.UtcNow
+                                    )
+                                    |> Result.defaultWith failtest
+                                    |> ignore
+
+                                for flags, expectedPath in [ [ "--dry-run" ], oldPath; [], newPath ] do
+                                    let! code, output, errors =
+                                        command data root ([ "migrate"; oldPath; newPath ] @ flags)
+
+                                    Expect.equal code 0 errors
+                                    Expect.stringContains output "relocated" "identifies the Session"
+
+                                    Expect.stringContains
+                                        output
+                                        $"extra directory: {oldPath} -> {newPath}"
+                                        "reports the moved mount"
+
+                                    use store = agentStore data
+                                    let session = store.OpenRootSessions() |> List.exactlyOne
+
+                                    Expect.equal
+                                        session.settings.workspace
+                                        (Workspace.Dir(primary, WorkspaceAccess.ReadWrite))
+                                        "primary workspace is preserved"
+
+                                    Expect.equal
+                                        session.settings.extraDirs
+                                        [
+                                            {
+                                                path = expectedPath
+                                                access = WorkspaceAccess.ReadOnly
+                                            }
+                                        ]
+                                        "only live migration updates the directory"
+                            })
+
                     testCaseTask "CLI guidance identifies configuration failures before starting a host"
                     <| fun () ->
                         task {
@@ -2822,6 +4054,7 @@ let tests =
                         Fixtures.withDirectory "galatea-host-" (fun root ->
                             task {
                                 let data = Path.Combine(root, "not-created")
+                                let extra = Directory.CreateDirectory(Path.Combine(root, "extra")).FullName
 
                                 for arguments in
                                     [
@@ -2831,6 +4064,8 @@ let tests =
                                         [ "attach"; "saved" ]
                                         [ "-c" ]
                                         [ "-r"; "saved" ]
+                                        [ "--add-dir"; extra ]
+                                        [ "-w"; "--add-dir-ro"; "." ]
                                     ] do
                                     let! code, output, errors = commandWithInput data root arguments "prompt"
                                     Expect.equal code 2 "a terminal is required"
@@ -2842,6 +4077,18 @@ let tests =
                                         "print guidance"
 
                                     Expect.isFalse (Directory.Exists data) "a refused launch does not initialize data"
+
+                                let! code, output, errors = commandWithInput data root [ "--add-dir"; "." ] "prompt"
+
+                                Expect.equal
+                                    code
+                                    2
+                                    "an invalid extra directory is refused before checking for a terminal"
+
+                                Expect.isEmpty output "the diagnostic is on stderr"
+                                Expect.stringContains errors "duplicates the working directory" "directory diagnostic"
+
+                                Expect.isFalse (Directory.Exists data) "argument parsing does not initialize data"
                             })
 
                     testCaseTask "a foreground host is refused before store creation when the supervisor lock is held"
@@ -3692,6 +4939,7 @@ let tests =
                                                     root,
                                                     Galatea.Agent.WorkspaceAccess.ReadWrite
                                                 )
+                                            extraDirs = []
                                             profile = Some "editor"
                                             rawPrompt = true
                                             tools = Set.empty
@@ -3818,6 +5066,7 @@ let tests =
                                                     root,
                                                     Galatea.Agent.WorkspaceAccess.ReadWrite
                                                 )
+                                            extraDirs = []
                                             profile = None
                                             rawPrompt = false
                                             tools = Set.empty
@@ -3952,6 +5201,7 @@ let tests =
                                                     root,
                                                     Galatea.Agent.WorkspaceAccess.ReadWrite
                                                 )
+                                            extraDirs = []
                                             profile = None
                                             rawPrompt = false
                                             tools = Set.empty

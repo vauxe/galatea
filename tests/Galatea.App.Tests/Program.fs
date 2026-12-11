@@ -84,6 +84,7 @@ let private run argv =
                 HostConfigurationTests.tests
                 HookRunnerTests.tests
                 AgentDirectoryTests.tests
+                ProjectMemoryTests.tests
                 ProjectConfigurationTests.tests
                 ChatGptAuthTests.tests
                 ProviderAdapterTests.tests

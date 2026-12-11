@@ -157,7 +157,7 @@ module internal Maintenance =
 
         let subPairs =
             plan.sessions
-            |> List.map (fun session -> session.oldPath, session.newPath)
+            |> List.choose _.workspace
             |> List.filter (fun pair -> pair <> rootPair)
             |> List.distinct
             |> List.sortBy fst
@@ -188,21 +188,21 @@ module internal Maintenance =
                 | [] -> Ok(List.rev acc)
                 | (oldWorkspace, newWorkspace) :: rest ->
                     result {
-                        let! oldMemDir = AgentInstructions.resolveMemoryDirectory dataRoot oldWorkspace
-                        let oldMemFile = Path.Combine(oldMemDir, "MEMORY.md")
-                        let! exists = memoryFileExists "Source" oldMemDir oldMemFile
+                        let oldMemory = ProjectMemory.forBoundWorkspace dataRoot oldWorkspace
+                        let! oldMemDir = oldMemory.ResolveDirectory()
+                        let! exists = memoryFileExists "Source" oldMemDir oldMemory.Path
 
                         if not exists then
                             return! collect plannedTargets acc rest
                         else
-                            let! newMemDir = AgentInstructions.resolveMemoryDirectory dataRoot newWorkspace
-                            let newMemFile = Path.Combine(newMemDir, "MEMORY.md")
+                            let newMemory = ProjectMemory.forBoundWorkspace dataRoot newWorkspace
+                            let! newMemDir = newMemory.ResolveDirectory()
 
                             let! skip =
                                 if HostFilePath.samePath oldMemDir newMemDir || plannedTargets.Contains newMemDir then
                                     Ok true
                                 else
-                                    memoryFileExists "Destination" newMemDir newMemFile
+                                    memoryFileExists "Destination" newMemDir newMemory.Path
 
                             let status, targets =
                                 if skip then
@@ -214,8 +214,8 @@ module internal Maintenance =
                                 {
                                     oldWorkspace = oldWorkspace
                                     newWorkspace = newWorkspace
-                                    sourcePath = oldMemFile
-                                    targetPath = newMemFile
+                                    sourcePath = oldMemory.Path
+                                    targetPath = newMemory.Path
                                     status = status
                                 }
 
@@ -569,6 +569,10 @@ module internal Maintenance =
                 let migrateLocked () =
                     result {
                         let! dataRoot = HostFilePath.resolveRealPath directory
+                        let! worktreeRoot = WorktreeHost.root dataRoot
+
+                        let protectedDirectories =
+                            dataRoot :: worktreeRoot :: Galatea.App.Tools.Sandbox.reservedMountPaths
 
                         let migrateFiles plan commit =
                             result {
@@ -594,7 +598,8 @@ module internal Maintenance =
                                 newDirectory,
                                 dryRun,
                                 migrateFiles,
-                                cwd = cwd
+                                cwd = cwd,
+                                protectedDirectories = protectedDirectories
                             )
 
                         return

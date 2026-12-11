@@ -226,6 +226,7 @@ module internal HostBuiltIns =
                 let settings =
                     { resolved with
                         workspace = workspace
+                        extraDirs = []
                         mode = mode
                     }
 
@@ -238,7 +239,7 @@ module internal HostBuiltIns =
                     Set.intersectMany
                         [
                             host.catalog.Adapters parent |> names
-                            host.catalog.NewChildAdapters(settings) |> names
+                            host.catalog.NewChildAdapters settings |> names
                             parent.settings.tools
                             resolved.tools
                             defaultArg request.tools parent.settings.tools

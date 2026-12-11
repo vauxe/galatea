@@ -18,6 +18,7 @@ let private settingsFor workspace =
         profile = None
         rawPrompt = false
         workspace = workspace
+        extraDirs = []
         tools = Set.ofList [ "read"; "shell" ]
         mode = PermissionMode.Ask
     }

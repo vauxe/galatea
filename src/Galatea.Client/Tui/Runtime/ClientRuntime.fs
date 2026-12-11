@@ -61,6 +61,7 @@ module internal ClientRuntime =
             ?setupLaunch: SetupLaunch,
             ?renderCompanion: CompanionRenderRequest -> TerminalFrame.Image,
             ?loadInitialSession: bool,
+            ?initialSetup: SessionSetup,
             ?render: TerminalClientView.FrameInputs -> ClientSnapshot -> PreparedClientView,
             ?frameCommitted: UiFrameTiming * PresentedLayout -> unit
         ) as this =
@@ -82,7 +83,8 @@ module internal ClientRuntime =
         let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
         let mutable started = 0
 
-        let runExternalEditor = defaultArg runExternalEditor ClientExternalEditor.run
+        let editDraft = defaultArg runExternalEditor ClientExternalEditor.run
+        let dataDirectory = lazy (AgentDirectory.defaultPath ())
 
         let enqueue (token: CancellationToken) action =
             task {
@@ -131,12 +133,21 @@ module internal ClientRuntime =
             let initial =
                 { ClientState.create workdir selector with
                     setupLaunch = defaultArg setupLaunch SetupLaunch.Manual
+                    externalEditorAvailable = runExternalEditor.IsSome || ClientExternalEditor.available ()
                 }
 
-            if loadInitialSession then
-                ClientConversations.change selector (ConversationState.bind selector) initial
-            else
-                initial
+            match loadInitialSession, initialSetup with
+            | true, _ -> ClientConversations.change selector (ConversationState.bind selector) initial
+            | false, Some setup ->
+                let draft =
+                    { DraftSetup.empty with
+                        title = setup.title
+                        worktree = setup.worktree
+                        extraDirs = setup.extra_dirs
+                    }
+
+                ClientConversations.change selector (ConversationState.setup draft) initial
+            | false, None -> initial
 
         let mutable directorInput =
             let initial = state
@@ -440,6 +451,14 @@ module internal ClientRuntime =
 
                     Task.Run(Func<Task>(fun () -> finish () :> Task)) |> trackBackground
 
+        let suspendEditor edit finished =
+            this.Ui.Suspend(fun token ->
+                task {
+                    let! result = edit token
+                    return fun () -> post (finished result)
+                })
+            |> ignore
+
         let execute effect =
             match effect with
             | ClientEffect.Setup work ->
@@ -453,6 +472,20 @@ module internal ClientRuntime =
                     )
             | ClientEffect.ReadPathPicker(id, request) -> paths.Read(id, request)
             | ClientEffect.SearchPaths(id, directory, query, delayMs) -> paths.Search(id, directory, query, delayMs)
+            | ClientEffect.ResolveExtraDirectory(id, workdir, path, access) ->
+                let running =
+                    Task.Run<unit>(
+                        Func<Task<unit>>(fun () ->
+                            postAsync (
+                                ClientEvent.ExtraDirectoryResolved(
+                                    id,
+                                    LocalPaths.resolveExtraDirectory workdir path access
+                                )
+                            )),
+                        cancellation
+                    )
+
+                trackBackground running
             | ClientEffect.Send request ->
                 if not (transport.TrySend request) then
                     post (
@@ -522,12 +555,19 @@ module internal ClientRuntime =
                         | Ok() -> ()
                         | Error error -> act (ClientAction.Notice("Could not remove staged image. " + error.Message))
             | ClientEffect.OpenExternalEditor(target, version, text, extension) ->
-                this.Ui.Suspend(fun token ->
-                    task {
-                        let! result = runExternalEditor (text, extension) token
-                        return fun () -> post (ClientEvent.ExternalEditFinished(target, version, result))
-                    })
-                |> ignore
+                suspendEditor (editDraft (text, extension)) (fun result ->
+                    ClientEvent.ExternalEditFinished(target, version, result))
+            | ClientEffect.EditProjectMemory(target, workspace) ->
+                suspendEditor
+                    (fun token ->
+                        let memory =
+                            match workspace with
+                            | ProjectMemoryWorkspace.Draft path -> ProjectMemory.forWorkspace dataDirectory.Value path
+                            | ProjectMemoryWorkspace.Bound path ->
+                                ProjectMemory.forBoundWorkspace dataDirectory.Value path
+
+                        ClientExternalEditor.runProjectMemory runExternalEditor memory token)
+                    (fun result -> ClientEvent.ProjectMemoryEditFinished(target, result))
             | ClientEffect.Reconnect -> transport.Reconnect()
             | ClientEffect.FocusNext -> this.Ui.FocusNext()
             | ClientEffect.NotifyAttention message ->
@@ -869,7 +909,7 @@ module internal ClientRuntime =
         member _.Act action = act action
 
 module TerminalClient =
-    let internal runWithStartup setupServices setupLaunch preferencesPath workdir connect cancellation =
+    let internal runWithStartup setupServices setupLaunch preferencesPath workdir initialSetup connect cancellation =
         match TerminalDevice.console () with
         | Error problem -> Task.FromResult(Error problem)
         | Ok device ->
@@ -900,7 +940,8 @@ module TerminalClient =
                                     AvatarView.create,
                                     setupServices = setupServices,
                                     setupLaunch = setupLaunch,
-                                    loadInitialSession = session.IsSome
+                                    loadInitialSession = session.IsSome,
+                                    initialSetup = initialSetup
                                 )
                                 .Run(ignore, startup)
 

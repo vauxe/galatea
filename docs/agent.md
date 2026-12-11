@@ -9,7 +9,7 @@ See [Architecture](../ARCHITECTURE.md) for the design rationale behind these con
 | type | meaning |
 |---|---|
 | `Session` | ID, lineage (`Root` with optional selector, or single-level `Child` with its `Root` parent and initiating `origin` turn ID), title, `head` message ID, `Settings`, recorded spend, optional budget, `closed` flag, and `createdAt`. |
-| `Settings` | An App provider profile, optional `profile` name, `rawPrompt` flag, model, reasoning effort, `Workspace`, selected tool names, optional Session instructions, and `PermissionMode`. |
+| `Settings` | An App provider profile, optional `profile` name, `rawPrompt` flag, model, reasoning effort, `Workspace`, `extraDirs` (up to 16 additional `ReadOnly` or `ReadWrite` directories for root Sessions), selected tool names, optional Session instructions, and `PermissionMode`. |
 | `Workspace` | `None` (no directory, no file/shell tools), `Dir` (`path` and `ReadOnly` or `ReadWrite`), or `Worktree` (host-managed `WorktreeRef` with `id`, `repoRoot`, `path`, `baseCommit`, and `WorkspaceAccess`: `ReadWrite` for the exclusive owner or `ReadOnly` for a borrowed blind-review mount). |
 | `Message` | ID, Session ID, parent message ID, timestamp, and `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
@@ -27,10 +27,10 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens three unpooled SQLite connections to `<data>/agent/galatea.sqlite` in WAL mode. Scheduling reads and Session observation body reads use separate read-only connections. Writes use a read/write connection. Each connection uses a 10-second busy timeout and serializes its own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. Only an empty database with no user objects can be initialized at SQLite `user_version` 3. Opening an existing store checks its version (rejecting earlier and unknown future versions without modification), SQLite integrity, foreign keys and Session lineage before enabling WAL. It verifies that every child references an existing `Root` parent (`root_id = parent_id`) and every `group_members` row references an existing `Root` Session. If `galatea.sqlite` is absent while legacy `agent.sqlite` or `channels.sqlite` exists in the same store directory, opening fails rather than mixing legacy `sessions/` files with a new database.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. Only an empty database with no user objects can be initialized at SQLite `user_version` 4. Opening an existing store checks its version (rejecting earlier and unknown future versions without modification), SQLite integrity, foreign keys and Session lineage before enabling WAL. It verifies that every child references an existing `Root` parent (`root_id = parent_id`) and every `group_members` row references an existing `Root` Session. If `galatea.sqlite` is absent while legacy `agent.sqlite` or `channels.sqlite` exists in the same store directory, opening fails rather than mixing legacy `sessions/` files with a new database.
 
 ```sql
-sessions(id, parent_id, root_id, origin_turn_id, title, selector, head_id, settings, worktree_id, workspace_path, workspace_access, spent, budget, closed, auto_close, created_at, parent_reported_id, needs_recovery, last_activity_at, first_user_id, activated_tools)
+sessions(id, parent_id, root_id, origin_turn_id, title, selector, head_id, settings, worktree_id, workspace_path, workspace_access, extra_dirs, spent, budget, closed, auto_close, created_at, parent_reported_id, needs_recovery, last_activity_at, first_user_id, activated_tools)
 session_cleanup(id)
 messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)   -- UNIQUE(session_id, client_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
@@ -82,11 +82,11 @@ Recovery clears `needs_recovery` in the same transaction as its repairs. After t
 
 `Context.build` assembles a `ModelRequest` from the instruction prefix, offered tool specs (sorted by ordinal name), and the active path from `head` back to the latest `Summary`.
 
-The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory or tool selection changes, full compaction, rewind, and Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction preserves the prefix. Full compaction and host recovery rebuild it using the same stored text. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
+The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory, `extraDirs`, or tool selection changes, full compaction, rewind, and Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction and `memory` tool writes preserve the frozen prefix. Full compaction and host recovery rebuild it using the same stored text and latest project memory. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
 
 ### Context breakdown
 
-`Host.ContextBreakdown` inspects the active path with the same estimator used for compaction, accounting for the rendered instruction prefix and offered tool schemas. The usable window equals the model's context window minus reserved output, floored at zero.
+`Host.ContextBreakdown` inspects the active path with the same estimator used for compaction, accounting for the rendered instruction prefix and offered tool schemas. The usable window equals the model's context window minus reserved output (capped by known `maxInput`), floored at zero.
 
 When no microcompaction cutoff is pinned, the latest positive provider input count from a full, unpinned normal turn committed by this host can anchor the total estimate while that turn remains on the active path. The estimator adds the replayed assistant turn and any later messages. A host restart, binding or tool-catalog refresh, summary, rewind, or pinned cutoff clears that anchor so older full results are estimated structurally until a new unpinned turn establishes a fresh anchor. Category totals always approximate the active request, so rounding and anchoring can make their sum differ slightly from the overall estimate.
 
@@ -126,7 +126,7 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 3. **Budget check**: If the Session's or its root's spend has reached its budget, the host appends `Notice "The Session budget is spent."` and stops. Within a budgeted root subtree, charged provider operations (normal turns, compaction summaries, side questions, and permission classifier calls) serialize across Sessions sharing that root, and `agent_spawn`/`agent_send` fail fast once the budget is spent, so at most one admitted charged operation can overshoot. Unbudgeted roots remain concurrent.
 4. **Model step**: The host compacts if needed, streams the assistant turn, and publishes deltas.
 5. **Retry**: Unstarted errors marked retryable by the adapter (rate limits and outages by default) retry after jittered delays based on 1, 2, 4, 8, and 16 seconds (`0.75x`–`1.25x`, honoring the full `retryAfter` within the 60-second wait budget), publishing `Event.Retry`. A longer server cooldown stops automatic retries and the error includes the requested wait. Other errors append a notice and stop.
-6. **Commit turn**: Before persisting the assistant turn, the host classifies it as a call-free `Natural` completion, a `ToolUse` batch with calls, or an incomplete turn (including `OutputLimit`, `ContextLimit`, `Other`, `ToolUse` without calls, or `Natural` with calls). Incomplete turns retain generated text, visible reasoning, and usage, drop `calls` and opaque `native` replay data (rewriting a contradictory `Natural` stop to `Other`), append an error notice, and stop without executing tools or invoking `Stop` hooks. Token usage always charges the Session (and its root for child Sessions).
+6. **Commit turn**: Before persisting the assistant turn, the host classifies it as a call-free `Natural` completion, a `ToolUse` batch with calls, or an incomplete turn (including `OutputLimit`, `ContextLimit`, `Other`, `ToolUse` without calls, or `Natural` with calls). When a turn carries a `responseSchema` (`--json-schema`), live deltas are suppressed and a call-free `Natural` reply is validated against the local zero-reflection JSON Schema validator before commit; on mismatch and within budget, the host retries correction at most once via `Source.System "json-schema"` before failing the turn without committing invalid output. Incomplete turns retain generated text, visible reasoning, and usage, drop `calls` and opaque `native` replay data (rewriting a contradictory `Natural` stop to `Other`), append an error notice, and stop without executing tools or invoking `Stop` hooks (when `responseSchema` is set, an incomplete turn charges usage and appends its error notice without persisting partial non-JSON text as an assistant message). Token usage always charges the Session (and its root for child Sessions).
 7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, and MCP adapters share `maxTasks` host slots. Excess tasks queue as `Pending` and start in admission order when a slot opens. Only running leaf workers acquire a slot and a cancellation source. Built-in coordination (`agent_spawn`, `agent_send`, `agent_manage`, `task_stop`, `ask_user`, `group_post`, `group_read`), checklist (`todo`, executed inline in-process), and `session_query` tools bypass leaf slots so waiting parents cannot deadlock their children. Group posts (`group_post`) and private-child control mutations (`agent_manage`, `agent_send`) run sequentially in call order and defer later ordered mutations across open permission prompts.
 8. **Batch execution**: Consecutive concurrency-safe `Read`, `ReadWithoutWorkspace`, `Agent` (`agent_spawn`), and `Harness` calls run in a parallel batch; every other call (including `agent_send`, `agent_manage`, and `group_post`) gets its own sequential batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`shell` with `background: true`) return handles immediately. Within a parallel batch, the host admits up to `max(1, maxTasks)` leaf calls at a time and admits the next leaf as soon as one returns an inline reply or background handle. Built-in calls in the same batch bypass this limit. Each adapter in the final batch measures its own inline wait from the start of that batch, including time spent waiting for admission. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
@@ -169,7 +169,7 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, 
 |---|---|
 | `Read` | `read` |
 | `ReadWithoutWorkspace` | `web_fetch` |
-| `Edit` | `agent_manage` when applying a closed child's worktree |
+| `Edit` | `memory` (root writable workspace outside Plan), `agent_manage` when applying a closed child's worktree |
 | `Shell` | `shell` with an offline sandbox, network-enabled sandbox, or (root-only, when enabled) unsandboxed host command target |
 | `Agent` | `agent_spawn`, `agent_send`, `agent_manage` (`action: "apply"` evaluates `ToolKind.Edit` against the caller's writable target directory) |
 | `Harness` | `task_stop`, `ask_user`, [`todo`](#todo-checklist), [`session_query`](#session-query), `skill`, `tool_search`, `group_post`, `group_read` |
@@ -192,25 +192,25 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 
 1. Matching deny rule denies the call in every mode.
 2. In `Plan`, edits and shell targets outside the offline sandbox are denied. External tools always require approval.
-3. `Bypass` allows the call (except `todo` and `tool_search`, which still evaluate explicit ask rules).
+3. `Bypass` allows the call (except `todo` and `tool_search`, which still evaluate explicit ask rules, and read-only workspace/extra-dir edit boundaries).
 4. Matching ask rule prompts the user, except for `ask_user`.
 5. Matching allow rule allows the call.
 6. The mode default decides:
 
 | mode | default |
 |---|---|
-| `Auto` (default) | Allow harness and agent calls, offline sandboxed shell, in-scope reads, and in-scope worktree application. Classify other calls. |
+| `Auto` (default) | Allow harness and agent calls, offline sandboxed shell, in-scope reads (including `extraDirs`), and in-scope edits/worktree application. Classify other calls (including `memory` writes under `GALATEA_HOME`). |
 | `Ask` | Allow the same in-scope calls. Prompt directly for other calls. |
-| `Plan` | Allow in-scope reads, offline read-only shell, and agent and harness calls. Prompt for other calls. |
+| `Plan` | Allow in-scope reads, offline read-only shell, and agent and harness calls. Attenuate all `extraDirs` to read-only. Prompt for other calls. |
 | `Bypass` | Allow all calls that pass deny rules and the tool's own boundary. |
 
-In-scope reads include the workspace, Session storage, workspace memory, and authorized read-only managed worktrees (descendant checkouts and same-Group, same-repository peer checkouts for non-`None`, non-blind-review members). The host checks the destination directory when applying a managed worktree. Network-enabled shell commands, unsandboxed shell commands, and MCP calls are outside the automatic scope.
+In-scope reads include the workspace, `extraDirs` (subject to live path availability), Session storage, workspace memory (omitted for blind reviews), and authorized read-only managed worktrees (descendant checkouts and same-Group, same-repository peer checkouts for non-`None`, non-blind-review members). Read-only `extraDirs` remain denied for `Edit` even if nested under a writable parent directory or unavailable on disk. The host checks the destination directory when applying a managed worktree. Network-enabled shell commands, unsandboxed shell commands, `memory` writes under `GALATEA_HOME`, and MCP calls are outside the automatic scope.
 
 Plan Sessions expose a read-only tool catalog, refuse writable child delegation, and offer only one-time approval for external-tool prompts. A Session must finish or stop its current turn before switching to Plan, and mode changes refresh the cached instruction prefix. Background work already running keeps its original permissions, while background delegation re-checks the current mode before starting or messaging a writable child.
 
 Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.TaskChanged`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
 
-In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model. The classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network or runs unsandboxed as the host user. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
+In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model, and reads the latest `permissions.classifier_environment`, `classifier_allow`, and `classifier_block` guidance from the configuration snapshot. The classifier reviews the working directory, effective `extraDirs`, recent user requests, and the proposed action, including whether a command can use the network or runs unsandboxed as the host user. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
 
 For "always allow" answers, `Permissions.suggest` generates a URL rule as described above, an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for unsandboxed targets, ineligible commands or targets containing `*`.
 
@@ -224,7 +224,7 @@ For "always allow" answers, `Permissions.suggest` generates a URL rule as descri
 - **`tools`**: Optional tool allowlist intersected with the parent's selected tools and the capability-filtered child catalog.
 - **`auto_close`, `wait`**: `auto_close` defaults to `true` for non-owning workspaces (`none`, `readonly`, `readonly_worktree`) and `false` for writable `worktree` children (explicit booleans always override). Setting `wait: true` on `agent_spawn` or `agent_send` yields the parent turn once every call in the batch succeeds (suppressed during isolated print turns so `galatea -p` emits a visible reply).
 
-Permissions strictly attenuate on delegation, and delegation is strictly single-level: only `Root` Sessions (including `Root` members of a Group) can spawn, message, or manage private `Child` Sessions. `Child` Sessions can never join a Group, cannot spawn grandchildren, and never retain, receive, or execute `agent_spawn`, `agent_send`, `agent_manage`, MCP tools, `tool_search`, network-enabled or unsandboxed `shell`, or Group tools (`group_post`, `group_read`). `Workspace.None` Sessions receive neither file tools nor `shell`.
+Permissions strictly attenuate on delegation (`Plan > Ask > Auto > Bypass`), and delegation is strictly single-level: only `Root` Sessions (including `Root` members of a Group) can spawn, message, or manage private `Child` Sessions. `Child` Sessions never inherit parent `extraDirs`, can never join a Group, cannot spawn grandchildren, and never retain, receive, or execute `memory`, `agent_spawn`, `agent_send`, `agent_manage`, MCP tools, `tool_search`, network-enabled or unsandboxed `shell`, or Group tools (`group_post`, `group_read`). `Workspace.None` Sessions receive neither file tools nor `shell`.
 
 Round 1 (`agent_spawn`) and every follow-up round (`agent_send`) are symmetric. Whenever an open private child finishes a turn (natural reply, incomplete turn, or error/interrupt notice):
 
@@ -261,11 +261,11 @@ SELECT session_id, count(*) AS unfinished FROM tasks WHERE done = 0 GROUP BY ses
 
 `todo` accepts `{"items":[{"title":"...","status":"..."}]}` to atomically replace the active Session's checklist (pass `[]` to clear it). It accepts 0 to 12 items, each with a nonblank single-line `title` up to 200 UTF-8 bytes (no control characters or Unicode line/paragraph separators) and a `status` of `pending`, `in_progress`, `done`, `blocked`, or `skipped`. Unknown, duplicate, or malformed keys reject the call atomically without changing the list.
 
-`todo` is a `Harness` built-in available to root and child Sessions in all four modes including `Plan`, honoring explicit `ask` and `deny` rules (even in `Bypass`). It executes inline in-process without consuming leaf task slots, commits `Part.TodoList`, updates `messages.last_todo_id` on the branch so rewind, fork, and restart stay branch-consistent, and never alters the frozen instruction prefix.
+`todo` is a `Harness` built-in available to root and child Sessions in all modes including `Plan`, honoring explicit `ask` and `deny` rules (even in `Bypass`). It executes inline in-process without consuming leaf task slots, commits `Part.TodoList`, updates `messages.last_todo_id` on the branch so rewind, fork, and restart stay branch-consistent, and never alters the frozen instruction prefix.
 
 ## Questions
 
-`ask_user` accepts a `question` (up to 8,000 characters) and up to 6 `options` (up to 60 characters each); users can always answer freely. A matching deny rule blocks the call, while ask rules are bypassed so the question opens directly.
+`ask_user` accepts a `question` (up to 8,000 characters) and up to 6 `options` (up to 60 characters each); users can always answer freely. A matching deny rule blocks the call, and ask rules are otherwise bypassed so the question opens directly.
 
 The task enters `WaitingForAnswer`, and the Session parks once the other calls finish their normal batches. `Host.Respond` settles the call as `Returned "The user answered: …"`. The next request receives the answer as the original tool result. Crash recovery cancels open questions.
 

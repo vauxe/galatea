@@ -332,7 +332,7 @@ let tests =
                                 [
                                     ConfigurationSection.Permissions(
                                         Some
-                                            { ConfigForms.emptyPermissions with
+                                            { PermissionsDto.empty with
                                                 mode = Some expected
                                             }
                                     )
@@ -1422,7 +1422,7 @@ let tests =
                         let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
 
                         let permissions =
-                            { ConfigForms.emptyPermissions with
+                            { PermissionsDto.empty with
                                 mode = Some SessionPermissionMode.Bypass
                                 allow_unsandboxed = Some false
                                 deny = Some [ "file.write" ]

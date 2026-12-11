@@ -2624,6 +2624,79 @@ let private unitTests =
 
 let private existingTests = [ unitTests; integrationTests ]
 
+let private classifierConfig =
+    testList
+        "classifier configuration/unit"
+        [
+            testCase "omitted guidance stays empty and configured guidance is trimmed in order"
+            <| fun () ->
+                let legacy = Config.parse "{}" |> ok
+                Expect.equal legacy.permissions.classifier Galatea.Agent.ClassifierPolicy.empty "empty guidance"
+
+                let configured =
+                    Config.parse
+                        """{"permissions":{"classifier_environment":["  local fixtures  ","first\nsecond"],"classifier_allow":["inspect"],"classifier_block":[" mutate\t"]}}"""
+                    |> ok
+
+                Expect.equal
+                    configured.permissions.classifier.environment
+                    [ "local fixtures"; "first\nsecond" ]
+                    "environment order"
+
+                Expect.equal configured.permissions.classifier.allow [ "inspect" ] "allow guidance"
+                Expect.equal configured.permissions.classifier.block [ "mutate" ] "block guidance"
+
+            testCase "each guidance list enforces entry count, text validity and UTF-8 byte length"
+            <| fun () ->
+                let config = (Config.parse "{}" |> ok).document
+                let basePermissions = PermissionsDto.empty
+                let maxText = String('界', 341) + "x"
+
+                for name, field in
+                    [
+                        "classifier_environment",
+                        fun entries ->
+                            { basePermissions with
+                                classifier_environment = Some entries
+                            }
+                        "classifier_allow",
+                        fun entries ->
+                            { basePermissions with
+                                classifier_allow = Some entries
+                            }
+                        "classifier_block",
+                        fun entries ->
+                            { basePermissions with
+                                classifier_block = Some entries
+                            }
+                    ] do
+                    let validate entries =
+                        Config.validate
+                            { config with
+                                permissions = Some(field entries)
+                            }
+
+                    Expect.isOk (validate (List.replicate 64 maxText)) "64 entries of 1024 UTF-8 bytes"
+
+                    for entries, path, reason in
+                        [
+                            List.replicate 65 "value", "", "at most 64 entries"
+                            [ " \t " ], "[0]", "must be non-blank"
+                            [ "valid"; "NUL\u0000value" ], "[1]", "no NUL characters"
+                            [ String([| char 0xD800 |]) ], "[0]", "valid UTF-8 text"
+                            [ maxText + "x" ], "[0]", "at most 1024 UTF-8 bytes"
+                        ] do
+                        match validate entries with
+                        | Ok _ -> failtestf "Accepted invalid %s" name
+                        | Error error ->
+                            Expect.stringContains error ("$.permissions." + name + path) "path identifies the bad input"
+                            Expect.stringContains error reason "validation explains the refusal"
+
+                Expect.isError
+                    (Config.parse """{"permissions":{"classifier_environment":["\uD800"]}}""")
+                    "wire decoding rejects an unpaired surrogate"
+        ]
+
 
 let private reasoningSummaryConfig =
     testList
@@ -2643,6 +2716,7 @@ let private reasoningSummaryConfig =
                     {
                         providerProfile = profile
                         workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                        extraDirs = []
                         profile = None
                         rawPrompt = false
                         model = "m"
@@ -2675,6 +2749,7 @@ let private reasoningSummaryConfig =
                     {
                         providerProfile = profile
                         workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                        extraDirs = []
                         profile = None
                         rawPrompt = false
                         model = "m"
@@ -2945,4 +3020,9 @@ let tests =
     testList
         "client settings"
         (existingTests
-         @ [ reasoningSummaryConfig; presentationTests; panelInteractionTests ])
+         @ [
+             classifierConfig
+             reasoningSummaryConfig
+             presentationTests
+             panelInteractionTests
+         ])

@@ -46,6 +46,7 @@ let private message id selector workdir (model: string option) =
                 text = "saved context"
                 attachments = []
                 context_only = true
+                json_schema = None
                 admission = MessageAdmission.Default
             }
     )
@@ -376,6 +377,7 @@ let tests =
                                 text = "hello"
                                 attachments = []
                                 context_only = false
+                                json_schema = None
                                 admission = MessageAdmission.RequireIdle None
                             }
 

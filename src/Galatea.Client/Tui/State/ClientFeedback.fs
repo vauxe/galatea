@@ -30,6 +30,8 @@ type ClientOperation =
     | Copy
     | ClipboardImage
     | ExternalEditor
+    | ProjectMemory
+    | ExtraDirectories
     | Budget
     | Binding
     | Shell

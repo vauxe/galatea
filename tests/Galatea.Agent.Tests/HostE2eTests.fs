@@ -2328,6 +2328,90 @@ let tests =
                     Expect.equal answer (Ok(Verdict.Allow, (turn "ALLOW" []).usage)) "classifier verdict and usage"
                 }
 
+            testCaseTask "Auto classifier appends only configured guidance to the baseline"
+            <| fun () ->
+                task {
+                    let request =
+                        {
+                            settings = settings PermissionMode.Auto
+                            userMessages = [ "request text" ]
+                            call = call "review" "probe" "action text"
+                            subject =
+                                {
+                                    kind = ToolKind.External
+                                    tool = "probe"
+                                    target = Target.Nothing
+                                }
+                        }
+
+                    for policy, expectedSections in
+                        [
+                            ClassifierPolicy.empty, []
+                            { ClassifierPolicy.empty with
+                                environment = [ "environment entry" ]
+                            },
+                            [ "Classifier environment:\n- environment entry" ]
+                            {
+                                allow = [ "allow entry" ]
+                                block = [ "block entry" ]
+                                environment = []
+                            },
+                            [
+                                "Classifier allow guidance:\n- allow entry"
+                                "Classifier block guidance:\n- block entry"
+                            ]
+                        ] do
+                        let model _ =
+                            {
+                                stream =
+                                    fun review _ _ ->
+                                        if expectedSections.IsEmpty then
+                                            Expect.equal
+                                                review.instructions
+                                                AutoClassifier.instructions
+                                                "empty baseline stays exact"
+                                        else
+                                            let expectedEnd = String.concat "\n" expectedSections
+
+                                            Expect.isTrue
+                                                (review.instructions.StartsWith(
+                                                    AutoClassifier.instructions,
+                                                    StringComparison.Ordinal
+                                                ))
+                                                "baseline precedes guidance"
+
+                                            Expect.isTrue
+                                                (review.instructions.EndsWith(expectedEnd, StringComparison.Ordinal))
+                                                "nonempty sections retain their order"
+
+                                            Expect.stringContains
+                                                review.instructions
+                                                "Block guidance takes precedence over allow guidance"
+                                                "block precedence"
+
+                                            Expect.stringContains
+                                                review.instructions
+                                                "within the safety requirements above"
+                                                "built-in safety precedence"
+
+                                        Expect.isFalse
+                                            (review.instructions.Contains "request text")
+                                            "user message stays out of guidance"
+
+                                        Expect.isFalse
+                                            (review.instructions.Contains "action text")
+                                            "action stays out of guidance"
+
+                                        Expect.isEmpty review.tools "the classifier cannot call tools"
+                                        Task.FromResult(Ok(turn "ALLOW\nBLOCK: contradictory" []))
+                            }
+
+                        let! classified =
+                            AutoClassifier.ofModelWithPolicy policy model request CancellationToken.None
+
+                        Expect.equal classified (Ok(Verdict.Block, (turn "" []).usage)) "extra verdict text blocks"
+                }
+
             testCaseTask "host-scope classification requires a complete exact verdict and warns in trusted instructions"
             <| fun () ->
                 task {
@@ -2385,7 +2469,14 @@ let tests =
                                         Task.FromResult(Ok reply)
                             }
 
-                        let! verdict = AutoClassifier.ofModel model request CancellationToken.None
+                        let policy =
+                            { ClassifierPolicy.empty with
+                                allow = [ "Prefer local inspection when requested." ]
+                            }
+
+                        let! verdict =
+                            AutoClassifier.ofModelWithPolicy policy model request CancellationToken.None
+
                         Expect.equal verdict (Ok(expected, reply.usage)) "verdict"
                 }
 

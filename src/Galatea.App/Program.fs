@@ -171,12 +171,12 @@ let private finish (outcome: Result<unit, string>) =
         2
 
 /// Opens the terminal client on the selected Session in the background host, starting it if needed.
-let private attachTerminal setupLaunch selection =
+let private attachTerminal setupLaunch (selection: SessionSelection) (initialSetup: SessionSetup) =
     let directory = AgentDirectory.defaultPath ()
 
     let workdir =
-        match selection with
-        | SessionSelection.ContinueWorkdir path -> path.value
+        match initialSetup.workdir |> Option.orElse selection.continuationDirectory with
+        | Some path -> path.value
         | _ -> Directory.GetCurrentDirectory()
 
     let connect () =
@@ -194,16 +194,17 @@ let private attachTerminal setupLaunch selection =
         setupLaunch
         (Path.Combine(directory, "tui.json"))
         workdir
+        initialSetup
         connect
         CancellationToken.None
     |> _.GetAwaiter().GetResult()
     |> finish
 
 let private print options =
-    withShutdown (fun cancellation ->
-        let output = PrintClient.RunOutput(options.format, Console.Out)
+    let output = PrintClient.RunOutput(options.format, Console.Out)
 
-        let execution =
+    let outcome =
+        withShutdown (fun cancellation ->
             task {
                 try
                     use input =
@@ -223,10 +224,10 @@ let private print options =
                 with :? OperationCanceledException when cancellation.IsCancellationRequested ->
                     return Error "The headless turn was interrupted."
             }
+            |> _.GetAwaiter().GetResult())
 
-        let outcome = execution.GetAwaiter().GetResult()
-        output.Finish outcome
-        finish outcome)
+    output.Finish outcome
+    finish outcome
 
 let private printHostStatus (status: HostStatusSnapshot) =
     let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
@@ -490,23 +491,54 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "                          The background host exits once all clients leave and running work drains."
 
-    output.WriteLine
-        "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."
+    output.WriteLine "  galatea attach [session]  Open an existing Session by selector or start a new Session."
 
     output.WriteLine
         "  galatea setup           Open a new conversation with the setup wizard for a provider, model, and companion."
 
     output.WriteLine "  galatea -c, --continue   Attach to the most recent open root Session in the working directory."
     output.WriteLine "  galatea -r, --resume <selector>  Attach to a specific Session."
+    output.WriteLine "    --fork              Copy the Session selected by --continue or --resume into a new Session."
+    output.WriteLine "    -n, --name <title>  Name a new Session or fork."
+    output.WriteLine "  galatea -w, --worktree   Open a new draft for a managed Git worktree."
+    output.WriteLine "    --add-dir <dir>       Add a read-write directory."
+    output.WriteLine "    --add-dir-ro <dir>    Add a read-only directory."
+
+    output.WriteLine
+        $"    Use these repeatable flags for a new interactive or headless Session, including with --worktree. Limit {ClientLimits.maxExtraDirs} total."
+
+    output.WriteLine
+        "    Relative paths use the launch directory. With headless --continue or --resume, the flags replace all extra directories. Omit both flags to keep the saved directories."
+
     output.WriteLine "  galatea -p, --print [prompt]  Run one turn on the shared host. Reads redirected UTF-8 input."
 
     output.WriteLine
         "    --output-format text|json|stream-json  Print text (default), one result, or wire notifications."
 
+    output.WriteLine "    --json-schema <json>  Require the final assistant reply to match this JSON Schema."
+    output.WriteLine "                          JSON output includes the validated value as structured_output."
+
     output.WriteLine "    --continue or --resume <selector>       Use an existing Session for this turn."
     output.WriteLine "    --workdir <dir>  Override the working directory or the directory searched by --continue."
+
+    output.WriteLine
+        "    --worktree      Create a managed Git worktree for a new Session. Requires starting without -c or -r."
+
     output.WriteLine "    --provider <name>  --model <id>  --effort <level>"
+
     output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
+
+    output.WriteLine "    --profile <name>  Use a saved profile for the new Session."
+
+    output.WriteLine "    --system-prompt <text>  Replace the system prompt for the new Session."
+
+    output.WriteLine "    --append-system-prompt <text>  Add instructions to the standard prompt for the new Session."
+
+    output.WriteLine "    Use --system-prompt=<text> or --append-system-prompt=<text> if the text starts with a dash."
+
+    output.WriteLine
+        "    --tools <names>  Restrict tools to a comma-separated list. Pass an empty string to disable all tools."
+
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
     output.WriteLine "  galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]  Apply a sealed checkout."
     output.WriteLine "  galatea worktrees [list] [--json]  Inspect managed checkouts."
@@ -522,8 +554,7 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "  galatea stop [session]  Stop a Session's running work, or stop the background host and all its work."
 
-    output.WriteLine
-        "  galatea host            Run the host in this terminal instead of the background. Ctrl+C stops it."
+    output.WriteLine "  galatea host [--background]  Run the shared host. Ctrl+C stops a foreground host."
 
     output.WriteLine "  galatea backup <destination>  Back up the store while no host runs."
     output.WriteLine "  galatea restore <source>      Restore into a new GALATEA_HOME directory that does not exist."
@@ -553,6 +584,17 @@ let private usage (output: TextWriter) =
     output.WriteLine "Use galatea -p for non-interactive runs."
 
 let private printMigration directory (report: WorkspaceMigrationReport) =
+    let printSessionMoves () =
+        for session in report.sessions do
+            let identity =
+                Galatea.Agent.StoreMigration.formatSessionIdentity session.id session.selector
+
+            for oldPath, newPath in Option.toList session.workspace do
+                Console.WriteLine($"    {identity}: {oldPath} -> {newPath}")
+
+            for oldPath, newPath in session.remappedExtraDirs do
+                Console.WriteLine($"    {identity} extra directory: {oldPath} -> {newPath}")
+
     if report.dryRun then
         if report.sessions.IsEmpty && report.memory.IsEmpty then
             Console.WriteLine($"Dry run: no Sessions or workspace memory matched {report.oldDirectory}.")
@@ -562,12 +604,7 @@ let private printMigration directory (report: WorkspaceMigrationReport) =
             )
 
             Console.WriteLine($"  Sessions to update: {report.sessions.Length}")
-
-            for session in report.sessions do
-                let identity =
-                    Galatea.Agent.StoreMigration.formatSessionIdentity session.id session.selector
-
-                Console.WriteLine($"    {identity}: {session.oldPath} -> {session.newPath}")
+            printSessionMoves ()
 
             for entry in report.memory do
                 match entry.status with
@@ -584,6 +621,7 @@ let private printMigration directory (report: WorkspaceMigrationReport) =
     else
         Console.WriteLine($"Migrated workspace paths from {report.oldDirectory} to {report.newDirectory}.")
         Console.WriteLine($"  Updated {report.sessions.Length} Session(s).")
+        printSessionMoves ()
 
         for entry in report.memory do
             match entry.status with
@@ -603,11 +641,11 @@ let private printMigration directory (report: WorkspaceMigrationReport) =
             Console.WriteLine($"  permissions.{reminder.section}: {reminder.rule}")
 
 let private run arguments =
-    let attach setupLaunch selection =
+    let attach setupLaunch selection initialSetup =
         if Console.IsInputRedirected || Console.IsOutputRedirected then
             finish (Error "Use galatea -p for non-interactive runs.")
         else
-            attachTerminal setupLaunch selection
+            attachTerminal setupLaunch selection initialSetup
 
     match CliArgs.command arguments with
     | Error detail -> finish (Error detail)
@@ -617,9 +655,9 @@ let private run arguments =
     | Ok CliInvocation.Usage ->
         usage Console.Error
         1
-    | Ok CliInvocation.Open -> attach SetupLaunch.WhenUnconfigured SessionSelection.New
-    | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New
-    | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection
+    | Ok(CliInvocation.Open setup) -> attach SetupLaunch.WhenUnconfigured SessionSelection.New setup
+    | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New SessionSetup.empty
+    | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection SessionSetup.empty
     | Ok(CliInvocation.Print options) -> print options
     | Ok(CliInvocation.Auth(action, path)) -> AuthCommands.run action path |> finish
     | Ok(CliInvocation.Backup destination) ->

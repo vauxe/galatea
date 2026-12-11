@@ -284,6 +284,24 @@ module Change =
         | Change.Clear -> Some None
         | Change.Set value -> Some(Some value)
 
+[<RequireQualifiedAccess>]
+type SnapshotAccess =
+    | ReadOnly
+    | ReadWrite
+
+    member this.key =
+        match this with
+        | SnapshotAccess.ReadOnly -> "read_only"
+        | SnapshotAccess.ReadWrite -> "read_write"
+
+type WorkspaceAccessDto = SnapshotAccess
+
+type ExtraDirDto =
+    {
+        path: AbsolutePath
+        access: WorkspaceAccessDto
+    }
+
 type BindingRequest =
     {
         provider: string option
@@ -292,6 +310,7 @@ type BindingRequest =
         workdir: AbsolutePath option
         tools: string list option
         permission_mode: SessionPermissionMode option
+        extra_dirs: ExtraDirDto list option
     }
 
 module BindingRequest =
@@ -303,6 +322,7 @@ module BindingRequest =
             workdir = None
             tools = None
             permission_mode = None
+            extra_dirs = None
         }
 
 type IdleOverrides =

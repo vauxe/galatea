@@ -369,6 +369,17 @@ module internal ProviderJson =
                 let choices = field "anyOf" value
                 let enum = field "enum" value
                 let constant = field "const" value
+                let items = nonNullField "items" value
+
+                let hasType name =
+                    match types with
+                    | Some kinds when kinds.ValueKind = JsonValueKind.Array ->
+                        kinds.EnumerateArray()
+                        |> Seq.exists (fun kind -> StrictJson.text kind = Some name)
+                    | Some kind -> StrictJson.text kind = Some name
+                    | None -> false
+
+                let objectType = hasType "object"
 
                 let objectDepth =
                     if fields |> Option.exists (fun fields -> fields.ValueKind = JsonValueKind.Object) then
@@ -378,7 +389,7 @@ module internal ProviderJson =
 
                 let objects =
                     match fields with
-                    | Some fields when fields.ValueKind = JsonValueKind.Object ->
+                    | Some fields when fields.ValueKind = JsonValueKind.Object && (messages || objectType) ->
                         let required =
                             match nonNullField "required" value with
                             | None -> Some Set.empty
@@ -410,16 +421,12 @@ module internal ProviderJson =
                                 countProperty required property.Name
                                 visit objectDepth property.Value)
                         | _ -> false
-                    | _ ->
-                        peekText "type" value <> Some "object"
-                        && match types with
-                           | Some kinds when kinds.ValueKind = JsonValueKind.Array ->
-                               kinds.EnumerateArray()
-                               |> Seq.forall (fun kind -> StrictJson.text kind <> Some "object")
-                           | _ -> true
+                    | Some _ when not messages -> false
+                    | _ -> not objectType
 
                 let valid =
                     objects
+                    && (messages || types.IsSome || choices.IsSome || enum.IsSome || constant.IsSome)
                     && (not messages || choices.IsNone || (types.IsNone && fields.IsNone))
                     && arrayForAll (visit objectDepth) choices
                     && (value.EnumerateObject()
@@ -437,7 +444,8 @@ module internal ProviderJson =
                     && (not messages
                         || (nonNullField "minItems" value
                             |> Option.forall (fun item -> let raw = item.GetRawText() in raw = "0" || raw = "1")))
-                    && (nonNullField "items" value |> Option.forall (visit objectDepth))
+                    && (messages || not (hasType "array") || items.IsSome)
+                    && (items |> Option.forall (visit objectDepth))
 
                 if not valid then
                     false
@@ -465,7 +473,7 @@ module internal ProviderJson =
         if
             schema.ValueKind = JsonValueKind.Object
             && peekText "type" schema = Some "object"
-            && (nonNullField "anyOf" schema).IsNone
+            && (field "anyOf" schema).IsNone
             && visit 0 schema
             && (messages || (properties <= 5000 && enumValues <= 1000 && characters <= 120000))
         then

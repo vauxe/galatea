@@ -808,6 +808,38 @@ let tests =
                         let _, effects = act ClientAction.TogglePlanMode plan
                         Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
 
+                    testCase "/plan uses configured Ask when no previous mode is remembered"
+                    <| fun () ->
+                        let settings =
+                            { SettingsFixtures.defaults with
+                                config.permissions =
+                                    Some
+                                        { PermissionsDto.empty with
+                                            mode = Some SessionPermissionMode.Ask
+                                        }
+                            }
+
+                        let plan =
+                            ClientState.create "/tmp" "main"
+                            |> QueryResponseFixtures.configured settings
+                            |> ClientConversations.change
+                                "main"
+                                (ConversationState.setup
+                                    { DraftSetup.empty with
+                                        permissionMode = Some SessionPermissionMode.Plan
+                                    })
+
+                        Expect.isNone (ClientState.conversation plan).previousPermissionMode "no previous mode"
+
+                        let restored, _ = act ClientAction.TogglePlanMode plan
+
+                        Expect.equal
+                            (ClientState.permissionMode None restored)
+                            SessionPermissionMode.Ask
+                            "configured mode"
+
+                        Expect.equal restored.feedback.transient (Some "Permission mode: ask.") "feedback"
+
                     testCase "/plan exits an explicit or configured Bypass through Auto"
                     <| fun () ->
                         let receive snapshot state =
@@ -2300,6 +2332,7 @@ let tests =
                                                                         attachments = []
                                                                         admission = MessageAdmission.Default
                                                                         context_only = false
+                                                                        json_schema = None
                                                                     }
 
                                                             let! awaited15 = client.Send(request, timeout.Token)

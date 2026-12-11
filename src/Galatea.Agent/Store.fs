@@ -208,11 +208,16 @@ module internal StoreInspection =
                      | name, [ ("index", sql) ] -> Some(name, sql, baseline.ContainsKey name)
                      | _ -> None)
 
-             tableColumns tx, indexes, foreignKeys tx)
+             tableColumns tx, indexes, foreignKeys tx, baseline["sessions"])
 
     let validateExisting transaction =
-        let requiredColumns, indexes, requiredForeignKeys = requiredSchema.Value
+        let requiredColumns, indexes, requiredForeignKeys, sessionsDefinition =
+            requiredSchema.Value
+
         let objects = schemaObjects transaction
+
+        if objects.TryFind "sessions" <> Some sessionsDefinition then
+            raise (InvalidDataException $"The database has an incompatible v{schemaVersion} sessions table definition.")
 
         for name, sql, required in indexes do
             match objects.TryFind name with
@@ -246,9 +251,15 @@ module internal StoreInspection =
             while rows.Read() do
                 decode rows
 
+        let liveWorktreePaths = lazy StoreWorktrees.livePaths transaction
+
         scan $"SELECT {sessionColumns}, last_activity_at, needs_recovery FROM sessions" (fun rows ->
             let session = readSession rows
             ofUnix (rows.GetInt64 sessionColumnCount) |> ignore
+
+            if not session.closed && not (List.isEmpty session.settings.extraDirs) then
+                StoreWorktrees.checkStoredExtraDirs liveWorktreePaths.Value session.settings.extraDirs
+                |> Result.defaultWith (fun reason -> raise (InvalidDataException reason))
 
             if rows.GetBoolean(sessionColumnCount + 1) then
                 recoveryPlan transaction session (fun _ _ -> ())
@@ -383,6 +394,12 @@ type Store
             true
         )
 
+        connection.CreateFunction(
+            "workspace_protects_overlap",
+            Func<string, string, bool>(fun directory path -> StoreWorktrees.protectsOverlap directory path),
+            true
+        )
+
         let contains (needle: string) =
             function
             | Null -> false
@@ -462,10 +479,12 @@ type Store
     let updateSettings transaction (SessionId id) (next: Settings) (budget: int64 option) =
         execute
             transaction
-            "UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory, workspace_access=@access, budget=coalesce(@budget,budget) WHERE id=@id;"
+            """UPDATE sessions SET settings=@settings, worktree_id=@worktree, workspace_path=@directory,
+                      workspace_access=@access, extra_dirs=@extraDirs, budget=coalesce(@budget,budget) WHERE id=@id;"""
             (workspaceParameters next.workspace
              @ [
                  "@settings", box (StoreJson.encodeSettings next)
+                 "@extraDirs", box (StoreJson.encodeExtraDirs next.extraDirs)
                  "@budget", optional budget
                  "@id", box id
              ])
@@ -511,10 +530,19 @@ type Store
                 || (Workspace.worktreeRef next.workspace).IsSome)
         then
             Error "Child Sessions and managed worktrees are bound to their original workspace."
-        elif next.workspace <> current.settings.workspace then
-            StoreWorktrees.checkDirectory tx next.workspace |> Result.map (fun () -> next)
         else
-            Ok next
+            validateExtraDirs ExtraDir.validate current.parent next.workspace next.extraDirs
+            |> Result.bind (fun () ->
+                if next.workspace <> current.settings.workspace then
+                    StoreWorktrees.checkDirectory tx next.workspace
+                else
+                    Ok())
+            |> Result.bind (fun () ->
+                if next.extraDirs <> current.settings.extraDirs then
+                    StoreWorktrees.checkExtraDirs tx next.extraDirs
+                else
+                    Ok())
+            |> Result.map (fun () -> next)
 
     let reviewMount tx (reader: Session) id =
         StoreWorktrees.get tx id
@@ -941,7 +969,7 @@ type Store
                     ]
                 |> ignore)
 
-    member internal _.Bind(session, change: Settings -> Settings) =
+    member internal _.Bind(session, change: Settings -> Settings, ?requiresIdle: bool) =
         writeResult (fun transaction ->
             match sessionIn transaction session with
             | None -> Error "The Session does not exist."
@@ -951,6 +979,12 @@ type Store
                 |> validateBinding transaction current
                 |> Result.bind (fun next ->
                     if
+                        (defaultArg requiresIdle false || next.extraDirs <> current.settings.extraDirs)
+                        && (hasQueuedIn transaction session false || hasUnfinishedIn transaction session)
+                    then
+                        Error
+                            "The Session is busy. Wait for queued input and unfinished tasks before changing extra directories."
+                    elif
                         next.workspace <> current.settings.workspace
                         && (unfinishedTasksIn transaction session
                             |> List.exists (fun task ->
@@ -1085,7 +1119,7 @@ type Store
                     else
                         Ok(queueMessage transaction session 1L client None body now))
 
-    member internal _.QueueWhenIdle(session, body, now, client: ClientRequest, binding, budget, busy) =
+    member internal _.QueueWhenIdle(session, body, now, client: ClientRequest, binding, validate, budget, busy) =
         writeResult (fun transaction ->
             match replayReceipt transaction session client with
             | Ok(Some existing) -> Ok(existing, None)
@@ -1107,17 +1141,19 @@ type Store
                         | Some change -> change current.settings |> Result.bind (validateBinding transaction current)
 
                     settings
-                    |> Result.map (fun next ->
-                        if next <> current.settings || budget <> None then
-                            updateSettings transaction session next budget
+                    |> Result.bind (fun next ->
+                        validate ()
+                        |> Result.map (fun () ->
+                            if next <> current.settings || budget <> None then
+                                updateSettings transaction session next budget
 
-                        let attached =
-                            match body with
-                            | MessageBody.Input(Source.User, _) -> true
-                            | _ -> false
+                            let attached =
+                                match body with
+                                | MessageBody.Input(Source.User, _) -> true
+                                | _ -> false
 
-                        admitClientInput transaction session current.head attached client body now,
-                        Some(current, next)))
+                            admitClientInput transaction session current.head attached client body now,
+                            Some(current, next))))
 
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =

@@ -63,12 +63,12 @@ module StoreWorktreeExtensions =
                 let overlaps =
                     hasRow
                         tx
-                        """SELECT 1 FROM sessions WHERE closed=0 AND workspace_access='read_write'
+                        """SELECT 1 FROM sessions WHERE closed=0 AND workspace_path IS NOT NULL
                            AND workspace_overlaps(workspace_path,@path) LIMIT 1"""
                         [ "@path", box wt.path ]
 
                 if overlaps then
-                    Error "A writable directory overlaps the managed worktree."
+                    Error "An open Session directory overlaps the managed worktree."
                 else
                     StoreWorktrees.register tx wt None now)
 
@@ -147,7 +147,9 @@ module StoreWorktreeExtensions =
                 match StoreWorktrees.get tx id with
                 | Some wt when
                     wt.ownerSession.IsNone
-                    && wt.state <> WorktreeState.Reclaimed
+                    && (wt.state = WorktreeState.Creating
+                        || wt.state = WorktreeState.Active
+                        || wt.state = WorktreeState.Sealed)
                     && not (StoreWorktrees.hasOpenWorktreeBorrowers tx id Set.empty)
                     ->
                     StoreWorktrees.change tx id wt.state WorktreeState.ReclaimPending None now

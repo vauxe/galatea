@@ -39,6 +39,7 @@ let private keyFileTests =
                                 effort = None
                                 workspace =
                                     Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
@@ -176,6 +177,81 @@ let private keyFileTests =
                     Expect.isFalse (readiness ()).credential_present "permission changes invalidate readiness")
         ]
 
+let private mcpHttpTests =
+    let parse fields =
+        Config.parse ("{\"mcp\":[{\"prefix\":\"remote\"," + fields + "}]}")
+
+    let secure fields =
+        parse ("\"url\":\"https://example.test/mcp\"," + fields)
+
+    let refuses field verdict =
+        match verdict with
+        | Error reason -> Expect.stringContains reason field "config error points to the invalid field"
+        | Ok _ -> failtestf "Accepted invalid MCP config at %s." field
+
+    testList
+        "HTTP MCP settings"
+        [
+            testCase "protects environment references from shell inheritance"
+            <| fun () ->
+                let raw =
+                    """{"mcp":[{"prefix":"remote","url":"https://example.test/mcp","headers":[{"name":"X-Api-Key","env":"http_key"},{"name":"X-Client","value":"Galatea"}]},{"prefix":"static","url":"https://another.test/mcp","auth":{"env":"legacy_token"}}]}"""
+
+                let config = Config.parse raw |> ok
+
+                Expect.equal (Config.secretEnvironment config) (set [ "HTTP_KEY"; "LEGACY_TOKEN" ]) "secret names"
+
+                Expect.isOk
+                    (secure """"headers":[{"name":"Authorization","value":"Bearer fixture"}]""")
+                    "a custom Authorization header is available without an auth mode"
+
+            testCase "validates custom header limits and prevents conflicts with transport headers"
+            <| fun () ->
+                for name in
+                    [
+                        "Host"
+                        "Content-Length"
+                        "Transfer-Encoding"
+                        "Connection"
+                        "Proxy-Authorization"
+                        "Upgrade"
+                        "TE"
+                        "Trailer"
+                        "Invalid Name"
+                        "X-猫"
+                        String.replicate 129 "X"
+                    ] do
+                    secure ("\"headers\":[{\"name\":" + TestJson.text name + ",\"value\":\"test\"}]")
+                    |> refuses "$.mcp[0].headers[0].name"
+
+                for options, field in
+                    [
+                        """"headers":[{"name":"X-Key","value":"test"},{"name":"x-key","value":"other"}]""", "headers"
+                        """"headers":[{"name":"X-Key","env":"0TOKEN"}]""", "headers[0].env"
+                        """"headers":[{"name":"X-Key","file":"relative.txt"}]""", "headers[0].file"
+                        """"headers":[{"name":"X-Key","value":"secret\r\n"}]""", "headers[0].value"
+                        """"headers":[{"name":"X-Key","value":"secret\u0085"}]""", "headers[0].value"
+                        """"auth":{"env":"TOKEN"},"headers":[{"name":"Authorization","value":"test"}]""",
+                        "headers[0].name"
+                    ] do
+                    secure options |> refuses ("$.mcp[0]." + field)
+
+                let value = TestJson.text (String.replicate 8192 "é")
+                let excess = TestJson.text (String.replicate 8193 "é")
+
+                let header literal =
+                    secure ("\"headers\":[{\"name\":\"X-Size\",\"value\":" + literal + "}]")
+
+                Expect.isOk (header value) "16384 UTF-8 bytes"
+                header excess |> refuses "$.mcp[0].headers[0].value"
+
+                let headers =
+                    [ 1..33 ] |> List.map (fun i -> $"""{{"name":"X-Key-{i}","value":"test"}}""")
+
+                secure ("\"headers\":[" + String.concat "," headers + "]")
+                |> refuses "$.mcp[0].headers"
+        ]
+
 let tests =
     testList
         "host configuration"
@@ -184,6 +260,7 @@ let tests =
                 "unit"
                 [
                     keyFileTests
+                    mcpHttpTests
                     testCase "Settings.Get reports an incompatible project effort without refusing the binding"
                     <| fun () ->
                         Fixtures.withDirectorySync "galatea-project-effort-" (fun workdir ->
@@ -227,6 +304,7 @@ let tests =
                                 model = "first"
                                 effort = Some "low"
                                 workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
@@ -290,6 +368,7 @@ let tests =
                                     model = "gpt-5.4"
                                     effort = None
                                     workspace = Galatea.Agent.Workspace.None
+                                    extraDirs = []
                                     profile = None
                                     rawPrompt = false
                                     tools = Set.empty

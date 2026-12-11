@@ -282,16 +282,15 @@ module internal SettingsPanel =
                     (config |> Option.bind _.classifier_model |> modelSummary "Same as session")
                     (SettingsDetail.Model true)
 
+                let ruleCount, classifierCount =
+                    permissions
+                    |> Option.map ConfigForms.permissionCounts
+                    |> Option.defaultValue (0, 0)
+
                 detail
                     SettingsRowId.PermissionRules
                     "Permission rules"
-                    (ConfigForms.ruleGroups
-                     |> List.sumBy (fun group ->
-                         permissions
-                         |> Option.bind (ConfigForms.rules group)
-                         |> Option.map List.length
-                         |> Option.defaultValue 0)
-                     |> string<int>)
+                    $"Rules {ruleCount} · Classifier {classifierCount}"
                     SettingsDetail.Rules
 
                 choiceRow (sf SettingsRowId.AllowUnsandboxed) "Allow unsandboxed"

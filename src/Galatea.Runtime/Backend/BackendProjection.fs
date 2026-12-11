@@ -627,6 +627,16 @@ module internal BackendProjection =
                             else
                                 SnapshotAccess.ReadWrite
                         )
+            extra_dirs =
+                session.settings.extraDirs
+                |> List.map (fun extra ->
+                    {
+                        path = AbsolutePath.create extra.path
+                        access =
+                            match extra.access with
+                            | WorkspaceAccess.ReadOnly -> SnapshotAccess.ReadOnly
+                            | WorkspaceAccess.ReadWrite -> SnapshotAccess.ReadWrite
+                    })
             head = session.head |> Option.map messageText
             state = runState state
             stepping = stepping

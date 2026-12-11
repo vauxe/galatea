@@ -965,7 +965,7 @@ let private storageRegressions =
                     (fun () -> use reopened = Store.Open directory in ())
                     "opening the dirty store must fail")
 
-        testCase "a fresh Session store has the schema v3 columns and indexes"
+        testCase "a fresh Session store has the schema v4 columns and indexes"
         <| withStore (fun directory _ ->
             withSqlite directory (fun connection ->
                 use command = connection.CreateCommand()
@@ -1000,6 +1000,7 @@ let private storageRegressions =
                         "worktree_id"
                         "workspace_path"
                         "workspace_access"
+                        "extra_dirs"
                         "spent"
                         "budget"
                         "closed"
@@ -1359,7 +1360,7 @@ let private admissionAndPagingTests =
 
 let private todoTests =
     [
-        testCase "SQLite v3 reopens existing messages, settings and branch state"
+        testCase "SQLite v4 reopens existing messages, settings and branch state"
         <| fun () ->
             withDirectory (fun directory ->
                 Directory.CreateDirectory directory |> ignore
@@ -2035,12 +2036,203 @@ let private unifiedStoreTests =
             Expect.isFalse (Directory.Exists(store.SessionDirectory failed)) "partial files cleaned up")
     ]
 
+let private extraDirectoryTests =
+    let extra path access : ExtraDir = { path = path; access = access }
+    let reference = extra "/shared/reference" WorkspaceAccess.ReadOnly
+    let output = extra "/shared/output" WorkspaceAccess.ReadWrite
+
+    testList
+        "extra directories/integration"
+        [
+            testCase "create, rebind, fork and reopen preserve explicit directory authority"
+            <| fun () ->
+                withDirectory (fun directory ->
+                    let source, fork =
+                        use store = Store.Open directory
+
+                        let source =
+                            created
+                                store
+                                ({ settings with
+                                    extraDirs = [ reference ]
+                                 },
+                                 None,
+                                 None,
+                                 now,
+                                 None)
+
+                        store.Bind(
+                            source.id,
+                            fun current ->
+                                { current with
+                                    extraDirs = [ reference; output ]
+                                }
+                        )
+                        |> Result.defaultWith failtest
+
+                        let rebound = store.RequireSession source.id
+                        rebound, forkRoot store rebound
+
+                    use reopened = Store.Open directory
+
+                    for session in [ source; fork ] do
+                        Expect.equal
+                            (reopened.RequireSession session.id).settings.extraDirs
+                            [ reference; output ]
+                            "grants persist")
+
+            testCase "extra directory grants reject unsupported workspaces and noncanonical paths"
+            <| withSession (fun _ store root ->
+                let create workspace grants lineage =
+                    store.CreateSession(
+                        { settings with
+                            workspace = workspace
+                            extraDirs = grants
+                        },
+                        lineage,
+                        None,
+                        now
+                    )
+
+                let lineage = SessionLineage.Root None
+
+                for path in [ "/"; "relative"; "/copy/../dir"; "/dir/"; "/dir\n"; "/work" ] do
+                    Expect.isError (create settings.workspace [ extra path WorkspaceAccess.ReadOnly ] lineage) path
+
+                let many = [ for index in 0..16 -> extra $"/dir/{index}" WorkspaceAccess.ReadOnly ]
+                Expect.isError (create settings.workspace many lineage) "16 directory limit"
+                Expect.isError (create settings.workspace [ reference; reference ] lineage) "duplicate entries"
+                Expect.isError (create Workspace.None [ reference ] lineage) "no primary workspace"
+
+                let origin = store.Append(root.id, MessageBody.Notice "delegate", now).message.id
+                let child = SessionLineage.Child(root.id, origin)
+                Expect.isError (create settings.workspace [ reference ] child) "child Session"
+
+                let tree = worktreeRef "tree" "/repo/.git" "/managed/checkout" "base"
+                let review = Workspace.Worktree(tree, WorkspaceAccess.ReadOnly)
+                Expect.isError (create review [ reference ] lineage) "blind review Session"
+
+                store.Queue(root.id, user "queued", now)
+                |> Result.defaultWith failtest
+                |> ignore
+
+                Expect.isError
+                    (store.Bind(
+                        root.id,
+                        fun current ->
+                            { current with
+                                extraDirs = [ reference ]
+                            }
+                    ))
+                    "queued work protects existing bindings"
+
+                Expect.isError
+                    (store.Bind(root.id, id, requiresIdle = true))
+                    "explicit extra-directory change requires idle"
+
+                Expect.isEmpty (store.RequireSession root.id).settings.extraDirs "binding was not changed")
+
+            testCase "open extra directories exclude managed worktrees in either direction"
+            <| withSession (fun directory store root ->
+                let tree = worktreeRef "tree" "/repo/.git" "/shared/reference/checkout" "base"
+                let overlap = extra "/shared/reference/checkout/subdir" WorkspaceAccess.ReadWrite
+
+                store.Bind(
+                    root.id,
+                    fun current ->
+                        { current with
+                            extraDirs = [ reference ]
+                        }
+                )
+                |> Result.defaultWith failtest
+
+                Expect.isError (store.ReserveWorktree(tree, now)) "reservation cannot nest under an open grant"
+                store.CloseSessions([ root.id ], now)
+                store.ReserveWorktree(tree, now) |> Result.defaultWith failtest
+
+                let fresh = created store (settings, None, None, now, None)
+
+                for directory in [ reference; overlap ] do
+                    Expect.isError
+                        (store.Bind(
+                            fresh.id,
+                            fun current ->
+                                { current with
+                                    extraDirs = [ directory ]
+                                }
+                        ))
+                        "additional grants cannot reach a managed checkout"
+
+                withSqlite directory (fun connection ->
+                    use command = connection.CreateCommand()
+                    command.CommandText <- "UPDATE sessions SET extra_dirs=@grants WHERE closed=0;"
+
+                    command.Parameters.AddWithValue("@grants", StoreJson.encodeExtraDirs [ overlap ])
+                    |> ignore
+
+                    command.ExecuteNonQuery() |> ignore)
+
+                expectInvalidStore directory)
+
+            testCase "a live path changing into a worktree alias still permits startup and grant removal"
+            <| fun () ->
+                withDirectory (fun directory ->
+                    let root =
+                        Galatea.HostPaths.resolveRealPath directory |> Result.defaultWith failtest
+
+                    let grant = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName
+                    let checkout = Directory.CreateDirectory(Path.Combine(root, "checkout")).FullName
+                    let stored = extra grant WorkspaceAccess.ReadOnly
+                    let storePath = Path.Combine(root, "agent")
+
+                    let session =
+                        use store = Store.Open storePath
+                        let tree = worktreeRef "tree" "/repo/.git" checkout "base"
+                        store.ReserveWorktree(tree, now) |> Result.defaultWith failtest
+                        created store ({ settings with extraDirs = [ stored ] }, None, None, now, None)
+
+                    Directory.Delete grant
+                    Directory.CreateSymbolicLink(grant, checkout) |> ignore
+
+                    use reopened = Store.Open storePath
+
+                    Expect.equal
+                        (reopened.RequireSession session.id).settings.extraDirs
+                        [ stored ]
+                        "durable spelling remains"
+
+                    Expect.equal (reopened.OpenWorktreeBorrowerCount "tree") 1 "live overlap blocks reclaim"
+                    Expect.isError (reopened.BeginWorktreeReclaim("tree", now)) "checkout is still referred to"
+
+                    reopened.Bind(session.id, fun current -> { current with extraDirs = [] })
+                    |> Result.defaultWith failtest
+
+                    Expect.isEmpty (reopened.RequireSession session.id).settings.extraDirs "stale grant can be removed"
+                    Expect.isOk (reopened.BeginWorktreeReclaim("tree", now)) "checkout can now be reclaimed")
+
+            testCase "v4 requires the extra directory default and workspace CHECK"
+            <| fun () ->
+                for malformed in
+                    [
+                        StoreSchema.schema.Replace(
+                            "extra_dirs TEXT NOT NULL DEFAULT '[]'",
+                            "extra_dirs TEXT NOT NULL DEFAULT 'null'"
+                        )
+                        StoreSchema.schema.Replace(
+                            "CHECK(workspace_access IS NOT NULL OR extra_dirs = '[]')",
+                            "CHECK(1)"
+                        )
+                    ] do
+                    withSchema malformed expectInvalidStore
+        ]
+
 let tests =
     testList
         "store"
         [
+            extraDirectoryTests
             testList
-                "SQLite v3 JSON/unit"
+                "SQLite v4 JSON/unit"
                 [
                     testCase "agent post receipts retain escaped content and handles"
                     <| fun () ->

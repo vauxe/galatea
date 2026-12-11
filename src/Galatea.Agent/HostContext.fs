@@ -26,7 +26,19 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
             else
                 offered
 
-        InstructionKey.create current.settings instructionTools
+        let key = InstructionKey.create current.settings instructionTools
+
+        if key.extraDirs.IsEmpty then
+            key
+        else
+            let effective =
+                { current.settings with
+                    workspace = Workspace.effective catalog.WorktreeWritable current.settings.workspace
+                }
+
+            { key with
+                extraDirs = effective.effectiveExtraDirs
+            }
 
     let currentInstructionKey current =
         instructionKey current (offeredTools (catalog.Adapters current) current)
@@ -46,6 +58,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
         function
         | Some(InstructionSnapshot.PreparedLength length) -> length
         | Some(InstructionSnapshot.Rendered rendered) -> rendered.Length
+        | Some InstructionSnapshot.Deferred
         | None ->
             current.settings.instructions
             |> Option.map String.length
@@ -114,7 +127,9 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
         runtime.ContextView current.id, tools, cachedInstructions current (instructionKey current tools)
 
     let liveLength current tools instructions =
-        (renderPrefix current tools (renderedInstructions instructions)).Length
+        match instructions with
+        | Some InstructionSnapshot.Deferred -> cachedLength current instructions
+        | _ -> (renderPrefix current tools (renderedInstructions instructions)).Length
 
     let tokenCost (message: Message) =
         let tokens = Context.messageTokens message

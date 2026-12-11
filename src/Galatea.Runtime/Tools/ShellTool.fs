@@ -194,7 +194,7 @@ module ShellTool =
 
         launched
 
-    let private start sandbox launch keepEnvironment directory worktrees command =
+    let private start sandbox launch keepEnvironment directory worktrees extraDirs command =
         let temp = Directory.CreateTempSubdirectory "gt-"
 
         let removeTemp () =
@@ -204,7 +204,7 @@ module ShellTool =
         let mutable launched = false
 
         try
-            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName worktrees command
+            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName worktrees extraDirs command
             |> Result.map (fun plan ->
                 let child = fromPlan plan
                 launched <- true
@@ -326,7 +326,14 @@ module ShellTool =
                                 cancellation.ThrowIfCancellationRequested()
 
                                 return!
-                                    start backend request.launch keepEnvironment workdir (root, allowed) request.command
+                                    start
+                                        backend
+                                        request.launch
+                                        keepEnvironment
+                                        workdir
+                                        (root, allowed)
+                                        context.settings.effectiveExtraDirs
+                                        request.command
                             }
                 }
 

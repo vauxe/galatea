@@ -22,7 +22,7 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Termin
 
 ### Frozen compatibility fixtures
 
-Agent integration tests read a compressed SQLite v3 store and compare newly written JSON and Group receipts with its rows, while also verifying that frozen v1 and v2 stores are rejected without modification. App unit tests pin IPC request digests, prepared image pixels, ICC conversion, and the complete little-endian Companion cell frame. Keep the original fixtures and expected values when changing codecs or renderers. Add separate vectors for new formats.
+Agent integration tests read a compressed SQLite v4 store and compare newly written JSON and Group receipts with its rows, while also verifying that frozen v1, v2, and v3 stores are rejected without modification. App unit tests pin IPC request digests, prepared image pixels, ICC conversion, and the complete little-endian Companion cell frame. Keep the original fixtures and expected values when changing codecs or renderers. Add separate vectors for new formats.
 
 ### Reproduce CI checks locally
 

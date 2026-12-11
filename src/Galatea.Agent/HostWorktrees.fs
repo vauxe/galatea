@@ -7,13 +7,9 @@ open System.Threading.Tasks
 
 [<NoComparison>]
 type private WorktreeOperation =
+    | Checkout
     | Seal of Task<Result<WorktreeRecord, string>>
     | Exclusive of Task
-
-    member this.Pending =
-        match this with
-        | Seal task -> task :> Task
-        | Exclusive task -> task
 
 /// Per-worktree admission covers the durable transition and the physical hook together.
 type internal HostWorktrees(store: Store, config: HostConfig, coordinator: SessionCoordinator) =
@@ -56,7 +52,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
     let refreshed id = store.GetWorktree id |> Option.get
 
     // The operation gate covers both the capacity check and the conversion to a durable Creating row.
-    let reserveCheckout () =
+    let reserveCheckout onRegistered =
         coordinator.Run(fun () ->
             let limit = config.worktrees.maxActive
 
@@ -71,12 +67,21 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
                         reserved <- false
                         checkoutReservations <- checkoutReservations - 1
 
-                let register (tree, now) =
+                let register (tree: WorktreeRef, now) =
                     coordinator.Run(fun () ->
-                        if reserved then
-                            store.ReserveWorktree(tree, now) |> Result.map release
+                        if not reserved then
+                            Error "The worktree checkout slot has already been released."
+                        elif not (owner.ReadOrChange(fun () -> active.TryAdd(tree.id, Checkout))) then
+                            Error busy
                         else
-                            Error "The worktree checkout slot has already been released.")
+                            try
+                                store.ReserveWorktree(tree, now)
+                                |> Result.map (fun () ->
+                                    onRegistered tree.id
+                                    release ())
+                            finally
+                                if reserved then
+                                    owner.Settle(fun () -> active.Remove tree.id |> ignore))
 
                 Ok(new WorktreeCheckout(register, fun () -> coordinator.Run release)))
 
@@ -138,27 +143,35 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
             onRefused ()
             Task.FromResult(Error busy)
 
-    member _.Acquire(session, directory, ct: CancellationToken) =
+    member _.WithCheckout(session, directory, ct: CancellationToken, finish) =
         task {
             ct.ThrowIfCancellationRequested()
 
             let settled = TaskSignal.create<unit>()
+            let mutable registered = None
 
             owner.ReadOrChange(fun () -> acquiring.Add settled |> ignore)
 
             try
-                match reserveCheckout () with
+                match reserveCheckout (fun id -> registered <- Some id) with
                 | Error reason -> return Error reason
                 | Ok slot ->
                     use _slot = slot
                     do! Task.Yield()
                     ct.ThrowIfCancellationRequested()
-                    return! config.worktrees.acquire session directory slot ct
+
+                    match! config.worktrees.acquire session directory slot ct with
+                    | Error reason -> return Error reason
+                    | Ok wt -> return! finish wt ct
             finally
                 owner.Settle(fun () ->
+                    registered |> Option.iter (active.Remove >> ignore)
                     acquiring.Remove settled |> ignore
                     settled.SetResult())
         }
+
+    member this.Acquire(session, directory, ct) =
+        this.WithCheckout(session, directory, ct, fun wt _ -> Task.FromResult(Ok wt))
 
     member _.HasPending() =
         owner.ReadOrChange(fun () -> active.Count > 0 || acquiring.Count > 0)
@@ -166,12 +179,22 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
     member _.Pending() =
         owner.ReadOrChange(fun () ->
             [|
-                for work in active.Values -> work.Pending
+                for work in active.Values do
+                    match work with
+                    // Checkout tasks are tracked in acquiring before a worktree ID exists.
+                    | Checkout -> ()
+                    | Seal task -> yield task :> Task
+                    | Exclusive task -> yield task
                 for slot in acquiring -> slot.Task :> Task
             |])
 
     member _.CanWrite(wt: WorktreeRef) =
-        owner.ReadOrChange(fun () -> not (active.ContainsKey wt.id))
+        // Root creation prepares instructions and can launch a turn before checkout admission releases.
+        owner.ReadOrChange(fun () ->
+            match active.TryGetValue wt.id with
+            | false, _
+            | true, Checkout -> true
+            | _ -> false)
         && (store.GetWorktree wt.id
             |> Option.exists (fun record -> record.state = WorktreeState.Active))
 

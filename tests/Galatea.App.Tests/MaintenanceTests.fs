@@ -21,6 +21,7 @@ let private settings: Galatea.Agent.Settings =
         model = "fixture"
         effort = None
         workspace = Galatea.Agent.Workspace.Dir("/work", Galatea.Agent.WorkspaceAccess.ReadWrite)
+        extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
@@ -64,7 +65,7 @@ let private seedWorkspaces home paths =
         |> ignore
 
 let private writeMemory home workspace (text: string) =
-    let path = AgentInstructions.memoryPath home workspace
+    let path = ProjectMemory.path home workspace
     Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
     File.WriteAllText(path, text)
     path
@@ -378,6 +379,122 @@ let tests =
                         Expect.isError (Maintenance.backup root (root + "-backup")) "missing source refuses"
                         Expect.isFalse (Directory.Exists root) "source was not created")
                     testCase
+                        "migrate relocates extra directory bindings when the primary workspace stays in place"
+                        (fun () ->
+                            withDirectorySync "galatea-migrate-extra-" (fun root ->
+                                let root = HostFilePath.resolveRealPath root |> ok
+                                let home = Path.Combine(root, "home")
+                                let primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName
+                                let source = Path.Combine(root, "old")
+                                let destination = Directory.CreateDirectory(Path.Combine(root, "new")).FullName
+                                let oldDocs = Path.Combine(source, "docs")
+                                let newDocs = Path.Combine(destination, "docs")
+
+                                let workspace =
+                                    Galatea.Agent.Workspace.Dir(primary, Galatea.Agent.WorkspaceAccess.ReadWrite)
+
+                                let extra: Galatea.Agent.ExtraDir =
+                                    {
+                                        path = oldDocs
+                                        access = Galatea.Agent.WorkspaceAccess.ReadOnly
+                                    }
+
+                                let id =
+                                    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                    (store.CreateSession(
+                                        { settings with
+                                            workspace = workspace
+                                            extraDirs = [ extra ]
+                                        },
+                                        Galatea.Agent.SessionLineage.Root None,
+                                        None,
+                                        DateTimeOffset.UtcNow
+                                     )
+                                     |> ok)
+                                        .id
+
+                                Directory.CreateSymbolicLink(newDocs, primary) |> ignore
+
+                                Expect.isError
+                                    (Maintenance.migrate home source destination false)
+                                    "destination aliases the primary workspace"
+
+                                Directory.Delete newDocs
+
+                                let dryPlan = Maintenance.migrate home source destination true |> ok
+                                let dry = dryPlan.sessions |> List.exactlyOne
+                                Expect.isNone dry.workspace "the main workspace did not move"
+
+                                Expect.equal
+                                    dry.remappedExtraDirs
+                                    [ oldDocs, newDocs ]
+                                    "dry run reports directory grants"
+
+                                do
+                                    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                    Expect.equal
+                                        (store.RequireSession id).settings.extraDirs
+                                        [ extra ]
+                                        "dry run preserved the grant"
+
+                                let live = Maintenance.migrate home source destination false |> ok
+                                Expect.equal live.sessions dryPlan.sessions "dry-run and committed plan agree"
+
+                                use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+                                let updated = (store.RequireSession id).settings
+                                Expect.equal updated.workspace workspace "the main workspace remains bound"
+
+                                Expect.equal
+                                    updated.extraDirs
+                                    [ { extra with path = newDocs } ]
+                                    "the extra path and its access persisted"))
+                    testCase
+                        "migrate refuses extra directory destinations inside Galatea data or managed worktree roots"
+                        (fun () ->
+                            withDirectorySync "galatea-protected-extra-" (fun root ->
+                                let root = HostFilePath.resolveRealPath root |> ok
+                                let home = Path.Combine(root, "home")
+                                let source = Path.Combine(root, "old")
+                                let managed = WorktreeHost.root home |> ok
+
+                                let extra: Galatea.Agent.ExtraDir =
+                                    {
+                                        path = Path.Combine(source, "docs")
+                                        access = Galatea.Agent.WorkspaceAccess.ReadOnly
+                                    }
+
+                                let id =
+                                    use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                    (store.CreateSession(
+                                        { settings with extraDirs = [ extra ] },
+                                        Galatea.Agent.SessionLineage.Root None,
+                                        None,
+                                        DateTimeOffset.UtcNow
+                                     )
+                                     |> ok)
+                                        .id
+
+                                let destinations =
+                                    [ home; managed ]
+                                    |> List.map (fun root ->
+                                        Directory.CreateDirectory(Path.Combine(root, "moved")).FullName)
+
+                                for destination in destinations @ Galatea.App.Tools.Sandbox.reservedMountPaths do
+                                    match Maintenance.migrate home source destination false with
+                                    | Ok _ -> failtest "migration exposed a protected directory"
+                                    | Error reason ->
+                                        Expect.stringContains reason "protected directory" "grant is denied"
+
+                                use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                                Expect.equal
+                                    (store.RequireSession id).settings.extraDirs
+                                    [ extra ]
+                                    "no grant was changed"))
+                    testCase
                         "migrate updates sessions, copies MEMORY.md while keeping source, skips existing targets, and reports permission reminders without mutating config.json"
                         (fun () ->
                             withDirectorySync "galatea-migrate-e2e-" (fun root ->
@@ -470,12 +587,12 @@ let tests =
                                     r.id, s1.id, s2.id, c.id, ch.id, sib.id
 
                                 // Seed MEMORY.md for root oldDir, oldSub (fresh target), and oldSub2 (target already exists).
-                                let oldRootMem = AgentInstructions.memoryPath home oldDir
-                                let oldSubMem = AgentInstructions.memoryPath home oldSub
-                                let oldSub2Mem = AgentInstructions.memoryPath home oldSub2
-                                let newRootMem = AgentInstructions.memoryPath home newDir
-                                let newSubMem = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub"))
-                                let newSub2Mem = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub2"))
+                                let oldRootMem = ProjectMemory.path home oldDir
+                                let oldSubMem = ProjectMemory.path home oldSub
+                                let oldSub2Mem = ProjectMemory.path home oldSub2
+                                let newRootMem = ProjectMemory.path home newDir
+                                let newSubMem = ProjectMemory.path home (Path.Combine(newDir, "sub"))
+                                let newSub2Mem = ProjectMemory.path home (Path.Combine(newDir, "sub2"))
 
                                 for path, content in
                                     [
@@ -837,8 +954,8 @@ let tests =
                             seedWorkspaces home [ oldDir; oldSub ]
                             writeMemory home oldDir "root memory" |> ignore
                             writeMemory home oldSub "subdirectory memory" |> ignore
-                            let rootTarget = AgentInstructions.memoryPath home newDir
-                            let subTarget = AgentInstructions.memoryPath home newSub
+                            let rootTarget = ProjectMemory.path home newDir
+                            let subTarget = ProjectMemory.path home newSub
                             let blocked = Path.GetDirectoryName subTarget |> nonNull
                             Directory.CreateDirectory blocked |> ignore
                             let kept = Path.Combine(blocked, "kept")
@@ -901,8 +1018,8 @@ let tests =
                                 for path in [ oldDir; oldSub; oldKept ] do
                                     writeMemory home path "old memory" |> ignore
 
-                                let rootTarget = AgentInstructions.memoryPath home newDir
-                                let subTarget = AgentInstructions.memoryPath home (Path.Combine(newDir, "sub"))
+                                let rootTarget = ProjectMemory.path home newDir
+                                let subTarget = ProjectMemory.path home (Path.Combine(newDir, "sub"))
                                 let subDirectory = Path.GetDirectoryName subTarget |> nonNull
                                 Directory.CreateDirectory subDirectory |> ignore
                                 let existing = writeMemory home (Path.Combine(newDir, "kept")) "existing memory"
@@ -1007,9 +1124,7 @@ let tests =
                                 let report = Maintenance.migrate home source destination false |> ok
 
                                 Expect.equal
-                                    (report.sessions
-                                     |> List.map (fun session -> session.oldPath, session.newPath)
-                                     |> List.sort)
+                                    (report.sessions |> List.choose _.workspace |> List.sort)
                                     [ source, destination; sourceSub, destinationSub ]
                                     "each original session moved once"
 
@@ -1027,7 +1142,7 @@ let tests =
                                         destination, "root memory"
 
                                 Expect.equal
-                                    (File.ReadAllText(AgentInstructions.memoryPath home target))
+                                    (File.ReadAllText(ProjectMemory.path home target))
                                     expected
                                     "new memory copied"
 
@@ -1035,6 +1150,37 @@ let tests =
                                     (report.memory |> List.map _.status |> List.sort)
                                     [ MemoryMigrationStatus.Copied; MemoryMigrationStatus.SkippedExisting ]
                                     "one overlapping destination kept"))
+                    testCase "migrate uses stored memory identities for subdirectories replaced by symlinks" (fun () ->
+                        withDirectorySync "galatea-migrate-bound-memory-" (fun root ->
+                            let root = HostFilePath.resolveRealPath root |> ok
+                            let home = Path.Combine(root, "home")
+                            let oldDir = Path.Combine(root, "old")
+                            let newDir = Directory.CreateDirectory(Path.Combine(root, "new")).FullName
+                            let oldSub = Directory.CreateDirectory(Path.Combine(oldDir, "sub")).FullName
+                            let newSub = Path.Combine(newDir, "sub")
+                            let alias = Directory.CreateDirectory(Path.Combine(root, "unrelated")).FullName
+                            seedWorkspaces home [ oldSub ]
+                            let original = writeMemory home oldSub "bound memory"
+                            let unrelated = writeMemory home alias "unrelated memory"
+
+                            Directory.Move(oldSub, Path.Combine(root, "moved"))
+                            Directory.CreateSymbolicLink(oldSub, alias) |> ignore
+                            Directory.CreateSymbolicLink(newSub, alias) |> ignore
+
+                            let target = ProjectMemory.forBoundWorkspace home newSub
+                            let report = Maintenance.migrate home oldDir newDir false |> ok
+                            let session = report.sessions |> List.exactlyOne
+                            let copied = report.memory |> List.exactlyOne
+
+                            Expect.equal session.workspace (Some(oldSub, newSub)) "stored Session paths"
+                            Expect.equal copied.status MemoryMigrationStatus.Copied "copy to the new bound identity"
+                            Expect.equal (copied.sourcePath, copied.targetPath) (original, target.Path) "memory paths"
+                            Expect.equal (target.Read()) (Ok(Some "bound memory")) "migrated Session's memory"
+
+                            Expect.equal
+                                (File.ReadAllText unrelated)
+                                "unrelated memory"
+                                "symlink target memory preserved"))
                     testCase
                         "migrate rejects symlink, directory, and FIFO memory entries before mutating SQLite"
                         (fun () ->
@@ -1069,9 +1215,9 @@ let tests =
                                         .id
 
                                 let memoryRoot = Path.Combine(home, "memory")
-                                let oldMemDir = AgentInstructions.memoryDirectory home oldDir
+                                let oldMemDir = ProjectMemory.directory home oldDir
                                 let oldMemFile = Path.Combine(oldMemDir, "MEMORY.md")
-                                let newMemDir = AgentInstructions.memoryDirectory home newDir
+                                let newMemDir = ProjectMemory.directory home newDir
                                 let newMemFile = Path.Combine(newMemDir, "MEMORY.md")
 
                                 let resetMemory () =
@@ -1153,8 +1299,8 @@ let tests =
                                     use _store = Galatea.Agent.Store.Open(Config.storeDirectory home)
                                     ()
 
-                                let oldMem = AgentInstructions.memoryPath home oldDir
-                                let newMem = AgentInstructions.memoryPath home newDir
+                                let oldMem = ProjectMemory.path home oldDir
+                                let newMem = ProjectMemory.path home newDir
                                 Directory.CreateDirectory(Path.GetDirectoryName oldMem |> nonNull) |> ignore
                                 File.WriteAllText(oldMem, "standalone memory")
 

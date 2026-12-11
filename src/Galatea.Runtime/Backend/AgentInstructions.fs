@@ -1,10 +1,8 @@
 namespace Galatea.App.Backend
 
 open System
-open System.Buffers
 open System.IO
-open System.Security.Cryptography
-open System.Text
+open Galatea.Agent
 open Galatea.App
 open Galatea.App.Common
 
@@ -14,53 +12,6 @@ module internal AgentInstructions =
     let private maximumFileBytes = 65_536
     let private maximumWorkspaceBytes = 65_536
     let private separator = "\n\n"
-
-    let private slugCharacters =
-        SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".AsSpan())
-
-    let maximumMemoryLines = 200
-    let maximumMemoryBytes = 16_384
-
-    let memoryDirectory (dataDirectory: string) (working: string) =
-        let canonical =
-            HostFilePath.resolveRealPath working
-            |> Result.defaultWith (fun _ -> Path.GetFullPath working)
-            |> Path.TrimEndingDirectorySeparator
-
-        let segment = Path.GetFileName canonical
-
-        let slug =
-            if segment.AsSpan().ContainsAnyExcept(slugCharacters) then
-                String.map (fun c -> if slugCharacters.Contains c then c else '-') segment
-            else
-                segment
-
-        let slug = slug.Trim '-'
-
-        let slug =
-            if slug.Length = 0 then
-                "workspace"
-            else
-                slug.Substring(0, min 32 slug.Length)
-
-        let hash = SHA256.HashData(Utf8.encode canonical) |> Convert.ToHexStringLower
-
-        Path.Combine(dataDirectory, "memory", slug + "-" + hash.Substring(0, 12))
-
-    let memoryPath dataDirectory working =
-        Path.Combine(memoryDirectory dataDirectory working, "MEMORY.md")
-
-    let resolveMemoryDirectory dataDirectory working =
-        HostFilePath.resolveRealPath dataDirectory
-        |> Result.bind (fun root ->
-            let expected = memoryDirectory root working
-
-            HostFilePath.resolveRealPath expected
-            |> Result.bind (fun resolved ->
-                if HostFilePath.samePath expected resolved then
-                    Ok resolved
-                else
-                    Error "the memory directory must stay within application data without links."))
 
     let private operating =
         lazy
@@ -111,44 +62,13 @@ module internal AgentInstructions =
             let bytes = BoundedIO.readDirectFile maximumFileBytes label file
             Utf8.decode bytes)
 
-    let private readMemory path =
-        use input = BoundedIO.openDirectFile path
-        let bytes = Array.zeroCreate<byte> maximumMemoryBytes
-        let count = input.ReadAtLeast(Span bytes, maximumMemoryBytes, false)
-        let moreBytes = input.Length > int64 count
-        let decoder = Utf8.decoder ()
-        let chars = Array.zeroCreate<char> count
-        let length = decoder.GetChars(bytes, 0, count, chars, 0, not moreBytes)
-        let content = ReadOnlySpan(chars, 0, length)
-        let mutable lineEnd = 0
-        let mutable lines = 0
-
-        while lineEnd < length && lines < maximumMemoryLines do
-            let next = content.Slice(lineEnd).IndexOfAny('\r', '\n')
-
-            if next < 0 then
-                lineEnd <- length
-            else
-                lineEnd <- lineEnd + next + 1
-
-                if lineEnd < length && content[lineEnd - 1] = '\r' && content[lineEnd] = '\n' then
-                    lineEnd <- lineEnd + 1
-
-                lines <- lines + 1
-
-        let text = String(content.Slice(0, lineEnd))
-
-        if moreBytes || lineEnd < length then
-            text + "\n[Project memory truncated at 200 lines / 16 KiB.]"
-        else
-            text
-
-    let private projectMemory directory working path =
-        match resolveMemoryDirectory directory working with
-        | Ok resolved ->
-            readFile "Project memory" path (fun _ -> readMemory (Path.Combine(resolved, "MEMORY.md")))
-            |> Option.map (Result.defaultWith id)
-        | Error reason -> Some("Project memory (" + path + ") was skipped: " + reason)
+    let private projectMemory blindReview (file: ProjectMemory.File) =
+        match ProjectMemory.readForInstructions file with
+        | Ok(Some content) when blindReview -> Some $"Project memory:\n{content}"
+        | Ok(Some content) -> Some $"Project memory ({file.Path}):\n{content}"
+        | Ok None -> None
+        | Error _ when blindReview -> Some "Project memory could not be included."
+        | Error reason -> Some $"Project memory ({file.Path}) was skipped: {reason}"
 
     let private folders (working: string) =
         let rec up (path: string) acc remaining =
@@ -220,7 +140,7 @@ module internal AgentInstructions =
         else
             omission :: rendered
 
-    let buildKey directory (settings: Galatea.Agent.InstructionKey) =
+    let buildKey directory (settings: InstructionKey) =
         let tools = settings.offeredTools
 
         if settings.rawPrompt then
@@ -241,6 +161,18 @@ module internal AgentInstructions =
                     elif name <> "persona" && name <> "environment" && name <> "tools" then
                         yield! sections.TryFind name |> Option.toList
                 yield "Working directory: " + defaultArg settings.directory "(none)"
+                if not settings.extraDirs.IsEmpty then
+                    yield
+                        "Additional directories:\n"
+                        + (settings.extraDirs
+                           |> List.map (fun extra ->
+                               let access =
+                                   match extra.access with
+                                   | WorkspaceAccess.ReadOnly -> "read-only"
+                                   | WorkspaceAccess.ReadWrite -> "read-write"
+
+                               $"- %s{extra.path} (%s{access})")
+                           |> String.concat "\n")
                 yield!
                     readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
                     |> Option.map (Result.defaultWith id)
@@ -248,17 +180,27 @@ module internal AgentInstructions =
                 if persona.IsNone then
                     for text in Option.toList instructions do
                         yield "Session instructions:\n" + text
-                for working in Option.toList settings.directory do
-                    let memory = memoryPath directory working
 
+                for working in Option.toList settings.directory do
                     yield!
                         folders working
                         |> List.rev
                         |> List.choose (workspaceEntry working (tools.Contains "read"))
                         |> renderWorkspace
 
-                    yield "Project memory file (user-maintained, read-only for the assistant): " + memory
-                    yield! projectMemory directory working memory |> Option.toList
+                for workspace in Workspace.projectMemoryDirectory settings.workspace |> Option.toList do
+                    let file = ProjectMemory.forBoundWorkspace directory workspace
+                    let blindReview = Workspace.isBlindReview settings.workspace
+
+                    if not blindReview then
+                        if tools.Contains BuiltInTool.Memory then
+                            yield "Project memory file (editable with the memory tool): " + file.Path
+                        else
+                            yield
+                                "Project memory file (user-maintained, read-only for the assistant): "
+                                + file.Path
+
+                    yield! projectMemory blindReview file |> Option.toList
             ]
             |> String.concat separator
 

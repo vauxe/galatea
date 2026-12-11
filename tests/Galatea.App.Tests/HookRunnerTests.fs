@@ -279,6 +279,7 @@ let tests =
                                                         directory,
                                                         Galatea.Agent.WorkspaceAccess.ReadWrite
                                                     )
+                                                extraDirs = []
                                                 profile = None
                                                 rawPrompt = false
                                                 tools = Set.empty

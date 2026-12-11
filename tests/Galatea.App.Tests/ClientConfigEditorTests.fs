@@ -20,6 +20,9 @@ let private multilineTargets =
         SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Allow, ".txt"
         SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Ask, ".txt"
         SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Deny, ".txt"
+        SettingsDetail.Rules, ConfigFieldId.Classifier ClassifierField.Environment, ".txt"
+        SettingsDetail.Rules, ConfigFieldId.Classifier ClassifierField.Allow, ".txt"
+        SettingsDetail.Rules, ConfigFieldId.Classifier ClassifierField.Block, ".txt"
         SettingsDetail.Shell, ConfigFieldId.ShellPassEnv, ".txt"
         SettingsDetail.Mount None, ConfigFieldId.Mount MountField.Arguments, ".txt"
         SettingsDetail.Mount None, ConfigFieldId.Mount MountField.Environment, ".txt"
@@ -900,12 +903,33 @@ let private formTests =
                         | ConfigFieldId.Mount MountField.Arguments -> "[Edit Args in $EDITOR]"
                         | ConfigFieldId.Mount MountField.Environment -> "[Edit Env in $EDITOR]"
                         | ConfigFieldId.Rules group -> "[Edit " + group.key + " rules in $EDITOR]"
+                        | ConfigFieldId.Classifier field -> "[Edit " + field.label + " in $EDITOR]"
                         | _ -> "[Edit in $EDITOR]"
 
                     Expect.stringContains screen editLabel "external action visible"
 
                     Expect.stringContains screen "Enter newline · Ctrl+S save · Ctrl+G $EDITOR" "accurate keybar"
                     Expect.stringContains screen "[Esc Back]" "the keybar owns dismissal"
+            testCase "classifier guidance can be edited and saved in a compact terminal"
+            <| fun () ->
+                let state = config () |> detail SettingsDetail.Rules
+                let id = ConfigFieldId.Classifier ClassifierField.Block
+                let entry = PanelKeys.entry PanelKind.SettingsDetail (field id)
+                let panel = state.panel.Value
+
+                let focused =
+                    { state.interaction.terminal with
+                        FocusedKey = panel.ControlKey entry
+                    }
+
+                let _, tree = frame 40 12 ignore (ClientTransition.commitTerminal focused state)
+                Expect.isGreaterThan (find entry tree).Clip.Height 0 "focused text editor is visible"
+
+                Expect.isGreaterThan
+                    (find (PanelKeys.button PanelKind.SettingsDetail "detail:save") tree).Clip.Height
+                    0
+                    "save remains visible"
+
             testCase "MCP actions stay visible above the keybar at 40x12"
             <| fun () ->
                 let state = config () |> detail (SettingsDetail.Mount None)

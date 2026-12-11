@@ -1194,6 +1194,7 @@ let tests =
                                                                         text = "saved context"
                                                                         attachments = []
                                                                         context_only = true
+                                                                        json_schema = None
                                                                         admission = MessageAdmission.Default
                                                                         target =
                                                                             MessageTarget.Selector(
@@ -1854,6 +1855,7 @@ let tests =
                                                                         text = body
                                                                         attachments = []
                                                                         context_only = true
+                                                                        json_schema = None
                                                                         admission = MessageAdmission.Default
                                                                     }
                                                             )

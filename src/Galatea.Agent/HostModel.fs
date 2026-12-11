@@ -8,17 +8,32 @@ module internal HostModel =
     let private streamWith
         charge
         (config: HostConfig)
-        (current: Session)
         emit
         onRetry
-        request
+        (request: ModelRequest)
         (cancellation: CancellationToken)
         =
-        let model = config.model current.settings
+        let model = config.model request.settings
 
         let rec attempt number (delays: TimeSpan list) =
             task {
-                let! result = charge (fun () -> model.stream request emit cancellation)
+                cancellation.ThrowIfCancellationRequested()
+
+                let mutable generated = false
+
+                let onDelta reasoning text =
+                    if not (String.IsNullOrEmpty text) then
+                        generated <- true
+
+                    emit reasoning text
+
+                let! streamed = charge (fun () -> model.stream request onDelta cancellation)
+
+                let result =
+                    if generated then
+                        streamed |> Result.mapError (fun error -> { error with started = true })
+                    else
+                        streamed
 
                 match result, delays with
                 | Error({ retryAfter = Some wait } as error), _ when wait > Loop.retryBudget && error.canRetry ->
@@ -42,11 +57,27 @@ module internal HostModel =
     let private publishRetry (config: HostConfig) id number wait message =
         config.publish (Event.Retry(id, number, wait, message))
 
-    let stream charge (config: HostConfig) (current: Session) after request cancellation =
+    let stream charge (config: HostConfig) id after (request: ModelRequest) cancellation =
         let emit reasoning text =
-            config.publish (Event.Delta(current.id, after, reasoning, text))
+            if request.responseSchema.IsNone then
+                config.publish (Event.Delta(id, after, reasoning, text))
 
-        streamWith charge config current emit (publishRetry config current.id) request cancellation
+        streamWith charge config emit (publishRetry config id) request cancellation
+
+    let publishStructuredReply (config: HostConfig) id after (text: string) =
+        let mutable offset = 0
+
+        while offset < text.Length do
+            let bound = offset + min 4096 (text.Length - offset)
+
+            let finish =
+                if bound < text.Length && Char.IsHighSurrogate text[bound - 1] then
+                    bound - 1
+                else
+                    bound
+
+            config.publish (Event.Delta(id, after, false, text.Substring(offset, finish - offset)))
+            offset <- finish
 
     let compactionPrompt (config: HostConfig) (current: Session) text =
         {
@@ -74,20 +105,22 @@ module internal HostModel =
         |> Option.map (fun text -> prompt + "\n\nSummary focus: " + text)
         |> Option.defaultValue prompt
 
-    let summarize charge config current focus prefixRequest summaryInput plan (cancellation: CancellationToken) =
+    let summarize
+        charge
+        config
+        (current: Session)
+        focus
+        prefixRequest
+        summaryInput
+        plan
+        (cancellation: CancellationToken)
+        =
         let attempt request =
             task {
                 cancellation.ThrowIfCancellationRequested()
 
                 let! result =
-                    streamWith
-                        charge
-                        config
-                        current
-                        (fun _ _ -> ())
-                        (publishRetry config current.id)
-                        request
-                        cancellation
+                    streamWith charge config (fun _ _ -> ()) (publishRetry config current.id) request cancellation
 
                 cancellation.ThrowIfCancellationRequested()
                 return result
@@ -170,7 +203,7 @@ module internal HostModel =
                 return Error "The side question exceeds the Session context window."
             else
                 let! reply =
-                    streamWith charge config current (fun _ _ -> ()) (fun _ _ _ -> ()) request cancellation
+                    streamWith charge config (fun _ _ -> ()) (fun _ _ _ -> ()) request cancellation
 
                 match reply with
                 | Error error -> return Error error.message

@@ -10,9 +10,18 @@ type internal MigratedSession =
     {
         id: SessionId
         selector: string option
-        oldPath: string
-        newPath: string
+        workspace: (string * string) option
+        oldExtraDirs: ExtraDir list
+        newExtraDirs: ExtraDir list
     }
+
+    member this.remappedExtraDirs =
+        List.zip this.oldExtraDirs this.newExtraDirs
+        |> List.choose (fun (oldDir, newDir) ->
+            if oldDir.path <> newDir.path then
+                Some(oldDir.path, newDir.path)
+            else
+                None)
 
 type internal StoreMigrationPlan =
     {
@@ -66,40 +75,92 @@ module internal StoreMigration =
         | Some sel when sel <> id -> $"{sel} ({id})"
         | _ -> id
 
-    let plan (tx: SqliteTransaction) (oldDirectory: string) (newDirectory: string) =
+    let private realPath path =
+        Galatea.HostPaths.resolveRealPath path
+        |> Result.defaultWith (fun reason -> raise (IOException reason))
+
+    let private checkMigratedExtraDirs protectedPaths workspace session =
+        ExtraDir.validate workspace session.newExtraDirs
+        |> Result.bind (fun () ->
+            match Workspace.directory workspace, session.newExtraDirs with
+            | Some primary, _ :: _ ->
+                let realPrimary =
+                    Galatea.HostPaths.resolveRealPath primary
+                    |> Result.defaultValue (Path.TrimEndingDirectorySeparator primary)
+
+                if
+                    session.newExtraDirs
+                    |> List.exists (fun directory -> Galatea.HostPaths.samePath realPrimary directory.path)
+                then
+                    Error $"An extra directory resolves to primary workspace '{primary}'."
+                else
+                    Ok()
+            | _ -> Ok())
+        |> Result.bind (fun () ->
+            match
+                session.remappedExtraDirs
+                |> List.tryFind (fun (_, newPath) ->
+                    List.exists (StoreWorktrees.protectsOverlap newPath) protectedPaths)
+            with
+            | Some(_, newPath) ->
+                Error $"Target extra directory '{newPath}' overlaps a managed worktree or protected directory."
+            | None -> Ok())
+
+    let plan (tx: SqliteTransaction) oldDirectory newDirectory protectedDirectories =
+        let remapPath = tryRemapPath oldDirectory newDirectory
+
         let candidates =
             query
                 tx
-                """SELECT s.id,
-                          s.selector,
-                          s.workspace_path,
-                          s.needs_recovery,
-                          EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = s.id AND t.done = 0)
-                   FROM sessions s
-                   WHERE s.workspace_path IS NOT NULL
-                   ORDER BY s.created_at, s.id;"""
+                $"""SELECT {StoreSessions.sessionColumns}, needs_recovery,
+                           EXISTS (SELECT 1 FROM tasks t WHERE t.session_id = sessions.id AND t.done = 0)
+                    FROM sessions WHERE workspace_path IS NOT NULL OR extra_dirs <> '[]'
+                    ORDER BY created_at, id;"""
                 []
                 (fun reader ->
-                    SessionId(reader.GetString 0),
-                    text reader 1,
-                    reader.GetString 2,
-                    reader.GetInt64 3 <> 0L,
-                    reader.GetInt64 4 <> 0L)
-            |> List.choose (fun (id, selector, workspacePath, needsRecovery, hasUnfinishedTasks) ->
-                tryRemapPath oldDirectory newDirectory workspacePath
-                |> Option.map (fun newPath ->
-                    {
-                        id = id
-                        selector = selector
-                        oldPath = Path.TrimEndingDirectorySeparator workspacePath
-                        newPath = newPath
-                    },
-                    needsRecovery,
-                    hasUnfinishedTasks))
+                    StoreSessions.readSession reader,
+                    reader.GetBoolean StoreSessions.sessionColumnCount,
+                    reader.GetBoolean(StoreSessions.sessionColumnCount + 1))
+            |> List.choose (fun (session, needsRecovery, hasUnfinishedTasks) ->
+                let workspace, nextWorkspace =
+                    match session.settings.workspace with
+                    | Workspace.Dir(path, access) ->
+                        match remapPath path with
+                        | Some next -> Some(Path.TrimEndingDirectorySeparator path, next), Workspace.Dir(next, access)
+                        | None -> None, session.settings.workspace
+                    | _ -> None, session.settings.workspace
+
+                let oldExtraDirs = session.settings.extraDirs
+
+                let newExtraDirs =
+                    oldExtraDirs
+                    |> List.map (fun directory ->
+                        match remapPath directory.path with
+                        | None -> directory
+                        | Some newPath ->
+                            { directory with
+                                path = Path.TrimEndingDirectorySeparator(realPath newPath)
+                            })
+
+                if workspace.IsSome || newExtraDirs <> oldExtraDirs then
+                    Some(
+                        {
+                            id = session.id
+                            selector = session.selector
+                            workspace = workspace
+                            oldExtraDirs = oldExtraDirs
+                            newExtraDirs = newExtraDirs
+                        },
+                        needsRecovery,
+                        hasUnfinishedTasks,
+                        nextWorkspace
+                    )
+                else
+                    None)
 
         let unsettled =
             candidates
-            |> List.choose (fun (session, needsRecovery, hasUnfinishedTasks) ->
+            |> List.choose (fun (session, needsRecovery, hasUnfinishedTasks, _) ->
                 if needsRecovery || hasUnfinishedTasks then
                     let reasons =
                         [
@@ -126,10 +187,12 @@ module internal StoreMigration =
                 else
                     None)
 
-        let matchedSessions = candidates |> List.map (fun (session, _, _) -> session)
+        let matchedSessions = candidates |> List.map (fun (session, _, _, _) -> session)
 
         let targetPaths =
-            newDirectory :: (matchedSessions |> List.map _.newPath) |> List.distinct
+            newDirectory
+            :: (matchedSessions |> List.choose (fun session -> Option.map snd session.workspace))
+            |> List.distinct
 
         let overlap =
             liveWorktrees
@@ -157,26 +220,48 @@ module internal StoreMigration =
                 Error
                     $"Cannot migrate because target workspace path '{target}' overlaps managed worktree '{wtId}' ('{wtPath}')."
             | None ->
-                Ok
-                    {
-                        oldDirectory = oldDirectory
-                        newDirectory = newDirectory
-                        sessions = matchedSessions
-                    }
+                let protectedPaths =
+                    protectedDirectories @ (liveWorktrees |> List.map (fun (_, _, path) -> path))
 
-    let apply (tx: SqliteTransaction) (expected: StoreMigrationPlan) =
-        match plan tx expected.oldDirectory expected.newDirectory with
+                let invalidExtraDirs =
+                    candidates
+                    |> List.tryPick (fun (session, _, _, workspace) ->
+                        match checkMigratedExtraDirs protectedPaths workspace session with
+                        | Error reason -> Some reason
+                        | Ok() -> None)
+
+                match invalidExtraDirs with
+                | Some reason -> Error $"Cannot migrate extra directories. {reason}"
+                | None ->
+                    Ok
+                        {
+                            oldDirectory = oldDirectory
+                            newDirectory = newDirectory
+                            sessions = matchedSessions
+                        }
+
+    let apply (tx: SqliteTransaction) (expected: StoreMigrationPlan) protectedDirectories =
+        match plan tx expected.oldDirectory expected.newDirectory protectedDirectories with
         | Error reason -> Error reason
         | Ok current when current <> expected -> Error "The workspace migration plan changed. Run migration again."
         | Ok current ->
             for session in current.sessions do
                 let (SessionId id) = session.id
 
+                let fields =
+                    [
+                        "@extraDirs", box (StoreJson.encodeExtraDirs session.newExtraDirs)
+                        "@id", box id
+                    ]
+
                 let changed =
-                    execute
-                        tx
-                        "UPDATE sessions SET workspace_path = @path WHERE id = @id AND workspace_path IS NOT NULL;"
-                        [ "@path", box session.newPath; "@id", box id ]
+                    match session.workspace with
+                    | Some(_, path) ->
+                        execute
+                            tx
+                            "UPDATE sessions SET workspace_path=@path, extra_dirs=@extraDirs WHERE id=@id;"
+                            (("@path", box path) :: fields)
+                    | None -> execute tx "UPDATE sessions SET extra_dirs=@extraDirs WHERE id=@id;" fields
 
                 if changed <> 1 then
                     raise (InvalidDataException $"Session '{id}' changed unexpectedly during migration.")
@@ -228,10 +313,12 @@ module internal StoreMigrationExtensions =
                 newDirectory: string,
                 dryRun: bool,
                 migrateFiles: StoreMigrationPlan -> (unit -> Result<unit, string>) -> Result<'T, string>,
-                ?cwd: string
+                ?cwd: string,
+                ?protectedDirectories: string list
             ) : Result<StoreMigrationPlan * 'T, string> =
             try
                 let baseDir = defaultArg cwd (Directory.GetCurrentDirectory())
+                let protectedDirectories = defaultArg protectedDirectories []
 
                 match StoreMigration.resolveDirectories baseDir oldDirectory newDirectory with
                 | Error reason -> Error reason
@@ -240,7 +327,7 @@ module internal StoreMigrationExtensions =
                         let planned =
                             StoreInspection.inspect storeDir StoreInspection.Locked (fun tx ->
                                 StoreInspection.validate (Some emptyError) tx
-                                StoreMigration.plan tx resolvedOld resolvedNew)
+                                StoreMigration.plan tx resolvedOld resolvedNew protectedDirectories)
 
                         match planned with
                         | Error reason -> Error reason
@@ -272,7 +359,7 @@ module internal StoreMigrationExtensions =
                                         if StoreInspection.isEmptyDatabase tx then
                                             raise (InvalidDataException emptyError)
 
-                                        StoreMigration.apply tx plan)
+                                        StoreMigration.apply tx plan protectedDirectories)
 
                             migrateFiles plan commit |> Result.map (fun files -> plan, files))
             with

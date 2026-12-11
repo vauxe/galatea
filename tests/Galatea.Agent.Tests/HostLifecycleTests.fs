@@ -62,6 +62,40 @@ let inlineDeadlineTest =
 
 let lifecycleRegressions =
     [
+        testCaseTask "isolated admission validates a response schema before committing the binding and input"
+        <| fun () ->
+            task {
+                use f = fixture id
+                let session = createdIn f (settings PermissionMode.Ask)
+                let next = { session.settings with model = "next" }
+
+                let sendStructured schema =
+                    f.host.SendWhenIdle(
+                        session.id,
+                        Source.User,
+                        [ Part.Text "Question" ],
+                        { id = "structured"; digest = schema },
+                        Some(fun _ -> Ok next),
+                        Some 1_000L,
+                        responseSchema = schema
+                    )
+
+                Expect.isError (sendStructured """{"type":42}""") "invalid schema"
+                Expect.equal (f.store.RequireSession session.id) session "the binding and budget were not committed"
+                Expect.isEmpty (f.store.Log session.id) "the input was not admitted"
+
+                let schema = """{"type":"object"}"""
+
+                f.model.Reply(fun request ->
+                    Expect.equal request.settings next "valid binding"
+                    Expect.equal request.responseSchema (Some schema) "schema reaches the provider"
+                    turn "{}" [])
+
+                sendStructured schema |> Result.defaultWith failtest |> ignore
+                do! settle f
+                Expect.equal (lastText (List.rev (f.Bodies session.id))) (Some "{}") "valid structured reply"
+            }
+
         testCaseTask "idle admission isolates tools, Waiting and a Stop hook until the receipt finishes"
         <| fun () ->
             task {

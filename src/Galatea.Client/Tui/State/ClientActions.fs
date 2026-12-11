@@ -614,6 +614,23 @@ module internal ClientActions =
                 ClientEffect.OpenExternalEditor(ExternalEditTarget.Composer key, editor.Version, editor.Text, extension)
             ]
 
+    let actEditProjectMemory (state: ClientSnapshot) =
+        let state = resolveLocal ClientOperation.ProjectMemory state
+
+        match projectMemoryWorkspace state with
+        | Error reason -> validationFailed ClientOperation.ProjectMemory reason state
+        | Ok workspace ->
+            { state with pendingCopy = None }, [ ClientEffect.EditProjectMemory(state.active.target, workspace) ]
+
+    let projectMemoryEditFinished target result (state: ClientSnapshot) =
+        match result with
+        | Ok text when state.active.target = target -> confirm text state
+        | Ok _ -> state
+        | Error reason ->
+            { state with
+                feedback = localFeedbackFor target ClientOperation.ProjectMemory reason state
+            }
+
     let actOpenPanelExternalEditor field (state: ClientSnapshot) =
         match state.panel with
         | Some panel when (PanelRouter.activeRequest state panel).IsSome ->
@@ -747,7 +764,6 @@ module internal ClientActions =
             sendControl create state
 
     let actCyclePermissionMode (state: ClientSnapshot) =
-        // Bypass is never reached by cycling; only configuration or an explicit bind selects it.
         let mode = permissionMode None state
 
         let next =

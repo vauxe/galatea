@@ -56,6 +56,7 @@ let snapshot session : SessionDetail =
         root = session
         profile = None
         workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", SnapshotAccess.ReadWrite)
+        extra_dirs = []
         head = None
         budget_limit = None
         tokens_charged = 0L

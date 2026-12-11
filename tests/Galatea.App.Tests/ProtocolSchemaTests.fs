@@ -10,6 +10,18 @@ open Galatea.App.Common
 let private decode = Protocol.decode ClientLimits.maxObjectUtf8Bytes
 let private receive = ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
 
+let private extraDirectories =
+    [
+        {
+            path = AbsolutePath.create (Path.Combine(Path.GetTempPath(), "docs"))
+            access = WorkspaceAccessDto.ReadOnly
+        }
+        {
+            path = AbsolutePath.create (Path.Combine(Path.GetTempPath(), "output"))
+            access = WorkspaceAccessDto.ReadWrite
+        }
+    ]
+
 let tests =
     testList
         "protocol schema/unit"
@@ -68,8 +80,18 @@ let tests =
                         """{"prefix":"tool"}"""
                         """{"prefix":"tool","command":"mcp","url":"https://tool.example"}"""
                         """{"prefix":"tool","command":"mcp","auth":{"env":"TOKEN"}}"""
+                        """{"prefix":"tool","command":"mcp","headers":[]}"""
                         """{"prefix":"tool","url":"https://tool.example","env":["TOKEN"]}"""
                         """{"prefix":"tool","url":"https://tool.example","auth":{"env":"TOKEN","file":"/token"}}"""
+                    ]
+
+                refuses
+                    ProtocolCodecs.mcpHeaderDto
+                    [
+                        """{"name":"X-Test"}"""
+                        """{"name":"X-Test","value":"","env":"TOKEN"}"""
+                        """{"name":"X-Test","env":"TOKEN","file":"/token"}"""
+                        """{"name":"X-Test","file":"/token","value":"literal"}"""
                     ]
 
                 Expect.isError
@@ -79,6 +101,220 @@ let tests =
                 Expect.isError
                     (JsonCodec.decodeText ProtocolCodecs.todoItemSnapshot """{"title":"Task","status":"unknown"}""")
                     "todo state is typed at the reply boundary"
+
+            testCase "HTTP MCP settings round-trip all header sources"
+            <| fun () ->
+                let raw =
+                    """{"prefix":"tool","url":"https://tool.example","headers":[{"name":"X-Literal","value":""},{"name":"X-Env","env":"TOKEN"},{"name":"X-File","file":"/header"}]}"""
+
+                let expected =
+                    McpMountDto.Http(
+                        "tool",
+                        None,
+                        "https://tool.example",
+                        None,
+                        Some
+                            [
+                                {
+                                    name = "X-Literal"
+                                    value = McpHeaderValueDto.Value ""
+                                }
+                                {
+                                    name = "X-Env"
+                                    value = McpHeaderValueDto.Environment "TOKEN"
+                                }
+                                {
+                                    name = "X-File"
+                                    value = McpHeaderValueDto.File "/header"
+                                }
+                            ]
+                    )
+
+                let codec = ProtocolCodecs.mcpMountDto
+                Expect.equal (JsonCodec.decodeText codec raw) (Ok expected) "flat HTTP config"
+                Expect.equal (JsonCodec.encodeToString codec expected) raw "stable wire names and source shapes"
+
+            testCase "Session creation round-trips the worktree flag and permission mode"
+            <| fun () ->
+                for worktree in [ None; Some false; Some true ] do
+                    let setup =
+                        { SessionSetup.empty with
+                            workdir = Some(AbsolutePath.create (Path.GetTempPath()))
+                            worktree = worktree
+                            permission_mode = Some SessionPermissionMode.Ask
+                        }
+
+                    let request =
+                        Request.Message
+                            {
+                                id = "create"
+                                text = "Review the change"
+                                attachments = []
+                                context_only = false
+                                json_schema = None
+                                admission = MessageAdmission.Default
+                                target = MessageTarget.Selector("review", setup)
+                            }
+
+                    let wire = ClientProtocol.encode request
+                    Expect.equal (decode wire) (Ok request) "Session setup round-trips"
+                    use document = JsonDocument.Parse wire
+                    let target = (TestJson.payload document.RootElement).GetProperty "target"
+                    let fields = target.GetProperty "setup"
+
+                    let flag =
+                        TestJson.tryField "worktree" fields
+                        |> Option.map (fun value -> value.GetBoolean())
+
+                    Expect.equal flag worktree "only the supplied flag is written"
+                    Expect.equal (TestJson.fieldText "permission_mode" fields) "ask" "canonical wire mode"
+
+                    if worktree = Some true then
+                        Expect.isError
+                            (decode (wire.Replace("\"worktree\":true", "\"worktree\":\"true\"")))
+                            "the wire requires a Boolean"
+
+            testCase "Session setup accepts an optional title"
+            <| fun () ->
+                let codec = ProtocolCodecs.sessionSetup
+                let title = String.replicate 128 "🌊"
+                let tooLong = title + "a"
+
+                for value, expected in
+                    [
+                        SessionSetup.empty, """{}"""
+                        { SessionSetup.empty with
+                            title = Some " Review "
+                        },
+                        """{"title":" Review "}"""
+                    ] do
+                    Expect.equal (JsonCodec.encodeToString codec value) expected "creation settings on the wire"
+                    Expect.equal (JsonCodec.decodeText codec expected) (Ok value) "setup round-trip"
+
+                Expect.isOk (JsonCodec.decodeText codec $$"""{"title":"{{title}}"}""") "512 UTF-8 bytes"
+
+                for invalid in
+                    [
+                        """{"title":""}"""
+                        """{"title":" \t"}"""
+                        """{"title":null}"""
+                        $$"""{"title":"{{tooLong}}"}"""
+                    ] do
+                    Expect.isError (JsonCodec.decodeText codec invalid) invalid
+
+            testCase "extra directory request fields preserve omission, clearing, and ordered grants"
+            <| fun () ->
+                for directories in [ None; Some []; Some extraDirectories ] do
+                    let setup =
+                        { SessionSetup.empty with
+                            extra_dirs = directories
+                        }
+
+                    let change =
+                        { BindingRequest.empty with
+                            extra_dirs = directories
+                        }
+
+                    let message target admission =
+                        Request.Message
+                            {
+                                id = "m"
+                                text = "Review the change"
+                                attachments = []
+                                context_only = false
+                                json_schema = None
+                                target = target
+                                admission = admission
+                            }
+
+                    let idle =
+                        MessageAdmission.RequireIdle(
+                            Some
+                                {
+                                    binding = Some change
+                                    max_budget = None
+                                }
+                        )
+
+                    for request, path in
+                        [
+                            message (MessageTarget.Selector("main", setup)) MessageAdmission.Default,
+                            [ "target"; "setup" ]
+                            Request.Control("bind", ControlRequest.Bind("session", change)), [ "change" ]
+                            message (MessageTarget.Session "session") idle, [ "idle_overrides"; "binding" ]
+                        ] do
+                        let wire = ClientProtocol.encode request
+                        Expect.equal (decode wire) (Ok request) "extra directories round-trip"
+                        use document = JsonDocument.Parse wire
+
+                        let fields =
+                            path
+                            |> List.fold
+                                (fun (node: JsonElement) (key: string) -> node.GetProperty key)
+                                (TestJson.payload document.RootElement)
+
+                        let accessKeys =
+                            TestJson.tryField "extra_dirs" fields
+                            |> Option.map (fun items ->
+                                [
+                                    for item in items.EnumerateArray() ->
+                                        item.GetProperty("access").GetString() |> nonNull
+                                ])
+
+                        let expectedKeys =
+                            directories
+                            |> Option.map (fun grants -> if grants.IsEmpty then [] else [ "read_only"; "read_write" ])
+
+                        Expect.equal accessKeys expectedKeys "only a supplied list appears, using the canonical modes"
+
+            testCase "extra directory wire values require absolute paths, valid access, and at most sixteen entries"
+            <| fun () ->
+                let path = extraDirectories.Head.path
+                let address = TestJson.text path.value
+
+                let grant access =
+                    $"""{{"path":{address},"access":"{access}"}}"""
+
+                let directories items =
+                    """{"extra_dirs":[""" + String.concat "," items + "]}"
+
+                let decodeFields codec =
+                    for invalid in
+                        [
+                            """{"path":"relative","access":"read_only"}"""
+                            grant "ro"
+                            $"""{{"path":{address}}}"""
+                            $"""{{"path":{address},"access":"read_only","write":true}}"""
+                        ] do
+                        Expect.isError (JsonCodec.decodeText codec (directories [ invalid ])) "invalid grant refused"
+
+                    let decodeCount count =
+                        JsonCodec.decodeText codec (directories (List.replicate count (grant "read_only")))
+
+                    Expect.isOk (decodeCount ClientLimits.maxExtraDirs) "at the directory limit"
+                    Expect.isError (decodeCount (ClientLimits.maxExtraDirs + 1)) "over the directory limit"
+
+                decodeFields ProtocolCodecs.sessionSetup
+                decodeFields ProtocolCodecs.bindingRequest
+
+            testCase "Session detail reports extra directories and defaults an absent field to empty"
+            <| fun () ->
+                for directories in [ []; extraDirectories ] do
+                    let detail =
+                        { QueryResponseFixtures.snapshot "session" with
+                            extra_dirs = directories
+                        }
+
+                    let frame = ServerFrame.Event(HostEvent.Session detail)
+                    let wire = Protocol.encode frame
+                    Expect.equal (receive wire) (Ok frame) "detail survives the wire"
+                    use document = JsonDocument.Parse wire
+                    let fields = TestJson.payload document.RootElement
+
+                    Expect.equal
+                        ((TestJson.tryField "extra_dirs" fields).IsSome)
+                        (not directories.IsEmpty)
+                        "legacy empty detail retains its shape"
 
             testCase "invalid record identities cannot reach the client projection"
             <| fun () ->

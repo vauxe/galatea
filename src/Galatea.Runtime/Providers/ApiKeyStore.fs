@@ -65,10 +65,10 @@ module ApiKeyStore =
     let private checkedPath path =
         validatePath path |> Result.mapError (fun reason -> "API key file " + reason)
 
-    let read path =
+    let internal readOwnerOnlyUtf8File description path =
         result {
             let! path =
-                normalizePath path |> Result.mapError (fun reason -> "API key file " + reason)
+                normalizePath path |> Result.mapError (fun reason -> description + " " + reason)
 
             return!
                 BoundedIO.tryFile (fun () ->
@@ -76,21 +76,23 @@ module ApiKeyStore =
                     let mode = File.GetUnixFileMode input.SafeFileHandle
 
                     if not (HostFilePath.isOwnedRegularFile input) then
-                        Error "API key file must be a regular file owned by the current user."
-                    elif mode &&& ~~~fileMode <> enum 0 || mode &&& UnixFileMode.UserRead = enum 0 then
-                        Error "API key file must be readable only by its owner (chmod 600 or 400)."
+                        Error $"{description} must be a regular file owned by the current user."
+                    elif mode <> fileMode && mode <> UnixFileMode.UserRead then
+                        Error $"{description} must be readable only by its owner (chmod 600 or 400)."
                     else
-                        let bytes = BoundedIO.readOpenFile maxBytes "API key file" input
-                        Utf8.decode bytes |> validateSecret)
+                        BoundedIO.readOpenFile maxBytes description input |> Utf8.decode |> Ok)
                 |> Result.mapError (function
                     | failure when BoundedIO.isSymlinkLoop failure ->
-                        "API key file must not traverse symbolic links or reparse points."
-                    | failure when BoundedIO.isMissing failure -> "API key file is missing."
-                    | :? DecoderFallbackException -> "API key file must be valid UTF-8."
-                    | :? InvalidDataException -> "API key file must be at most 16 KiB."
-                    | _ -> "Could not read API key file.")
+                        $"{description} must not traverse symbolic links or reparse points."
+                    | failure when BoundedIO.isMissing failure -> $"{description} is missing."
+                    | :? DecoderFallbackException -> $"{description} must be valid UTF-8."
+                    | :? InvalidDataException -> $"{description} must be at most 16 KiB."
+                    | _ -> $"Could not read {description}.")
                 |> Result.bind id
         }
+
+    let read path =
+        readOwnerOnlyUtf8File "API key file" path |> Result.bind validateSecret
 
     let check path = read path |> Result.map ignore
 

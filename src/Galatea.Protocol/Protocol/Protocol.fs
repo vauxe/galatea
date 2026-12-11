@@ -18,6 +18,9 @@ type SessionSetup =
         tools: string list option
         permission_mode: SessionPermissionMode option
         max_budget: int64 option
+        worktree: bool option
+        extra_dirs: ExtraDirDto list option
+        title: string option
     }
 
 module SessionSetup =
@@ -33,6 +36,9 @@ module SessionSetup =
             tools = None
             permission_mode = None
             max_budget = None
+            worktree = None
+            extra_dirs = None
+            title = None
         }
 
     let internal validateDetails instructions profile tools =
@@ -61,6 +67,7 @@ type Message =
         context_only: bool
         admission: MessageAdmission
         target: MessageTarget
+        json_schema: string option
     }
 
 module Message =

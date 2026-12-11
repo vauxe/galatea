@@ -32,7 +32,9 @@ type Host
             reraise ()
 
     let worktrees = HostWorktrees(store, config, runtime)
+
     let catalog = ToolCatalog(config, worktrees.CanWrite)
+
     let classifier = config.classifier |> Option.map AutoClassifier.bounded
 
     let builtIns: Lazy<HostBuiltIns.Context> =
@@ -874,7 +876,7 @@ type Host
                 let files =
                     HostTools.recentPaths
                         (catalog.Adapters current)
-                        current.settings.directory
+                        current.settings.workspace
                         (store.SessionDirectory current.id)
                         fullPath
 
@@ -1521,12 +1523,120 @@ type Host
                 return false
         }
 
+    member private this.CommitModelTurn
+        adapters
+        (current: Session)
+        responseSchema
+        turn
+        (cancellation: CancellationToken)
+        =
+        task {
+            let turn, completion = AssistantTurn.prepare turn
+
+            let validation =
+                match responseSchema, completion with
+                | Some schema, TurnCompletion.Natural ->
+                    let text = Part.text turn.parts
+                    JsonSchema.validateOutput schema text |> Result.map (fun _ -> Some text)
+                | _ -> Ok None
+
+            match responseSchema, completion, validation with
+            | _, _, Error reason ->
+                cancellation.ThrowIfCancellationRequested()
+                let failure = "The model returned invalid structured output: " + reason
+
+                if budgetSpent (store.RequireSession current.id) then
+                    append current.id (MessageBody.Notice(failure + " The Session budget is spent."))
+                    |> ignore
+
+                    return false
+                else
+                    let prompt =
+                        "Your previous reply did not satisfy the response schema. Return one JSON value that satisfies it. "
+                        + reason
+
+                    let correction =
+                        runtime.Run(fun () ->
+                            cancellation.ThrowIfCancellationRequested()
+
+                            if store.IsOpen current.id && runtime.TryCorrectSchema current.id then
+                                let body = MessageBody.Input(Source.System "json-schema", [ Part.Text prompt ])
+                                Some(store.Append(current.id, body, now ()))
+                            else
+                                None)
+
+                    match correction with
+                    | Some stored ->
+                        publish (Event.MessageAppended stored)
+                        return true
+                    | None ->
+                        cancellation.ThrowIfCancellationRequested()
+                        append current.id (MessageBody.Notice failure) |> ignore
+                        return false
+            | Some _, TurnCompletion.Incomplete reason, _ ->
+                append current.id (MessageBody.Notice(AssistantTurn.incompleteNotice reason))
+                |> ignore
+
+                return false
+            | _, _, Ok structured ->
+                let assistant =
+                    runtime.Run(fun () ->
+                        match store.Session current.id with
+                        | Some latest when not latest.closed ->
+                            let now = config.clock ()
+
+                            let stored, groupPost =
+                                match completion, runtime.GroupTurn current.id with
+                                | TurnCompletion.Natural, Some active when not cancellation.IsCancellationRequested ->
+                                    let posted = active.post <> GroupTurnPost.Unposted
+
+                                    let committed =
+                                        store.AppendGroupReply(current.id, active.wake.inputId, posted, turn, now)
+
+                                    runtime.SetGroupPost(current.id, GroupTurnPost.Settled)
+                                    committed
+                                | _ -> store.Append(current.id, MessageBody.Assistant turn, now), None
+
+                            if
+                                Option.isNone responseSchema
+                                && turn.usage.input > 0L
+                                && latest.settings = current.settings
+                                && (context.FrozenInstructions latest).IsSome
+                            then
+                                runtime.RecordReportedInput(current.id, stored.message.id)
+
+                            Some(stored, groupPost)
+                        | _ -> None)
+
+                match assistant with
+                | None -> return false
+                | Some(assistant, groupPost) ->
+                    match completion with
+                    | TurnCompletion.ToolBatch ->
+                        return! this.AttachTools adapters current.id turn assistant cancellation
+                    | TurnCompletion.Natural ->
+                        structured
+                        |> Option.iter (HostModel.publishStructuredReply config current.id assistant.message.parent)
+
+                        publish (Event.MessageAppended assistant)
+                        groupPost |> Option.iter (Event.GroupMessage >> publish)
+                        return! this.FinishNaturalTurn current turn cancellation
+                    | TurnCompletion.Incomplete reason ->
+                        publish (Event.MessageAppended assistant)
+
+                        append current.id (MessageBody.Notice(AssistantTurn.incompleteNotice reason))
+                        |> ignore
+
+                        return false
+        }
+
     member private this.StepWithTools adapters (current: Session) (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
             let path = store.Path current.id
             let after = List.tryLast path |> Option.map _.id
+            let responseSchema = runtime.ResponseSchema current.id
 
             let buildRequest path =
                 let view, _, assemble =
@@ -1534,7 +1644,11 @@ type Host
 
                 let request = assemble path
                 context.FreezeInstructions current request
-                view, request
+
+                view,
+                { request with
+                    responseSchema = responseSchema
+                }
 
             let view, request = buildRequest path
             let limits = config.contextLimits current.settings
@@ -1599,7 +1713,7 @@ type Host
 
                 let! result =
                     task {
-                        match! HostModel.stream charge config current after request cancellation with
+                        match! HostModel.stream charge config current.id after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
                             let plan = (context.ContextView current.id).Compaction
 
@@ -1613,7 +1727,7 @@ type Host
                                     HostModel.stream
                                         charge
                                         config
-                                        current
+                                        current.id
                                         (List.tryLast path |> Option.map _.id)
                                         (snd (buildRequest path))
                                         cancellation
@@ -1628,103 +1742,76 @@ type Host
                     |> ignore
 
                     return false
-                | Ok turn ->
-                    let turn, completion = AssistantTurn.prepare turn
-
-                    let assistant =
-                        runtime.Run(fun () ->
-                            match store.Session current.id with
-                            | Some latest when not latest.closed ->
-                                let now = config.clock ()
-
-                                let stored, groupPost =
-                                    match completion, runtime.GroupTurn current.id with
-                                    | TurnCompletion.Natural, Some active when not cancellation.IsCancellationRequested ->
-                                        let posted = active.post <> GroupTurnPost.Unposted
-
-                                        let committed =
-                                            store.AppendGroupReply(current.id, active.wake.inputId, posted, turn, now)
-
-                                        runtime.SetGroupPost(current.id, GroupTurnPost.Settled)
-                                        committed
-                                    | _ -> store.Append(current.id, MessageBody.Assistant turn, now), None
-
-                                if
-                                    turn.usage.input > 0L
-                                    && latest.settings = current.settings
-                                    && (context.FrozenInstructions latest).IsSome
-                                then
-                                    runtime.RecordReportedInput(current.id, stored.message.id)
-
-                                Some(stored, groupPost)
-                            | _ -> None)
-
-                    match assistant with
-                    | None -> return false
-                    | Some(assistant, groupPost) ->
-                        match completion with
-                        | TurnCompletion.ToolBatch ->
-                            return! this.AttachTools adapters current.id turn assistant cancellation
-                        | TurnCompletion.Natural ->
-                            publish (Event.MessageAppended assistant)
-                            groupPost |> Option.iter (Event.GroupMessage >> publish)
-                            return! this.FinishNaturalTurn current turn cancellation
-                        | TurnCompletion.Incomplete reason ->
-                            publish (Event.MessageAppended assistant)
-
-                            append current.id (MessageBody.Notice(AssistantTurn.incompleteNotice reason))
-                            |> ignore
-
-                            return false
+                | Ok turn -> return! this.CommitModelTurn adapters current responseSchema turn cancellation
         }
 
     member private this.RefreshBinding id (previous: Settings) (next: Settings) =
         if next <> previous then
             runtime.InvalidateBinding id
 
-    member private this.StartClientTurn(stored: StoredMessage) =
+    member private this.StartClientTurn(stored: StoredMessage, responseSchema: string option) =
         let id = stored.message.session
-        runtime.StartClientTurn(id, stored.message.id)
+        runtime.StartClientTurn(id, stored.message.id, responseSchema)
         this.ScheduleLoop id false (Some stored)
 
     member internal this.CreateRootInput
-        (settings, id, selector, title, budget, stage: SessionStaging, source, parts, client, requireIdle, length)
-        =
-        stage.Flush()
+        (
+            settings,
+            id,
+            selector,
+            title,
+            budget,
+            stage: SessionStaging,
+            source,
+            parts,
+            client,
+            requireIdle,
+            length,
+            ?responseSchema: string
+        ) =
+        let attached = requireIdle && source = Source.User
 
-        runtime.Admit(fun () ->
-            let attached = requireIdle && source = Source.User
+        if responseSchema.IsSome && not attached then
+            Error "A response schema requires an isolated user turn."
+        else
+            stage.Flush()
 
-            store.CreateRootInput(
-                settings,
-                id,
-                selector,
-                title,
-                budget,
-                now (),
-                stage,
-                MessageBody.Input(source, parts),
-                client,
-                attached
-            )
-            |> Result.map (fun (session, stored) ->
-                context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
+            runtime.Admit(fun () ->
+                store.CreateRootInput(
+                    settings,
+                    id,
+                    selector,
+                    title,
+                    budget,
+                    now (),
+                    stage,
+                    MessageBody.Input(source, parts),
+                    client,
+                    attached
+                )
+                |> Result.map (fun (session, stored) ->
+                    context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
 
-                if attached then
-                    this.StartClientTurn stored
-                elif source = Source.User then
-                    this.Wake id
+                    if attached then
+                        this.StartClientTurn(stored, responseSchema)
+                    elif source = Source.User then
+                        this.Wake id
 
-                stored))
+                    stored))
 
-    member internal this.CreateRootFork(settings, id, selector, title, activated, source, messages, length) =
+    member internal this.CreateRootFork(settings, id, selector, title, activated, source, messages, ?length) =
         use stage = store.StageSession()
         stage.CopyForkFiles(store.SessionDirectory source, messages)
 
         runtime.Admit(fun () ->
             store.CreateRootFork(settings, id, selector, title, activated, now (), stage, messages)
             |> Result.map (fun session ->
-                context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
+                let snapshot =
+                    length
+                    |> Option.map InstructionSnapshot.PreparedLength
+                    |> Option.defaultValue InstructionSnapshot.Deferred
+
+                context.CacheInstructions session snapshot
                 session))
 
     member this.Send(id, parts: Part list, ?client: ClientRequest) =
@@ -1741,13 +1828,28 @@ type Host
 
                 stored))
 
-    member this.SendWhenIdle(id, source, parts, client, binding, budget) =
+    member this.SendWhenIdle(id, source, parts, client, binding, budget, ?responseSchema: string) =
+        let validate () =
+            match responseSchema with
+            | None -> Ok()
+            | Some _ when source <> Source.User -> Error "A response schema requires an isolated user turn."
+            | Some schema -> JsonSchema.validateSchema schema
+
         runtime.Admit(fun () ->
             let busy = shutdown.IsCancellationRequested || not (runtime.IsIdle id)
 
             privateSession id
             |> Result.bind (fun _ ->
-                store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy))
+                store.QueueWhenIdle(
+                    id,
+                    MessageBody.Input(source, parts),
+                    now (),
+                    client,
+                    binding,
+                    validate,
+                    budget,
+                    busy
+                ))
             |> Result.map (fun (stored, admitted) ->
                 admitted
                 |> Option.iter (fun (previous, next) ->
@@ -1758,7 +1860,7 @@ type Host
 
                     match source with
                     | Source.System _ -> ()
-                    | Source.User -> this.StartClientTurn stored
+                    | Source.User -> this.StartClientTurn(stored, responseSchema)
                     | _ ->
                         runtime.ResetStopBlocks id
                         this.Wake id)
@@ -1852,7 +1954,7 @@ type Host
             else
                 None)
 
-    member this.Bind(id: SessionId, change: Settings -> Result<Settings, string>) =
+    member this.Bind(id: SessionId, change: Settings -> Result<Settings, string>, ?requiresIdle: bool) =
         runtime.AdmitLifecycle(fun () ->
             runtime.Run(fun () ->
                 requireOpen id
@@ -1861,15 +1963,18 @@ type Host
                     |> Result.bind (fun next ->
                         let directoryChanged = next.workspace <> current.settings.workspace
                         let modeChanged = next.mode <> current.settings.mode
+                        let extrasChanged = next.extraDirs <> current.settings.extraDirs
 
                         let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
 
-                        if enteringPlan && (isStepping id || runtime.HasSuspendedTurn id) then
+                        if (extrasChanged || defaultArg requiresIdle false) && not (runtime.IsIdle id) then
+                            Error "The Session must be idle before changing extra directories."
+                        elif enteringPlan && (isStepping id || runtime.HasSuspendedTurn id) then
                             Error "Stop the current turn before entering Plan mode."
                         elif directoryChanged && runtime.HasSuspendedTurn id then
                             Error "Finish the waiting turn before changing the working directory."
                         else
-                            store.Bind(id, fun _ -> next)
+                            store.Bind(id, (fun _ -> next), ?requiresIdle = requiresIdle)
                             |> Result.map (fun () -> this.RefreshBinding id current.settings next)))))
 
     member this.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
@@ -2544,15 +2649,18 @@ type Host
                 | _ -> Task.FromResult(Error "The Session must be closed before sealing.")
         )
 
-    member internal _.AcquireWorktree id path (ct: CancellationToken) =
+    member internal _.WithWorktreeCheckout(id, path, ct: CancellationToken, finish) =
         runtime.Admit(
             Task.FromResult(Error "The host is stopping."),
             fun () ->
                 task {
                     use linked = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, ct)
-                    return! worktrees.Acquire(id, path, linked.Token)
+                    return! worktrees.WithCheckout(id, path, linked.Token, finish)
                 }
         )
+
+    member internal this.AcquireWorktree id path ct =
+        this.WithWorktreeCheckout(id, path, ct, fun wt _ -> Task.FromResult(Ok wt))
 
     member _.ApplyWorktree
         (id: string, targetDir: string, reclaim: bool, cancellation: CancellationToken)

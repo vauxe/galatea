@@ -72,12 +72,13 @@ ChatGPT discovery reads `supported_reasoning_levels` and `default_reasoning_leve
 
 On the public OpenAI Responses endpoint, GPT-5.6 and later use implicit prompt caching with a 30-minute minimum lifetime by default. Galatea relies on that default and records the cache reads and writes in the returned usage. [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
 
-### Strict tool schemas
+### Strict tool schemas and structured outputs
 
-Strict publication uses a conservative keyword allowlist without rewriting tool parameters; unsupported constructs or open objects stay best-effort:
+Strict publication uses a conservative keyword allowlist without rewriting tool parameters; unsupported constructs, unconstrained empty objects `{}`, `properties` without an `object` type, arrays without `items`, or open objects stay best-effort (`strict: false`):
 
-- **OpenAI Responses / ChatGPT**: Checks total properties, nesting depth, enum counts, and string budgets per the [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas). Oversized schemas fall back to non-strict mode unchanged.
-- **Anthropic Messages**: Enabled on the default Anthropic endpoint only (omitted on custom `base_url` endpoints). Allows optional properties without making them required-nullable, excludes unsupported numeric/array/string bounds and `anyOf` combined with object `type`/`properties`, and enables strict mode in declaration order up to 20 strict tools, 24 optional parameters, and 16 union parameters per request (including nested schemas). Tools past a budget stay non-strict unchanged. See [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
+- **OpenAI Responses / ChatGPT**: Checks total properties, nesting depth, enum counts, and string budgets per the [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas). Oversized or unsupported schemas fall back to non-strict mode unchanged. When a turn sets `responseSchema` (`--json-schema`), requests include `text.format` (`type: "json_schema"`, `name: "response"`, `schema`, and `strict`).
+- **Anthropic Messages**: Enabled on the default Anthropic endpoint only (omitted on custom `base_url` endpoints). Allows optional properties without making them required-nullable, excludes unsupported numeric/array/string bounds and `anyOf` combined with object `type`/`properties`, and enables strict mode in declaration order up to 20 strict tools, 24 optional parameters, and 16 union parameters per request (including nested schemas). Tools past a budget stay non-strict unchanged. When a turn sets `responseSchema`, `output_config.format` (`type: "json_schema"`, `schema`) merges cleanly into the same `output_config` object as any `effort` setting. See [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
+- **Chat Completions (`openai-compat`)**: When a turn sets `responseSchema`, requests include `response_format` (`type: "json_schema"`, `json_schema: { name, schema, strict }`). Request serialization raises `Utf8JsonWriter` depth to 128 so valid schemas up to depth 64 serialize safely under the outer dialect wrapper.
 
 ### ChatGPT OAuth and credentials
 

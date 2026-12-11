@@ -1,7 +1,9 @@
 namespace Galatea.Protocol
 
+open System.Text
 open System.Text.Json
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 [<RequireQualifiedAccess>]
 type ProviderDto =
@@ -58,6 +60,18 @@ module internal ProviderDto =
             |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
 
 [<RequireQualifiedAccess>]
+type McpHeaderValueDto =
+    | Value of string
+    | Environment of string
+    | File of string
+
+type McpHeaderDto =
+    {
+        name: string
+        value: McpHeaderValueDto
+    }
+
+[<RequireQualifiedAccess>]
 type McpMountDto =
     | Stdio of
         prefix: string *
@@ -65,17 +79,22 @@ type McpMountDto =
         command: string *
         args: string list option *
         env: string list option
-    | Http of prefix: string * required: bool option * url: string * auth: CredentialSource option
+    | Http of
+        prefix: string *
+        required: bool option *
+        url: string *
+        auth: CredentialSource option *
+        headers: McpHeaderDto list option
 
     member this.prefix =
         match this with
         | McpMountDto.Stdio(prefix, _, _, _, _)
-        | McpMountDto.Http(prefix, _, _, _) -> prefix
+        | McpMountDto.Http(prefix, _, _, _, _) -> prefix
 
     member this.required =
         match this with
         | McpMountDto.Stdio(_, required, _, _, _)
-        | McpMountDto.Http(_, required, _, _) -> required
+        | McpMountDto.Http(_, required, _, _, _) -> required
 
     member this.command =
         match this with
@@ -94,12 +113,17 @@ type McpMountDto =
 
     member this.url =
         match this with
-        | McpMountDto.Http(_, _, url, _) -> Some url
+        | McpMountDto.Http(_, _, url, _, _) -> Some url
         | McpMountDto.Stdio _ -> None
 
     member this.auth =
         match this with
-        | McpMountDto.Http(_, _, _, auth) -> auth
+        | McpMountDto.Http(_, _, _, auth, _) -> auth
+        | McpMountDto.Stdio _ -> None
+
+    member this.headers =
+        match this with
+        | McpMountDto.Http(_, _, _, _, headers) -> headers
         | McpMountDto.Stdio _ -> None
 
 type PermissionsDto =
@@ -109,7 +133,46 @@ type PermissionsDto =
         allow: string list option
         ask: string list option
         deny: string list option
+        classifier_environment: string list option
+        classifier_allow: string list option
+        classifier_block: string list option
     }
+
+module PermissionsDto =
+    let empty =
+        {
+            mode = None
+            allow_unsandboxed = None
+            allow = None
+            ask = None
+            deny = None
+            classifier_environment = None
+            classifier_allow = None
+            classifier_block = None
+        }
+
+    let validateClassifierEntries name (entries: string list) =
+        let path = "$.permissions." + name
+
+        if entries.Length > 64 then
+            Error $"{path} must have at most 64 entries."
+        else
+            entries
+            |> List.indexed
+            |> traverse (fun (index, entry) ->
+                let key = $"{path}[{index}]"
+                let value = entry.Trim()
+
+                if value = "" || value.Contains '\u0000' then
+                    Error $"{key} must be non-blank and contain no NUL characters."
+                else
+                    try
+                        if Utf8.byteCount value <= 1_024 then
+                            Ok value
+                        else
+                            Error $"{key} must be at most 1024 UTF-8 bytes."
+                    with :? EncoderFallbackException ->
+                        Error $"{key} must be valid UTF-8 text.")
 
 type HookCommandDto =
     {

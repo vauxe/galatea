@@ -25,6 +25,7 @@ let private settings root =
         model = ""
         effort = None
         workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+        extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
@@ -69,10 +70,15 @@ let private profileTests =
                             (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                             "saved profile is private"
 
-                    File.WriteAllText(file, "---\r\nname: editor\r\ntools: [read]\r\n---\r\nexternal\r\n")
+                    File.WriteAllText(
+                        file,
+                        "---\r\nname: editor\r\ntools: [read]\r\npermission_mode: plan\r\n---\r\nexternal\r\n"
+                    )
+
                     let edited = Profiles.get root "editor" |> ok
                     Expect.equal edited.system_prompt "external\r\n" "do not normalize the prompt"
                     Expect.equal edited.tools (Some [ "read" ]) "hot-read tools"
+                    Expect.equal edited.permission_mode (Some SessionPermissionMode.Plan) "hot-read permission mode"
                     Expect.isNone edited.raw_prompt "omitting raw mode leaves the default"
 
                     Expect.equal
@@ -115,7 +121,6 @@ let private profileTests =
                             "no frontmatter"
                             "---\nname: other\n---\n"
                             "---\nname: editor\nname: editor\n---\n"
-                            "---\nname: editor\npermission_mode: unknown\n---\n"
                             "---\nname: editor\ntools: read\n---\n"
                             "---\nname: editor\ntools: [read, read]\n---\n"
                             "---\nname: editor\nraw_prompt: yes\n---\n"
@@ -123,6 +128,11 @@ let private profileTests =
                             "---\nname: editor\n---\n" + String('x', 65_537)
                         ] do
                         Expect.isError (Profiles.parse "editor" raw) "refuses malformed frontmatter"
+
+                    Expect.equal
+                        (Profiles.parse "editor" "---\nname: editor\npermission_mode: unknown\n---\n")
+                        (Error "Profile permission_mode must be auto, ask, plan, or bypass.")
+                        "lists the valid permission modes"
 
                     let folder = Directory.CreateDirectory(Path.Combine(root, "profiles")).FullName
                     let outside = Path.Combine(root, "elsewhere.md")
@@ -146,7 +156,7 @@ let private profileTests =
                     let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
                     File.WriteAllText(Path.Combine(root, "AGENTS.md"), "global guidance")
                     File.WriteAllText(Path.Combine(work, "AGENTS.md"), "workspace guidance")
-                    let memory = AgentInstructions.memoryPath root work
+                    let memory = ProjectMemory.path root work
                     Directory.CreateDirectory(Path.GetDirectoryName memory |> nonNull) |> ignore
                     File.WriteAllText(memory, "project memory")
 
@@ -258,6 +268,7 @@ let private profileServiceTests =
                             effort = None
                             workspace =
                                 Galatea.Agent.Workspace.Dir(service.Directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            extraDirs = []
                             profile = None
                             rawPrompt = false
                             tools = set [ "mounted" ]
@@ -354,6 +365,7 @@ let private profileServiceTests =
                             effort = None
                             workspace =
                                 Galatea.Agent.Workspace.Dir(service.Directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            extraDirs = []
                             profile = None
                             rawPrompt = false
                             tools = Set.empty
@@ -1093,6 +1105,7 @@ let private profileServiceTests =
                                 model = ""
                                 effort = None
                                 workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.singleton "slow"
@@ -1186,12 +1199,8 @@ let private profileServiceTests =
                                 ConfigurationSection.Mcp(Some [])
                                 ConfigurationSection.Permissions(
                                     Some
-                                        {
-                                            mode = None
+                                        { PermissionsDto.empty with
                                             allow_unsandboxed = Some false
-                                            allow = None
-                                            ask = None
-                                            deny = None
                                         }
                                 )
                             ],
@@ -2173,6 +2182,7 @@ let private routingTests =
                                                 own
                                                 temp
                                                 (None, [])
+                                                []
                                             |> ok
 
                                         let binds = Sandbox.bubblewrapArguments policy [] |> List.windowed 3
@@ -2192,7 +2202,7 @@ let private routingTests =
         ]
 
 let private restoreStartup =
-    testCaseTask "frozen v3 restore and exclusive host startup agree on lineage and recover marked root directories"
+    testCaseTask "frozen v4 restore and exclusive host startup agree on lineage and recover marked root directories"
     <| fun () ->
         withDirectory "root-startup" (fun directory ->
             task {
@@ -2204,7 +2214,7 @@ let private restoreStartup =
                 do
                     use compressed =
                         File.OpenRead(
-                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v3.sqlite.gz")
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v4.sqlite.gz")
                         )
 
                     use input =
@@ -2337,6 +2347,7 @@ let private recoverAutoCloseWorktree =
                                 profile = None
                                 rawPrompt = false
                                 workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 tools = Set.empty
                                 mode = PermissionMode.Ask
                             }
@@ -2657,6 +2668,7 @@ let private admission =
                                             text = "private"
                                             attachments = []
                                             context_only = false
+                                            json_schema = None
                                             admission = requireIdle
                                         })
                                     CancellationToken.None
@@ -2835,6 +2847,7 @@ exec {{realGit}} "$@"
                                                         text = "ordinary"
                                                         attachments = []
                                                         context_only = false
+                                                        json_schema = None
                                                         admission = MessageAdmission.Default
                                                     })
                                                 CancellationToken.None

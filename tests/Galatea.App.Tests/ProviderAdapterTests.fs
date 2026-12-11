@@ -16,6 +16,7 @@ open FsCheck
 open FsCheck.FSharp
 open Galatea.App.Providers
 open Galatea.App.HttpBodyTests
+open Galatea.App.Tools
 open Galatea.Agent
 
 let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
@@ -56,6 +57,7 @@ let private settings model : Settings =
         model = model
         effort = None
         workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+        extraDirs = []
         profile = None
         rawPrompt = false
         tools = Set.empty
@@ -87,6 +89,7 @@ let private request model bodies : ModelRequest =
         instructions = "instructions"
         tools = [ sumTool ]
         messages = bodies |> List.map message
+        responseSchema = None
     }
 
 let private fixtureScope = String('a', 64)
@@ -738,6 +741,266 @@ let private renderingTests =
                 Expect.equal ((body["max_output_tokens"] |> nonNull).ToJsonString()) "1000" "output limit"
                 Expect.isTrue ((nonNull (at "tools.0.strict" body)).GetValue<bool>()) "eligible schema is strict"
                 Expect.equal ((str (at "prompt_cache_key" body)).Length) 64 "cache key fits the API limit"
+
+            testCase "Responses and Chat render response schemas with strictness chosen by schema eligibility"
+            <| fun () ->
+                let withProperty schema =
+                    """{"type":"object","properties":{"value":"""
+                    + schema
+                    + """},"required":["value"],"additionalProperties":false}"""
+
+                let schemas =
+                    [
+                        sumTool.schema, true
+                        """{"type":"object","properties":{"value":{"type":"integer"}},"additionalProperties":false}""",
+                        false
+                        """{"type":"object","properties":{},"required":[],"additionalProperties":false,"anyOf":[{"type":"string"}]}""",
+                        false
+                        """{"type":"array","items":{"type":"integer"}}""", false
+                        withProperty "{}", false
+                        withProperty """{"type":"array"}""", false
+                        withProperty """{"type":["array","null"]}""", false
+                        withProperty """{"type":"array","items":null}""", false
+                        withProperty """{"type":"array","items":{}}""", false
+                        withProperty """{"properties":{},"additionalProperties":false}""", false
+                        withProperty """{"type":"string","properties":{},"additionalProperties":false}""", false
+                        withProperty """{"type":["object","null"],"properties":{},"additionalProperties":false}""", true
+                        withProperty """{"type":["array","null"],"items":{"anyOf":[{"enum":["a"]},{"const":null}]}}""",
+                        true
+                    ]
+
+                for kind, render, formatPath, fieldsPath in
+                    [
+                        ProviderKind.OpenAi, ResponsesDialect.render, "text.format", "text.format"
+                        ProviderKind.ChatGpt, ResponsesDialect.render, "text.format", "text.format"
+                        ProviderKind.OpenAiCompat, ChatDialect.render, "response_format", "response_format.json_schema"
+                    ] do
+                    let model = resolved kind "fixture-model"
+                    let turn = request model.model [ user "give an integer" ]
+
+                    let render request =
+                        render model noImages request |> parseRendered
+
+                    Expect.isNull (at formatPath (render turn)) "ordinary requests omit a response format"
+
+                    for schema, strict in schemas do
+                        let body =
+                            render
+                                { turn with
+                                    responseSchema = Some schema
+                                }
+
+                        let format = nonNull (at formatPath body)
+                        let fields = nonNull (at fieldsPath body)
+
+                        Expect.equal (str (at "type" format)) "json_schema" "format discriminator"
+                        Expect.equal (str (at "name" fields)) "response" "response schema name"
+
+                        Expect.equal
+                            ((nonNull (at "strict" fields)).GetValue<bool>())
+                            strict
+                            $"strict schema eligibility for %s{kind.key} with %s{schema}"
+
+                        Expect.isTrue (JsonNode.DeepEquals(at "schema" fields, parse schema)) "user schema is preserved"
+
+            testCase "Messages renders a response schema and effort in one output_config"
+            <| fun () ->
+                let config =
+                    configuration ProviderKind.Anthropic ProviderKind.Anthropic.defaultBaseUrl
+
+                let settings = settings "claude-sonnet-4-6"
+                let plain = resolveModel config settings fixtureScope
+                let high = resolveModel config { settings with effort = Some "high" } fixtureScope
+                let low = { plain with suppressThinking = true }
+                let turn = request settings.model [ user "give an integer" ]
+
+                let schema =
+                    """{"type":"object","properties":{"value":{"type":"integer"}},"additionalProperties":false}"""
+
+                let plainBody = renderMessages plain noImages turn |> parseRendered
+                Expect.isNull (at "output_config" plainBody) "ordinary request has no output config"
+
+                let effortBody = renderMessages high noImages turn |> parseRendered
+                Expect.equal (str (at "output_config.effort" effortBody)) "high" "ordinary effort is preserved"
+                Expect.isNull (at "output_config.format" effortBody) "ordinary effort has no format"
+
+                for model, effort in [ plain, None; high, Some "high"; low, Some "low" ] do
+                    let payload =
+                        renderMessages
+                            model
+                            noImages
+                            { turn with
+                                responseSchema = Some schema
+                            }
+
+                    let wire = RequestPayload.toJson payload
+                    use document = JsonDocument.Parse wire
+
+                    let outputConfigs =
+                        document.RootElement.EnumerateObject()
+                        |> Seq.filter (fun field -> field.NameEquals "output_config")
+                        |> Seq.length
+
+                    Expect.equal outputConfigs 1 "output config is emitted once"
+
+                    let body = parse wire
+                    let format = nonNull (at "output_config.format" body)
+                    let actualEffort = at "output_config.effort" body |> Option.ofObj |> Option.map str
+
+                    Expect.equal actualEffort effort "reasoning effort and schema share the output config"
+                    Expect.equal (str (at "type" format)) "json_schema" "format discriminator"
+                    Expect.isNull (at "strict" format) "Messages has no strict field on the response format"
+
+                    Expect.isTrue
+                        (JsonNode.DeepEquals(at "schema" format, parse schema))
+                        "Messages preserves the schema"
+
+            testCase "provider requests preserve response schemas at depth 64"
+            <| fun () ->
+                // The root, properties map, 61 array schemas, and integer schema reach depth 64.
+                let nested =
+                    String.replicate 61 """{"type":"array","items":"""
+                    + """{"type":"integer"}"""
+                    + String.replicate 61 "}"
+
+                let schema =
+                    """{"type":"object","properties":{"value":"""
+                    + nested
+                    + """},"required":["value"],"additionalProperties":false}"""
+
+                Expect.isOk (JsonSchema.validateSchema schema) "the schema is admissible at the local depth limit"
+                let expected = parse schema
+                let options = JsonDocumentOptions(MaxDepth = 128)
+
+                for kind, render, schemaPath in
+                    [
+                        ProviderKind.OpenAi, ResponsesDialect.render, "text.format.schema"
+                        ProviderKind.Anthropic, renderMessages, "output_config.format.schema"
+                        ProviderKind.OpenAiCompat, ChatDialect.render, "response_format.json_schema.schema"
+                    ] do
+                    let model = resolved kind "fixture-model"
+
+                    let turn =
+                        { request model.model [ user "give a nested value" ] with
+                            responseSchema = Some schema
+                        }
+
+                    let wire = render model noImages turn |> RequestPayload.toJson
+                    let body = JsonNode.Parse(wire, documentOptions = options) |> nonNull
+                    Expect.isTrue (JsonNode.DeepEquals(at schemaPath body, expected)) kind.key
+
+            testCase "memory uses closed strict schemas on Responses and Messages and optional content on Chat"
+            <| fun () ->
+                let tool = (MemoryTool.create "/unused").spec
+
+                for kind, render, slug, schemaPath, required, contentType in
+                    [
+                        ProviderKind.OpenAi,
+                        ResponsesDialect.render,
+                        "gpt-5.4-mini",
+                        "tools.0.parameters",
+                        [ "action"; "content" ],
+                        "[\"string\",\"null\"]"
+                        ProviderKind.Anthropic,
+                        renderMessages,
+                        "claude-sonnet-4-6",
+                        "tools.0.input_schema",
+                        [ "action" ],
+                        "\"string\""
+                        ProviderKind.OpenAiCompat,
+                        ChatDialect.render,
+                        "fixture-model",
+                        "tools.0.function.parameters",
+                        [ "action" ],
+                        "\"string\""
+                    ] do
+                    let model =
+                        resolveModel (configuration kind kind.defaultBaseUrl) (settings slug) fixtureScope
+
+                    let request =
+                        { request slug [ user "read the notes" ] with
+                            tools = [ tool ]
+                        }
+
+                    let body = render model noImages request |> parseRendered
+                    let schema = nonNull (at schemaPath body)
+                    let fields = (nonNull (at "required" schema)).AsArray() |> Seq.map str |> Seq.toList
+
+                    Expect.equal fields required "wire required fields"
+                    Expect.equal (str (at "type" schema)) "object" "object root"
+                    Expect.isFalse ((nonNull (at "additionalProperties" schema)).GetValue<bool>()) "closed schema"
+                    Expect.equal ((nonNull (at "properties.content.type" schema)).ToJsonString()) contentType "content"
+                    Expect.isNull (at "oneOf" schema) "no conditional branches on the wire"
+                    Expect.isNull (at "not" schema) "no negated constraint on the wire"
+
+                    let strict = at "tools.0.strict" body
+
+                    if kind = ProviderKind.OpenAiCompat then
+                        Expect.isNull (at "tools.0.function.strict" body) "Chat omits strict"
+                    else
+                        Expect.isTrue ((nonNull strict).GetValue<bool>()) "native strict schema"
+
+            testCase "agent_manage is strict on Messages and best effort on Responses and Chat"
+            <| fun () ->
+                let tool =
+                    Host.BuiltInTools |> List.find (fun tool -> tool.name = BuiltInTool.AgentManage)
+
+                for kind, render, slug, strictPath, strict in
+                    [
+                        ProviderKind.OpenAi, ResponsesDialect.render, "gpt-5.4-mini", "tools.0.strict", Some false
+                        ProviderKind.Anthropic, renderMessages, "claude-sonnet-4-6", "tools.0.strict", Some true
+                        ProviderKind.OpenAiCompat, ChatDialect.render, "fixture-model", "tools.0.function.strict", None
+                    ] do
+                    let model =
+                        resolveModel (configuration kind kind.defaultBaseUrl) (settings slug) fixtureScope
+
+                    let turn =
+                        { request slug [ user "close the child" ] with
+                            tools = [ tool ]
+                        }
+
+                    let body = render model noImages turn |> parseRendered
+
+                    let actual =
+                        at strictPath body
+                        |> Option.ofObj
+                        |> Option.map (fun value -> value.GetValue<bool>())
+
+                    Expect.equal actual strict kind.key
+
+            testCase "Responses normalizes null memory content only for read and clear"
+            <| fun () ->
+                let model = resolved ProviderKind.OpenAi "gpt-5.4-mini"
+
+                for arguments, expected in
+                    [
+                        """{"action":"read","content":null}""", """{"action":"read"}"""
+                        """{"action":"clear","content":null}""", """{"action":"clear"}"""
+                        """{"action":"write","content":"notes"}""", """{"action":"write","content":"notes"}"""
+                        """{"action":"append","content":null}""", """{"action":"append","content":null}"""
+                        """{"action":"clear","content":"notes"}""", """{"action":"clear","content":"notes"}"""
+                        """{"action":"read","content":null,"path":"elsewhere"}""",
+                        """{"action":"read","content":null,"path":"elsewhere"}"""
+                    ] do
+                    let item =
+                        TestJson.objectValue
+                            [
+                                "type", "function_call"
+                                "id", "fc_1"
+                                "call_id", "call_1"
+                                "name", "memory"
+                                "arguments", arguments
+                            ]
+
+                    let response = jsonObject [ "status", "completed"; "output", [| item |] ]
+                    let turn, _ = runResponses model [ ResponsesEv.completed response ]
+                    Expect.equal (List.exactlyOne turn.calls).arguments expected "arguments sent to the harness"
+
+                    let replay =
+                        ResponsesDialect.render model noImages (continuation model.model turn)
+                        |> parseRendered
+
+                    Expect.equal (str (at "input.2.arguments" replay)) arguments "native history keeps wire arguments"
 
             testCase "ChatGPT plan requests use namespaced tools as developer input"
             <| fun () ->
@@ -2226,6 +2489,7 @@ let private httpTests =
                                                 text = "save"
                                                 admission = Galatea.Protocol.MessageAdmission.Default
                                                 context_only = true
+                                                json_schema = None
                                                 attachments = []
                                             }
 

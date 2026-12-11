@@ -143,7 +143,11 @@ module ClientChrome =
         let conversation = ClientState.conversation state
 
         match conversation.session with
-        | None -> abbreviate columns "New conversation"
+        | None ->
+            conversation.setup.title
+            |> Option.map singleLine
+            |> Option.defaultValue "New conversation"
+            |> abbreviate columns
         | Some id ->
             let title = state.sessions.detail id |> Option.bind _.title |> Option.map singleLine
 
@@ -425,11 +429,14 @@ module ClientChrome =
         folder :: Option.toList branch |> List.filter ((<>) "") |> String.concat " · "
 
     let permissionStyle (palette: TerminalPalette) mode =
-        match mode with
-        | SessionPermissionMode.Auto -> "auto", palette.Accent
-        | SessionPermissionMode.Ask -> "ask", palette.SecondaryAccent
-        | SessionPermissionMode.Plan -> "plan", palette.Attention
-        | SessionPermissionMode.Bypass -> "bypass", palette.Error
+        let color =
+            match mode with
+            | SessionPermissionMode.Auto -> palette.Accent
+            | SessionPermissionMode.Ask -> palette.SecondaryAccent
+            | SessionPermissionMode.Plan -> palette.Attention
+            | SessionPermissionMode.Bypass -> palette.Error
+
+        mode.key, color
 
     let permissionLabel state =
         (ClientState.permissionMode None state).key

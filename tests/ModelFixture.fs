@@ -17,6 +17,7 @@ module internal ModelFixture =
             profile = None
             rawPrompt = false
             workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
+            extraDirs = []
             tools = Set.ofList tools
             mode = mode
         }
@@ -41,27 +42,28 @@ module internal ModelFixture =
     /// An answered request first streams `delta`.
     type FakeModel(delta: string) =
         let responders =
-            ConcurrentQueue<ModelRequest -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>>>()
+            ConcurrentQueue<bool * (ModelRequest -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>>)>()
 
         let requests = ConcurrentQueue<ModelRequest>()
+        let enqueue emitDelta respond = responders.Enqueue(emitDelta, respond)
 
         member _.Requests = List.ofSeq requests
 
         member _.Reply(respond: ModelRequest -> AssistantTurn) =
-            responders.Enqueue(fun request _ -> Task.FromResult(Ok(respond request)))
+            enqueue true (fun request _ -> Task.FromResult(Ok(respond request)))
 
         member _.ReplyAsync respond =
-            responders.Enqueue(fun request cancellation ->
+            enqueue true (fun request cancellation ->
                 task {
                     let! answer = respond request cancellation
                     return Ok answer
                 })
 
         member _.Fail(error: ProviderError) =
-            responders.Enqueue(fun _ _ -> Task.FromResult(Error error))
+            enqueue error.started (fun _ _ -> Task.FromResult(Error error))
 
         member _.Block() =
-            responders.Enqueue(fun _ cancellation ->
+            enqueue true (fun _ cancellation ->
                 task {
                     do! Task.Delay(Timeout.Infinite, cancellation)
 
@@ -83,8 +85,10 @@ module internal ModelFixture =
                         requests.Enqueue request
 
                         match responders.TryDequeue() with
-                        | true, respond ->
-                            emit false delta
+                        | true, (emitDelta, respond) ->
+                            if emitDelta then
+                                emit false delta
+
                             respond request cancellation
                         | _ ->
                             Task.FromResult(

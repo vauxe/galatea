@@ -52,6 +52,8 @@ type internal ClientTurn =
     {
         receipt: MessageId
         interrupt: InterruptScope option
+        responseSchema: string option
+        schemaCorrected: bool
     }
 
 [<RequireQualifiedAccess>]
@@ -88,6 +90,7 @@ type internal SessionLifecycle =
 
 [<RequireQualifiedAccess>]
 type internal InstructionSnapshot =
+    | Deferred
     | PreparedLength of int
     | Rendered of string
 
@@ -773,11 +776,38 @@ type internal SessionCoordinator(publish: Event -> unit) =
     member _.HasClientTurn(id) =
         owner.ReadOrChange(fun () -> (live id |> clientTurn).IsSome)
 
-    member _.StartClientTurn(id, receipt) =
+    member _.ResponseSchema(id) =
+        owner.ReadOrChange(fun () -> live id |> clientTurn |> Option.bind _.responseSchema)
+
+    member _.TryCorrectSchema(id) =
+        owner.ReadOrChange(fun () ->
+            let state = live id
+
+            match clientTurn state with
+            | Some turn when not turn.schemaCorrected && turn.interrupt.IsNone ->
+                replace
+                    id
+                    { state with
+                        activeTurn = Some(ActiveTurn.Client { turn with schemaCorrected = true })
+                    }
+
+                true
+            | _ -> false)
+
+    member _.StartClientTurn(id, receipt, responseSchema) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
                 { state with
-                    activeTurn = Some(ActiveTurn.Client { receipt = receipt; interrupt = None })
+                    activeTurn =
+                        Some(
+                            ActiveTurn.Client
+                                {
+                                    receipt = receipt
+                                    interrupt = None
+                                    responseSchema = responseSchema
+                                    schemaCorrected = false
+                                }
+                        )
                     stopBlocks = 0
                 })
 

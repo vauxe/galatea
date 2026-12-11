@@ -111,17 +111,6 @@ module internal TodoItemSnapshot =
             (if failed > 0 then "✗" else "–"), counts, None
 
 [<RequireQualifiedAccess>]
-type SnapshotAccess =
-    | ReadOnly
-    | ReadWrite
-
-    member this.key =
-        match this with
-        | SnapshotAccess.ReadOnly -> "read_only"
-        | SnapshotAccess.ReadWrite -> "read_write"
-
-
-[<RequireQualifiedAccess>]
 type SnapshotWorktreeState =
     | Creating
     | Active
@@ -173,6 +162,7 @@ type SessionDetail =
         root: string
         profile: string option
         workspace: WorkspaceSnapshot
+        extra_dirs: ExtraDirDto list
         /// The newest message on the active path; a rewind moves it to an earlier message.
         head: string option
         state: SessionRunState

@@ -172,6 +172,8 @@ module internal Composition =
                                             sessionDirectory = ""
                                             worktreeRoot = None
                                             readablePaths = []
+                                            extraDirs = []
+                                            readOnlyExtraPaths = []
                                             protectedPaths = []
                                             home = ""
                                         }

@@ -128,5 +128,6 @@ module internal ToolPaths =
     let scopeOf (context: ToolContext) : ToolScope =
         {
             directory = context.directory
+            workspace = context.settings.workspace
             sessionDirectory = context.sessionDirectory
         }

@@ -131,6 +131,21 @@ type SessionIndex =
             detailedIds = Set.difference this.detailedIds ids
         }
 
+    member this.invalidate id =
+        let entry = this.entry id
+
+        match entry.observation with
+        | SessionObservation.Current(_, detail) ->
+            let cached =
+                { entry with
+                    observation = SessionObservation.Cached(Some detail)
+                }
+
+            { this with
+                entries = this.entries.Add(id, cached)
+            }
+        | _ -> this
+
     member this.disconnect() =
         {
             detailedIds = this.detailedIds

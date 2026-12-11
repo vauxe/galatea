@@ -10,7 +10,6 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App.Common
 
 [<RequireQualifiedAccess; NoEquality; NoComparison>]
 type internal RequestPayload =
@@ -43,7 +42,8 @@ module internal RequestPayload =
     let segments payload =
         seq {
             let buffer = ArrayBufferWriter<byte>()
-            use writer = new Utf8JsonWriter(buffer, JsonCodec.compact)
+            // A 64-level response schema is nested inside the provider request envelope.
+            use writer = new Utf8JsonWriter(buffer, JsonWriterOptions(MaxDepth = 128))
 
             let flush () =
                 writer.Flush()

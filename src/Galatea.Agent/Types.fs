@@ -1,6 +1,7 @@
 namespace Galatea.Agent
 
 open System
+open System.IO
 
 type SessionId = SessionId of string
 type MessageId = MessageId of string
@@ -307,6 +308,12 @@ type WorkspaceAccess =
     | ReadOnly
     | ReadWrite
 
+type ExtraDir =
+    {
+        path: string
+        access: WorkspaceAccess
+    }
+
 type WorktreeRef =
     {
         id: string
@@ -363,6 +370,14 @@ module Workspace =
         | Workspace.Dir(path, _) -> Some path
         | Workspace.Worktree(wt, _) -> Some wt.path
 
+    let internal projectMemoryDirectory =
+        function
+        | Workspace.None -> None
+        | Workspace.Dir(path, _) -> Some path
+        | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) ->
+            Some(Galatea.HostPaths.projectDirectoryFromGitCommon wt.repoRoot)
+        | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) -> Some wt.path
+
     let effective canWrite =
         function
         | Workspace.Worktree(tree, WorkspaceAccess.ReadWrite) when not (canWrite tree) ->
@@ -401,6 +416,73 @@ module Workspace =
         | Workspace.Worktree(wt, _) -> Some wt
         | _ -> None
 
+module ExtraDir =
+    let internal containsPath (directory: string) (path: string) =
+        let prefix =
+            if Path.EndsInDirectorySeparator directory then
+                directory
+            else
+                directory + string Path.DirectorySeparatorChar
+
+        directory = path || path.StartsWith(prefix, StringComparison.Ordinal)
+
+    let internal protectsPath directory path =
+        let path = Path.GetFullPath path
+
+        containsPath directory path
+        || (try
+                Galatea.HostPaths.protects directory path
+            with :? IOException ->
+                // A binding that cannot resolve has no confirmed aliases.
+                false)
+
+    let internal readOnlyPaths (directories: ExtraDir list) =
+        directories
+        |> List.choose (fun directory ->
+            match directory.access with
+            | WorkspaceAccess.ReadOnly -> Some directory.path
+            | WorkspaceAccess.ReadWrite -> None)
+
+    let private canonical path =
+        not (String.IsNullOrWhiteSpace path)
+        && Path.IsPathFullyQualified path
+        && not (Seq.exists Char.IsControl path)
+        && (Galatea.HostPaths.fullPath path |> Result.map Path.TrimEndingDirectorySeparator) = Ok path
+        && not (isNull (Path.GetDirectoryName path))
+
+    let private validateFrom samePath primary extras =
+        let rec check seen (extras: ExtraDir list) =
+            match extras with
+            | [] -> Ok()
+            | directory :: remaining ->
+                if not (canonical directory.path) then
+                    Error $"Extra directory '{directory.path}' must be a canonical absolute non-root path."
+                elif List.exists (samePath directory.path) seen then
+                    Error $"Extra directory '{directory.path}' duplicates another workspace directory."
+                else
+                    check (directory.path :: seen) remaining
+
+        if List.length extras > Galatea.ContentLimits.maxExtraDirs then
+            Error $"A Session can mount at most {Galatea.ContentLimits.maxExtraDirs} extra directories."
+        else
+            check primary extras
+
+    let validatePaths extras =
+        validateFrom Galatea.HostPaths.samePath [] extras
+
+    let private validateWith samePath workspace extras =
+        match Workspace.directory workspace, extras with
+        | _, [] -> Ok()
+        | None, _ -> Error "Extra directories require a primary workspace."
+        | Some _, _ when Workspace.isBlindReview workspace ->
+            Error "Blind review Sessions cannot mount extra directories."
+        | Some primary, _ -> validateFrom samePath [ Path.TrimEndingDirectorySeparator primary ] extras
+
+    let validate workspace extras =
+        validateWith Galatea.HostPaths.samePath workspace extras
+
+    let internal validateStored workspace extras = validateWith (=) workspace extras
+
 [<RequireQualifiedAccess>]
 type TaskFacts = Shell of exitCode: int option * timedOut: bool
 
@@ -424,6 +506,7 @@ type Settings =
         model: string
         effort: string option
         workspace: Workspace
+        extraDirs: ExtraDir list
         profile: string option
         rawPrompt: bool
         tools: Set<string>
@@ -431,6 +514,28 @@ type Settings =
     }
 
     member this.directory = Workspace.directory this.workspace
+
+    member this.effectiveExtraDirs =
+        if this.workspace = Workspace.None || Workspace.isBlindReview this.workspace then
+            []
+        else
+            let readOnlyRoots = ExtraDir.readOnlyPaths this.extraDirs
+
+            let readOnly =
+                this.mode = PermissionMode.Plan || not (Workspace.isWritable this.workspace)
+
+            this.extraDirs
+            |> List.map (fun directory ->
+                if
+                    directory.access = WorkspaceAccess.ReadWrite
+                    && (readOnly
+                        || List.exists (fun root -> ExtraDir.protectsPath root directory.path) readOnlyRoots)
+                then
+                    { directory with
+                        access = WorkspaceAccess.ReadOnly
+                    }
+                else
+                    directory)
 
 [<RequireQualifiedAccess>]
 type GroupDispatch =
@@ -621,11 +726,14 @@ module internal BuiltInTool =
     [<Literal>]
     let Todo = "todo"
 
+    [<Literal>]
+    let Memory = "memory"
+
     let delegation = set [ AgentSpawn; AgentSend; AgentManage ]
 
     let automatic = set [ GroupPost; GroupRead; ToolSearch ]
 
-    let rootOnly = Set.union delegation automatic
+    let rootOnly = Set.union delegation automatic |> Set.add Memory
 
 module internal TextBoundary =
     /// A UTF-16 prefix never ends with an unmatched high surrogate, including at end of input.

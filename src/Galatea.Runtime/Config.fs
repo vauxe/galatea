@@ -32,6 +32,7 @@ type PermissionPolicy =
         mode: Galatea.Agent.PermissionMode
         allowUnsandboxed: bool
         rules: Galatea.Agent.Rules
+        classifier: Galatea.Agent.ClassifierPolicy
     }
 
 module PermissionPolicy =
@@ -40,6 +41,7 @@ module PermissionPolicy =
             mode = Galatea.Agent.PermissionMode.Auto
             allowUnsandboxed = true
             rules = Galatea.Agent.Permissions.empty
+            classifier = Galatea.Agent.ClassifierPolicy.empty
         }
 
 type HostConfiguration =
@@ -460,7 +462,13 @@ module Config =
                 | _ -> ()
             for mount in config.mcp do
                 match mount.transport with
-                | McpMountTransport.Http(_, _, Some(CredentialSource.Environment name)) -> name
+                | McpMountTransport.Http(_, _, auth, headers) ->
+                    yield! auth |> Option.bind CredentialSource.environment |> Option.toList
+
+                    for header in headers do
+                        match header.value with
+                        | McpHeaderValueDto.Environment name -> name
+                        | _ -> ()
                 | _ -> ()
         ]
         |> List.map (fun name -> name.ToUpperInvariant())
@@ -506,7 +514,7 @@ module Config =
                         let! env = environmentNames (path + ".env") env
                         return McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, args, env)
                     }
-                | McpMountDto.Http(_, _, url, auth) ->
+                | McpMountDto.Http(_, _, url, auth, headers) ->
                     result {
                         do!
                             require
@@ -515,14 +523,9 @@ module Config =
                                 (httpUri url
                                  |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
 
-                        let! auth =
-                            auth
-                            |> traverseOption (function
-                                | CredentialSource.Environment name as source when environmentName name -> Ok source
-                                | CredentialSource.File file as source when Path.IsPathFullyQualified file -> Ok source
-                                | _ -> fail (path + ".auth") "needs one environment name or absolute token-file path.")
-
-                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url, auth)
+                        let headers = defaultArg headers []
+                        do! McpHttpSettings.validate environmentName path auth headers
+                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url, auth, headers)
                     }
 
             return
@@ -535,7 +538,7 @@ module Config =
                 }
         }
 
-    let private validatePermissions (dto: PermissionsDto option) =
+    let private validatePermissions (dto: PermissionsDto) =
         let rules name (values: string list option) =
             values
             |> Option.defaultValue []
@@ -544,29 +547,39 @@ module Config =
                 Galatea.Agent.Rule.parse text
                 |> Result.mapError (fun reason -> $"$.permissions.%s{name}[%d{index}] %s{reason}"))
 
+        let guidance name =
+            Option.defaultValue [] >> PermissionsDto.validateClassifierEntries name
+
         result {
             let mode =
-                dto
-                |> Option.bind _.mode
+                dto.mode
                 |> Option.map PermissionModes.toCore
                 |> Option.defaultValue Galatea.Agent.PermissionMode.Auto
 
-            let! allow = rules "allow" (dto |> Option.bind _.allow)
-            let! ask = rules "ask" (dto |> Option.bind _.ask)
-            let! deny = rules "deny" (dto |> Option.bind _.deny)
+            let! allow = rules "allow" dto.allow
+            let! ask = rules "ask" dto.ask
+            let! deny = rules "deny" dto.deny
+            let! environment = guidance "classifier_environment" dto.classifier_environment
+            let! classifierAllow = guidance "classifier_allow" dto.classifier_allow
+            let! classifierBlock = guidance "classifier_block" dto.classifier_block
 
             return
                 {
                     mode = mode
                     allowUnsandboxed =
-                        dto
-                        |> Option.bind _.allow_unsandboxed
+                        dto.allow_unsandboxed
                         |> Option.defaultValue PermissionPolicy.defaults.allowUnsandboxed
                     rules =
                         {
                             allow = allow
                             ask = ask
                             deny = deny
+                        }
+                    classifier =
+                        {
+                            environment = environment
+                            allow = classifierAllow
+                            block = classifierBlock
                         }
                 }
         }
@@ -662,7 +675,9 @@ module Config =
                     "must use unique prefixes."
                     ((mounts |> List.map _.prefix |> Set.ofList |> Set.count) = mounts.Length)
 
-            let! permissions = validatePermissions dto.permissions
+            let! permissions =
+                validatePermissions (defaultArg dto.permissions PermissionsDto.empty)
+
             let! hooks = validateHooks dto.hooks
 
             return

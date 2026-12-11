@@ -30,7 +30,32 @@ module internal SafeFs =
         [<MarshalAs(UnmanagedType.LPUTF8Str)>] string target
     )
 
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
+
     let private fail = Galatea.UnixFileStatus.failIo
+    let private sync = Galatea.UnixFileStatus.sync
+
+    let private withDirectoryHandle parent action =
+        let flags = Galatea.UnixFileStatus.openFlags ()
+
+        let fd =
+            Galatea.UnixFileStatus.openat (parent, ".", flags.openDirectory ||| flags.noFollow)
+
+        use handle =
+            new SafeFileHandle(nativeint (Galatea.UnixFileStatus.checkOpenDescriptor fd), true)
+
+        action handle
+
+    let private syncAt parent =
+        withDirectoryHandle parent (fun handle -> Galatea.UnixFileStatus.withDescriptor handle sync)
+
+    let withDirectoryLock parent action =
+        withDirectoryHandle parent (fun handle ->
+            if Galatea.UnixFileStatus.tryExclusiveLock handle then
+                action ()
+            else
+                Error "Project memory is busy in another process. Try again.")
 
     let private regularStream fd =
         let handle = new SafeFileHandle(nativeint fd, true)
@@ -59,7 +84,7 @@ module internal SafeFs =
         |> Galatea.UnixFileStatus.checkOpenDescriptor
         |> regularStream
 
-    let withParent directoryPath (parts: string array) action =
+    let private traverseParent directoryPath (parts: string array) createFrom action =
         let flags = Galatea.UnixFileStatus.openFlags ()
         // Ancestors only need search permission. Linux O_PATH and Darwin O_SEARCH supply a dirfd for openat.
         let parentFlags = flags.search ||| flags.openDirectory
@@ -72,8 +97,21 @@ module internal SafeFs =
             for index in 0 .. parts.Length - 2 do
                 let segment = parts[index]
 
-                let next =
+                let openSegment () =
                     Galatea.UnixFileStatus.openat (parent, segment, parentFlags ||| flags.noFollow)
+
+                let opened = openSegment ()
+
+                let next =
+                    if opened < 0 && index >= createFrom && Marshal.GetLastPInvokeError() = 2 then
+                        if mkdirat (parent, segment, 0o700u) = 0 then
+                            syncAt parent
+                        elif Marshal.GetLastPInvokeError() <> 17 then
+                            fail "create directory" (Marshal.GetLastPInvokeError())
+
+                        openSegment ()
+                    else
+                        opened
 
                 if next < 0 then
                     let code = Marshal.GetLastPInvokeError()
@@ -92,7 +130,10 @@ module internal SafeFs =
         finally
             NativeFile.close parent |> ignore
 
-    let withFileParent (path: string) action =
+    let withParent directoryPath (parts: string array) action =
+        traverseParent directoryPath parts parts.Length action
+
+    let private fileParts (path: string) =
         if
             not (Path.IsPathFullyQualified path)
             || Path.GetFullPath path <> path
@@ -101,9 +142,24 @@ module internal SafeFs =
         then
             invalidArg (nameof path) "Expected a normalized absolute file path."
 
-        withParent "/" (path.Substring(1).Split('/')) action
+        path.Substring(1).Split('/')
 
-    let private sync = Galatea.UnixFileStatus.sync
+    let withFileParent path action = withParent "/" (fileParts path) action
+
+    let withPrivateFileParent path privateAncestors action =
+        let parts = fileParts path
+        let createFrom = parts.Length - privateAncestors - 1
+
+        if privateAncestors < 0 || createFrom < 0 then
+            invalidArg (nameof privateAncestors) "Invalid number of private ancestors."
+
+        traverseParent "/" parts createFrom action
+
+    let regularFileAt parent name =
+        match Galatea.UnixFileStatus.statusAt parent name with
+        | None -> false
+        | Some status when status.mode &&& 0xf000us = 0x8000us -> true
+        | Some _ -> raise (IOException $"'{name}' must be a regular file without links.")
 
     let private withSyncDirectory directory action =
         Galatea.UnixFileStatus.withSyncDirectory directory action
@@ -202,6 +258,28 @@ module internal SafeFs =
 
     let writePrivate path bytes =
         replaceFile path bytes (enum 0o600) (fun publish -> publish ())
+
+    let writePrivateAt parent name bytes =
+        regularFileAt parent name |> ignore
+
+        let (), published =
+            replace parent name bytes (enum 0o600) (fun publish ->
+                regularFileAt parent name |> ignore
+                publish ())
+
+        if published then
+            syncAt parent
+
+    let deleteRegularAt parent name =
+        if not (regularFileAt parent name) then
+            false
+        elif Galatea.UnixFileStatus.unlinkat (parent, name, 0) = 0 then
+            syncAt parent
+            true
+        elif Marshal.GetLastPInvokeError() = 2 then
+            false
+        else
+            fail "remove file" (Marshal.GetLastPInvokeError())
 
     let delete (path: string) =
         withSyncDirectory (parentDirectory path) (fun parent ->

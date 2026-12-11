@@ -86,6 +86,7 @@ module internal ClientState =
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
         | ClientAction.Copy _ -> Some ClientOperation.Copy
+        | ClientAction.AddDirectory _ -> Some ClientOperation.ExtraDirectories
         | ClientAction.CyclePermissionMode
         | ClientAction.TogglePlanMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
@@ -148,6 +149,7 @@ module internal ClientState =
             metadataRefresh = []
             compactingSessions = Set.empty
             pendingCopy = None
+            externalEditorAvailable = false
             availableModels = Map.empty
             conversationDefaults = None
             projectDefaults = None
@@ -1000,6 +1002,44 @@ module internal ClientState =
             Some "Close the current panel first."
         else
             None
+
+    let projectMemoryWorkspace (state: ClientSnapshot) =
+        let workspace =
+            match state.active, (conversation state).binding with
+            | ActiveSurface.Group _, _ -> Error "Open a root Session to edit project memory."
+            | ActiveSurface.Session _, Conversation.Draft draft when draft.setup.worktree = Some true ->
+                Error "Send the first message before editing project memory for this worktree."
+            | ActiveSurface.Session _, Conversation.Draft draft ->
+                Ok(draft.workdir, ProjectMemoryWorkspace.Draft draft.workdir)
+            | ActiveSurface.Session _, Conversation.Bound id ->
+                match state.sessions.detail id with
+                | Some session when session.parent.IsSome || session.root <> session.session ->
+                    Error "Open a root Session to edit project memory."
+                | Some {
+                           workspace = WorkspaceSnapshot.Dir(path, _)
+                       }
+                | Some {
+                           workspace = WorkspaceSnapshot.Worktree(path, _, _, _, _, _, SnapshotAccess.ReadOnly)
+                       } -> Ok(path, ProjectMemoryWorkspace.Bound path)
+                | Some {
+                           workspace = WorkspaceSnapshot.Worktree(_, _, root, _, _, _, SnapshotAccess.ReadWrite)
+                       } ->
+                    let projectDirectory = Galatea.HostPaths.projectDirectoryFromGitCommon root
+                    Ok(projectDirectory, ProjectMemoryWorkspace.Bound projectDirectory)
+                | _ -> Error "Choose an existing working directory first."
+
+        workspace
+        |> Result.bind (fun (directory, key) ->
+            if not (Directory.Exists directory) then
+                Error "Choose an existing working directory first."
+            elif not state.externalEditorAvailable then
+                Error "Set $VISUAL or $EDITOR to an available editor."
+            elif state.panel.IsSome then
+                Error "Close the current panel first."
+            else
+                match externalEditorReason state with
+                | Some reason -> Error reason
+                | None -> Ok key)
 
     let rename title state =
         match (conversation state).session with

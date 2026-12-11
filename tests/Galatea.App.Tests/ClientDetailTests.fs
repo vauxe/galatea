@@ -331,6 +331,12 @@ let private existingTests =
                 testCase "default and classifier forms validate limits and clear independently"
                 <| fun () ->
                     for classifier in [ false; true ] do
+                        let section =
+                            if classifier then
+                                ConfigurationSection.ClassifierModel
+                            else
+                                ConfigurationSection.Model
+
                         let editing =
                             config example
                             |> openDetail (SettingsDetail.Model classifier)
@@ -349,12 +355,6 @@ let private existingTests =
 
                         let _, (_, _, patch) =
                             invalid |> field (ConfigFieldId.Model ModelField.MaxTokens) "1024" |> save
-
-                        let section =
-                            if classifier then
-                                ConfigurationSection.ClassifierModel
-                            else
-                                ConfigurationSection.Model
 
                         Expect.equal
                             patch
@@ -464,10 +464,11 @@ let private existingTests =
                 testCase "permissions and shell preserve other settings and submit line lists"
                 <| fun () ->
                     let initial =
-                        { ConfigForms.emptyPermissions with
+                        { PermissionsDto.empty with
                             mode = Some SessionPermissionMode.Ask
                             allow_unsandboxed = Some false
                             deny = Some [ "shell(rm *)" ]
+                            classifier_block = Some [ "retain this\nas one item" ]
                         }
 
                     let snapshot =
@@ -523,6 +524,87 @@ let private existingTests =
                         patch
                         [ ConfigurationSection.Shell(Some { pass_env = Some [ "ONE"; "TWO" ] }) ]
                         "writes shell whitelist"
+
+                testCase "classifier guidance form validates and round-trips all three versioned fields"
+                <| fun () ->
+                    Fixtures.withDirectorySync "galatea-classifier-form-" (fun directory ->
+                        let raw =
+                            """{"permissions":{"allow_unsandboxed":false,"allow":["read"],"classifier_environment":["first\nsecond\u0085third\u2028fourth"],"classifier_allow":["old allow"],"classifier_block":["old block"]}}"""
+
+                        File.WriteAllText(Config.configurationPath directory, raw)
+
+                        let host =
+                            ClientSettings.State(directory, Config.parse raw |> Fixtures.requireOk "config")
+
+                        let snapshot = host.Get(None, []) |> Fixtures.requireOk "settings"
+                        let openRules = openDetail SettingsDetail.Rules
+                        let environment = ConfigFieldId.Classifier ClassifierField.Environment
+                        let allow = ConfigFieldId.Classifier ClassifierField.Allow
+                        let block = ConfigFieldId.Classifier ClassifierField.Block
+                        let read id (state: ClientSnapshot) = DetailForms.read state.panel.Value id
+                        let settings = config snapshot
+
+                        let permissionRow =
+                            (ClientTestFixture.Config.list settings).Items
+                            |> Seq.find (fun row -> row.StartsWith("Permission rules", StringComparison.Ordinal))
+
+                        Expect.stringContains permissionRow "Rules 1 · Classifier 3" "counts all three guidance fields"
+
+                        let form = openRules settings
+                        let retained = "first\nsecond\u0085third\u2028fourth"
+                        let escaped = JsonCodec.encodeToString JsonCodec.string retained
+
+                        Expect.equal (read environment form) escaped "loads multiline environment as one quoted line"
+                        Expect.equal (read allow form) "old allow" "loads allow guidance"
+                        Expect.equal (read block form) "old block" "loads block guidance"
+
+                        let invalid = String('界', 342)
+                        let changed = form |> field allow invalid |> field block "    "
+                        let refused, effects = detail DetailAction.Save changed
+                        Expect.isEmpty (sent effects) "an invalid list does not send a write"
+                        Expect.equal (read allow refused) invalid "invalid input stays editable"
+                        Expect.equal (read block refused) "    " "other pending input is retained"
+
+                        let saving, (id, version, patch) =
+                            refused |> field allow "  one \r\n\r\n two  " |> save
+
+                        Expect.equal version snapshot.version "uses the form's version"
+                        let updated = host.Update(version, patch, []) |> Fixtures.requireOk "save"
+                        let permissions = updated.config.permissions.Value
+
+                        Expect.equal
+                            permissions.classifier_environment
+                            (Some [ retained ])
+                            "untouched multiline item retains its boundary"
+
+                        Expect.equal permissions.classifier_allow (Some [ "one"; "two" ]) "one trimmed entry per line"
+                        Expect.equal permissions.classifier_block (Some []) "clearing an existing list persists"
+                        Expect.equal permissions.allow_unsandboxed (Some false) "unsandboxed setting survives"
+                        Expect.equal permissions.allow (Some [ "read" ]) "ordinary allow rules survive"
+
+                        let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings updated)) saving
+                        let reopened = openRules returned
+                        Expect.equal (read allow reopened) "one\ntwo" "saved guidance is seeded when reopened"
+                        Expect.equal (read block reopened) "" "cleared guidance is seeded when reopened"
+
+                        let literal = "\"staging\" deploys"
+                        let added = read environment reopened + "\nnew first\n" + literal + "\nnew second"
+                        let _, (_, version, patch) = reopened |> field environment added |> save
+
+                        let updated = host.Update(version, patch, []) |> Fixtures.requireOk "save again"
+
+                        Expect.equal
+                            updated.config.permissions.Value.classifier_environment
+                            (Some [ retained; "new first"; literal; "new second" ])
+                            "decodes the JSON string and keeps ordinary text with quotes as typed"
+
+                        host.AllowAlways [ "shell(git status)" ] |> Fixtures.requireOk "always allow"
+                        let saved = host.Get(None, []) |> Fixtures.requireOk "reload saved guidance"
+
+                        Expect.equal
+                            saved.config.permissions.Value.classifier_allow
+                            (Some [ "one"; "two" ])
+                            "always allow preserves classifier guidance")
 
                 testCase "MCP forms encode only the selected transport and authentication"
                 <| fun () ->
@@ -586,7 +668,7 @@ let private existingTests =
 
                         Expect.equal
                             mount
-                            (McpMountDto.Http("local", Some true, "https://example.test/mcp", auth))
+                            (McpMountDto.Http("local", Some true, "https://example.test/mcp", auth, None))
                             "HTTP sends one authentication shape and no stdio fields"
 
                     let saving, effects =
@@ -613,6 +695,42 @@ let private existingTests =
                                 "add"
                         ))
                         "delete returns to the refreshed mount list"
+
+                testCase "MCP forms display and preserve configured custom headers"
+                <| fun () ->
+                    let headers =
+                        Some
+                            [
+                                {
+                                    name = "X-First"
+                                    value = McpHeaderValueDto.Value "sensitive literal"
+                                }
+                                {
+                                    name = "X-Second"
+                                    value = McpHeaderValueDto.File "/work/header"
+                                }
+                            ]
+
+                    let mount =
+                        McpMountDto.Http("remote", Some false, "https://example.test/mcp", None, headers)
+
+                    let state =
+                        snapshotWith [ ConfigurationSection.Mcp(Some [ mount ]) ] example
+                        |> config
+                        |> openDetail (SettingsDetail.Collection SettingsCollection.Mcp)
+                        |> openDetail (SettingsDetail.Mount(Some 0))
+
+                    let screen, _ = frame 100 26 ignore state
+                    Expect.stringContains screen "Custom headers (2)" "header count is visible"
+                    Expect.isFalse (screen.Contains("sensitive literal", StringComparison.Ordinal)) "literal is hidden"
+
+                    let _, (_, _, patch) =
+                        state |> field (ConfigFieldId.Mount MountField.Required) "true" |> save
+
+                    let expected =
+                        McpMountDto.Http("remote", Some true, "https://example.test/mcp", None, headers)
+
+                    Expect.equal patch [ ConfigurationSection.Mcp(Some [ expected ]) ] "saving keeps the full settings"
 
                 testCase "deleting the last of two MCP mounts selects the previous mount"
                 <| fun () ->

@@ -373,6 +373,25 @@ module internal MessagesDialect =
                 model.reasoning = RequestReasoning.Effort(Some "none")
                 && ProviderPresets.isDeepSeekMessages model.configuration.baseUrl
 
+            let outputConfig =
+                [
+                    if not disableThinking then
+                        match model.reasoning with
+                        | RequestReasoning.Effort(Some effort) -> "effort", text effort
+                        | _ when
+                            model.suppressThinking
+                            && model.configuration.isDefaultEndpoint
+                            && ModelRegistry.supportsAdaptiveThinking model.model
+                            ->
+                            "effort", text "low"
+                        | _ -> ()
+
+                    match request.responseSchema with
+                    | Some schema ->
+                        "format", node [ "type", text "json_schema"; "schema", RequestPayload.Json(parse schema) ]
+                    | None -> ()
+                ]
+
             node
                 [
                     if not declared.IsEmpty then
@@ -400,16 +419,8 @@ module internal MessagesDialect =
                     else
                         for display in thinkingDisplay model |> Option.toList do
                             "thinking", node [ "type", text "adaptive"; "display", text display ]
-
-                        match model.reasoning with
-                        | RequestReasoning.Effort(Some effort) -> "output_config", node [ "effort", text effort ]
-                        | _ when
-                            model.suppressThinking
-                            && model.configuration.isDefaultEndpoint
-                            && ModelRegistry.supportsAdaptiveThinking model.model
-                            ->
-                            "output_config", node [ "effort", text "low" ]
-                        | _ -> ()
+                    if not outputConfig.IsEmpty then
+                        "output_config", node outputConfig
                 ]
             |> fun body ->
                 Ok(

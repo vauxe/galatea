@@ -2,6 +2,7 @@ namespace Galatea.App.Providers
 
 open System
 open System.Text.Json
+open System.Text.Json.Nodes
 open Galatea.Agent
 open Galatea.App.Common
 open RequestPayload
@@ -34,6 +35,33 @@ module internal ResponsesDialect =
 
     let private isSubscription (model: RequestModel) =
         ProviderKinds.isSubscription model.configuration.kind
+
+    // Responses strict schemas require every property. A null content represents omission on the wire.
+    let private toolParameters (tool: ToolSpec) =
+        let schema = parse tool.schema
+
+        if tool.name <> BuiltInTool.Memory then
+            schema
+        else
+            let parameters = ProviderJson.objectNode schema
+            let properties = nonNull parameters["properties"]
+            let content = nonNull properties["content"]
+            content["type"] <- JsonNode.Parse """["string","null"]"""
+
+            content["description"] <-
+                ProviderJson.text "Provide text for write and append. Use null for read and clear."
+
+            (nonNull parameters["required"]).AsArray().Add(ProviderJson.text "content")
+            parse (parameters.ToJsonString())
+
+    let private memoryArguments arguments =
+        match Json.parse arguments with
+        | Ok root when root.EnumerateObject() |> Seq.length = 2 ->
+            match Json.peekText "action" root, Json.field "content" root with
+            | Some(("read" | "clear") as action), Some content when content.ValueKind = JsonValueKind.Null ->
+                $"""{{"action":"{action}"}}"""
+            | _ -> arguments
+        | _ -> arguments
 
     let private content (blocks: Block list) : RequestPayload =
         if Blocks.hasImage blocks then
@@ -101,6 +129,13 @@ module internal ResponsesDialect =
                     let! callId = Json.text "call_id" item
                     let! name = Json.text "name" item
                     let! arguments = Json.text "arguments" item
+
+                    let arguments =
+                        if name = BuiltInTool.Memory then
+                            memoryArguments arguments
+                        else
+                            arguments
+
                     return TurnContribution.Call(callId, name, arguments, native)
             | "reasoning" ->
                 let texts field expected =
@@ -209,7 +244,7 @@ module internal ResponsesDialect =
         let tools =
             request.tools
             |> List.map (fun tool ->
-                let schema = parse tool.schema
+                let schema = toolParameters tool
 
                 node
                     [
@@ -290,6 +325,24 @@ module internal ResponsesDialect =
                     "max_output_tokens", number model.configuration.maxOutputTokens
                 if not reasoning.IsEmpty then
                     "reasoning", node reasoning
+                match request.responseSchema with
+                | Some raw ->
+                    let schema = parse raw
+
+                    "text",
+                    node
+                        [
+                            "format",
+                            node
+                                [
+                                    "type", text "json_schema"
+                                    "name", text "response"
+                                    "schema", RequestPayload.Json schema
+                                    "strict",
+                                    boolean (ProviderJson.supportsStrict ProviderDialect.Responses fineTuned schema)
+                                ]
+                        ]
+                | None -> ()
             ]
 
     /// `input_tokens` counts all input tokens, including cached ones.

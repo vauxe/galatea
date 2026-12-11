@@ -11,6 +11,7 @@ open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 open System.IO
 open Galatea.App
+open Galatea.App.Common
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
@@ -69,6 +70,18 @@ let private session =
 
 let private attachSession snapshot =
     receive (ServerFrame.Event(HostEvent.Session snapshot))
+
+let private extraDirectory path access : ExtraDirDto =
+    {
+        path = AbsolutePath.create path
+        access = access
+    }
+
+let private resolvingDirectory effects =
+    effects
+    |> List.pick (function
+        | ClientEffect.ResolveExtraDirectory(id, workdir, path, access) -> Some(id, workdir, path, access)
+        | _ -> None)
 
 let private historyRequest effects =
     effects
@@ -186,6 +199,526 @@ let private existingTests =
 
                     let _, effects = act ClientAction.ComposerTab initial
                     Expect.equal effects [ ClientEffect.FocusNext ] "plain Tab traverses terminal controls"
+
+                testCase "add-dir resolves the draft path and sends it with the first message"
+                <| fun () ->
+                    Fixtures.withDirectorySync "extra-directory-" (fun directory ->
+                        let workdir = HostFilePath.resolveRealPath directory |> Result.defaultWith failtest
+                        let docs = Directory.CreateDirectory(Path.Combine(workdir, "project docs")).FullName
+                        let alias = Path.Combine(workdir, "alias with spaces")
+                        Directory.CreateSymbolicLink(alias, docs) |> ignore
+
+                        let draft, _ =
+                            ClientState.create workdir "main"
+                            |> typeText "/add-dir"
+                            |> act ClientAction.ComposerEnter
+
+                        Expect.equal (ClientState.composerEditor draft).Text "/add-dir " "bare command invites a path"
+
+                        let reading, effects =
+                            draft
+                            |> typeText "/add-dir --ro alias with spaces"
+                            |> act ClientAction.ComposerEnter
+
+                        let id, baseDir, path, access = resolvingDirectory effects
+
+                        Expect.equal
+                            (baseDir, path, access)
+                            (workdir, "alias with spaces", SnapshotAccess.ReadOnly)
+                            "relative path and access reach the effect"
+
+                        let waiting, waitingEffects =
+                            reading |> typeText "first message" |> act ClientAction.ComposerEnter
+
+                        Expect.isEmpty waitingEffects "the first message waits for the draft change"
+
+                        Expect.equal
+                            (ClientState.composerEditor waiting).Text
+                            "first message"
+                            "first message stays editable"
+
+                        let expected = extraDirectory docs SnapshotAccess.ReadOnly
+                        let resolved = LocalPaths.resolveExtraDirectory baseDir path access
+                        Expect.equal resolved (Ok expected) "the symbolic link resolves to the canonical directory"
+
+                        let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+                        let homeRelative = "~/" + Path.GetRelativePath(home, docs)
+
+                        Expect.equal
+                            (LocalPaths.resolveExtraDirectory baseDir homeRelative access)
+                            resolved
+                            "home-relative paths resolve"
+
+                        Expect.isError
+                            (LocalPaths.resolveExtraDirectory baseDir "missing" access)
+                            "missing directories are refused"
+
+                        let updated = waiting |> handle (ClientEvent.ExtraDirectoryResolved(id, resolved))
+
+                        Expect.equal
+                            updated.notice
+                            (Some $"Added extra directory · {docs} (read-only)")
+                            "the footer reports the path and access"
+
+                        Expect.equal
+                            (ClientState.conversation updated).setup.extraDirs
+                            (Some [ expected ])
+                            "setup keeps the directory"
+
+                        let duplicateRead, duplicateEffects =
+                            updated |> act (ClientAction.AddDirectory docs)
+
+                        let duplicateId, _, _, duplicateAccess = resolvingDirectory duplicateEffects
+                        Expect.equal duplicateAccess SnapshotAccess.ReadWrite "access defaults to read-write"
+
+                        let deduped =
+                            duplicateRead
+                            |> handle (
+                                ClientEvent.ExtraDirectoryResolved(
+                                    duplicateId,
+                                    Ok(extraDirectory docs duplicateAccess)
+                                )
+                            )
+
+                        Expect.equal
+                            (ClientState.conversation deduped).setup.extraDirs
+                            (Some [ expected ])
+                            "adding the same path preserves the first access"
+
+                        Expect.equal
+                            deduped.notice
+                            (Some $"Extra directory already added · {docs} (read-only)")
+                            "footer explains the duplicate"
+
+                        let admitted, effects = act ClientAction.ComposerEnter deduped
+
+                        match (message effects).target with
+                        | MessageTarget.Selector("main", setup) ->
+                            Expect.equal
+                                setup.extra_dirs
+                                (Some [ expected ])
+                                "the initial message carries the draft setup"
+                        | target -> failtestf "Expected an initial selector, got %O" target
+
+                        let _, effects = admitted |> act (ClientAction.AddDirectory docs)
+                        Expect.isEmpty effects "an in-flight initial admission freezes the draft setup")
+
+                testCase "add-dir binds once using the latest details for the originating Session"
+                <| fun () ->
+                    let path name = absolutePath ("/extra/" + name)
+                    let kept = extraDirectory (path "kept") SnapshotAccess.ReadOnly
+                    let added = extraDirectory (path "added") SnapshotAccess.ReadWrite
+                    let later = extraDirectory (path "later") SnapshotAccess.ReadOnly
+
+                    let start (directory: ExtraDirDto) state =
+                        let path = directory.path
+                        let reading, effects = act (ClientAction.AddDirectory path.value) state
+                        let id, _, _, _ = resolvingDirectory effects
+                        reading, ClientEvent.ExtraDirectoryResolved(id, Ok directory)
+
+                    let bind completion state =
+                        let pending, effects = update completion state
+
+                        let requests =
+                            effects
+                            |> List.choose (function
+                                | ClientEffect.Send request -> Some request
+                                | _ -> None)
+
+                        match requests with
+                        | [ Request.Control(id, ControlRequest.Bind("s", binding)) ] -> pending, id, binding.extra_dirs
+                        | _ -> failtest "Expected one Bind for the originating Session."
+
+                    let detail =
+                        { session with
+                            revision = 1L
+                            extra_dirs = [ kept ]
+                        }
+
+                    let reading, completion =
+                        mainState () |> attachSession session |> fst |> start added
+
+                    let binding, id, dirs = reading |> attachSession detail |> fst |> bind completion
+
+                    Expect.equal dirs (Some [ kept; added ]) "a detail update during resolution is included in the Bind"
+
+                    let refused, effects = binding |> act (ClientAction.AddDirectory(path "later"))
+                    Expect.isEmpty effects "a second replacement waits for the first Bind"
+                    Expect.stringContains refused.notice.Value "still pending" "waiting has a visible reason"
+
+                    let applied =
+                        { detail with
+                            revision = 2L
+                            extra_dirs = [ kept; added ]
+                        }
+
+                    let accepted =
+                        refused
+                        |> attachSession applied
+                        |> fst
+                        |> note (ServerFrame.Reply(id, HostReply.Accepted(AdmissionKind.Control, "s", "bind", 0L)))
+
+                    let addedPath = path "added"
+
+                    Expect.equal
+                        accepted.notice
+                        (Some $"Added extra directory · {addedPath} (read-write)")
+                        "receipt confirms canonical access"
+
+                    let reading, completion = start later accepted
+                    let other, _ = act (ClientAction.NewSession "elsewhere") reading
+                    let next, _, dirs = bind completion other
+                    Expect.equal dirs (Some [ kept; added; later ]) "the second Bind uses the updated directory list"
+
+                    Expect.equal
+                        next.active
+                        (ActiveSurface.Session "elsewhere")
+                        "directory resolution leaves the new draft selected"
+
+                    Expect.isNone (ClientState.conversation next).setup.extraDirs "the selected draft stays unchanged"
+
+                testCase "add-dir releases resolution when bound details are missing"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+
+                    let reading, effects =
+                        mainState ()
+                        |> attachSession session
+                        |> fst
+                        |> act (ClientAction.AddDirectory path)
+
+                    let id, _, _, access = resolvingDirectory effects
+
+                    let missing =
+                        { reading with
+                            sessions = reading.sessions.remove (Set.singleton session.session)
+                        }
+
+                    let refused, effects =
+                        missing
+                        |> update (ClientEvent.ExtraDirectoryResolved(id, Ok(extraDirectory path access)))
+
+                    Expect.isEmpty effects "a missing detail sends no request"
+                    Expect.isNone refused.interaction.extraDirectoryRead "the resolution slot is released"
+
+                    Expect.equal
+                        refused.notice
+                        (Some "Wait for Session details before adding an extra directory.")
+                        "the notice explains how to retry"
+
+                testCase "add-dir waits for refreshed details after reconnecting"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+                    let action = ClientAction.AddDirectory path
+
+                    let reconnecting, effects =
+                        mainState ()
+                        |> attachSession session
+                        |> fst
+                        |> handle (ClientEvent.Disconnected "lost")
+                        |> update ClientEvent.Reconnected
+
+                    let refresh =
+                        effects
+                        |> pickSend (function
+                            | Request.GetSession(id, "s") -> Some id
+                            | _ -> None)
+
+                    Expect.isSome (reconnecting.sessions.detail "s") "the old detail remains visible"
+
+                    let refused, effects = act action reconnecting
+                    Expect.isEmpty effects "cached details cannot start a directory resolution"
+
+                    Expect.equal
+                        refused.notice
+                        (Some "Wait for Session details before adding an extra directory.")
+                        "the client waits for its metadata read"
+
+                    let current = { session with revision = 1L }
+
+                    let _, effects =
+                        refused
+                        |> note (ServerFrame.Reply(refresh, HostReply.SessionDetail current))
+                        |> act action
+
+                    let _, _, requested, _ = resolvingDirectory effects
+                    Expect.equal requested path "confirmed details allow the retry"
+
+                testCase "add-dir refreshes an offscreen Session after a Bind receipt without details"
+                <| fun () ->
+                    let addedPath = absolutePath "/extra/added"
+                    let laterPath = absolutePath "/extra/later"
+
+                    let reading, effects =
+                        mainState ()
+                        |> attachSession session
+                        |> fst
+                        |> act (ClientAction.AddDirectory addedPath)
+
+                    let resolution, _, _, access = resolvingDirectory effects
+                    let directory = extraDirectory addedPath access
+
+                    let binding, effects =
+                        reading
+                        |> apply (ClientAction.NewSession "elsewhere")
+                        |> update (ClientEvent.ExtraDirectoryResolved(resolution, Ok directory))
+
+                    let bind =
+                        effects
+                        |> pickSend (function
+                            | Request.Control(id, ControlRequest.Bind("s", _)) -> Some id
+                            | _ -> None)
+
+                    let accepted, effects =
+                        binding
+                        |> receive (ServerFrame.Reply(bind, HostReply.Accepted(AdmissionKind.Control, "s", "bind", 0L)))
+
+                    Expect.equal (accepted.sessions.detail "s") (Some session) "the old detail remains visible"
+                    Expect.isFalse (accepted.sessions.confirmed "s") "the receipt makes the old detail stale"
+
+                    let refresh =
+                        effects
+                        |> pickSend (function
+                            | Request.GetSession(id, "s") -> Some id
+                            | _ -> None)
+
+                    let current =
+                        { session with
+                            revision = 1L
+                            extra_dirs = [ directory ]
+                        }
+
+                    let reply = ServerFrame.Reply(refresh, HostReply.SessionDetail current)
+                    let refreshed = accepted |> note reply
+                    Expect.equal refreshed.active (ActiveSurface.Session "elsewhere") "background refresh keeps focus"
+                    Expect.equal (refreshed.sessions.detail "s") (Some current) "background refresh updates the origin"
+
+                    let returning, effects = act (ClientAction.SelectSession "s") accepted
+
+                    let duplicate =
+                        effects
+                        |> List.exists (function
+                            | ClientEffect.Send(Request.GetSession _) -> true
+                            | _ -> false)
+
+                    Expect.isFalse duplicate "returning reuses the pending refresh"
+
+                    let action = ClientAction.AddDirectory laterPath
+                    let refused, effects = act action returning
+                    Expect.isEmpty effects "another replacement waits for fresh details"
+
+                    Expect.equal
+                        refused.notice
+                        (Some "Wait for Session details before adding an extra directory.")
+                        "the wait is visible after returning to the Session"
+
+                    let reading, effects = refused |> note reply |> act action
+
+                    let resolution, _, _, access = resolvingDirectory effects
+                    let later = extraDirectory laterPath access
+
+                    let _, effects =
+                        reading |> update (ClientEvent.ExtraDirectoryResolved(resolution, Ok later))
+
+                    let directories =
+                        effects
+                        |> pickSend (function
+                            | Request.Control(_, ControlRequest.Bind("s", binding)) -> Some binding.extra_dirs
+                            | _ -> None)
+
+                    Expect.equal
+                        directories
+                        (Some [ directory; later ])
+                        "the replacement retains the offscreen addition"
+
+                testCase "add-dir discards a resolution when the bound working directory changes"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+
+                    let reading, effects =
+                        mainState ()
+                        |> attachSession session
+                        |> fst
+                        |> act (ClientAction.AddDirectory path)
+
+                    let id, _, _, access = resolvingDirectory effects
+
+                    let moved =
+                        { session with
+                            revision = 1L
+                            workspace = WorkspaceSnapshot.Dir(absolutePath "/elsewhere", SnapshotAccess.ReadWrite)
+                        }
+
+                    let refused, effects =
+                        reading
+                        |> attachSession moved
+                        |> fst
+                        |> update (ClientEvent.ExtraDirectoryResolved(id, Ok(extraDirectory path access)))
+
+                    Expect.isEmpty effects "a changed working directory sends no request"
+                    Expect.isNone refused.interaction.extraDirectoryRead "the resolution slot is released"
+
+                    Expect.equal
+                        refused.notice
+                        (Some "The working directory or Session changed. Run /add-dir again.")
+                        "the notice explains how to retry"
+
+                testCase "add-dir drops a bound directory resolution on disconnect"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+                    let action = ClientAction.AddDirectory path
+                    let reading, effects = mainState () |> attachSession session |> fst |> act action
+                    let id, _, _, access = resolvingDirectory effects
+
+                    let completion =
+                        ClientEvent.ExtraDirectoryResolved(id, Ok(extraDirectory path access))
+
+                    let disconnected = handle (ClientEvent.Disconnected "lost") reading
+
+                    Expect.isNone disconnected.interaction.extraDirectoryRead "disconnect releases the bound read"
+
+                    Expect.stringContains
+                        disconnected.notice.Value
+                        "Reconnect before adding an extra directory."
+                        "the notice explains how to retry"
+
+                    let _, effects = update completion disconnected
+                    Expect.isEmpty effects "the late result cannot bind while disconnected"
+
+                    let retrying, effects =
+                        disconnected
+                        |> handle ClientEvent.Reconnected
+                        |> attachSession { session with revision = 1L }
+                        |> fst
+                        |> act action
+
+                    let retryId, _, _, _ = resolvingDirectory effects
+                    let retried, effects = update completion retrying
+
+                    Expect.isEmpty effects "the old result cannot bind after reconnect"
+                    Expect.equal retried.interaction.extraDirectoryRead.Value.id retryId "the new read stays pending"
+
+                testCase "add-dir preserves local draft resolution across disconnect"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+                    let reading, effects = mainState () |> act (ClientAction.AddDirectory path)
+                    let id, _, _, access = resolvingDirectory effects
+                    let directory = extraDirectory path access
+
+                    let updated, effects =
+                        reading
+                        |> handle (ClientEvent.Disconnected "lost")
+                        |> update (ClientEvent.ExtraDirectoryResolved(id, Ok directory))
+
+                    Expect.isEmpty effects "a draft update needs no host request"
+
+                    Expect.equal
+                        (ClientState.conversation updated).setup.extraDirs
+                        (Some [ directory ])
+                        "the draft retains its directory for the first message"
+
+                testCase "add-dir refuses blind review root Sessions before sending a Bind"
+                <| fun () ->
+                    let path = absolutePath "/extra/added"
+                    let action = ClientAction.AddDirectory path
+                    let error = Some "Blind review Sessions cannot mount extra directories."
+
+                    let blindReview =
+                        { session with
+                            revision = 1L
+                            workspace =
+                                WorkspaceSnapshot.Worktree(
+                                    absolutePath "/project",
+                                    "reviewed-tree",
+                                    absolutePath "/repo",
+                                    "base",
+                                    SnapshotWorktreeState.Sealed,
+                                    None,
+                                    SnapshotAccess.ReadOnly
+                                )
+                        }
+
+                    let initial = mainState () |> attachSession blindReview |> fst
+                    Expect.equal (CommandRegistry.reason initial action) error "the slash command shows the restriction"
+
+                    let refused, effects = act action initial
+                    Expect.isEmpty effects "the known read-only worktree refuses before path resolution"
+                    Expect.equal refused.notice error "direct invocation reports the same reason"
+
+                    let reading, effects = mainState () |> attachSession session |> fst |> act action
+                    let id, _, _, access = resolvingDirectory effects
+
+                    let refused, effects =
+                        reading
+                        |> attachSession blindReview
+                        |> fst
+                        |> update (ClientEvent.ExtraDirectoryResolved(id, Ok(extraDirectory path access)))
+
+                    Expect.isEmpty effects "updated details refuse the change locally"
+                    Expect.equal refused.notice error "updated details report the same reason"
+
+                testCase "add-dir refuses Group, child, closed, primary and full workspaces"
+                <| fun () ->
+                    let initial = mainState ()
+
+                    let child =
+                        { session with
+                            parent = Some "parent"
+                            root = "parent"
+                        }
+
+                    let closed =
+                        { session with
+                            state = SessionRunState.Closed
+                        }
+
+                    let action = ClientAction.AddDirectory "../extra"
+
+                    for state in
+                        [
+                            { initial with
+                                active = ActiveSurface.Group "group"
+                            }
+                            attachSession child initial |> fst
+                            attachSession closed initial |> fst
+                        ] do
+                        let expected = CommandRegistry.reason state action
+                        Expect.isSome expected "command completion advertises the restriction"
+                        let refused, effects = act action state
+                        Expect.isEmpty effects "the command starts no directory work"
+                        Expect.equal refused.notice expected "the action reports the same restriction"
+
+                    let existing =
+                        List.init ClientLimits.maxExtraDirs (fun index ->
+                            extraDirectory (absolutePath $"/extra/{index}") SnapshotAccess.ReadWrite)
+
+                    let full =
+                        ClientConversations.change
+                            "main"
+                            (ConversationState.setup
+                                { DraftSetup.empty with
+                                    extraDirs = Some existing
+                                })
+                            initial
+
+                    for path, error in
+                        [
+                            absolutePath "/project", "is the working directory"
+                            absolutePath "/extra/overflow", $"up to {ClientLimits.maxExtraDirs}"
+                        ] do
+                        let reading, effects = act (ClientAction.AddDirectory path) full
+                        let id, _, _, access = resolvingDirectory effects
+
+                        let refused =
+                            reading
+                            |> handle (ClientEvent.ExtraDirectoryResolved(id, Ok(extraDirectory path access)))
+
+                        Expect.stringContains refused.notice.Value error "the invalid directory is reported"
+
+                        Expect.equal
+                            (ClientState.conversation refused).setup.extraDirs
+                            (Some existing)
+                            "refusal preserves the draft list"
 
                 testCase "slash pointer acceptance resolves the displayed action instead of the highlighted row"
                 <| fun () ->
@@ -727,6 +1260,160 @@ let private existingTests =
                     let editor = ClientState.composerEditor updated
                     Expect.equal editor.Text "first\nsecond\nthird\n" "the composer receives LF"
                     Expect.equal (editor.Undo()).Text original.Text "one undo restores the previous draft"
+
+                testCase "project memory uses the selected root workspace and requires an editor"
+                <| fun () ->
+                    Fixtures.withDirectorySync "memory-command-" (fun directory ->
+                        let checkout =
+                            Directory.CreateDirectory(Path.Combine(directory, "checkout")).FullName
+
+                        let action = ClientAction.EditProjectMemory
+                        let command = CommandRegistry.root |> List.find (fun entry -> entry.name = "memory")
+                        Expect.equal command.action action "memory is a primary slash command"
+
+                        let draft =
+                            { ClientState.create directory "main" with
+                                externalEditorAvailable = true
+                            }
+
+                        let dir = WorkspaceSnapshot.Dir(checkout, SnapshotAccess.ReadWrite)
+
+                        let commonGitDirectory =
+                            Directory.CreateDirectory(Path.Combine(directory, ".git")).FullName
+
+                        let worktree path state access =
+                            WorkspaceSnapshot.Worktree(
+                                path,
+                                "worktree",
+                                commonGitDirectory,
+                                "base",
+                                state,
+                                None,
+                                access
+                            )
+
+                        let activeWorktree = worktree checkout SnapshotWorktreeState.Active
+
+                        let reclaimedWorktree =
+                            worktree
+                                (Path.Combine(directory, "reclaimed"))
+                                SnapshotWorktreeState.Reclaimed
+                                SnapshotAccess.ReadWrite
+
+                        let bound workspace =
+                            draft |> attachSession { session with workspace = workspace } |> fst
+
+                        for state, workspace in
+                            [
+                                draft, ProjectMemoryWorkspace.Draft directory
+                                bound dir, ProjectMemoryWorkspace.Bound checkout
+                                bound (activeWorktree SnapshotAccess.ReadWrite), ProjectMemoryWorkspace.Bound directory
+                                bound (activeWorktree SnapshotAccess.ReadOnly), ProjectMemoryWorkspace.Bound checkout
+                                bound reclaimedWorktree, ProjectMemoryWorkspace.Bound directory
+                            ] do
+                            Expect.isNone
+                                (CommandRegistry.reason state action)
+                                "an existing root workspace enables memory"
+
+                            let _, effects = act action state
+
+                            Expect.contains
+                                effects
+                                (ClientEffect.EditProjectMemory(state.active.target, workspace))
+                                "the effect captures the memory key for the selected workspace"
+
+                        let child =
+                            draft
+                            |> attachSession
+                                { session with
+                                    parent = Some "parent"
+                                    root = "parent"
+                                    workspace = dir
+                                }
+                            |> fst
+
+                        let group =
+                            { draft with
+                                active = ActiveSurface.Group "group"
+                            }
+
+                        let noEditor =
+                            { draft with
+                                externalEditorAvailable = false
+                            }
+
+                        let missing =
+                            WorkspaceSnapshot.Dir(Path.Combine(directory, "missing"), SnapshotAccess.ReadOnly)
+
+                        let worktreeDraft =
+                            ClientConversations.change
+                                draft.selected
+                                (ConversationState.setup
+                                    { DraftSetup.empty with
+                                        worktree = Some true
+                                    })
+                                draft
+
+                        Expect.equal
+                            (CommandRegistry.reason worktreeDraft action)
+                            (Some "Send the first message before editing project memory for this worktree.")
+                            "a worktree draft waits for its workspace binding"
+
+                        for state in
+                            [
+                                child
+                                group
+                                noEditor
+                                bound WorkspaceSnapshot.None
+                                bound missing
+                                worktreeDraft
+                            ] do
+                            let reason = CommandRegistry.reason state action
+                            Expect.isSome reason "the command advertises its restriction"
+                            let next, effects = act action state
+                            Expect.isEmpty effects "direct action opens no editor"
+                            Expect.equal next.notice reason "direct action shows the same restriction")
+
+                testCase "project memory detects a missing editor executable with arguments"
+                <| fun () ->
+                    Fixtures.withDirectorySync "memory-editor-" (fun directory ->
+                        let editor = Path.Combine(directory, "editor")
+
+                        Expect.isFalse
+                            (ClientExternalEditor.canLaunch (editor + " --wait"))
+                            "the shell does not make a missing editor available"
+
+                        File.WriteAllText(editor, "#!/bin/sh\nexit 0\n")
+                        File.SetUnixFileMode(editor, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+                        Expect.isTrue
+                            (ClientExternalEditor.canLaunch (editor + " --wait"))
+                            "an executable with arguments is available")
+
+                testCaseTask "leaving missing project memory empty preserves a write made during editing"
+                <| fun () ->
+                    Fixtures.withDirectory "memory-editor-" (fun directory ->
+                        task {
+                            let memory = ProjectMemory.forWorkspace directory directory
+                            let written = "added while the editor was open"
+                            Expect.equal (memory.Read()) (Ok None) "memory starts missing"
+
+                            let runEditor (initial, _) _ =
+                                task {
+                                    Expect.equal initial "" "the editor starts with an empty buffer"
+                                    Expect.equal (memory.Write written) (Ok()) "another writer creates the file"
+                                    return Ok ""
+                                }
+
+                            let! result =
+                                ClientExternalEditor.runProjectMemory
+                                    (Some runEditor)
+                                    memory
+                                    System.Threading.CancellationToken.None
+
+                            Expect.equal result (Ok "Project memory unchanged.") "closing the empty buffer is a no-op"
+                            Expect.equal (memory.Read()) (Ok(Some written)) "the new contents survive"
+                        })
 
                 testCase "Context refreshes after Manage tools and keeps its latest read through compaction"
                 <| fun () ->

@@ -11,7 +11,7 @@ open ProtocolCodecs
 
 module J = JsonCodec
 
-let version = 6
+let version = 7
 
 [<Struct; NoEquality; NoComparison>]
 type private Name =
@@ -46,6 +46,7 @@ let private attachmentsName = name "attachments"
 let private contextOnlyName = name "context_only"
 let private requireIdleName = name "require_idle"
 let private idleOverridesName = name "idle_overrides"
+let private jsonSchemaName = name "json_schema"
 let private cursorName = name "cursor"
 let private pageSizeName = name "page_size"
 let private forceName = name "force"
@@ -354,9 +355,10 @@ let private messageArgs =
             requireIdleName
             idleOverridesName
             targetName
+            jsonSchemaName
         |]
 
-    let write (w: Utf8JsonWriter) struct (text, paths, contextOnly, admission, target) =
+    let write (w: Utf8JsonWriter) struct (text, paths, contextOnly, admission, target, schema) =
         w.WriteStartObject()
         writeField w textName messageText text
         writeField w attachmentsName attachments paths
@@ -369,12 +371,14 @@ let private messageArgs =
             writeOptional w idleOverridesName idleOverrides overrides
 
         writeField w targetName messageTarget target
+        writeOptional w jsonSchemaName J.string schema
         w.WriteEndObject()
 
     let read path element =
         let mutable members = Members()
         let row = scan path fields (memberSpan &members fields.Length) 0 element
         let mutable failure = row.Shape -1
+        let schema = row.Optional(6, J.string, &failure)
         let target = row.Read(5, messageTarget, &failure)
         let overrides = row.Optional(4, idleOverrides, &failure)
         let idle = row.Optional(3, J.bool, &failure)
@@ -397,7 +401,7 @@ let private messageArgs =
                 else
                     MessageAdmission.Default
 
-            Ok(struct (text, paths, contextOnly, admission, target))
+            Ok(struct (text, paths, contextOnly, admission, target, schema))
 
     J.codec write read
 
@@ -517,7 +521,7 @@ let private writeRequest w =
             m.id
             "session.message"
             messageArgs
-            (struct (m.text, m.attachments, m.context_only, m.admission, m.target))
+            (struct (m.text, m.attachments, m.context_only, m.admission, m.target, m.json_schema))
     | Request.GetSession(id, target) -> writeRequestFrame w id "session.get" getTarget target
     | Request.ContinueSession(id, workdir) -> writeRequestFrame w id "session.continue" continueWorkdir workdir
     | Request.Sessions(id, query) -> writeRequestFrame w id "session.list" sessionsQuery query
@@ -578,7 +582,7 @@ let private readRequest path element =
         let struct (id, ()) = readRequestFrame row emptyObject &failure
         finish failure (Request.QuitAgent id)
     | Some "session.message" ->
-        let struct (id, struct (text, paths, contextOnly, admission, target)) =
+        let struct (id, struct (text, paths, contextOnly, admission, target, schema)) =
             readRequestFrame row messageArgs &failure
 
         finish
@@ -591,6 +595,7 @@ let private readRequest path element =
                     context_only = contextOnly
                     admission = admission
                     target = target
+                    json_schema = schema
                 })
     | Some "session.list" ->
         let struct (id, query) = readRequestFrame row sessionsQuery &failure

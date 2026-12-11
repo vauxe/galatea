@@ -1,6 +1,6 @@
 # Client protocol
 
-Galatea uses protocol version 6 between the shared host and its clients. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 7 between the shared host and its clients. The codecs in [`FrameCodec.fs`](../src/Galatea.Protocol/Protocol/FrameCodec.fs) and [`ProtocolCodecs.fs`](../src/Galatea.Protocol/Protocol/ProtocolCodecs.fs) define the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
@@ -11,15 +11,15 @@ Attached terminal and print clients exchange UTF-8 NDJSON over the user-private 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":6,"type":"event","event":"host.hello","data":{"instance":"example"}}
+{"v":7,"type":"event","event":"host.hello","data":{"instance":"example"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":6,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":6,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":6,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":7,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":7,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":7,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
 Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
@@ -48,10 +48,10 @@ Each connection can follow one Session and one Group independently. Use `canonic
 
 ### Messages
 
-A message supplies text, an attachment list, a context-only flag and a typed target. A new root uses a selector and creation settings. Subsequent submissions can use its canonical ID.
+A message supplies text, an attachment list, a context-only flag, an optional turn-scoped `json_schema`, and a typed target. A new root uses a selector and creation settings (`workdir`, optional `worktree`, `extra_dirs`, `title`, `profile`, `instructions`, `raw_prompt`, `tools`, `permission_mode`, and `max_budget`). Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":6,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":7,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
 An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Channel posts accept text only.
@@ -62,7 +62,7 @@ The host commits before sending an admission receipt. Reusing an ID with the sam
 
 The `kind` of a `session.control` request selects cancel, close, compact, rewind, fork, budget or bind. Receipt-scoped cancellation affects only the admitted turn. A rewind moves the active head before the named input. A fork copies the selected prefix and preserves source ownership of in-flight tasks. See [controls and deletion](agent.md#controls-and-deletion).
 
-A binding change carries its own object. Reasoning effort supports `{"action":"keep"}`, `{"action":"clear"}` and `{"action":"set","value":"high"}`. Omission preserves the inherited or current value. Inline agents and Group preset members use the same wire actions. Saved Group preset files retain their disk representation.
+A binding change carries its own object (`provider`, `model`, `reasoning_effort`, `workdir`, `extra_dirs`, `tools`, and `permission_mode`). Reasoning effort supports `{"action":"keep"}`, `{"action":"clear"}` and `{"action":"set","value":"high"}`. Omission preserves the inherited or current value. Inline agents and Group preset members use the same wire actions. Saved Group preset files retain their disk representation.
 
 ### Side questions
 
@@ -112,7 +112,7 @@ On reconnect, clients compare the detail head with retained history and page for
 
 ## Settings
 
-`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration, its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host serializes cooperating writers through `config.lock`, rechecks the expected version inside the lock, validates the candidate configuration and atomically replaces the file, returning error code `conflict` if the version changed. See [configuration](configuration.md#backend-configuration).
+`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration (including `permissions.classifier_environment`/`classifier_allow`/`classifier_block` and HTTP MCP `headers`), its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host serializes cooperating writers through `config.lock`, rechecks the expected version inside the lock, validates the candidate configuration and atomically replaces the file, returning error code `conflict` if the version changed. See [configuration](configuration.md#backend-configuration).
 
 ## Local access
 

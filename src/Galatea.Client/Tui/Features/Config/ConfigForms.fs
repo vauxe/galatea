@@ -101,15 +101,6 @@ module internal ConfigForms =
         |> ProviderKind.tryParse
         |> Result.defaultValue ProviderKind.OpenAi
 
-    let emptyPermissions =
-        {
-            mode = None
-            allow_unsandboxed = None
-            allow = None
-            ask = None
-            deny = None
-        }
-
     let emptyHooks =
         {
             pre_tool_use = None
@@ -117,19 +108,50 @@ module internal ConfigForms =
             stop = None
         }
 
-    let rules group (permissions: PermissionsDto) =
+    let private rules group (permissions: PermissionsDto) =
         match group with
         | RuleGroup.Allow -> permissions.allow
         | RuleGroup.Ask -> permissions.ask
         | RuleGroup.Deny -> permissions.deny
 
-    let ruleGroups = [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ]
+    let private ruleGroups = [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ]
 
     let private setRules group value (permissions: PermissionsDto) =
         match group with
         | RuleGroup.Allow -> { permissions with allow = value }
         | RuleGroup.Ask -> { permissions with ask = value }
         | RuleGroup.Deny -> { permissions with deny = value }
+
+    let private classifierFields =
+        [ ClassifierField.Environment; ClassifierField.Allow; ClassifierField.Block ]
+
+    let private classifierEntries field (permissions: PermissionsDto) =
+        match field with
+        | ClassifierField.Environment -> permissions.classifier_environment
+        | ClassifierField.Allow -> permissions.classifier_allow
+        | ClassifierField.Block -> permissions.classifier_block
+
+    let permissionCounts permissions =
+        let count fields values =
+            fields
+            |> List.sumBy (fun field -> defaultArg (values field permissions) [] |> List.length)
+
+        count ruleGroups rules, count classifierFields classifierEntries
+
+    let private setClassifierEntries permissions (field, entries) =
+        match field with
+        | ClassifierField.Environment ->
+            { permissions with
+                classifier_environment = entries
+            }
+        | ClassifierField.Allow ->
+            { permissions with
+                classifier_allow = entries
+            }
+        | ClassifierField.Block ->
+            { permissions with
+                classifier_block = entries
+            }
 
     let hooks group (hooks: HooksDto) =
         match group with
@@ -144,6 +166,9 @@ module internal ConfigForms =
         | HookGroup.Stop -> { hooks with stop = value }
 
     let mounts (config: ConfigDto) = defaultArg config.mcp []
+
+    let savedMount index config =
+        index |> Option.bind (fun index -> List.tryItem index (mounts config))
 
     let hookGroups =
         [
@@ -246,6 +271,8 @@ module internal ConfigForms =
         | SettingsDetail.Rules ->
             [
                 for group in ruleGroups -> multiline (ConfigFieldId.Rules group) (group.key + " rules · one per line")
+                for field in classifierFields ->
+                    multiline (ConfigFieldId.Classifier field) (field.label + " · one per line")
             ]
         | SettingsDetail.Shell -> [ multiline ConfigFieldId.ShellPassEnv "Environment names · one per line" ]
         | SettingsDetail.Mount _ ->
@@ -304,11 +331,24 @@ module internal ConfigForms =
 
     let private number value = mapRaw value string<int64>
 
-    let private argText (arg: string) =
-        if arg = "" || arg.Contains '\n' || arg.Contains '\r' || arg.StartsWith('"') then
-            JsonCodec.encodeToString JsonCodec.string arg
+    let private quotedLine (value: string) =
+        if
+            value = ""
+            || value.Contains '\n'
+            || value.ReplaceLineEndings("\n") <> value
+            || value.TrimStart().StartsWith('"')
+        then
+            JsonCodec.encodeToString JsonCodec.string value
         else
-            arg
+            value
+
+    let private parseQuotedLine (value: string) =
+        if value.StartsWith('"') then
+            JsonCodec.decodeText JsonCodec.string value |> Result.mapError string
+        else
+            Ok value
+
+    let private quotedLinesText = Option.map (List.map quotedLine) >> listText
 
     let providerNameField = pf ProviderField.Name
 
@@ -373,13 +413,16 @@ module internal ConfigForms =
             [
                 for group in ruleGroups ->
                     ConfigFieldId.Rules group, (config.permissions |> Option.bind (rules group) |> listText)
+                for field in classifierFields ->
+                    ConfigFieldId.Classifier field,
+                    (config.permissions |> Option.bind (classifierEntries field) |> quotedLinesText)
             ]
         | SettingsDetail.Shell, Some config ->
             [
                 ConfigFieldId.ShellPassEnv, (config.shell |> Option.bind _.pass_env |> listText)
             ]
         | SettingsDetail.Mount index, Some config ->
-            let saved = index |> Option.bind (fun index -> List.tryItem index (mounts config))
+            let saved = savedMount index config
             let auth = saved |> Option.bind _.auth
             let readText = bindRaw saved
 
@@ -399,7 +442,7 @@ module internal ConfigForms =
                 mount MountField.Transport, transport
                 mount MountField.Required, (saved |> Option.bind _.required |> Option.defaultValue false |> boolText)
                 mount MountField.Command, readText _.command
-                mount MountField.Arguments, (saved |> Option.bind _.args |> Option.map (List.map argText) |> listText)
+                mount MountField.Arguments, (saved |> Option.bind _.args |> quotedLinesText)
                 mount MountField.Environment, (saved |> Option.bind _.env |> listText)
                 mount MountField.Url, readText _.url
                 mount MountField.Auth, authKind
@@ -433,7 +476,7 @@ module internal ConfigForms =
             |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
             |> Result.mapError (fun _ -> "Enter either an API key environment variable or a file path.")
 
-    let private mountDto read =
+    let private mountDto (saved: McpMountDto option) read =
         let field = read << mount
         let prefix = field MountField.Prefix
         let required = Some(field MountField.Required = "true")
@@ -446,18 +489,13 @@ module internal ConfigForms =
                 | "file" -> Some(CredentialSource.File(field MountField.TokenFile))
                 | _ -> None
 
-            Ok(McpMountDto.Http(prefix, required, field MountField.Url, auth))
+            let headers = saved |> Option.bind _.headers
+            Ok(McpMountDto.Http(prefix, required, field MountField.Url, auth, headers))
         | _ ->
-            let argument (value: string) =
-                if value.StartsWith('"') then
-                    JsonCodec.decodeText JsonCodec.string value |> Result.mapError string
-                else
-                    Ok value
-
             let args = field MountField.Arguments
             let args = if args = "" then [] else lines args
 
-            traverse argument args
+            traverse parseQuotedLine args
             |> Result.map (fun args ->
                 McpMountDto.Stdio(
                     prefix,
@@ -571,7 +609,7 @@ module internal ConfigForms =
             model config read
             |> Result.map (fun dto -> [ modelSection classifier (Some dto) ])
         | SettingsDetail.Rules ->
-            let current = defaultArg config.permissions emptyPermissions
+            let current = defaultArg config.permissions PermissionsDto.empty
 
             let updated =
                 (current, ruleGroups)
@@ -580,7 +618,22 @@ module internal ConfigForms =
                     let edited = entries (read (ConfigFieldId.Rules group))
                     setRules group (if edited = defaultArg saved [] then saved else Some edited) value)
 
-            single ConfigurationSection.Permissions updated
+            classifierFields
+            |> traverse (fun field ->
+                let saved = classifierEntries field current
+                let edited = read (ConfigFieldId.Classifier field)
+
+                if edited = quotedLinesText saved then
+                    Ok(field, saved)
+                else
+                    entries edited
+                    |> List.map (fun value -> parseQuotedLine value |> Result.defaultValue value)
+                    |> PermissionsDto.validateClassifierEntries field.key
+                    |> Result.map (fun values -> field, Some values))
+            |> Result.bind (
+                List.fold setClassifierEntries updated
+                >> single ConfigurationSection.Permissions
+            )
         | SettingsDetail.Shell ->
             single
                 ConfigurationSection.Shell
@@ -588,7 +641,7 @@ module internal ConfigForms =
                     pass_env = Some(entries (read ConfigFieldId.ShellPassEnv))
                 }
         | SettingsDetail.Mount index ->
-            mountDto read
+            mountDto (savedMount index config) read
             |> Result.map (fun value -> [ ConfigurationSection.Mcp(Some(replace index value (mounts config))) ])
         | SettingsDetail.Hook(group, index) ->
             integer read (hook HookField.Timeout) "Timeout"

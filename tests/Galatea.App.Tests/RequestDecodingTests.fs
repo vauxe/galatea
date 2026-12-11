@@ -19,6 +19,7 @@ let private message target extra : Request =
             attachments = [ "a.txt" ]
             admission = MessageAdmission.Default
             context_only = false
+            json_schema = None
         }
         |> extra
     )
@@ -35,6 +36,7 @@ let private binding model effort workdir tools : Request =
                 workdir = Option.map AbsolutePath.create workdir
                 tools = tools
                 permission_mode = None
+                extra_dirs = None
             }
         )
     )
@@ -233,6 +235,58 @@ let tests =
                     match ClientProtocol.encode request |> Protocol.decode 65_536 with
                     | Ok decoded -> Expect.equal decoded request name
                     | Error found -> failtestf "%s: %O" name found
+
+            testCase "message JSON schema preserves v7 bytes on omission and round-trips when supplied"
+            <| fun () ->
+                let absent = message (MessageTarget.Session "s") id
+
+                let frozen =
+                    """{"v":7,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":["a.txt"],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
+
+                Expect.equal (ClientProtocol.encode absent) frozen "existing request bytes"
+                Expect.equal (Protocol.decode 4096 frozen) (Ok absent) "old request still decodes"
+
+                let schema = """ {"type":"object"} """
+
+                let request =
+                    message (MessageTarget.Session "s") (fun m -> { m with json_schema = Some schema })
+
+                let encoded = ClientProtocol.encode request
+                use frame = JsonDocument.Parse encoded
+                let args = TestJson.payload frame.RootElement
+                Expect.equal (TestJson.fieldText "json_schema" args) schema "schema text retains its bytes"
+                Expect.equal (Protocol.decode 4096 encoded) (Ok request) "the schema round-trips"
+
+            testCase "message JSON schema requires a string"
+            <| fun () ->
+                let args =
+                    """{"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":[],"context_only":false,"target":{"kind":"session","id":"s"},"""
+
+                for fragment, detail in
+                    [
+                        """"json_schema":{"type":"object"}""", "$.args.json_schema has the wrong value type"
+                        """"json_schema":null""", "$.args.json_schema has the wrong value type"
+                    ] do
+                    refuses (Some "m") detail (TestJson.currentFrame (args + fragment + "}}"))
+
+            testCase "headless options scope JSON schema to print"
+            <| fun () ->
+                let schema = """ {"type":"object"} """
+                let parse = Array.ofList >> CliArgs.parse (Directory.GetCurrentDirectory())
+
+                match parse [ "-p"; "--json-schema"; schema ] with
+                | Ok(CliInvocation.Print options) ->
+                    Expect.equal options.jsonSchema (Some schema) "schema string retains whitespace"
+                | Error reason -> failtest reason
+                | Ok _ -> failtest "expected print options"
+
+                for args in
+                    [
+                        [ "--json-schema"; schema ]
+                        [ "-p"; "--json-schema"; "{" ]
+                        [ "-p"; "--json-schema"; schema; "--json-schema"; schema ]
+                    ] do
+                    Expect.isError (parse args) (String.concat " " args)
 
             testCase "inline Group member rejects a blank workdir from a form and from the wire"
             <| fun () ->

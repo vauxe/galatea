@@ -174,6 +174,25 @@ module internal ChatDialect =
                 "stream_options", node [ "include_usage", boolean true ]
                 if not tools.IsEmpty then
                     "tools", array tools
+                match request.responseSchema with
+                | Some raw ->
+                    let schema = parse raw
+                    let fineTuned = model.model.StartsWith("ft:", StringComparison.Ordinal)
+
+                    "response_format",
+                    node
+                        [
+                            "type", text "json_schema"
+                            "json_schema",
+                            node
+                                [
+                                    "name", text "response"
+                                    "schema", RequestPayload.Json schema
+                                    "strict",
+                                    boolean (ProviderJson.supportsStrict ProviderDialect.Chat fineTuned schema)
+                                ]
+                        ]
+                | None -> ()
                 match model.reasoning with
                 | RequestReasoning.ThinkingDisabled -> "enable_thinking", boolean false
                 | RequestReasoning.Effort(Some "none") when deepSeek -> "thinking", node [ "type", text "disabled" ]

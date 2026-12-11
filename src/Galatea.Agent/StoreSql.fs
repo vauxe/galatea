@@ -134,26 +134,47 @@ module internal StoreWorktrees =
     let overlaps first second =
         Permissions.within first second || Permissions.within second first
 
-    let accessKey =
-        function
-        | WorkspaceAccess.ReadOnly -> "read_only"
-        | WorkspaceAccess.ReadWrite -> "read_write"
+    let protectsOverlap first second =
+        Galatea.HostPaths.protects first second
+        || Galatea.HostPaths.protects second first
 
-    let readAccess =
-        function
-        | "read_only" -> WorkspaceAccess.ReadOnly
-        | "read_write" -> WorkspaceAccess.ReadWrite
-        | value -> raise (InvalidDataException $"Invalid workspace access '%s{value}'.")
+    let livePaths tx =
+        query tx "SELECT path FROM worktrees WHERE state <> 'reclaimed' ORDER BY id" [] (fun r -> r.GetString 0)
+
+    let checkExtraPaths overlap paths (extraDirs: ExtraDir list) =
+        match
+            extraDirs
+            |> List.tryFind (fun directory -> List.exists (overlap directory.path) paths)
+        with
+        | Some directory -> Error $"Extra directory '{directory.path}' overlaps a managed worktree."
+        | None -> Ok()
+
+    let checkExtraDirs tx extraDirs =
+        if List.isEmpty extraDirs then
+            Ok()
+        else
+            checkExtraPaths protectsOverlap (livePaths tx) extraDirs
+
+    let checkStoredExtraDirs paths extraDirs =
+        let overlaps first second =
+            ExtraDir.containsPath first second || ExtraDir.containsPath second first
+
+        checkExtraPaths overlaps paths extraDirs
 
     let openBorrowers tx worktreeId excludeSessions =
         query
             tx
             """SELECT s.id FROM worktrees w JOIN sessions s ON s.worktree_id=w.id
                WHERE w.id=@id AND s.closed=0 AND s.workspace_access='read_only' AND s.id IS NOT w.owner_session_id
-               UNION ALL
+               UNION
                SELECT s.id FROM worktrees w JOIN sessions s ON s.workspace_path IS NOT NULL
                WHERE w.id=@id AND s.closed=0 AND s.id IS NOT w.owner_session_id
-                 AND workspace_overlaps(s.workspace_path,w.path)"""
+                 AND workspace_overlaps(s.workspace_path,w.path)
+               UNION
+               SELECT s.id FROM worktrees w JOIN sessions s ON s.extra_dirs <> '[]'
+               WHERE w.id=@id AND s.closed=0 AND s.id IS NOT w.owner_session_id
+                 AND EXISTS(SELECT 1 FROM json_each(s.extra_dirs) d
+                            WHERE workspace_protects_overlap(d.value ->> 'path',w.path))"""
             [ "@id", box worktreeId ]
             (fun r -> SessionId(r.GetString 0))
         |> List.filter (fun id -> not (Set.contains id excludeSessions))
@@ -162,10 +183,7 @@ module internal StoreWorktrees =
         openBorrowers tx id excluded |> List.isEmpty |> not
 
     let checkPath tx candidate =
-        let paths =
-            query tx "SELECT path FROM worktrees WHERE state <> 'reclaimed'" [] (fun r -> r.GetString 0)
-
-        if paths |> List.exists (overlaps candidate) then
+        if livePaths tx |> List.exists (overlaps candidate) then
             Error "Managed worktree paths overlap."
         else
             Ok()
@@ -174,13 +192,19 @@ module internal StoreWorktrees =
         match workspace with
         | Workspace.Dir(path, WorkspaceAccess.ReadWrite) -> checkPath tx path
         | Workspace.Dir(path, WorkspaceAccess.ReadOnly) ->
-            let removing =
-                query tx "SELECT path FROM worktrees WHERE state='reclaim_pending'" [] (fun r -> r.GetString 0)
+            let blocked =
+                query
+                    tx
+                    """SELECT state FROM worktrees WHERE workspace_overlaps(@path,path)
+                       AND (state='reclaim_pending' OR (owner_session_id IS NULL AND state IN ('creating','active')))
+                       LIMIT 1"""
+                    [ "@path", box path ]
+                    (fun r -> state (r.GetString 0))
 
-            if removing |> List.exists (overlaps path) then
-                Error "The directory overlaps a worktree being reclaimed."
-            else
-                Ok()
+            match blocked with
+            | [] -> Ok()
+            | WorktreeState.ReclaimPending :: _ -> Error "The directory overlaps a worktree being reclaimed."
+            | _ -> Error "The directory overlaps a worktree being created."
         | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
             get tx wt.id
             |> Workspace.reviewMount "The requested worktree is unavailable."
@@ -202,6 +226,18 @@ module internal StoreWorktrees =
 
     let register tx (wt: WorktreeRef) owner now =
         checkPath tx wt.path
+        |> Result.bind (fun () ->
+            let overlapsExtraDir =
+                hasRow
+                    tx
+                    """SELECT 1 FROM sessions s, json_each(s.extra_dirs) d WHERE s.closed=0 AND s.extra_dirs <> '[]'
+                       AND workspace_protects_overlap(d.value ->> 'path',@path) LIMIT 1"""
+                    [ "@path", box wt.path ]
+
+            if overlapsExtraDir then
+                Error "An open Session extra directory overlaps the managed worktree."
+            else
+                Ok())
         |> Result.bind (fun () ->
             let count =
                 execute

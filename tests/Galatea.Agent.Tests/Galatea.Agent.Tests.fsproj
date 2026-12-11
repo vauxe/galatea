@@ -10,6 +10,7 @@
     <Compile Include="../StoreFixture.fs" Link="StoreFixture.fs" />
     <Compile Include="../ModelFixture.fs" Link="ModelFixture.fs" />
     <Compile Include="ContextTests.fs" />
+    <Compile Include="JsonSchemaTests.fs" />
     <Compile Include="PermissionsTests.fs" />
     <Compile Include="StoreTests.fs" />
     <Compile Include="StoreMigrationTests.fs" />

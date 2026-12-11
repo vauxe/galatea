@@ -2906,6 +2906,178 @@ let private runPty (scenario: unit -> Task<unit>) =
         )
         .Unwrap()
 
+let private runWorktreeDraft () =
+    Fixtures.withDirectory "worktree-pty" (fun directory ->
+        task {
+            let data = Path.Combine(directory, "data")
+            Fixtures.createPrivateDirectory data
+            use backend = new PtyBackend(data)
+
+            let pty =
+                PtyDriver(
+                    (fun () -> startClientWith [ "-w" ] directory data Map.empty),
+                    ReplyPerChunk "\u001b]11;rgb:0000/0000/0000\u0007",
+                    "PTY accepted worktree draft input"
+                )
+
+            try
+                let until condition description =
+                    pty.WaitFor(
+                        condition,
+                        BeforePump(TimeSpan.FromSeconds 8.),
+                        fun () ->
+                            failtestf
+                                "Timeout waiting for %s. Screen:\n%s"
+                                description
+                                (String.Join("\n", pty.Screen.Rows))
+                    )
+
+                let startup = backend.NextRequest(until, "startup settings")
+                Expect.equal (requireText startup "op") "settings" "worktree launch begins with a draft"
+
+                do!
+                    ServerFrame.Reply(requireText startup "id", HostReply.Settings SettingsFixtures.defaults)
+                    |> Protocol.encode
+                    |> backend.Emit
+
+                until (fun () -> pty.Screen.Contains "❯ " && pty.Screen.Contains "? keys") "composer"
+                pty.Write "work in isolation\r"
+                let request = backend.NextRequest(until, "first message")
+                Expect.equal (requireText request "op") "session.message" "first submission"
+                Expect.equal (requireText request "args.target.setup.workdir") directory "launch directory"
+
+                Expect.equal
+                    (fieldAt request "args.target.setup.worktree" |> Option.map _.GetBoolean())
+                    (Some true)
+                    "-w requests a worktree on the first message"
+            finally
+                pty.Close()
+        })
+
+let private runProjectMemoryEditor () =
+    Fixtures.withDirectory "project-memory-pty-" (fun directory ->
+        task {
+            let data = Path.Combine(directory, "data")
+            Fixtures.createPrivateDirectory data
+            use backend = new PtyBackend(data)
+            let memory = ProjectMemory.forWorkspace data directory
+            let editor = Path.Combine(directory, "fixture-editor")
+            let expected = Path.Combine(data, "editor-expected")
+            let output = Path.Combine(data, "editor-output")
+            let competing = Path.Combine(data, "competing-memory")
+
+            File.WriteAllText(
+                editor,
+                """#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+test -t 2
+test "$1" = --wait
+shift
+case "$1" in */galatea-editor-*/draft.md) ;; *) exit 7 ;; esac
+cmp -s "$1" "$GALATEA_HOME/editor-expected"
+if [ -f "$GALATEA_HOME/competing-memory" ]; then
+    cat "$GALATEA_HOME/competing-memory" > "$GALATEA_TEST_MEMORY_PATH"
+fi
+cat "$GALATEA_HOME/editor-output" > "$1"
+"""
+            )
+
+            File.SetUnixFileMode(editor, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+            let environment =
+                Map.ofList
+                    [
+                        "VISUAL", ""
+                        "EDITOR", editor + " --wait"
+                        "GALATEA_TEST_MEMORY_PATH", memory.Path
+                    ]
+
+            let pty =
+                PtyDriver(
+                    (fun () -> startClient directory data environment),
+                    ReplyPerChunk "\u001b]11;rgb:0000/0000/0000\u0007",
+                    "PTY accepted project memory command"
+                )
+
+            try
+                let until condition description =
+                    pty.WaitFor(
+                        condition,
+                        BeforePump(TimeSpan.FromSeconds 8.),
+                        fun () ->
+                            failtestf
+                                "Timeout waiting for %s. Screen:\n%s"
+                                description
+                                (String.concat "\n" pty.Screen.Rows)
+                    )
+
+                let startup = backend.NextRequest(until, "startup settings")
+
+                do!
+                    ServerFrame.Reply(requireText startup "id", HostReply.Settings SettingsFixtures.defaults)
+                    |> Protocol.encode
+                    |> backend.Emit
+
+                until (fun () -> pty.Screen.Contains "❯ " && pty.Screen.Contains "? keys") "composer"
+
+                let edit (initial: string) (next: byte[]) feedback =
+                    File.WriteAllText(expected, initial)
+                    File.WriteAllBytes(output, next)
+                    pty.Write "/memory\r"
+                    until (fun () -> pty.Screen.Contains feedback) feedback
+
+                edit "" [||] "Project memory unchanged."
+                Expect.isFalse (File.Exists memory.Path) "leaving missing project memory empty creates no file"
+
+                let original = "# Project memory\nremember this\n"
+                edit "" (Encoding.UTF8.GetBytes original) "Project memory saved."
+                Expect.equal (File.ReadAllText memory.Path) original "the persisted file contains the edit"
+
+                File.WriteAllBytes(memory.Path, [||])
+                edit "" [||] "Project memory cleared."
+                Expect.isFalse (File.Exists memory.Path) "saving empty project memory removes an existing empty file"
+                File.WriteAllText(memory.Path, original)
+
+                for invalid, feedback in
+                    [
+                        [| 255uy |], "valid UTF-8"
+                        Encoding.UTF8.GetBytes "bad\u0000text", "NUL"
+                        Encoding.UTF8.GetBytes(String.replicate 201 "line\n"), "201 lines"
+                        Array.create (16 * 1024 + 1) (byte 'x'), "16385 bytes"
+                    ] do
+                    edit original invalid feedback
+                    Expect.equal (File.ReadAllText memory.Path) original "a failed edit preserves the original"
+
+                let legacy = String.replicate (16 * 1024 + 1) "x"
+                File.WriteAllText(memory.Path, legacy)
+                edit legacy (Encoding.UTF8.GetBytes original) "Project memory saved."
+                Expect.equal (File.ReadAllText memory.Path) original "the editor can shorten a bounded legacy file"
+
+                let originalWithBom = "\uFEFF" + original
+                let bomBytes = Encoding.UTF8.GetBytes originalWithBom
+                File.WriteAllBytes(memory.Path, bomBytes)
+                edit originalWithBom bomBytes "Project memory unchanged."
+                Expect.equal (File.ReadAllBytes memory.Path) bomBytes "an unchanged legacy BOM is preserved"
+
+                let newer = original + "updated while the editor was open\n"
+                File.WriteAllText(competing, newer)
+                edit originalWithBom (Encoding.UTF8.GetBytes "stale draft") "changed while"
+                Expect.equal (File.ReadAllText memory.Path) newer "a stale edit preserves the competing update"
+                File.Delete competing
+
+                edit newer [||] "Project memory cleared."
+                Expect.isFalse (File.Exists memory.Path) "saving an empty buffer removes project memory"
+                Expect.isTrue backend.Requests.IsEmpty "editing project memory sends no host request"
+
+                pty.Write "\u0004"
+                do! awaitSocketClientExit backend pty
+                Expect.equal pty.ExitStatus (Some 0) "the terminal resumes and exits cleanly"
+            finally
+                pty.Close()
+        })
+
 let tests =
     testList
         "terminal PTY"
@@ -3035,6 +3207,22 @@ let tests =
                                 skiptest "Linux PTY required"
 
                             do! runPty (run true)
+                        }
+                    testCaseTask "interactive -w requests a worktree on the first message"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
+
+                            do! runPty runWorktreeDraft
+                        }
+                    testCaseTask "project memory validates and saves edits through the real external editor"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
+
+                            do! runPty runProjectMemoryEditor
                         }
                     testCaseTask "one interactive workflow runs in a real PTY"
                     <| fun () ->

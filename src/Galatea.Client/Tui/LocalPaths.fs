@@ -3,6 +3,8 @@ namespace Galatea.Tui
 open System
 open System.IO
 open System.Threading
+open Galatea.App.Common
+open Galatea.Protocol
 
 /// Local path completion for `@` references. The client and its host share the user's machine, so the client lists
 /// the working directory itself; the agent later reads the referenced file with its own tools and permissions.
@@ -67,6 +69,28 @@ module internal LocalPaths =
             []
         else
             findUnder Directory.EnumerateFileSystemEntries directory query cancellation
+
+    let resolveExtraDirectory workdir (path: string) access =
+        let absolute =
+            if path.StartsWith("~/", StringComparison.Ordinal) then
+                HostFilePath.fullPathFrom
+                    (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
+                    (path.Substring 2)
+            elif Path.IsPathFullyQualified path then
+                HostFilePath.fullPath path
+            else
+                HostFilePath.fullPathFrom workdir path
+
+        absolute
+        |> Result.bind HostFilePath.resolveRealPath
+        |> Result.bind (fun path ->
+            if isNull (Path.GetDirectoryName path) then
+                Error "Choose an extra directory below the filesystem root."
+            elif Directory.Exists path then
+                AbsolutePath.tryCreate path
+                |> Result.map (fun path -> { path = path; access = access })
+            else
+                Error $"Extra directory does not exist · {path}")
 
 module internal PathPickerIO =
     let private home () =

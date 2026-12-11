@@ -11,7 +11,14 @@ open Galatea.Agent
 open Expecto
 
 /// Loopback Responses HTTP SSE endpoint for tests running the real executable.
-type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?emitDeltas: bool) =
+type internal MockProviderServer
+    (
+        ?shellCommand: string,
+        ?toolCall: ToolCall,
+        ?emitDeltas: bool,
+        ?observeRequest: JsonElement -> unit,
+        ?reply: int -> string
+    ) =
     let listener, endpoint = Fixtures.listenHttp ()
     let stop = new CancellationTokenSource()
 
@@ -47,8 +54,9 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
 
             use reader = new StreamReader(context.Request.InputStream)
             let! body = reader.ReadToEndAsync(stop.Token)
-            Interlocked.Increment(&requestCount) |> ignore
+            let requestNumber = Interlocked.Increment(&requestCount)
             use request = JsonDocument.Parse body
+            observeRequest |> Option.iter (fun observe -> observe request.RootElement)
             let input = request.RootElement.GetProperty "input"
 
             for item in input.EnumerateArray() do
@@ -99,7 +107,10 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
                     |],
                     []
                 | _ ->
-                    let reply = "Mock reply: " + lastUser
+                    let reply =
+                        match reply with
+                        | Some respond -> respond requestNumber
+                        | None -> "Mock reply: " + lastUser
 
                     [|
                         TestJson.element (

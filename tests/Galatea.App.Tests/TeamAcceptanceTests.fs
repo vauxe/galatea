@@ -108,6 +108,7 @@ let private withTeamAsync respond body =
                     profile = None
                     rawPrompt = false
                     workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
+                    extraDirs = []
                     tools = service.RootToolNames
                     mode = PermissionMode.Bypass
                 }
@@ -163,6 +164,7 @@ let private writers =
     <| fun () ->
         let mutable writerSession = ""
         let mutable reviewId = ""
+        let mutable reviewMemoryPath = ""
         let mutable siblingPath = ""
         let reviewerRequests = ConcurrentQueue<ModelRequest>()
 
@@ -236,6 +238,8 @@ let private writers =
                         "timeout"
                         "shell"
                         (TestJson.objectValue [ "command", box ("sleep 5"); "timeout_ms", box (150) ])
+                    call "read-checkout" "read" (TestJson.objectValue [ "path", box "alpha" ])
+                    call "read-memory" "read" (TestJson.objectValue [ "path", box reviewMemoryPath ])
                 ]
             | Some "inspect facts" ->
                 [
@@ -268,7 +272,7 @@ let private writers =
                 return respond repo req
             }
 
-        withTeamAsync gated (fun _ repo root store service send request ->
+        withTeamAsync gated (fun data repo root store service send request ->
             task {
                 let writing = send root.id "write candidates"
 
@@ -336,9 +340,14 @@ let private writers =
                     Expect.stringContains diff file "both rounds are recorded"
 
                 reviewId <- aid
+                let memory = ProjectMemory.forBoundWorkspace data aPath
+                memory.Write "checkout review notes" |> ok
+                reviewMemoryPath <- memory.Path
                 do! send root.id "review candidate"
                 let review = Seq.exactlyOne reviewerRequests
                 Expect.equal review.messages.Length 1 "fresh reviewer receives just its independent assignment"
+                Expect.stringContains review.instructions "checkout review notes" "checkout memory remains inline"
+                Expect.isFalse (review.instructions.Contains memory.Path) "the memory path stays out of the prompt"
 
                 Expect.equal
                     review.settings.workspace
@@ -350,6 +359,23 @@ let private writers =
 
                 let child =
                     SessionId(nonNull ((receipt store root.id "review").GetProperty("session_id").GetString()))
+
+                let reviewTasks = store.Tasks child
+
+                let reviewState id =
+                    (reviewTasks |> List.find (fun row -> row.callId = id)).state
+
+                match reviewState "read-checkout" with
+                | TaskState.Done(Outcome.Returned _) -> ()
+                | other -> failtestf "expected a successful checkout read, got %O" other
+
+                match reviewState "read-memory" with
+                | TaskState.Done(Outcome.Denied reason) ->
+                    Expect.stringContains
+                        reason
+                        "only their mounted worktree and Session files"
+                        "blind-review boundary"
+                | other -> failtestf "expected memory access to be denied, got %O" other
 
                 let page id =
                     task {
@@ -996,6 +1022,7 @@ let private restored =
                             profile = None
                             rawPrompt = false
                             workspace = Workspace.Worktree(refs.Head, WorkspaceAccess.ReadWrite)
+                            extraDirs = []
                             tools = Set.empty
                             mode = PermissionMode.Ask
                         }

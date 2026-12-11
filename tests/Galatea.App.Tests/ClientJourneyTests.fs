@@ -1909,7 +1909,8 @@ let tests =
 
                                         for query, expected, absent in
                                             [
-                                                "", "❯ avatar", "  Preferences"
+                                                "", "❯ add-dir", "  Preferences"
+                                                "", "  avatar", "❯ avatar"
                                                 "", "  config", "  Connection setup"
                                                 "settings", "❯ config", "❯ Settings"
                                                 "quit agent", "❯ stop-host", "❯ Quit agent"

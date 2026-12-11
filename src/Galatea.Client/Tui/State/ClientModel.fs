@@ -43,6 +43,11 @@ type ExternalEditTarget =
     | Composer of EditorKey
     | Panel of scope: PanelId * field: FormField * origin: ActiveSurface
 
+[<RequireQualifiedAccess>]
+type ProjectMemoryWorkspace =
+    | Draft of directory: string
+    | Bound of directory: string
+
 [<NoComparison>]
 type GroupReturn =
     {
@@ -515,6 +520,7 @@ type RequestContext =
     | GroupProfile of draft: int
     | GroupAnswer of groupId: string
     | SetupBind
+    | AddDirectory of ExtraDirDto
     | SettingsRead
     | CapabilitySearch of followUp: string option
     | DetailSettingsSave of DetailSaveDestination
@@ -543,6 +549,7 @@ type PendingRequest =
         | RequestContext.Configuration -> ClientOperation.Configuration
         | RequestContext.SessionMetadata _ -> ClientOperation.SessionMetadata
         | RequestContext.GroupAnswer _ -> ClientOperation.GroupAnswer
+        | RequestContext.AddDirectory _ -> ClientOperation.ExtraDirectories
         | _ -> ClientOperation.ofRequest this.request
 
     member this.messageOrigin =
@@ -625,6 +632,9 @@ type CapabilityView =
 
 type DraftSetup =
     {
+        title: string option
+        worktree: bool option
+        extraDirs: ExtraDirDto list option
         profile: string option
         profilePermissionMode: SessionPermissionMode option
         rawPrompt: bool option
@@ -636,6 +646,9 @@ type DraftSetup =
 module DraftSetup =
     let empty =
         {
+            title = None
+            worktree = None
+            extraDirs = None
             profile = None
             profilePermissionMode = None
             rawPrompt = None
@@ -1069,6 +1082,8 @@ type ClientAction =
     | ComposerDismiss
     | ComposerBackspace
     | OpenExternalEditor
+    | EditProjectMemory
+    | AddDirectory of string
     | OpenPanelExternalEditor of FormField
     | PasteImage
     | RemoveAttachment of id: string
@@ -1175,6 +1190,14 @@ type ReferenceState =
         selected: string option
     }
 
+type ExtraDirectoryRead =
+    {
+        id: string
+        target: string
+        session: string option
+        workdir: string
+    }
+
 [<RequireQualifiedAccess>]
 [<NoComparison>]
 type ComposerTray =
@@ -1191,6 +1214,7 @@ type TerminalInteractionState =
         clipboardPending: ClipboardPending option
         frameCopyRetry: (string * string) option
         attachmentRead: AttachmentRead option
+        extraDirectoryRead: ExtraDirectoryRead option
         terminal: UiInteractionState
         editors: Map<EditorKey, TextEditor>
         exiting: bool
@@ -1232,6 +1256,7 @@ module TerminalInteractionState =
             clipboardPending = None
             frameCopyRetry = None
             attachmentRead = None
+            extraDirectoryRead = None
             terminal = UiInteractionState.Empty
             editors = Map.empty
             exiting = false
@@ -1462,6 +1487,7 @@ type ClientSnapshot =
         metadataRefresh: string list
         compactingSessions: Set<string>
         pendingCopy: PendingCopy option
+        externalEditorAvailable: bool
         availableModels: Map<string option, AvailableModelEntry>
         conversationDefaults: SettingsSnapshot option
         projectDefaults: (string * Result<ProjectSettings option, unit>) option
@@ -1691,6 +1717,8 @@ type ClientEvent =
     | FrameCopyRequested of text: string
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
     | ExternalEditFinished of ExternalEditTarget * baseVersion: int64 * Result<string, string>
+    | ProjectMemoryEditFinished of target: string * Result<string, string>
+    | ExtraDirectoryResolved of id: string * Result<ExtraDirDto, string>
     | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
@@ -1713,6 +1741,8 @@ type ClientEffect =
     | CopyFrameText of text: string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
     | OpenExternalEditor of ExternalEditTarget * baseVersion: int64 * initialText: string * extension: string
+    | EditProjectMemory of target: string * workspace: ProjectMemoryWorkspace
+    | ResolveExtraDirectory of id: string * workdir: string * path: string * WorkspaceAccessDto
     | ReadAttachment of id: string
     | ReleaseAttachments of paths: string list
     | RunShell of target: string * id: string * directory: string * command: string * share: bool

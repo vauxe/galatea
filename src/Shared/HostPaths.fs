@@ -49,6 +49,13 @@ module internal HostPaths =
     let fullPath (path: string) =
         fullPathFrom (Directory.GetCurrentDirectory()) path
 
+    let projectDirectoryFromGitCommon (path: string) =
+        let path = Path.TrimEndingDirectorySeparator path
+
+        match Path.GetFileName path, Path.GetDirectoryName path with
+        | ".git", NonNull parent -> parent
+        | _ -> path
+
     /// Resolves links in every existing component and keeps the unresolved suffix of a new path.
     let resolveRealPath path =
         let rec resolve remaining (path: string) =

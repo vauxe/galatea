@@ -471,6 +471,7 @@ let private integration =
                                 effort = None
                                 workspace =
                                     Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                extraDirs = []
                                 profile = None
                                 rawPrompt = false
                                 tools = Set.empty
@@ -1466,6 +1467,7 @@ let private integration =
                                     effort = None
                                     workspace =
                                         Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                    extraDirs = []
                                     profile = None
                                     rawPrompt = false
                                     tools = Set.empty

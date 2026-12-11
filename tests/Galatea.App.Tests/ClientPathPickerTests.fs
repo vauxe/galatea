@@ -311,7 +311,16 @@ let private existingTests =
                 testCase
                     "folder previews filter without confirming and folder confirmation applies to the owning setting"
                 <| fun () ->
-                    let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
+                    let draft =
+                        initial ()
+                        |> ClientConversations.change
+                            "main"
+                            (ConversationState.setup
+                                { DraftSetup.empty with
+                                    worktree = Some true
+                                })
+
+                    let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) draft
                     let workdir = FormField.Session SettingField.Workdir
                     let folder = Path.Combine(directory, "workspace")
 
@@ -360,6 +369,30 @@ let private existingTests =
                         (ClientTestFixture.Config.settingsSelection selected.panel.Value)
                         (Some workdir.key)
                         "confirmation returns to the same row"
+
+                    let submitted, effects =
+                        ClientDrafts.beginMessage "main" "m" "hello" MessageOrigin.Composer selected
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Message message as request) ->
+                                match message.target with
+                                | MessageTarget.Selector("main", setup) ->
+                                    Expect.equal (setup.workdir |> Option.map _.value) (Some folder) "chosen directory"
+                                    Expect.equal setup.worktree (Some true) "worktree survives the directory change"
+                                    Some request
+                                | other -> failtestf "Expected draft selector, got %O" other
+                            | _ -> None)
+
+                    let unknown, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply("m", HostReply.Renamed "s")))
+                            submitted
+
+                    let _, retry = act (ClientAction.RetryPending "m") unknown
+                    Expect.contains retry (ClientEffect.Send request) "retry resends the original worktree request"
 
                 testCase "Model picker clears the configured avatar before its directory loads"
                 <| fun () ->

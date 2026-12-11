@@ -130,6 +130,24 @@ type ToolSelectionField =
     | Mode
     | Names
 
+[<RequireQualifiedAccess>]
+type ClassifierField =
+    | Environment
+    | Allow
+    | Block
+
+    member this.key =
+        match this with
+        | ClassifierField.Environment -> "classifier_environment"
+        | ClassifierField.Allow -> "classifier_allow"
+        | ClassifierField.Block -> "classifier_block"
+
+    member this.label =
+        match this with
+        | ClassifierField.Environment -> "Classifier environment"
+        | ClassifierField.Allow -> "Classifier allow guidance"
+        | ClassifierField.Block -> "Classifier block guidance"
+
 
 [<RequireQualifiedAccess>]
 type ConfigFieldId =
@@ -140,6 +158,7 @@ type ConfigFieldId =
     | Profile of ProfileField
     | ProfileTools of ToolSelectionField
     | Rules of RuleGroup
+    | Classifier of ClassifierField
     | ShellPassEnv
     | Instructions
     | SessionEffort
@@ -183,6 +202,7 @@ type ConfigFieldId =
         | ConfigFieldId.ProfileTools ToolSelectionField.Mode -> "profile:tools-mode"
         | ConfigFieldId.ProfileTools ToolSelectionField.Names -> "profile:tools"
         | ConfigFieldId.Rules group -> "rules:" + group.key
+        | ConfigFieldId.Classifier field -> field.key
         | ConfigFieldId.ShellPassEnv -> "shell-pass-env"
         | ConfigFieldId.SessionEffort -> "session-effort"
         | ConfigFieldId.TokenBudget -> "token-budget"

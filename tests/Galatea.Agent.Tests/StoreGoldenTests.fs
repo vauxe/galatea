@@ -12,6 +12,18 @@ let private id = SessionId "golden"
 let private group = GroupId "team"
 let private post = "你好🌊"
 
+let private extraDirs =
+    [
+        {
+            path = "/extra/reference"
+            access = WorkspaceAccess.ReadOnly
+        }
+        {
+            path = "/extra/output"
+            access = WorkspaceAccess.ReadWrite
+        }
+    ]
+
 let private settings =
     {
         providerProfile = Some "local"
@@ -21,6 +33,7 @@ let private settings =
         profile = None
         rawPrompt = false
         workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly)
+        extraDirs = extraDirs
         tools = Set.ofList [ "shell"; "read" ]
         mode = PermissionMode.Ask
     }
@@ -138,7 +151,7 @@ let private withFrozen version action =
     finally
         directory.Delete true
 
-let private withBaseline action = withFrozen "v3" action
+let private withBaseline action = withFrozen "v4" action
 
 let private rows directory sql =
     let connectionString = SqliteConnectionStringBuilder()
@@ -158,9 +171,9 @@ let private rows directory sql =
 
 let tests =
     testList
-        "SQLite v3 golden/integration"
+        "SQLite v4 golden/integration"
         [
-            for version in [ "v1"; "v2" ] do
+            for version in [ "v1"; "v2"; "v3" ] do
                 testCase $"the frozen {version} database is rejected without modification"
                 <| fun () ->
                     withFrozen version (fun directory ->
@@ -212,7 +225,7 @@ let tests =
                             Ok())
                         |> Result.defaultWith failtest)
 
-            testCase "open v3 history, tasks and Unicode post receipt"
+            testCase "open v4 history, extra directories, tasks and Unicode post receipt"
             <| fun () ->
                 withBaseline (fun directory ->
                     Expect.equal
@@ -223,6 +236,11 @@ let tests =
                     use store = Store.Open directory
                     let session = store.Session id |> Option.get
                     Expect.equal (session.settings, session.spent) (settings, usage) "session settings and counters"
+
+                    Expect.equal
+                        (session.settings.effectiveExtraDirs |> List.map _.access)
+                        [ WorkspaceAccess.ReadOnly; WorkspaceAccess.ReadOnly ]
+                        "the read-only primary workspace narrows access without changing stored grants"
 
                     Expect.equal
                         (store.Log id |> List.map _.message.body)
@@ -291,7 +309,7 @@ let tests =
                         [ [ post; "77AEE9EBC8C28AA96DEB7772AE1F24F36A45D5CE541F345E96B930D4D5A9525B" ] ]
                         "Unicode receipt")
 
-            testCase "new writes match frozen v3 JSON and receipt bytes"
+            testCase "new writes match frozen v4 JSON and receipt bytes"
             <| fun () ->
                 withBaseline (fun baseline ->
                     let newStore = Path.Combine(baseline, "new")
@@ -299,7 +317,7 @@ let tests =
 
                     for sql in
                         [
-                            "SELECT settings,spent FROM sessions"
+                            "SELECT settings,extra_dirs,spent FROM sessions"
                             "SELECT body FROM messages ORDER BY seq"
                             "SELECT state,coalesce(facts,'null') FROM tasks ORDER BY call_id"
                             "SELECT post_digest FROM group_messages"

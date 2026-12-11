@@ -34,8 +34,14 @@ module internal StoreSessions =
         [
             "@worktree", optional tree
             "@directory", optional directory
-            "@access", optional (Option.map StoreWorktrees.accessKey access)
+            "@access", optional (Option.map StoreJson.workspaceAccessKey access)
         ]
+
+    let validateExtraDirs validate parent workspace extraDirs =
+        if Option.isSome parent && not (List.isEmpty extraDirs) then
+            Error "Child Sessions cannot mount extra directories."
+        else
+            validate workspace extraDirs
 
     let readSession (reader: SqliteDataReader) : Session =
         let id = SessionId(reader.GetString 0)
@@ -54,7 +60,7 @@ module internal StoreSessions =
         let workspace =
             match text reader 14, text reader 15, text reader 16 with
             | None, None, None -> Workspace.None
-            | None, Some path, Some access -> Workspace.Dir(path, StoreWorktrees.readAccess access)
+            | None, Some path, Some access -> Workspace.Dir(path, StoreJson.readWorkspaceAccess access)
             | Some tree, None, Some access ->
                 Workspace.Worktree(
                     {
@@ -63,9 +69,18 @@ module internal StoreSessions =
                         path = reader.GetString 18
                         baseCommit = reader.GetString 19
                     },
-                    StoreWorktrees.readAccess access
+                    StoreJson.readWorkspaceAccess access
                 )
             | _ -> raise (InvalidDataException "Invalid stored Session workspace.")
+
+        let extraDirs =
+            try
+                StoreJson.decodeExtraDirs (reader.GetString 20)
+            with :? System.Text.Json.JsonException as error ->
+                raise (InvalidDataException("Invalid stored Session extra directories.", error))
+
+        validateExtraDirs ExtraDir.validateStored parent workspace extraDirs
+        |> Result.defaultWith (fun reason -> raise (InvalidDataException reason))
 
         {
             id = id
@@ -73,7 +88,7 @@ module internal StoreSessions =
             title = text reader 3
             head = text reader 4 |> Option.map MessageId
             settings =
-                StoreJson.decodeSettings workspace (reader.GetString 5)
+                StoreJson.decodeSettings workspace extraDirs (reader.GetString 5)
                 |> sessionSettings parent
             spent = StoreJson.decodeUsage (reader.GetString 6)
             budget = integer reader 7
@@ -88,10 +103,11 @@ module internal StoreSessions =
            worktree_id, workspace_path, workspace_access,
            (SELECT repo_root FROM worktrees WHERE id=sessions.worktree_id),
            (SELECT path FROM worktrees WHERE id=sessions.worktree_id),
-           (SELECT base_commit FROM worktrees WHERE id=sessions.worktree_id)"""
+           (SELECT base_commit FROM worktrees WHERE id=sessions.worktree_id),
+           extra_dirs"""
 
     [<Literal>]
-    let sessionColumnCount = 20
+    let sessionColumnCount = 21
 
     let workspaceDirectory =
         "coalesce(workspace_path,(SELECT path FROM worktrees WHERE id=sessions.worktree_id))"
@@ -195,7 +211,9 @@ module internal StoreSessions =
             | Some(SessionId chosen) when not (validSessionId chosen) -> Error "A Session ID must be a plain file name."
             | Some(SessionId chosen) -> Ok chosen
 
-        StoreWorktrees.checkDirectory transaction settings.workspace
+        validateExtraDirs ExtraDir.validate parent settings.workspace settings.extraDirs
+        |> Result.bind (fun () -> StoreWorktrees.checkDirectory transaction settings.workspace)
+        |> Result.bind (fun () -> StoreWorktrees.checkExtraDirs transaction settings.extraDirs)
         |> Result.bind (fun () -> root)
         |> Result.bind (fun root ->
             chosen
@@ -210,7 +228,11 @@ module internal StoreSessions =
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, worktree_id, workspace_path, workspace_access, spent, budget, created_at, last_activity_at, origin_turn_id, auto_close, activated_tools) VALUES (@id, @parent, @root, @title, @selector, @settings, @worktree, @directory, @access, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"
+                """INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, worktree_id, workspace_path,
+                                        workspace_access, extra_dirs, spent, budget, created_at, last_activity_at,
+                                        origin_turn_id, auto_close, activated_tools)
+                   VALUES (@id, @parent, @root, @title, @selector, @settings, @worktree, @directory, @access,
+                           @extraDirs, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"""
                 (workspaceParameters settings.workspace
                  @ [
                      "@id", box id
@@ -219,6 +241,7 @@ module internal StoreSessions =
                      "@title", optional title
                      "@selector", optional selector
                      "@settings", box (StoreJson.encodeSettings (sessionSettings parent settings))
+                     "@extraDirs", box (StoreJson.encodeExtraDirs settings.extraDirs)
                      "@spent", box (StoreJson.encodeUsage Usage.zero)
                      "@budget", optional budget
                      "@activated", box (StoreJson.strings (Set.toList activatedTools))

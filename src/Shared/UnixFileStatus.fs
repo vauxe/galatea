@@ -407,6 +407,16 @@ module internal UnixFileStatus =
         | Shared = 1 // LOCK_SH
         | Exclusive = 2 // LOCK_EX
 
+    let private wouldBlock = if OperatingSystem.IsMacOS() then 35 else 11
+
+    let tryExclusiveLock handle =
+        if flock (handle, int StoreLockMode.Exclusive ||| 4 (* LOCK_NB *) ) = 0 then
+            true
+        else
+            match Marshal.GetLastPInvokeError() with
+            | errno when errno = wouldBlock -> false
+            | errno -> failIo "lock directory" errno
+
     [<RequireQualifiedAccess; NoEquality; NoComparison>]
     type FileLockError =
         | Busy of IOException
@@ -447,7 +457,6 @@ module internal UnixFileStatus =
                     )
                 elif flock (handle, int mode ||| 4 (* LOCK_NB *) ) <> 0 then
                     let errno = Marshal.GetLastPInvokeError()
-                    let wouldBlock = if OperatingSystem.IsMacOS() then 35 else 11
                     let failure = IOException($"Cannot acquire {name}.", Win32Exception errno)
 
                     Error(

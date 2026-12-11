@@ -366,6 +366,12 @@ module ClientTransition =
             | Some field -> finish (actOpenPanelExternalEditor field)
             | None -> finish actOpenExternalEditor
         | ClientEvent.ExternalEditFinished(key, version, result) -> finish (externalEditFinished key version result)
+        | ClientEvent.Act ClientAction.EditProjectMemory -> finish actEditProjectMemory
+        | ClientEvent.ProjectMemoryEditFinished(target, result) -> finishPure (projectMemoryEditFinished target result)
+        | ClientEvent.Act(ClientAction.AddDirectory "") when (ClientExtraDirs.reason state).IsNone ->
+            act (ClientAction.SetEditor(composerKey state, (TextEditor "/add-dir ").MoveDocumentEnd())) state
+        | ClientEvent.Act(ClientAction.AddDirectory argument) -> finish (ClientExtraDirs.start argument)
+        | ClientEvent.ExtraDirectoryResolved(id, result) -> finish (ClientExtraDirs.resolved id result)
         | ClientEvent.Act ClientAction.PasteImage -> finish startAttachment
         | ClientEvent.Act(ClientAction.RemoveAttachment id) -> finish (removeAttachments (fun image -> image.id = id))
         | ClientEvent.AttachmentRead(id, result) -> finish (finishAttachment id result)
