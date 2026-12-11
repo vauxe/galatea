@@ -11,22 +11,30 @@ type SessionObservation =
     }
 
 type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoordinator, catalog: ToolCatalog) =
-    let offeredTools (adapters: Map<string, ToolAdapter>) (current: Session) =
-        let member_ = store.GroupMember current.id
-
+    let selectTools adapters (current: Session) hasStoppableTasks =
         HostTools.offered
             config
             (runtime.NonInteractive current.id)
             current.parent.IsSome
-            member_
+            (store.GroupMember current.id)
             adapters
             current.settings
             current.activatedTools
+            hasStoppableTasks
+
+    let offeredTools adapters (current: Session) =
+        let hasStoppableTasks =
+            not current.closed
+            && current.settings.tools.Contains BuiltInTool.TaskStop
+            && store.HasStoppableTasks current.id
+
+        selectTools adapters current hasStoppableTasks
 
     let instructionKey (current: Session) (tools: ToolSpec list) =
-        let offered = tools |> List.map _.name |> Set.ofList
+        // Transient schemas affect token accounting, but never the frozen instruction prefix.
+        let offered =
+            tools |> List.map _.name |> Set.ofList |> Set.remove BuiltInTool.TaskStop
 
-        // Deferred schemas extend the request's tool list. They do not add instruction sections.
         let instructionTools =
             if offered.Contains BuiltInTool.ToolSearch then
                 Set.difference offered current.activatedTools
@@ -48,7 +56,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: SessionCoor
             }
 
     let currentInstructionKey current =
-        instructionKey current (offeredTools (catalog.Adapters current) current)
+        instructionKey current (selectTools (catalog.Adapters current) current false)
 
     let cachedInstructions (current: Session) key = runtime.Instructions(current.id, key)
 

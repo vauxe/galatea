@@ -91,7 +91,8 @@ module internal HostTools =
             }
             {
                 name = BuiltInTool.TaskStop
-                description = "Stop a background task."
+                description =
+                    "Stop a background task in this Session or an open direct child. An Unknown outcome may leave side effects. Check the actual state before retrying."
                 schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"""
             }
             {
@@ -144,7 +145,16 @@ module internal HostTools =
     let available (member_: GroupMemberRecord option) name =
         not (BuiltInTool.isGroup name) || member_.IsSome
 
-    let offered (config: HostConfig) nonInteractive isChild member_ adapters (settings: Settings) activated =
+    let offered
+        (config: HostConfig)
+        nonInteractive
+        isChild
+        member_
+        adapters
+        (settings: Settings)
+        activated
+        hasStoppableTasks
+        =
         let deferred = ToolSearch.deferred config.deferredMcpThreshold adapters settings
 
         let tools =
@@ -159,6 +169,8 @@ module internal HostTools =
             |> List.choose (fun spec ->
                 if spec.name = BuiltInTool.ToolSearch then
                     deferred |> Option.map ToolSearch.describe
+                elif spec.name = BuiltInTool.TaskStop && not hasStoppableTasks then
+                    None
                 elif
                     spec.name = BuiltInTool.AskUser
                     && (nonInteractive || settings.escalation = EscalationPolicy.Deny)

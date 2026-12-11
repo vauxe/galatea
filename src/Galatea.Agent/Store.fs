@@ -1660,6 +1660,15 @@ type Store
                    LIMIT 1;"""
                 [])
 
+    member internal _.HasStoppableTasks(SessionId id) : bool =
+        read (fun transaction ->
+            hasRow
+                transaction
+                """SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id
+                   WHERE s.closed = 0 AND t.done = 0 AND (s.id = @id OR s.parent_id = @id)
+                   LIMIT 1;"""
+                [ "@id", box id ])
+
     member internal _.UnfinishedTasks(session) =
         read (fun transaction -> unfinishedTasksIn transaction session)
 

@@ -164,6 +164,13 @@ let observationTests =
                     (f.store.Queue(s.id, queuedBody, now) |> Result.defaultWith failtest).message
 
                 let before = expectObservation f s.id "initial observation includes queued input"
+                let tools = f.host.NewRootTools(s.settings, Set.empty)
+
+                let stop =
+                    Host.BuiltInTools |> List.find (fun spec -> spec.name = BuiltInTool.TaskStop)
+
+                let withStop =
+                    before + Context.fixedTokens 0 (stop :: tools) - Context.fixedTokens 0 tools
 
                 withUnreadableBody f input (fun () ->
                     withUnreadableBody f queued (fun () ->
@@ -188,7 +195,7 @@ let observationTests =
                             [ pending ]
                             "unfinished tasks are refreshed"
 
-                        Expect.equal sameHead.estimatedTokens before "the attached and queued costs are reused"
+                        Expect.equal sameHead.estimatedTokens withStop "only the task_stop schema adds tokens"
 
                         let notice = f.store.Append(s.id, MessageBody.Notice "new suffix", now).message
                         let advanced = f.host.ObserveSession(s.id).Value
@@ -196,7 +203,7 @@ let observationTests =
 
                         Expect.equal
                             advanced.estimatedTokens
-                            (before + Context.messageTokens notice)
+                            (withStop + Context.messageTokens notice)
                             "only the appended suffix contributes a new cost"))
 
                 expectObservation f s.id "the incremental result matches the full path"

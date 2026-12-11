@@ -122,6 +122,7 @@ module internal ToolSet =
                 adapters =
                     [
                         options.fileRead
+                        ApplyPatchTool.adapter
                         web
                         MemoryTool.create options.directory
                         yield! skills

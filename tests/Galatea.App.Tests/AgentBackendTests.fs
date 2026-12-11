@@ -7920,7 +7920,7 @@ let private subscriptionTests =
                     })
         ]
 
-let private withShellHost (model: FakeModel) (config: string) body =
+let private withComposedHost (model: FakeModel) (config: string) body =
     Fixtures.withDirectory "shell-host" (fun directory ->
         task {
             let data = Directory.CreateDirectory(Path.Combine(directory, "state")).FullName
@@ -7940,19 +7940,18 @@ let private withShellHost (model: FakeModel) (config: string) body =
                 }
 
             let! result =
-                TestAgentBackend.withClient
-                    factory
-                    data
-                    (fun connection _ ->
-                        task {
-                            let client = Client connection
-                            let! _ = client.Subscribe(Some "main")
-                            do! body data work client
-                            return Ok()
-                        })
-                    CancellationToken.None
+                TestAgentBackend.withClient factory data (body data work) CancellationToken.None
 
             Expect.isOk result "composed host"
+        })
+
+let private withShellHost model config body =
+    withComposedHost model config (fun data work connection _ ->
+        task {
+            let client = Client connection
+            let! _ = client.Subscribe(Some "main")
+            do! body data work client
+            return Ok()
         })
 
 let private shellHostSettings client operation =
@@ -7983,6 +7982,86 @@ let private shellHostTests =
     testList
         "host shell/e2e"
         [
+            testCaseTask "print --tools read,apply_patch edits without shell and projects a native diff"
+            <| fun () ->
+                let model = FakeModel()
+
+                withComposedHost model "{}" (fun _ work connection ct ->
+                    task {
+                        let file = Path.Combine(work, "note")
+                        File.WriteAllText(file, "before\n")
+                        let read = """{"path":"note"}"""
+                        let patch = """{"path":"note","patch":"@@\n-before\n+after"}"""
+                        model.Reply("", [ call "first" "read" read ])
+                        model.Reply("", [ call "edit" "apply_patch" patch ])
+                        model.Reply("", [ call "last" "read" read ])
+                        model.Reply("done", [])
+
+                        let options =
+                            match
+                                CliArgs.parse
+                                    work
+                                    [| "-p"; "--tools"; "read,apply_patch"; "--output-format"; "json"; "edit" |]
+                            with
+                            | Ok(CliInvocation.Print options) -> options
+                            | _ -> failtest "expected print options"
+
+                        use writer = new StringWriter()
+                        let output = PrintClient.RunOutput(options.format, writer)
+                        let! result = PrintClient.run options "edit" output connection ct
+                        Expect.isOk result "headless turn"
+                        output.Finish result
+                        use envelope = JsonDocument.Parse(writer.ToString())
+                        let session = envelope.RootElement.GetProperty("session_id").GetString() |> nonNull
+                        Expect.equal (File.ReadAllText file) "after\n" "edit committed"
+                        Expect.hasLength model.Requests 4 "complete scripted turn"
+
+                        for request in model.Requests do
+                            Expect.equal
+                                (request.tools |> List.map _.name)
+                                [ "apply_patch"; "read" ]
+                                "selected schemas"
+
+                            Expect.stringContains request.instructions "start each hunk" "patch guidance"
+
+                        let! page = askConversation (Client connection) "history" session ct
+
+                        let subject =
+                            page.messages
+                            |> List.pick (fun record ->
+                                match record.body with
+                                | MessageContent.Assistant(_, _, [ call ]) when call.name = "apply_patch" ->
+                                    call.subject
+                                | _ -> None)
+
+                        Expect.equal subject "note" "path survives projection"
+
+                        let diff =
+                            page.messages
+                            |> List.pick (fun record ->
+                                match record.body with
+                                | MessageContent.Result("edit", ToolReply.Finished outcome) -> outcome.diff
+                                | _ -> None)
+
+                        Expect.equal diff.text "--- a/note\n+++ b/note\n@@ -1,1 +1,1 @@\n-before\n+after\n" "wire diff"
+                        Expect.isTrue diff.complete "inline"
+                        let items = RecordProjection.items page.messages page.tasks
+                        let edit = items |> List.find (fun item -> item.diff.IsSome)
+
+                        Expect.stringContains
+                            (ToolPresentation.diffText edit |> Option.get)
+                            ("```diff\n" + diff.text)
+                            "TUI diff fence"
+
+                        for value in [ "before"; "after" ] do
+                            Expect.exists
+                                items
+                                (fun item -> item.kind = ItemKind.Tool && item.text.Contains value)
+                                "read output"
+
+                        return Ok()
+                    })
+
             for operation in [ "update"; "reload"; "read" ] do
                 testCaseTask (operation + " refreshes the live shell, frozen instructions and input anchor")
                 <| fun () ->
@@ -8607,6 +8686,8 @@ let private planModeTests =
                                         for name in [ "read"; "web_fetch"; "shell" ] do
                                             Expect.contains names name "root keeps read-only exploration tools"
 
+                                        Expect.isFalse (List.contains "apply_patch" names) "Plan omits file mutation"
+
                                         Expect.isFalse
                                             (List.contains "edit" names || List.contains "write" names)
                                             "removed file tools are absent"
@@ -8676,7 +8757,9 @@ let private planModeTests =
 
                                         Expect.isFalse
                                             (List.contains "edit" names || List.contains "write" names)
-                                            "writable Sessions use shell"
+                                            "legacy file tools stay absent"
+
+                                        Expect.contains names "apply_patch" "writable file editing restored"
 
                                         Expect.equal
                                             (File.ReadAllText(Path.Combine(workdir, "allowed")))
@@ -9187,6 +9270,100 @@ let private extraDirectoryTests =
     testList
         "extra directories/integration"
         [
+            testCaseTask "apply_patch protects Git metadata, Galatea data, credentials and read-only extras"
+            <| fun () ->
+                withStore "patch-permissions" (fun root store ->
+                    task {
+                        let work = createDirectory root "work"
+                        let data = createDirectory work "galatea"
+                        let reference = createDirectory work "readonly"
+                        let hooks = createDirectory work ".git/hooks"
+                        let configFile = Path.Combine(work, ".git/config")
+                        File.WriteAllText(configFile, "unchanged")
+                        let git = PathPolicy.gitProtection false work |> Fixtures.ok
+                        let creds = PathPolicy.credentials work data |> Fixtures.ok
+                        let adapter = ApplyPatchTool.adapter
+
+                        let config =
+                            { HostConfig.defaults store (fun _ -> failtest "no model") [ adapter ] with
+                                permissionScope =
+                                    fun _ scope _ ->
+                                        Task.FromResult(
+                                            Ok
+                                                { scope with
+                                                    deniedPaths = creds.deniedPaths
+                                                    protectedPaths = creds.deniedPaths @ git.existing
+                                                }
+                                        )
+                            }
+
+                        let current =
+                            { session with
+                                settings =
+                                    { settings with
+                                        workspace = Workspace.Dir(work, WorkspaceAccess.ReadWrite)
+                                        tools = Set.singleton adapter.spec.name
+                                        escalation = EscalationPolicy.Ask
+                                        extraDirs = [ mount WorkspaceAccess.ReadOnly reference ]
+                                    }
+                            }
+
+                        let child =
+                            { current with
+                                lineage = SessionLineage.Child(SessionId "parent", MessageId "origin")
+                            }
+
+                        let decide owner path =
+                            let args =
+                                TestJson.text (TestJson.objectValue [ "path", box path; "action", box "delete" ])
+
+                            HostTools.decide
+                                store
+                                config
+                                None
+                                (fun _ -> failtest "no classifier")
+                                ignore
+                                owner
+                                (call "patch" adapter.spec.name args)
+                                Map.empty
+                                (Some(adapter.effect, Some adapter))
+                                CancellationToken.None
+
+                        for path in
+                            [
+                                configFile
+                                Path.Combine(hooks, "pre-commit")
+                                Path.Combine(data, "config.json")
+                                Path.Combine(work, ".ssh/id_ed25519")
+                                Path.Combine(work, ".netrc")
+                            ] do
+                            let! rootDecision, target = decide current path
+                            Expect.equal (rootDecision, target) (Decision.Ask, Target.Path path) "root requires review"
+                            let! childDecision, _ = decide child path
+
+                            match childDecision with
+                            | Decision.Deny reason -> Expect.stringContains reason "protected" path
+                            | _ -> failtestf "child could request access to %s" path
+
+                        let! outside, _ = decide child (Path.Combine(root, "outside"))
+
+                        Expect.equal
+                            outside
+                            (Decision.Deny
+                                "Child file writes must stay within its workdir and outside protected paths.")
+                            "child scope"
+
+                        let! blocked, _ = decide current (Path.Combine(reference, "file"))
+
+                        Expect.equal
+                            blocked
+                            (Decision.Deny "This extra directory is read-only.")
+                            "read-only mount wins"
+
+                        let! normal, _ = decide current (Path.Combine(work, "file"))
+                        Expect.equal normal Decision.Allow "ordinary workspace write"
+                    })
+
             testCaseTask "broad workspaces allow system and owned reads but require one-time approval for private data"
             <| fun () ->
                 let model = FakeModel()

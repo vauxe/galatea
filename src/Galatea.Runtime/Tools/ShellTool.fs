@@ -463,7 +463,7 @@ module ShellTool =
                         description
                         + " stdout and stderr are combined. "
                         + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
-                        + "Read the task output file with `read` and stop it with `task_stop`. "
+                        + "Read the task output file with `read` and use `task_stop` when offered to stop the task. "
                         + "Without `timeout_ms` the command runs until it ends or is stopped; "
                         + "with it, the process tree is terminated at the timeout."
                     schema =

@@ -429,10 +429,84 @@ let tests =
 
                     do! settle f
 
+                    let offered (request: ModelRequest) =
+                        request.tools |> List.exists (fun spec -> spec.name = BuiltInTool.TaskStop)
+
+                    Expect.equal (List.map offered f.model.Requests) [ false; true; false ] "task_stop follows slow"
                     let notes = notifications (f.Bodies s.id)
                     Expect.hasLength notes 1 "one notification"
 
                     Expect.stringContains (partsText (snd notes.Head)) "slow done" "notification carries the result"
+                }
+
+            testCaseTask "task_stop follows direct child tasks without refreshing instructions or trusting stale usage"
+            <| fun () ->
+                task {
+                    let mutable prefix = "original"
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                instructions = fun _ -> prefix
+                            })
+
+                    let root = createdIn f askSettings
+                    let child = childOf f root
+                    let unrelated = createdIn f askSettings
+                    let preview id = (f.host.PreviewRequest id).Value
+
+                    let offered (request: ModelRequest) =
+                        request.tools |> List.exists (fun spec -> spec.name = BuiltInTool.TaskStop)
+
+                    let check expected anchored =
+                        let view = preview root.id
+                        Expect.equal (offered view.request) expected "only currently stoppable tasks"
+                        Expect.isTrue view.frozen "prefix stays frozen"
+                        Expect.equal view.request.instructions "original" "no instruction reload"
+                        Expect.equal view.anchored anchored "reported usage matches this tool list"
+
+                    f.model.Reply(fun _ -> turn "ready" [])
+                    send f root.id "before"
+                    do! settle f
+                    prefix <- "changed"
+                    check false true
+
+                    let pending =
+                        f.store.CreateTask(
+                            child.id,
+                            call "child" "slow" "{}",
+                            TaskState.Active ActiveTaskState.Running,
+                            (f.store.Append(child.id, MessageBody.Notice "working", DateTimeOffset.UtcNow)).message.id
+                        )
+
+                    check true false
+                    Expect.isTrue (offered (preview child.id).request) "child can stop its own task"
+                    Expect.isFalse (offered (preview unrelated.id).request) "other roots cannot stop it"
+                    f.model.Reply(fun _ -> turn "running" [])
+                    send f root.id "during"
+                    do! settle f
+                    check true true
+
+                    f.store.SetTaskState(pending.id, TaskState.Done(Outcome.Returned []), DateTimeOffset.UtcNow)
+                    |> ignore
+
+                    check false false
+
+                    let (TaskId target) = pending.id
+                    f.model.Reply(fun _ -> turn "" [ call "late" "task_stop" $"""{{"task":"{target}"}}""" ])
+                    f.model.Reply(fun _ -> turn "finished" [])
+                    send f root.id "after"
+                    do! settle f
+                    check false true
+                    Expect.equal (List.map offered f.model.Requests) [ false; true; false; false ] "actual schemas"
+
+                    Expect.isTrue
+                        (f.Bodies root.id
+                         |> hasResult "late" (function
+                             | TaskReply.Finished(Outcome.Failed reason) ->
+                                 reason.StartsWith("No task with that ID", StringComparison.Ordinal)
+                             | _ -> false))
+                        "late calls reach the ownership check"
                 }
 
             testCaseTask "stopping a background task reports an unknown result"

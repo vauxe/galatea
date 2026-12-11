@@ -24,6 +24,8 @@ Press `Ctrl+P` for the command palette or type `/` at the start of the composer.
 
 ## Local files and execution
 
+Use `galatea -p --tools read,apply_patch` to inspect and change UTF-8 files without shell access. Each `apply_patch` call updates, creates, or deletes one file and returns a diff. Use `shell` for builds, tests, searches, and Git. When selected, `task_stop` appears while this Session or an open direct child has unfinished tasks.
+
 Galatea stores data in `~/.galatea/` by default, or in the absolute directory set by `GALATEA_HOME`. Configuration lives in `config.json` and `tui.json`, optional custom VS Code color themes in `themes/<id>.json`, user instructions in `AGENTS.md`, and workspace notes in `memory/<workspace>/MEMORY.md`. Runtime state uses `host.sock`, `supervisor.lock`, and `supervisor.log`, while `agent/` holds `galatea.sqlite` (Sessions, tasks, managed worktrees, groups and wakes), and `sessions/<id>/` (task outputs, attachments, and saved results).
 
 The default shell runs inside an offline OS sandbox with workspace write access (bubblewrap on Linux and WSL2; `sandbox-exec` on macOS), and network access requires an explicit request. Deny rules apply in every mode. `Default` permits in-scope work. `Plan` is read-only and limits the shell to offline commands. `Bypass` allows calls within deny rules and tool boundaries.

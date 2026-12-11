@@ -334,7 +334,7 @@ type Host
     member private this.Launch
         (current: Session)
         (record: TaskRecord)
-        origin
+        offeredTools
         delivery
         adapter
         reviewedTarget
@@ -344,7 +344,7 @@ type Host
             runtime.BeginInlineWait record.id
 
         let canRun () =
-            store.IsOpenOnBranch(current.id, origin)
+            store.IsOpenOnBranch(current.id, record.turn)
 
         let finished outcome release =
             runtime.Run(fun () ->
@@ -396,7 +396,7 @@ type Host
                             | _ -> false
                         else
                             false)),
-                (this.RunTool current origin record adapter reviewedTarget delivery yieldTurn),
+                (this.RunTool current offeredTools record adapter reviewedTarget delivery yieldTurn),
                 (fun outcome ->
                     runtime.Run(fun () ->
                         match
@@ -813,7 +813,7 @@ type Host
 
     member private this.RunTool
         (current: Session)
-        origin
+        offeredTools
         (task: TaskRecord)
         adapter
         reviewedTarget
@@ -826,7 +826,7 @@ type Host
             | Some adapter ->
                 let commitObservation commit =
                     runtime.Run(fun () ->
-                        if store.IsOpenOnBranch(current.id, origin) then
+                        if store.IsOpenOnBranch(current.id, task.turn) then
                             commit ())
 
                 let workspace =
@@ -845,7 +845,7 @@ type Host
                         config
                         effective
                         task
-                        (fun () -> context.OfferedTools (catalog.Adapters effective) effective |> List.map _.name)
+                        (fun () -> offeredTools)
                         (store.SessionDirectory current.id)
                         write
                         commitObservation
@@ -877,7 +877,7 @@ type Host
                 else
                     adapter.run context task.arguments cancellation
 
-        HostBuiltIns.run builtIns.Value current origin task reviewedTarget yieldTurn runAdapter
+        HostBuiltIns.run builtIns.Value current task.turn task reviewedTarget yieldTurn runAdapter
 
     member private _.CompactHistory
         (current: Session)
@@ -980,6 +980,7 @@ type Host
 
     member private this.AnswerCall
         adapters
+        offeredTools
         (current: Session)
         origin
         (call: ToolCall)
@@ -1072,7 +1073,7 @@ type Host
                                 this.Launch
                                     current
                                     record
-                                    origin
+                                    offeredTools
                                     (if background then
                                          TaskDelivery.Background
                                      else
@@ -1175,6 +1176,7 @@ type Host
 
     member private this.AttachTools
         adapters
+        offeredTools
         id
         (turn: AssistantTurn)
         (assistant: StoredMessage)
@@ -1257,6 +1259,7 @@ type Host
                         let! reply =
                             this.AnswerCall
                                 adapters
+                                offeredTools
                                 current
                                 origin
                                 call
@@ -1379,6 +1382,7 @@ type Host
                                         id,
                                         {
                                             replies = ordered
+                                            offeredTools = offeredTools
                                             yieldRequested = yieldRequested
                                             interrupted = false
                                             settled = TaskSignal.create ()
@@ -1452,7 +1456,7 @@ type Host
                             this.Launch
                                 current
                                 task
-                                task.turn
+                                turn.offeredTools
                                 TaskDelivery.Suspended
                                 adapter
                                 target
@@ -1651,7 +1655,9 @@ type Host
                 | Some(assistant, groupPost) ->
                     match completion with
                     | TurnCompletion.ToolBatch ->
-                        return! this.AttachTools adapters current.id turn assistant cancellation
+                        // A running tool must not count its own task when reporting what the model saw.
+                        let offered = request.tools |> List.map _.name
+                        return! this.AttachTools adapters offered current.id turn assistant cancellation
                     | TurnCompletion.Natural ->
                         structured
                         |> Option.iter (HostModel.publishStructuredReply config current.id assistant.message.parent)
@@ -2617,7 +2623,7 @@ type Host
             |> Set.ofArray)
 
     member _.NewRootTools(settings, activatedTools) =
-        HostTools.offered config false false None (catalog.RootAdapters settings) settings activatedTools
+        HostTools.offered config false false None (catalog.RootAdapters settings) settings activatedTools false
 
     member _.SessionAdapters(session) =
         catalog.Adapters session |> Map.values |> Seq.toList

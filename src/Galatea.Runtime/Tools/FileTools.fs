@@ -116,7 +116,7 @@ module FileText =
 /// Read text, images, and saved Session files under the host's read permissions.
 module FileTools =
     [<Literal>]
-    let private maximumTextBytes = 20 * 1024 * 1024
+    let internal maximumTextBytes = 20 * 1024 * 1024
 
     type internal ReadRequest =
         {

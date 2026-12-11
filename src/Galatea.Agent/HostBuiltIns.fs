@@ -568,9 +568,12 @@ module internal HostBuiltIns =
                     host.runtime.Run(fun () ->
                         host.store.Task(TaskId target)
                         |> Option.filter (fun task ->
-                            host.store.Session task.session
-                            |> Option.exists (fun owner ->
-                                not owner.closed && (owner.id = id || owner.parent = Some id)))
+                            match task.state with
+                            | TaskState.Done _ -> false
+                            | TaskState.Active _ ->
+                                host.store.Session task.session
+                                |> Option.exists (fun owner ->
+                                    not owner.closed && (owner.id = id || owner.parent = Some id)))
                         |> Option.map host.prepareStopTask))
 
             match stop with

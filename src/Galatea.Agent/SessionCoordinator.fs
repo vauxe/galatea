@@ -31,6 +31,7 @@ type internal CallReply =
 type internal SuspendedTurn =
     {
         replies: (string * CallReply) list
+        offeredTools: string list
         yieldRequested: YieldSignal
         interrupted: bool
         settled: TaskCompletionSource<unit>

@@ -1850,6 +1850,398 @@ let private sandboxTests =
             }
     ]
 
+let private patchTests =
+    [
+        testCase "apply_patch uses exact sequential anchors and real line ranges"
+        <| fun () ->
+            let source = "\uFEFFfirst\r\nsame\r\npivot\r\nsame\r\nlast"
+
+            let patch =
+                "@@ -77,99 +1,2 @@\n first\n+more\n same\n pivot\n@@ tail\n-same\n+other\n last\n\\ No newline at end of file\n"
+
+            let text, diff = ApplyPatchTool.update "file" source patch |> ok
+            Expect.equal text "\uFEFFfirst\r\nmore\r\nsame\r\npivot\r\nother\r\nlast" "BOM, CRLF and bare EOF"
+
+            Expect.equal
+                diff
+                "--- a/file\n+++ b/file\n@@ -1,3 +1,4 @@\n first\n+more\n same\n pivot\n@@ -4,2 +5,2 @@\n-same\n+other\n last\n\\ No newline at end of file\n"
+                "second anchor is unique only after the first"
+
+            Expect.equal (ApplyPatchTool.update "f" "" "@@\n+new" |> ok |> fst) "new\n" "seed empty file"
+
+            let trimmed, removal = ApplyPatchTool.update "f" "keep\r\ntail" "@@\n-tail" |> ok
+            Expect.equal trimmed "keep" "deleting the bare last line preserves a bare EOF"
+
+            Expect.equal
+                removal
+                "--- a/f\n+++ b/f\n@@ -1,2 +1,1 @@\n-keep\n+keep\n\\ No newline at end of file\n-tail\n\\ No newline at end of file\n"
+                "diff includes the removed line ending"
+
+            Expect.equal
+                (ApplyPatchTool.update "f" "keep\ntail" "@@\n-keep\n+first\n+second\n@@\n-tail"
+                 |> ok
+                 |> fst)
+                "first\nsecond"
+                "an earlier hunk may produce the last line"
+
+        testCase "apply_patch uses local line endings for replacements and insertions"
+        <| fun () ->
+            let apply source patch =
+                ApplyPatchTool.update "f" source patch |> ok |> fst
+
+            Expect.equal (apply "a\nb\r\nc\r\n" "@@\n-b\n+B") "a\nB\r\nc\r\n" "removed line"
+
+            Expect.equal
+                (apply "a\nb\nc\r\nd\n" "@@\n-b\n-c\n+B\n+C\n+extra\n d\n+after")
+                "a\nB\nC\r\nextra\r\nd\nafter\n"
+                "corresponding removals, then the last removal, then fresh context"
+
+            Expect.equal
+                (apply "a\nb\r\nc\nd" "@@\n b\n-c\n+C\n d\n+after")
+                "a\nb\r\nC\nd\r\nafter"
+                "a bare context line uses the nearest context ending in the hunk"
+
+        testCase "apply_patch terminates empty additions at a bare EOF in the file and diff"
+        <| fun () ->
+            for additions, expected, range in [ "+", "a\n\n", "+2,1"; "+new\n+", "a\nnew\n\n", "+2,2" ] do
+                let text, diff = ApplyPatchTool.update "f" "a\nb" ("@@\n-b\n" + additions) |> ok
+                Expect.equal text expected additions
+
+                Expect.equal
+                    diff
+                    $"--- a/f\n+++ b/f\n@@ -2,1 {range} @@\n-b\n\\ No newline at end of file\n{additions}\n"
+                    "only the removed line lacks a newline"
+
+        testCase "apply_patch rejects malformed, ambiguous, missing and overlapping hunks"
+        <| fun () ->
+            let reject patch expected =
+                match ApplyPatchTool.update "f" "a\nb\na\n" patch with
+                | Error reason -> Expect.stringContains reason expected patch
+                | Ok _ -> failtestf "unexpected match for %s" patch
+
+            reject "" "empty"
+            reject "-b\n+x" "@@"
+            reject "-b\n+x\n@@\n-a\n+y" "@@"
+            reject "@@\n\\ No newline at end of file\n-b\n+x" "marker"
+            reject "@@\n-b\n+x\n@@\n\\ No newline at end of file\n-a" "marker"
+            reject "@@\n-b\n\\ No newline at end of file\n\\ No newline at end of file\n+x" "marker"
+            reject "@@\n!unknown" "prefix"
+            reject "@@\n+a" "context"
+            reject "@@\n-a\n+x" "ambiguous"
+            reject "@@\n-b\n+x\n@@\n-missing" "Hunk 2"
+            reject "@@\n-b\n+x\n@@\n-b" "Hunk 2"
+            reject "@@\n-b\n+x\n@@\n-x" "Hunk 2"
+            reject "@@\n b\n@@" "Empty"
+            Expect.isError (ApplyPatchTool.update "f" "a\000b" "@@\n-a") "binary input"
+
+        fileCase "apply_patch decodes exclusive actions and refuses Plan and read-only workspaces"
+        <| fun h ->
+            task {
+                let adapter = ApplyPatchTool.adapter
+
+                for invalid in
+                    [
+                        """{"path":"a"}"""
+                        """{"path":"a","action":"rename"}"""
+                        """{"path":"a","action":"create"}"""
+                        """{"path":"a","action":"delete","content":null}"""
+                        """{"path":"a","action":"delete","patch":"x"}"""
+                        """{"path":"a","content":"x","patch":"x"}"""
+                        """{"path":"a","action":"create","content":"x","patch":"x"}"""
+                        """{"path":"a","action":"create","content":"\u0000"}"""
+                        """{"path":"a","patch":"\ud800"}"""
+                    ] do
+                    Expect.isError (adapter.target (scope h) invalid) invalid
+
+                for caps in
+                    [
+                        { capabilities false WorkspaceAccess.ReadWrite with
+                            mode = PermissionMode.Plan
+                        }
+                        capabilities true WorkspaceAccess.ReadOnly
+                    ] do
+                    Expect.isEmpty (ToolCatalog.SelectAdapters(ToolSnapshot.defaults [ adapter ], caps)) "not offered"
+
+                    let context =
+                        { h.context with
+                            settings =
+                                { h.context.settings with
+                                    workspace = caps.workspace
+                                    mode = caps.mode
+                                }
+                        }
+
+                    let! result =
+                        adapter.run context """{"path":"x","action":"create","content":""}""" CancellationToken.None
+
+                    match result.outcome with
+                    | Outcome.Denied _ -> ()
+                    | other -> failtestf "unexpected outcome %O" other
+            }
+    ]
+
+let private patchFileTests =
+    let adapter = ApplyPatchTool.adapter
+
+    let invoke context json =
+        adapter.run context json CancellationToken.None |> outcomeOf
+
+    let diff =
+        function
+        | Outcome.Returned [ Part.Text _; Part.Diff(preview, saved) ] -> preview, saved
+        | other -> failtestf "expected diff, got %O" other
+
+    let concurrentEdits context first second =
+        task {
+            use start = new Barrier(2)
+
+            let writer path patch =
+                let json = args (TestJson.objectValue [ "path", box path; "patch", box patch ])
+
+                Task.Run<Outcome>(fun () ->
+                    Expect.isTrue (start.SignalAndWait(TimeSpan.FromSeconds 5.)) "both writers started"
+                    invoke context json)
+
+            return! Task.WhenAll(writer "note" first, writer "./note" second)
+        }
+
+    [
+        fileCase "apply_patch concurrent disjoint hunks both land on the same file"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "note")
+                File.WriteAllText(path, "a\nb\n")
+                let! edits = concurrentEdits h.context "@@\n-a\n+A" "@@\n-b\n+B"
+                edits |> Array.iter (diff >> ignore)
+                Expect.equal (File.ReadAllText path) "A\nB\n" "both changes survive"
+            }
+
+        fileCase "apply_patch concurrent conflicting hunks have one winner and a clean mismatch"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "note")
+                File.WriteAllText(path, "old\n")
+                let! edits = concurrentEdits h.context "@@\n-old\n+first" "@@\n-old\n+second"
+
+                let expected, reason =
+                    match edits with
+                    | [| Outcome.Returned _; Outcome.Failed reason |] -> "first\n", reason
+                    | [| Outcome.Failed reason; Outcome.Returned _ |] -> "second\n", reason
+                    | _ -> failtestf "expected one winner, got %O and %O" edits[0] edits[1]
+
+                Expect.stringContains reason "did not match" "the second writer reads the published edit"
+                Expect.equal (File.ReadAllText path) expected "only the winner was published"
+            }
+
+        fileCase "apply_patch refuses directory spellings before resolving a delete target"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "note")
+                File.WriteAllText(path, "keep")
+
+                for requested in [ "note/."; "note/.."; "note/"; "."; ".."; ""; "   " ] do
+                    let json =
+                        args (TestJson.objectValue [ "path", box requested; "action", box "delete" ])
+
+                    let! result = invoke h.context json
+                    Expect.equal (File.ReadAllText path) "keep" requested
+                    failedText result |> ignore
+                    Expect.isError (adapter.target (scope h) json) requested
+            }
+
+        fileCase "apply_patch creates and deletes an empty file with distinct header-only diffs"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "empty")
+                let! made = invoke h.context """{"path":"empty","action":"create","content":""}"""
+                Expect.equal (diff made) ("--- /dev/null\n+++ b/empty\n", None) "create"
+                Expect.equal (File.ReadAllText path) "" "empty file created"
+                let! removed = invoke h.context """{"path":"empty","action":"delete"}"""
+                Expect.equal (diff removed) ("--- a/empty\n+++ /dev/null\n", None) "delete"
+                Expect.isFalse (File.Exists path) "empty file deleted"
+            }
+
+        fileCase "apply_patch deletes with write and search permission on the parent"
+        <| fun h ->
+            task {
+                let dir =
+                    Directory.CreateDirectory(Path.Combine(h.directory, "restricted")).FullName
+
+                let path = Path.Combine(dir, "note")
+                File.WriteAllText(path, "remove\n")
+                let initial = File.GetUnixFileMode dir
+
+                try
+                    File.SetUnixFileMode(dir, enum 0o300)
+                    let! removed = invoke h.context """{"path":"restricted/note","action":"delete"}"""
+                    diff removed |> ignore
+                    Expect.isFalse (File.Exists path) "deleted"
+                finally
+                    File.SetUnixFileMode(dir, initial)
+            }
+
+        fileCase "apply_patch creates exclusively, atomically updates preserving mode and deletes a regular file"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "a/b/file")
+
+                let edit =
+                    invoke
+                        { h.context with
+                            reviewedPath = Some path
+                        }
+
+                let create = """{"path":"a/b/file","action":"create","content":"one\r\ntwo\r\n"}"""
+                let! made = edit create
+
+                Expect.equal (diff made) ("--- /dev/null\n+++ b/a/b/file\n@@ -0,0 +1,2 @@\n+one\n+two\n", None) "create"
+
+                let reference = Directory.CreateDirectory(Path.Combine(h.directory, "reference"))
+                let expected = int (File.GetUnixFileMode reference.FullName) &&& 0o755
+
+                for subdir in [ "a"; "a/b" ] do
+                    let mode = File.GetUnixFileMode(Path.Combine(h.directory, subdir))
+                    Expect.equal (int mode &&& 0o777) expected "workspace directory mode respects umask"
+
+                let! again = edit create
+                Expect.stringContains (failedText again) "exists" "no overwrite"
+                File.SetUnixFileMode(path, enum 0o751)
+                use prior = File.OpenRead path
+                let! changed = edit """{"path":"a/b/file","patch":"@@\n one\n-two\n+three\n"}"""
+
+                Expect.equal
+                    (diff changed)
+                    ("--- a/a/b/file\n+++ b/a/b/file\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n", None)
+                    "update"
+
+                Expect.equal (File.ReadAllText path) "one\r\nthree\r\n" "original endings"
+                Expect.equal (int (File.GetUnixFileMode path)) 0o751 "executable bits retained"
+
+                Expect.equal
+                    (BoundedIO.readOpenFile 128 "prior" prior |> Utf8.decode)
+                    "one\r\ntwo\r\n"
+                    "atomic replacement"
+
+                let! removed = edit """{"path":"a/b/file","action":"delete"}"""
+
+                Expect.equal
+                    (diff removed)
+                    ("--- a/a/b/file\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-three\n", None)
+                    "delete"
+
+                Expect.isFalse (File.Exists path) "deleted"
+            }
+
+        fileCase "apply_patch saves the full large diff and refuses binary, malformed and oversized files"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "f")
+
+                let delete () =
+                    invoke h.context """{"path":"f","action":"delete"}"""
+
+                let body = String('x', Galatea.ContentLimits.inlineChars) + "尾"
+                File.WriteAllText(path, body)
+                let! result = delete ()
+                let preview, saved = diff result
+                let (FileRef relative) = saved.Value
+                let full = File.ReadAllText(Path.Combine(h.sessionDirectory, relative))
+
+                Expect.equal
+                    full
+                    ("--- a/f\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-"
+                     + body
+                     + "\n\\ No newline at end of file\n")
+                    "full diff"
+
+                Expect.equal preview (full.Substring(0, Galatea.ContentLimits.inlineChars)) "bounded preview"
+
+                for bytes in
+                    [
+                        [| 65uy; 0uy |]
+                        [| 0xffuy |]
+                        Array.zeroCreate (FileTools.maximumTextBytes + 1)
+                    ] do
+                    File.WriteAllBytes(path, bytes)
+                    let! refused = delete ()
+                    failedText refused |> ignore
+                    Expect.equal (FileInfo path).Length (int64 bytes.Length) "retained"
+            }
+
+        fileCase "apply_patch rechecks the opened file after saving a preview"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "file")
+                let replacement = Path.Combine(h.sessionDirectory, "replacement")
+                File.WriteAllText(path, "old\n")
+                File.WriteAllText(replacement, "untouched")
+
+                let context =
+                    { h.context with
+                        reviewedPath = Some path
+                        save =
+                            fun name bytes ->
+                                File.Move(path, path + ".original")
+                                File.CreateSymbolicLink(path, replacement) |> ignore
+                                h.context.save name bytes
+                    }
+
+                let patch = "@@\n-old\n+" + String('x', Galatea.ContentLimits.inlineChars)
+
+                let! result =
+                    invoke context (args (TestJson.objectValue [ "path", box "file"; "patch", box patch ]))
+
+                Expect.stringContains (failedText result) "changed" "leaf changed during operation"
+                Expect.isTrue (HostFilePath.isLink path) "replacement entry was not overwritten"
+                Expect.equal (File.ReadAllText replacement) "untouched" "no link traversal"
+                Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "temporary file removed"
+            }
+
+        fileCase "apply_patch resolves link targets for review and refuses links and directory swaps during execution"
+        <| fun h ->
+            task {
+                let file = Path.Combine(h.sessionDirectory, "private")
+                File.WriteAllText(file, "keep")
+                let link = Path.Combine(h.directory, "link")
+                File.CreateSymbolicLink(link, file) |> ignore
+                let remove = """{"path":"link","action":"delete"}"""
+                Expect.equal (adapter.target (scope h) remove) (Ok(Target.Path file)) "resolved leaf"
+
+                let! refused =
+                    invoke
+                        { h.context with
+                            reviewedPath = Some file
+                        }
+                        remove
+
+                failedText refused |> ignore
+                Expect.equal (File.ReadAllText file) "keep" "target untouched"
+                let dir = Path.Combine(h.directory, "dir")
+                Directory.CreateDirectory dir |> ignore
+                let create = """{"path":"dir/new/f","action":"create","content":"x"}"""
+                let reviewed = Path.Combine(dir, "new/f")
+                Expect.equal (adapter.target (scope h) create) (Ok(Target.Path reviewed)) "before swap"
+                Directory.Delete dir
+                Directory.CreateSymbolicLink(dir, h.sessionDirectory) |> ignore
+                let outside = Path.Combine(h.sessionDirectory, "new/f")
+                Expect.equal (adapter.target (scope h) create) (Ok(Target.Path outside)) "resolved ancestor"
+
+                for target in [ reviewed; outside ] do
+                    let! blocked =
+                        invoke
+                            { h.context with
+                                reviewedPath = Some target
+                            }
+                            create
+
+                    failedText blocked |> ignore
+
+                Expect.isFalse
+                    (Directory.Exists(Path.Combine(h.sessionDirectory, "new")))
+                    "no parent created across a link"
+            }
+    ]
+
 let private pathPermissionTests =
     [
         testCase "worktree overlap uses the volume case policy"
@@ -2230,7 +2622,7 @@ let private mountPolicyTests =
 
                 Expect.equal
                     (selected available false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                    [ "memory"; "read"; "shell"; "skill"; "web_fetch" ]
+                    [ "apply_patch"; "memory"; "read"; "shell"; "skill"; "web_fetch" ]
                     "local tools remain available"
 
                 Expect.stringStarts (List.exactlyOne available.notices) "MCP fixture:" "optional startup notice"
@@ -2343,12 +2735,13 @@ let private optionalToolTests =
 
                     Expect.equal
                         (selected tools false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                        [ "memory"; "read"; "shell"; "skill"; "web_fetch" ]
+                        [ "apply_patch"; "memory"; "read"; "shell"; "skill"; "web_fetch" ]
                         "required tools"
 
                     Expect.equal
                         (selected tools false WorkspaceAccess.ReadWrite |> List.map _.effect)
                         [
+                            ToolEffect.IsolatedWrite
                             ToolEffect.IsolatedWrite
                             ToolEffect.ReadOnly
                             ToolEffect.IsolatedWrite
@@ -2364,7 +2757,7 @@ let private optionalToolTests =
 
                     Expect.equal
                         (selected tools true WorkspaceAccess.ReadWrite |> List.map _.spec.name)
-                        [ "read"; "shell"; "skill"; "web_fetch" ]
+                        [ "apply_patch"; "read"; "shell"; "skill"; "web_fetch" ]
                         "writable child tools include web fetch"
             }
     ]
@@ -4965,13 +5358,14 @@ let tests =
                 "unit"
                 (propertyTests
                  @ atomicWriteTests
+                 @ patchTests
                  @ readTests
                  @ targetTests
                  @ sandboxTests
                  @ pathPermissionTests
                  @ skillTests
                  @ optionalToolTests)
-            testList "integration" (fifoTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests)
+            testList "integration" (fifoTests @ patchFileTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests)
             testList "fetch/integration" proxyTests
             testList "fetch/unit" webTests
         ]
