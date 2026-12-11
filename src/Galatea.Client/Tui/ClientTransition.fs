@@ -7,6 +7,7 @@ open Galatea.Terminal
 /// The complete client transition, shared by hosts and interaction scenarios.
 /// The transition owns no terminal or I/O resources.
 module ClientTransition =
+    open ClientSnapshot
     open ClientActions
     open ClientConversations
     open ClientDrafts
@@ -31,18 +32,10 @@ module ClientTransition =
             let next =
                 match state.active with
                 | ActiveSurface.Group _ ->
-                    let closed = PanelRouter.showConversation state
-
-                    { closed with
-                        interaction =
-                            { closed.interaction with
-                                focusIntent = FocusIntent.Composer
-                            }
-                    }
+                    switchSurface (ActiveSurface.Session state.selected) None FocusIntent.Composer state
                 | ActiveSurface.Session _ -> state
 
             { next with
-                active = ActiveSurface.Session next.selected
                 groupReturn = None
                 setupLaunch = SetupLaunch.Manual
             }
@@ -152,17 +145,13 @@ module ClientTransition =
                 let applied, refresh = onPreferencesLoaded (Ok preferences) next
                 applied, effects @ refresh
             | SetupWizard.ModelSaved(settings, provider, model, effort, restart) ->
-                let notice =
+                let next =
                     if restart then
-                        "Model saved · if the host used the previous ChatGPT account, restart it to use the new account."
+                        attention
+                            "Model saved · if the host used the previous ChatGPT account, restart it to use the new account."
+                            next
                     else
-                        "Model saved"
-
-                let feedback =
-                    if restart then
-                        ClientFeedback.attention notice next.feedback
-                    else
-                        ClientFeedback.confirm notice next.feedback
+                        confirm "Model saved" next
 
                 let next =
                     match wizard.step with
@@ -170,8 +159,6 @@ module ClientTransition =
                         form.models
                         |> Option.fold (fun next models -> cacheModels (Some settings) provider models next) next
                     | _ -> next
-
-                let next = { next with feedback = feedback }
 
                 let next, bind = bindSetupModel provider model effort next
 
@@ -183,11 +170,8 @@ module ClientTransition =
                         { closed.director with
                             setupCompletedAt = Some closed.nowMs
                         }
-                    interaction =
-                        { closed.interaction with
-                            focusIntent = FocusIntent.Composer
-                        }
-                },
+                }
+                |> withFocusIntent FocusIntent.Composer,
                 effects @ bind
 
     let private finalize event (state: ClientSnapshot) changed effects =
@@ -224,12 +208,12 @@ module ClientTransition =
                     || sessionId changed <> sessionId state
                     || (Composer.todos changed).IsEmpty)
             then
-                { changed with
-                    interaction =
-                        { changed.interaction with
+                withInteraction
+                    (fun interaction ->
+                        { interaction with
                             todoExpanded = false
-                        }
-                }
+                        })
+                    changed
             else
                 changed
 
@@ -282,9 +266,7 @@ module ClientTransition =
                 && (state.panel.IsNone || state.interaction.reference.IsSome)
                 && not (Stage.hidden state)
                 ->
-                { state with
-                    feedback = ClientFeedback.clearConfirmation state.feedback
-                }
+                withFeedback ClientFeedback.clearConfirmation state
             | _ -> state
 
         let act action snapshot =
@@ -297,6 +279,9 @@ module ClientTransition =
         let finish transition =
             routed event
             transition (prepareEvent event state)
+
+        let finishPure transition =
+            finish (fun state -> transition state, [])
 
         let (|Unavailable|_|) =
             function
@@ -385,21 +370,9 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RemoveAttachment id) -> finish (removeAttachments (fun image -> image.id = id))
         | ClientEvent.AttachmentRead(id, result) -> finish (finishAttachment id result)
         | ClientEvent.Act(ClientAction.SetExiting exiting) ->
-            finish (fun state ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            exiting = exiting
-                        }
-                },
-                [])
+            finishPure (withInteraction (fun interaction -> { interaction with exiting = exiting }))
         | ClientEvent.Act ClientAction.Reconnect -> finish actReconnect
-        | ClientEvent.Act(ClientAction.AvatarNotice text) ->
-            finish (fun state ->
-                { state with
-                    feedback = localFeedback ClientOperation.Avatar text state
-                },
-                [])
+        | ClientEvent.Act(ClientAction.AvatarNotice text) -> finish (validationFailed ClientOperation.Avatar text)
         | ClientEvent.Act(ClientAction.EditStagePreferences edit) -> finish (actEditStagePreferences edit)
         | ClientEvent.Act((ClientAction.Avatar _ | ClientAction.PanAvatar _) as action) -> finish (Stage.update action)
         | ClientEvent.Act(ClientAction.Reader(key, ReaderAction.JumpToLatest)) when key = state.readerKey ->
@@ -433,13 +406,7 @@ module ClientTransition =
                     && (CommandRegistry.slash state).IsNone
                 | _ -> false
 
-            let changed =
-                { state with
-                    interaction =
-                        { state.interaction with
-                            readers = state.interaction.readers.Add(key, reader)
-                        }
-                }
+            let changed = setReader key reader state
 
             let changed =
                 match action, key, reader.FocusedEntryId with
@@ -476,14 +443,14 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RevealSearchResult id) -> finish (actRevealSearchResult id)
         | ClientEvent.Act ClientAction.ReturnToSearch -> finish actReturnToSearch
         | ClientEvent.Act(ClientAction.UpdatePanel action) ->
-            finish (fun state ->
-                ClientPanelUpdate.update action state
-                |> (match action with
-                    | (PanelAction.SetField(FormField.Detail(ConfigFieldId.Model ModelField.Provider), _) | PanelAction.SetFieldText(FormField.Detail(ConfigFieldId.Model ModelField.Provider),
-                                                                                                                                     _)) ->
-                        PanelRouter.update (ConfigForms.reconcileSummary state.conversationDefaults)
-                    | _ -> id),
-                [])
+            finishPure (fun state ->
+                let next = ClientPanelUpdate.update action state
+
+                match action with
+                | PanelAction.SetField(FormField.Detail(ConfigFieldId.Model ModelField.Provider), _)
+                | PanelAction.SetFieldText(FormField.Detail(ConfigFieldId.Model ModelField.Provider), _) ->
+                    PanelRouter.update (ConfigForms.reconcileSummary state.conversationDefaults) next
+                | _ -> next)
         | ClientEvent.Act ClientAction.ClosePanel when
             state.interaction.reference.IsSome || state.interaction.shortcutsOpen
             ->
@@ -545,14 +512,13 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.OpenGroupQuestion sid) -> finish (QuestionActions.openQuestion sid)
         | ClientEvent.Act(ClientAction.SelectGroupAnswer(sid, question, value)) ->
             finish (QuestionActions.selectAnswer sid question value)
-        | ClientEvent.Act(ClientAction.SetQuestionDraft(key, editor)) ->
-            finish (fun state -> ClientEditors.set key editor state, [])
+        | ClientEvent.Act(ClientAction.SetQuestionDraft(key, editor)) -> finishPure (ClientEditors.set key editor)
         | ClientEvent.Act(ClientAction.GroupQuestion delta) -> finish (QuestionActions.stepQuestion delta)
         | ClientEvent.Act ClientAction.RefreshAvailableModels -> finish refreshAvailableModels
         | ClientEvent.Act(ClientAction.FocusPanelFilter field) ->
-            finish (fun state -> PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name field) state, [])
+            finishPure (PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name field))
         | ClientEvent.Act(ClientAction.FocusPanelList slot) ->
-            finish (fun state -> PanelRouter.requestFocus (fun _ -> slot.terminalKey) state, [])
+            finishPure (PanelRouter.requestFocus (fun _ -> slot.terminalKey))
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (ModelPicker.update action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (PanelPickers.openSetting field)
@@ -577,7 +543,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.SetBinding(workdir, model, effort)) ->
             finish (actSetBinding workdir model effort)
         | ClientEvent.Act(ClientAction.SetShellSharing enabled) ->
-            finish (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state, [])
+            finishPure (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state)
         | ClientEvent.Act(ClientAction.CompactContext focus) ->
             finish (actSessionControl (fun id -> ControlRequest.Compact(id, focus)))
         | ClientEvent.Act(ClientAction.AskSideQuestion "") ->
@@ -596,18 +562,8 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.CopyItem(displayId, field)) -> finish (ClientReads.copyItem displayId field)
         | ClientEvent.Act(ClientAction.Copy text) -> finish (actCopy text)
         | ClientEvent.Act(ClientAction.Notice text) -> finish (actNotice text)
-        | ClientEvent.Act(ClientAction.Progress text) ->
-            finish (fun state ->
-                { state with
-                    feedback = ClientFeedback.progress text state.feedback
-                },
-                [])
-        | ClientEvent.Act ClientAction.DismissNotice ->
-            finish (fun state ->
-                { state with
-                    feedback = ClientFeedback.dismiss state.feedback
-                },
-                [])
+        | ClientEvent.Act(ClientAction.Progress text) -> finishPure (progress text)
+        | ClientEvent.Act ClientAction.DismissNotice -> finishPure (withFeedback ClientFeedback.dismiss)
         | ClientEvent.Act ClientAction.Escape -> finish actEscape
         | ClientEvent.Act ClientAction.HandleInterrupt -> finish actHandleInterrupt
         | ClientEvent.Act ClientAction.DismissOrInterrupt -> finish actDismissOrInterrupt
@@ -616,7 +572,7 @@ module ClientTransition =
             finish (fun state ->
                 let next, effects = actJumpToLatest state
                 PanelRouter.showConversation next, effects)
-        | ClientEvent.Act(ClientAction.FocusRegion _) -> finish (fun state -> state, [])
+        | ClientEvent.Act(ClientAction.FocusRegion _) -> finishPure id
         | ClientEvent.Act ClientAction.Quit -> finish actQuit
         | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent false ])
         | ClientEvent.LoadConfiguration ->
@@ -637,13 +593,8 @@ module ClientTransition =
         | ClientEvent.LoadInitialSession ->
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.TerminalFocusChanged focused ->
-            finish (fun current -> { current with windowFocused = focused }, [])
-        | ClientEvent.ConfirmationExpired id ->
-            finish (fun state ->
-                { state with
-                    feedback = ClientFeedback.expire id state.feedback
-                },
-                [])
+            finishPure (fun current -> { current with windowFocused = focused })
+        | ClientEvent.ConfirmationExpired id -> finishPure (withFeedback (ClientFeedback.expire id))
         | ClientEvent.ReadersPrepared _
         | ClientEvent.StageFeedbackChanged _ -> invalidOp "Owner feedback is handled before navigation."
         | ClientEvent.Tick -> invalidOp "Ticks only advance the clock."
@@ -656,7 +607,7 @@ module ClientTransition =
             finish (onGitBranchRead target id directory branch)
         | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
         | ClientEvent.ReconnectFailed reason ->
-            finish (fun state ->
+            finishPure (fun state ->
                 { state with
                     connection = ConnectionState.Disconnected
                     feedback =
@@ -666,17 +617,16 @@ module ClientTransition =
                             None
                             ("Reconnect failed: " + reason)
                             state.feedback
-                },
-                [])
+                })
         | ClientEvent.Reconnected -> finish onReconnected
         | ClientEvent.ShellOutput(target, id, text) ->
-            finish (fun state ->
+            finishPure (fun state ->
                 match
                     state.conversations.TryFind target
                     |> Option.bind (fun view -> view.items.TryFind("shell:" + id))
                 with
-                | Some previous -> add target (ClientShell.append text previous) state, []
-                | None -> state, [])
+                | Some previous -> add target (ClientShell.append text previous) state
+                | None -> state)
         | ClientEvent.ShellFinished(target, id, share, result) ->
             finish (fun state ->
                 if state.conversations.ContainsKey target then
@@ -687,15 +637,15 @@ module ClientTransition =
         | ClientEvent.ThemesDiscovered(themes, diagnostics) ->
             finish (SettingsActions.themesDiscovered themes diagnostics)
         | ClientEvent.CompanionPacksDiscovered packs ->
-            finish (fun state ->
+            finishPure (fun state ->
                 if state.setup.IsNone then
-                    { state with companionPacks = packs }, []
+                    { state with companionPacks = packs }
                 else
-                    state, [])
+                    state)
         | ClientEvent.TerminalGraphicsChanged graphics ->
-            finish (fun state ->
+            finishPure (fun state ->
                 if state.terminalGraphics = graphics then
-                    state, []
+                    state
                 else
                     { state with
                         terminalGraphics = graphics
@@ -705,26 +655,15 @@ module ClientTransition =
                                     state.interaction.avatar
                                     |> Option.map (fun avatar -> { avatar with graphicsShortcut = None })
                             }
-                    },
-                    [])
+                    })
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)
 
     let commitTerminal value (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    terminal = value
-                }
-        }
+        withInteraction (fun interaction -> { interaction with terminal = value }) state
 
     let commitReaders readers (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    readers = readers
-                }
-        }
+        withInteraction (fun interaction -> { interaction with readers = readers }) state
 
     let commitPreparedReaders prepared (state: ClientSnapshot) =
         let readers =

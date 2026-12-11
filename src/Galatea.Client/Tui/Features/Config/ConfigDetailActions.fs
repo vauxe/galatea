@@ -71,7 +71,9 @@ module internal ConfigDetailActions =
             match state.conversationDefaults with
             | Some settings ->
                 match detail with
-                | SettingsDetail.Provider(Some name) when not ((ConfigForms.providers settings.config).ContainsKey name) ->
+                | SettingsDetail.Provider(Some name) when
+                    not ((SettingFields.providers settings.config).ContainsKey name)
+                    ->
                     state, []
                 | SettingsDetail.Mount(Some index) when
                     (ConfigForms.mounts settings.config |> List.tryItem index).IsNone
@@ -97,44 +99,36 @@ module internal ConfigDetailActions =
     let private saveSettings selection =
         saveTo (DetailSaveDestination.Collection selection)
 
-    let private save (panel: ClientPanel) (state: ClientSnapshot) =
-        let read = DetailForms.read panel
+    let private save detail (settings: SettingsSnapshot option) read (state: ClientSnapshot) =
+        let closeAfter next effects =
+            let closed, cleanup = closePanel next
+            closed, effects @ cleanup
 
-        match panel.state, state.conversationDefaults with
-        | PanelPage.SettingsDetail {
-                                       detail = SettingsDetail.SessionEffort
-                                   },
-          _ ->
+        match detail, settings with
+        | SettingsDetail.SessionEffort, _ ->
             let next, effects =
                 SettingsActions.setManualEffort (read ConfigFieldId.SessionEffort) state
 
             if (conversation state).session.IsSome && effects.IsEmpty then
                 next, effects
             else
-                let closed, cleanup = closePanel next
-                closed, effects @ cleanup
-        | PanelPage.SettingsDetail { detail = SettingsDetail.TokenBudget }, _ ->
+                closeAfter next effects
+        | SettingsDetail.TokenBudget, _ ->
             let next, effects =
                 SettingsActions.submitBudget (read ConfigFieldId.TokenBudget) state
 
             if effects.IsEmpty then
                 next, effects
             else
-                let closed, cleanup = closePanel next in closed, effects @ cleanup
-        | PanelPage.SettingsDetail { detail = SettingsDetail.Instructions }, _ ->
-            let text = read ConfigFieldId.Instructions
-
+                closeAfter next effects
+        | SettingsDetail.Instructions, _ ->
             submitSetup
                 (fun setup ->
                     { setup with
-                        instructions = if text = "" then None else Some text
+                        instructions = read ConfigFieldId.Instructions |> DetailForms.optional
                     })
                 state
-        | PanelPage.SettingsDetail {
-                                       detail = detail
-                                       baseVersion = version
-                                   },
-          Some settings when version = Some settings.version ->
+        | _, Some settings ->
             match ConfigForms.sections detail settings.config read with
             | Ok sections ->
                 let selection =
@@ -151,31 +145,26 @@ module internal ConfigDetailActions =
     let private editEntry action detail settings state =
         let config = settings.config
 
+        let remove index items rowPrefix section =
+            let updated = List.removeAt index items
+
+            let row =
+                if updated.IsEmpty then
+                    "add"
+                else
+                    string<int>(min index (updated.Length - 1))
+
+            saveSettings (Some(rowPrefix + row)) settings [ section updated ] state
+
         match action, detail with
         | DetailAction.RemoveProvider name, SettingsDetail.Provider(Some original) when name = original ->
             saveSettings None settings (ConfigForms.providerChanges config (Some name) None) state
         | DetailAction.RemoveMount index, SettingsDetail.Mount(Some original) when index = original ->
-            let mounts = List.removeAt index (ConfigForms.mounts config)
-
-            let row =
-                if mounts.IsEmpty then
-                    "add"
-                else
-                    string<int>(min index (mounts.Length - 1))
-
-            saveSettings (Some row) settings [ ConfigurationSection.Mcp(Some mounts) ] state
+            remove index (ConfigForms.mounts config) "" (Some >> ConfigurationSection.Mcp)
         | DetailAction.RemoveHook(group, index), SettingsDetail.Hook(expected, Some original) when
             group = expected && index = original
             ->
-            let hooks = List.removeAt index (ConfigForms.hookList group config)
-
-            let row =
-                if hooks.IsEmpty then
-                    "add"
-                else
-                    string<int>(min index (hooks.Length - 1))
-
-            saveSettings (Some(group.key + ":" + row)) settings [ ConfigForms.hookSection group config hooks ] state
+            remove index (ConfigForms.hookList group config) (group.key + ":") (ConfigForms.hookSection group config)
         | DetailAction.MoveHook(group, index, delta), SettingsDetail.Hook(expected, Some original) when
             group = expected && index = original
             ->
@@ -193,6 +182,29 @@ module internal ConfigDetailActions =
             else
                 state, []
         | _ -> state, []
+
+    let private chatGptSignIn detail settings read scope (state: ClientSnapshot) =
+        if not state.connected then
+            PanelRouter.attention "Reconnect to manage ChatGPT sign-in." state
+        elif ConfigForms.providerKind read <> Galatea.App.Common.ProviderKind.ChatGpt then
+            state, []
+        else
+            match ConfigForms.savedChatGpt detail settings read with
+            | Some name ->
+                querySettings
+                    (Some scope)
+                    (RequestContext.VerifyChatGptProvider name)
+                    (credentialSettingsRequest state)
+                    state
+            | None ->
+                match ConfigForms.sections detail settings.config read with
+                | Error reason -> PanelRouter.attention reason state
+                | Ok sections ->
+                    saveTo
+                        (DetailSaveDestination.ChatGptSignIn(read ConfigForms.providerNameField))
+                        settings
+                        sections
+                        state
 
     let update action (panel: ClientPanel) (state: ClientSnapshot) =
         match action, panel.state, state.conversationDefaults with
@@ -236,49 +248,21 @@ module internal ConfigDetailActions =
                     })
                 state
         | _, _, _ when (PanelRouter.activeRequest state panel).IsSome -> state, []
-        | _, PanelPage.SettingsDetail { baseVersion = Some version }, Some settings when version <> settings.version ->
-            PanelRouter.attention "Configuration changed. Reopen this form before saving." state
-        | DetailAction.ChatGptSignIn,
-          PanelPage.SettingsDetail {
-                                       detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
-                                       baseVersion = version
-                                   },
-          Some settings when version = Some settings.version ->
-            let read = DetailForms.read panel
+        | _, PanelPage.SettingsDetail local, settings ->
+            match local.baseVersion, settings with
+            | Some version, Some settings when version <> settings.version ->
+                PanelRouter.attention "Configuration changed. Reopen this form before saving." state
+            | version, _ ->
+                let current = if version.IsSome then settings else None
+                let read = DetailForms.read panel
 
-            if not state.connected then
-                PanelRouter.attention "Reconnect to manage ChatGPT sign-in." state
-            elif ConfigForms.providerKind read <> Galatea.App.Common.ProviderKind.ChatGpt then
-                state, []
-            else
-                match ConfigForms.savedChatGpt detail settings read with
-                | Some name ->
-                    querySettings
-                        (Some panel.scope)
-                        (RequestContext.VerifyChatGptProvider name)
-                        (credentialSettingsRequest state)
-                        state
-                | None ->
-                    match ConfigForms.sections detail settings.config read with
-                    | Error reason -> PanelRouter.attention reason state
-                    | Ok sections ->
-                        saveTo
-                            (DetailSaveDestination.ChatGptSignIn(read ConfigForms.providerNameField))
-                            settings
-                            sections
-                            state
-        | DetailAction.Save, _, _ -> save panel state
-        | DetailAction.ClearModel,
-          PanelPage.SettingsDetail {
-                                       detail = SettingsDetail.Model classifier
-                                       baseVersion = version
-                                   },
-          Some settings when version = Some settings.version ->
-            saveSettings None settings [ ConfigForms.modelSection classifier None ] state
-        | _,
-          PanelPage.SettingsDetail {
-                                       detail = detail
-                                       baseVersion = version
-                                   },
-          Some settings when version = Some settings.version -> editEntry action detail settings state
+                match action, local.detail, current with
+                | DetailAction.Save, detail, _ -> save detail current read state
+                | DetailAction.ChatGptSignIn,
+                  ((SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail),
+                  Some settings -> chatGptSignIn detail settings read panel.scope state
+                | DetailAction.ClearModel, SettingsDetail.Model classifier, Some settings ->
+                    saveSettings None settings [ ConfigForms.modelSection classifier None ] state
+                | _, detail, Some settings -> editEntry action detail settings state
+                | _ -> state, []
         | _ -> state, []

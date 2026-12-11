@@ -88,12 +88,12 @@ module internal GroupEditor =
 
 
     let private liveMembers frame (editor: GroupEditorModel) (managing: GroupManagement) =
-        let group = managing.snapshot
+        let coordinator = GroupEditorActions.coordinator managing
         let command = command frame
         let button = renderButton frame
 
         [
-            for member_ in group.members do
+            for member_ in managing.snapshot.members do
                 let id = member_.session_id
 
                 let removed, muted =
@@ -102,17 +102,12 @@ module internal GroupEditor =
                     | Some(GroupMemberEdit.SetMuted(_, muted)) -> false, muted
                     | _ -> false, member_.muted
 
-                let coordinator =
-                    Change.apply
-                        (group.members |> List.tryFind _.is_coordinator |> Option.map _.session_id)
-                        managing.coordinatorChange
-                        =
-                        Some id
+                let isCoordinator = coordinator = Some id
 
                 let label =
                     "@"
                     + member_.handle
-                    + GroupForms.memberLabel coordinator member_.workspace
+                    + GroupForms.memberLabel isCoordinator member_.workspace
                     + (if muted then " · muted" else "")
                     + (if removed then " · marked for removal" else "")
 
@@ -129,7 +124,7 @@ module internal GroupEditor =
                                 if not removed then
                                     command
                                         "member-coordinator"
-                                        (if coordinator then
+                                        (if isCoordinator then
                                              "Clear coordinator"
                                          else
                                              "Make coordinator")

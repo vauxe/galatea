@@ -280,25 +280,24 @@ module TerminalTheme =
 
             let seedSyntax key () = defaults.scopes[key] |> paint
 
+            let seeded seed related semantics =
+                syntax (seed :: related) semantics (seedSyntax seed)
+
+            let scopesOnly scopes fallback = syntax scopes [] fallback
+
             let keyword =
-                syntax
-                    [ "keyword.control"; "keyword"; "storage.type"; "storage" ]
-                    [ "keyword" ]
-                    (seedSyntax "keyword.control")
+                seeded "keyword.control" [ "keyword"; "storage.type"; "storage" ] [ "keyword" ]
 
-            let literal =
-                syntax [ "string"; "string.quoted" ] [ "string" ] (seedSyntax "string")
+            let literal = seeded "string" [ "string.quoted" ] [ "string" ]
 
-            let comment =
-                syntax [ "comment"; "comment.line"; "comment.block" ] [ "comment" ] (seedSyntax "comment")
+            let comment = seeded "comment" [ "comment.line"; "comment.block" ] [ "comment" ]
 
             let func =
-                syntax
-                    [ "entity.name.function"; "support.function" ]
-                    [ "function"; "method" ]
-                    (seedSyntax "entity.name.function")
+                seeded "entity.name.function" [ "support.function" ] [ "function"; "method" ]
 
-            let heading = syntax [ "markup.heading"; "entity.name.section" ] [] (fun () -> func)
+            let heading =
+                scopesOnly [ "markup.heading"; "entity.name.section" ] (fun () -> func)
+
             let error = color "errorForeground" [ "editorError.foreground"; "terminal.ansiRed" ]
             let warning = color "editorWarning.foreground" [ "terminal.ansiYellow" ]
 
@@ -306,11 +305,11 @@ module TerminalTheme =
                 first [ "gitDecoration.addedResourceForeground"; "editorGutter.addedBackground" ]
                 |> Option.map paint
                 |> Option.defaultWith (fun () ->
-                    syntax [ "markup.inserted"; "string" ] [] (fun () ->
+                    scopesOnly [ "markup.inserted"; "string" ] (fun () ->
                         fallback "gitDecoration.addedResourceForeground" |> paint))
 
             let removed =
-                syntax [ "markup.deleted"; "keyword.other.unsafe.rust" ] [] (fun () ->
+                scopesOnly [ "markup.deleted"; "keyword.other.unsafe.rust" ] (fun () ->
                     first
                         [
                             "gitDecoration.deletedResourceForeground"
@@ -519,73 +518,51 @@ module TerminalTheme =
                 Link = color "textLink.foreground" [ "terminal.ansiCyan"; "focusBorder" ]
                 Added = onFills [ addedBackground ] added
                 ListMarker =
-                    syntax [ "markup.list"; "punctuation.definition.list.begin.markdown" ] [] (fun () -> keyword)
+                    scopesOnly [ "markup.list"; "punctuation.definition.list.begin.markdown" ] (fun () -> keyword)
                 TableBorder =
-                    syntax [ "markup.table"; "punctuation.separator" ] [] (fun () ->
+                    scopesOnly [ "markup.table"; "punctuation.separator" ] (fun () ->
                         structural "widget.border" [ "panel.border" ])
                 HeadingPunctuation =
-                    syntax [ "punctuation.definition.heading.markdown"; "markup.heading" ] [] (fun () -> heading)
+                    scopesOnly [ "punctuation.definition.heading.markdown"; "markup.heading" ] (fun () -> heading)
                 Macro =
-                    syntax
+                    seeded
+                        "meta.decorator"
                         [
-                            "meta.decorator"
                             "entity.name.function.macro"
                             "entity.name.function.preprocessor"
                             "meta.preprocessor"
                         ]
                         [ "macro"; "decorator" ]
-                        (seedSyntax "meta.decorator")
-                Variable =
-                    syntax
-                        [ "variable.other.normal.shell"; "variable.other"; "variable" ]
-                        [ "variable" ]
-                        (seedSyntax "variable.other.normal.shell")
+                Variable = seeded "variable.other.normal.shell" [ "variable.other"; "variable" ] [ "variable" ]
                 Section =
-                    syntax
-                        [
-                            "entity.name.section.group-title.ini"
-                            "entity.name.section"
-                            "entity.name.class"
-                            "entity.name.type"
-                        ]
+                    seeded
+                        "entity.name.section.group-title.ini"
+                        [ "entity.name.section"; "entity.name.class"; "entity.name.type" ]
                         [ "class"; "namespace" ]
-                        (seedSyntax "entity.name.section.group-title.ini")
-                Regex = syntax [ "string.regexp"; "string" ] [ "regexp" ] (seedSyntax "string.regexp")
+                Regex = seeded "string.regexp" [ "string" ] [ "regexp" ]
                 Accent = keyword
                 Keyword = keyword
                 Literal = literal
                 Comment = comment
-                Number = syntax [ "constant.numeric" ] [ "number" ] (seedSyntax "constant.numeric")
-                Constant =
-                    syntax
-                        [ "constant.language"; "constant.other"; "constant" ]
-                        [ "enumMember"; "constant" ]
-                        (seedSyntax "constant.language")
+                Number = seeded "constant.numeric" [] [ "number" ]
+                Constant = seeded "constant.language" [ "constant.other"; "constant" ] [ "enumMember"; "constant" ]
                 TypeName =
-                    syntax
-                        [ "entity.name.type"; "support.type"; "entity.name.class" ]
-                        [ "type"; "class"; "interface" ]
-                        (seedSyntax "entity.name.type")
+                    seeded "entity.name.type" [ "support.type"; "entity.name.class" ] [ "type"; "class"; "interface" ]
                 Function = func
-                Operator = syntax [ "keyword.operator" ] [ "operator" ] (seedSyntax "keyword.operator")
-                Punctuation =
-                    syntax
-                        [ "punctuation.separator"; "punctuation.definition"; "punctuation" ]
-                        []
-                        (seedSyntax "punctuation.separator")
+                Operator = seeded "keyword.operator" [] [ "operator" ]
+                Punctuation = seeded "punctuation.separator" [ "punctuation.definition"; "punctuation" ] []
                 Property =
-                    syntax
+                    seeded
+                        "variable.other.property"
                         [
-                            "variable.other.property"
                             "support.type.property-name"
                             "entity.other.attribute-name"
                             "variable.other.member"
                         ]
                         [ "property"; "parameter" ]
-                        (seedSyntax "variable.other.property")
                 Heading = heading
-                InlineCode = syntax [ "markup.inline.raw"; "markup.raw"; "markup.fenced_code" ] [] (fun () -> literal)
-                Quote = syntax [ "markup.quote" ] [] (fun () -> comment)
+                InlineCode = scopesOnly [ "markup.inline.raw"; "markup.raw"; "markup.fenced_code" ] (fun () -> literal)
+                Quote = scopesOnly [ "markup.quote" ] (fun () -> comment)
                 Removed = onFills [ removedBackground ] removed
                 Hunk = keyword
                 ChartColors =
@@ -720,13 +697,13 @@ module TerminalTheme =
 
     let foreground color = Style.foreground color
 
-    let private mutedForeground color =
-        let style = foreground color
+    let private bold color =
+        foreground color |> Style.withAttributes TextAttributes.Bold
 
-        if color = Default then
-            Style.withAttributes TextAttributes.Dim style
-        else
-            style
+    let private dim = Style.Default |> Style.withAttributes TextAttributes.Dim
+
+    let private mutedForeground color =
+        if color = Default then dim else foreground color
 
     let reasoningEffortStyle (palette: TerminalPalette) (effort: string) =
         match ReasoningEffort.tryFind effort |> Option.map _.tier with
@@ -742,14 +719,12 @@ module TerminalTheme =
                 else
                     palette.Attention
 
-            let style = foreground color
-
             if color = palette.Attention then
-                style |> Style.withAttributes TextAttributes.Bold
+                bold color
             else
-                style
+                foreground color
         | Some EffortTier.Maximum -> foreground palette.SecondaryAccent
-        | Some EffortTier.Ultra -> foreground palette.AlertCaution |> Style.withAttributes TextAttributes.Bold
+        | Some EffortTier.Ultra -> bold palette.AlertCaution
         | _ -> foreground palette.Foreground
 
     let fieldLabel (palette: TerminalPalette) = mutedForeground palette.Muted
@@ -813,6 +788,15 @@ module TerminalTheme =
         let unknown = palette.Foreground = Default && palette.Background = Default
         let noColor = unknown && palette.Accent = Default && palette.Muted = Default
 
+        let attributes fallback normal = if unknown then fallback else normal
+
+        let muted color =
+            if noColor then dim else foreground color
+
+        let emphasis color =
+            foreground color
+            |> Style.withAttributes (attributes TextAttributes.Bold TextAttributes.None)
+
         let listForeground =
             let tint = palette.SelectionTint
 
@@ -823,35 +807,18 @@ module TerminalTheme =
 
         {
             CursorColor = palette.CursorColor
-            SectionHeader = foreground palette.SectionHeader |> Style.withAttributes TextAttributes.Bold
-            ListInactiveSelected =
-                foreground palette.Foreground
-                |> Style.withBackground palette.InactiveSelectionTint
-                |> Style.withAttributes TextAttributes.Bold
+            SectionHeader = bold palette.SectionHeader
+            ListInactiveSelected = bold palette.Foreground |> Style.withBackground palette.InactiveSelectionTint
             Text = foreground palette.Foreground
-            Muted =
-                if noColor then
-                    Style.Default |> Style.withAttributes TextAttributes.Dim
-                else
-                    foreground palette.Muted
-            Accent =
-                foreground palette.Accent
-                |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
-            SecondaryAccent =
-                foreground palette.SecondaryAccent
-                |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
-            Attention =
-                foreground palette.Attention
-                |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
+            Muted = muted palette.Muted
+            Accent = emphasis palette.Accent
+            SecondaryAccent = emphasis palette.SecondaryAccent
+            Attention = emphasis palette.Attention
             Selected =
                 { Style.Default with
                     Foreground = palette.SelectedText
                     Background = palette.Selection
-                    Attributes =
-                        if unknown then
-                            TextAttributes.Reverse
-                        else
-                            TextAttributes.Bold
+                    Attributes = attributes TextAttributes.Reverse TextAttributes.Bold
                 }
             ListSelected =
                 { Style.Default with
@@ -868,30 +835,18 @@ module TerminalTheme =
                 { Style.Default with
                     Foreground = palette.Foreground
                     Background = palette.Hover
-                    Attributes =
-                        if unknown then
-                            TextAttributes.Underline
-                        else
-                            TextAttributes.None
+                    Attributes = attributes TextAttributes.Underline TextAttributes.None
                 }
-            Border =
-                if noColor then
-                    Style.Default |> Style.withAttributes TextAttributes.Dim
-                else
-                    foreground palette.Hairline
+            Border = muted palette.Hairline
             Surface = palette.Surface
             Scrim = palette.Scrim
-            Placeholder =
-                if noColor then
-                    Style.Default |> Style.withAttributes TextAttributes.Dim
-                else
-                    foreground palette.Placeholder
+            Placeholder = muted palette.Placeholder
         }
 
     let secondary palette (text: string) =
         let style =
             if palette.Muted = Default && palette.Foreground = Default then
-                Style.Default |> Style.withAttributes TextAttributes.Dim
+                dim
             else
                 foreground palette.Muted
 

@@ -156,6 +156,8 @@ module internal CommandResults =
         canvasFrom palette slash width rows first completion onAccept onMove
 
 module internal OmniPalette =
+    open ClientSnapshot
+
     let safe = DisplayText.sanitize true None
 
     let private choicesForQuery query (snapshot: ClientSnapshot) =
@@ -355,16 +357,15 @@ module internal OmniPalette =
         then
             state
         else
-            { state with
-                interaction =
-                    { state.interaction with
-                        omniPalette = None
-                        focusReturns =
-                            { state.interaction.focusReturns with
-                                omni = None
-                            }
-                    }
-            }
+            state
+            |> withInteraction (fun interaction ->
+                { interaction with
+                    omniPalette = None
+                    focusReturns =
+                        { interaction.focusReturns with
+                            omni = None
+                        }
+                })
 
     let private visibleTop count rows index top =
         let rows = max 1 rows
@@ -380,14 +381,18 @@ module internal OmniPalette =
             | Some reason -> thenAct (ClientAction.Notice reason) start
             | None -> thenAct suggestion.action start
 
-        let changeOmni change (state: ClientSnapshot) =
-            { state with
-                interaction =
-                    { state.interaction with
-                        omniPalette = state.interaction.omniPalette |> Option.map change
-                    }
-            },
-            []
+        let finishPure change =
+            Some(finish (fun state -> change state, []))
+
+        let changeOmni change =
+            finishPure (
+                withInteraction (fun interaction ->
+                    let palette = Option.map change interaction.omniPalette
+
+                    { interaction with
+                        omniPalette = palette
+                    })
+            )
 
         match event with
         | ClientEvent.Act(ClientAction.AcceptOmni target) ->
@@ -398,38 +403,30 @@ module internal OmniPalette =
                 |> Option.defaultValue (state, [])
             )
         | ClientEvent.Act(ClientAction.SetOmniEditor editor) ->
-            Some(
-                finish (
-                    changeOmni (fun palette ->
-                        if editor.Text = palette.editor.Text then
-                            { palette with editor = editor }
-                        else
-                            { OmniPaletteState.create () with
-                                editor = editor
-                            })
-                )
-            )
+            changeOmni (fun palette ->
+                if editor.Text = palette.editor.Text then
+                    { palette with editor = editor }
+                else
+                    { OmniPaletteState.create () with
+                        editor = editor
+                    })
         | ClientEvent.Act(ClientAction.MoveOmni(delta, rows)) ->
-            Some(
-                finish (
-                    changeOmni (fun palette ->
-                        let current = completion palette state
-                        let count = (CommandCompletion.matches current).Length
-                        let index = CommandCompletion.index current
-                        let top = visibleTop count rows index palette.top
-                        let nextIndex = Math.Clamp(index + delta, 0, max 0 (count - 1))
-                        let nextTop = if delta = rows || delta = -rows then top + delta else top
+            changeOmni (fun palette ->
+                let current = completion palette state
+                let count = (CommandCompletion.matches current).Length
+                let index = CommandCompletion.index current
+                let top = visibleTop count rows index palette.top
+                let nextIndex = Math.Clamp(index + delta, 0, max 0 (count - 1))
+                let nextTop = if delta = rows || delta = -rows then top + delta else top
 
-                        { palette with
-                            selectedAction =
-                                current
-                                |> CommandCompletion.select nextIndex
-                                |> CommandCompletion.selected
-                                |> Option.map _.action
-                            top = visibleTop count rows nextIndex nextTop
-                        })
-                )
-            )
+                { palette with
+                    selectedAction =
+                        current
+                        |> CommandCompletion.select nextIndex
+                        |> CommandCompletion.selected
+                        |> Option.map _.action
+                    top = visibleTop count rows nextIndex nextTop
+                })
         | ClientEvent.Act ClientAction.ToggleOmniPalette ->
             Some(
                 act
@@ -440,39 +437,30 @@ module internal OmniPalette =
                     state
             )
         | ClientEvent.Act ClientAction.OpenOmniPalette ->
-            Some(
-                finish (fun state ->
-                    { state with
-                        interaction =
-                            { state.interaction with
-                                omniPalette = Some(OmniPaletteState.create ())
-                                focusIntent = FocusIntent.OmniOpened
-                                focusReturns =
-                                    if ClientState.omniPaletteVisible state then
-                                        state.interaction.focusReturns
-                                    else
-                                        let focus =
-                                            state.interaction.focusReturns.avatarOverlay
-                                            |> Option.defaultValue state.focusOrigin
+            finishPure (fun state ->
+                let returns = state.interaction.focusReturns
 
-                                        { state.interaction.focusReturns with
-                                            omni = Some focus
-                                        }
-                            }
-                    },
-                    [])
-            )
+                let returns =
+                    if ClientState.omniPaletteVisible state then
+                        returns
+                    else
+                        let focus = returns.avatarOverlay |> Option.defaultValue state.focusOrigin
+                        { returns with omni = Some focus }
+
+                state
+                |> withInteraction (fun interaction ->
+                    { interaction with
+                        omniPalette = Some(OmniPaletteState.create ())
+                        focusIntent = FocusIntent.OmniOpened
+                        focusReturns = returns
+                    }))
         | ClientEvent.Act ClientAction.CloseOmniPalette ->
-            Some(
-                finish (fun state ->
-                    { state with
-                        interaction =
-                            { state.interaction with
-                                omniPalette = None
-                                focusIntent = FocusIntent.OmniClosed
-                            }
-                    },
-                    [])
+            finishPure (
+                withInteraction (fun interaction ->
+                    { interaction with
+                        omniPalette = None
+                        focusIntent = FocusIntent.OmniClosed
+                    })
             )
         | _ -> None
 

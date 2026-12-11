@@ -6,6 +6,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal ClientActions =
+    open ClientSnapshot
     open ClientConversations
     open ClientRequests
     open ClientState
@@ -19,10 +20,7 @@ module internal ClientActions =
             else
                 ClientOperation.Notice
 
-        { state with
-            feedback = localFeedback operation text state
-        },
-        []
+        validationFailed operation text state
 
     let actNewSession id (state: ClientSnapshot) =
         let id, state =
@@ -35,29 +33,16 @@ module internal ClientActions =
 
         let next =
             { state with
-                active = ActiveSurface.Session id
-                interaction =
-                    { state.interaction with
-                        focusIntent = FocusIntent.Composer
-                    }
-                lastSession = id
-                groupReturn = None
                 conversations = state.conversations.Add(id, ClientConversations.fresh state.workdir)
                 presentationUpdates = state.presentationUpdates.Add id
                 feedback = { state.feedback with progress = None }
             }
-            |> PanelRouter.showConversation
+            |> switchSurface (ActiveSurface.Session id) None FocusIntent.Composer
 
         let configured, effects = queryConfiguration true next
 
         if selectionChanged then
-            { configured with
-                feedback =
-                    { configured.feedback with
-                        actionOwner = None
-                    }
-            },
-            effects
+            withFeedback (fun feedback -> { feedback with actionOwner = None }) configured, effects
         else
             configured, effects
 
@@ -65,9 +50,7 @@ module internal ClientActions =
         let panelChanged = state.panel |> Option.map _.name <> Some name
 
         if panelChanged && (ClientFeedback.actionTransient state.feedback).IsSome then
-            { state with
-                feedback = { state.feedback with progress = None }
-            }
+            withFeedback (fun feedback -> { feedback with progress = None }) state
         else
             state
 
@@ -82,15 +65,7 @@ module internal ClientActions =
         let state =
             match name, state.active with
             | PanelKind.Settings, ActiveSurface.Group _ ->
-                { state with
-                    active = ActiveSurface.Session state.lastSession
-                    groupReturn = None
-                    interaction =
-                        { state.interaction with
-                            focusIntent = FocusIntent.Composer
-                        }
-                }
-                |> PanelRouter.showConversation
+                switchSurface (ActiveSurface.Session state.lastSession) None FocusIntent.Composer state
             | _ -> state
 
         let state = clearPanelFeedback name state
@@ -242,20 +217,17 @@ module internal ClientActions =
         let covered = PanelRouter.cover state
         let selected, firstEffects = selectSession true session covered
 
+        let returns = covered.interaction.focusReturns
+
         let selected =
             { selected with
                 panelStack = covered.panelStack
-                interaction =
-                    { selected.interaction with
-                        focusReturns =
-                            if selected.active <> covered.active then
-                                { covered.interaction.focusReturns with
-                                    surface = None
-                                }
-                            else
-                                covered.interaction.focusReturns
-                    }
             }
+            |> withFocusReturns (fun _ ->
+                if selected.active <> covered.active then
+                    { returns with surface = None }
+                else
+                    returns)
             |> PanelRouter.restoreReaders covered
 
         let arrived, nextEffects =
@@ -326,20 +298,10 @@ module internal ClientActions =
                 expanded = (conversation state).expanded
             }
 
-        let next = PanelRouter.cover state
-
-        actLoadHistory
-            None
-            (Some id)
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusReturns =
-                            { next.interaction.focusReturns with
-                                search = Some returning
-                            }
-                    }
-            }
+        state
+        |> PanelRouter.cover
+        |> withFocusReturns (fun returns -> { returns with search = Some returning })
+        |> actLoadHistory None (Some id)
 
     let actReturnToSearch (state: ClientSnapshot) =
         match state.interaction.focusReturns.search with
@@ -354,22 +316,12 @@ module internal ClientActions =
                     })
                 |> PanelRouter.pop
 
-            let reader = next.interaction.reader (ReaderKey.Conversation returning.target)
+            let key = ReaderKey.Conversation returning.target
+            let reader = (next.interaction.reader key).RestoreBookmark returning.bookmark
 
-            { next with
-                interaction =
-                    { next.interaction with
-                        readers =
-                            next.interaction.readers.Add(
-                                ReaderKey.Conversation returning.target,
-                                reader.RestoreBookmark returning.bookmark
-                            )
-                        focusReturns =
-                            { next.interaction.focusReturns with
-                                search = None
-                            }
-                    }
-            },
+            next
+            |> setReader key reader
+            |> withFocusReturns (fun returns -> { returns with search = None }),
             []
         | _ -> state, []
 
@@ -386,14 +338,10 @@ module internal ClientActions =
         | Some(pending, draft) when draft.input = input ->
             sendAs pending.target scope pending.context pending.request state
         | Some _ ->
-            { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Control
-                        "Finish the current prompt edit before selecting another turn."
-                        state
-            },
-            []
+            validationFailed
+                ClientOperation.Control
+                "Finish the current prompt edit before selecting another turn."
+                state
         | None ->
             match (conversation state).session with
             | Some session when not (rewindBusy state) ->
@@ -414,15 +362,12 @@ module internal ClientActions =
 
                 let id, next = requestId state
 
-                let version =
-                    state.interaction.editors.TryFind(EditorKey.composer state.selected false)
-                    |> Option.map (fun editor -> editor.Version, editor.Text)
-                    |> Option.defaultValue (0L, "")
+                let version, text = messageDraftRevision state.selected state
 
                 sendAs
                     state.selected
                     scope
-                    (RequestContext.PrepareRewind(fst version, snd version))
+                    (RequestContext.PrepareRewind(version, text))
                     (Request.ReadHistory(
                         id,
                         {
@@ -454,36 +399,28 @@ module internal ClientActions =
 
     let actBacktrackEscape (state: ClientSnapshot) =
         if not (canBacktrack state) || state.panel.IsSome then
-            { state with
-                interaction =
-                    { state.interaction with
+            withInteraction
+                (fun interaction ->
+                    { interaction with
                         backtrackPrimed = false
-                    }
-            },
+                    })
+                state,
             []
         elif state.interaction.backtrackPrimed then
             actOpenPanel PanelKind.Rewind state
         else
-            { state with
-                interaction =
-                    { state.interaction with
+            withInteraction
+                (fun interaction ->
+                    { interaction with
                         backtrackPrimed = true
-                    }
-            },
+                    })
+                state,
             []
 
     let actJumpToLatest (state: ClientSnapshot) =
-        let rKey = state.readerKey
-
-        let reader = (state.interaction.reader rKey).JumpToLatest()
-
-        let next =
-            { state with
-                interaction =
-                    { state.interaction with
-                        readers = state.interaction.readers.Add(rKey, reader)
-                    }
-            }
+        let key = state.readerKey
+        let reader = (state.interaction.reader key).JumpToLatest()
+        let next = setReader key reader state
 
         match state.active with
         | ActiveSurface.Group _ -> next, []
@@ -521,18 +458,12 @@ module internal ClientActions =
                 ClientOperation.Answer
 
         if not current then
-            { state with
-                feedback = localFeedback operation "This question was already resolved." state
-            },
-            []
+            validationFailed operation "This question was already resolved." state
         elif
             String.IsNullOrWhiteSpace text
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
         then
-            { state with
-                feedback = localFeedback operation "Enter a nonempty answer within the message size limit." state
-            },
-            []
+            validationFailed operation "Enter a nonempty answer within the message size limit." state
         elif
             pendingAnswers state
             |> List.exists (fun (_, sid, number, _) -> sid = session && number = question)
@@ -609,12 +540,7 @@ module internal ClientActions =
             | Some(TranscriptPosition.Text position), Some entry when position.entryId = id && entry.expanded ->
                 let cursor = TranscriptPosition.Summary { entryId = id; offset = 0 }
 
-                { state with
-                    interaction =
-                        { state.interaction with
-                            readers = state.interaction.readers.Add(state.readerKey, reader.SetCursor cursor)
-                        }
-                }
+                setReader state.readerKey (reader.SetCursor cursor) state
             | _ -> state
 
         let next =
@@ -656,11 +582,10 @@ module internal ClientActions =
         match latest with
         | Some reply -> ClientReads.copyItem reply.id (CopyContent.Record RecordField.Text) state
         | None ->
-            { state with
-                pendingCopy = None
-                feedback = localFeedback ClientOperation.Copy "No completed reply is available to copy." state
-            },
-            []
+            validationFailed
+                ClientOperation.Copy
+                "No completed reply is available to copy."
+                { state with pendingCopy = None }
 
     let actCopyLatest (state: ClientSnapshot) =
         match state.active with
@@ -753,17 +678,9 @@ module internal ClientActions =
                         }
 
                     let next =
-                        { next with
-                            interaction =
-                                { next.interaction with
-                                    terminal = terminal
-                                }
-                        }
+                        withInteraction (fun interaction -> { interaction with terminal = terminal }) next
 
-                    { next with
-                        feedback = ClientFeedback.confirm "Form updated from external editor." next.feedback
-                    },
-                    []
+                    confirm "Form updated from external editor." next, []
                 | _ ->
                     let id, next = requestId state
 
@@ -786,18 +703,8 @@ module internal ClientActions =
                 else
                     let next, effects = Composer.setEditor key (editor.Replace text) state
 
-                    { next with
-                        feedback = ClientFeedback.confirm "Draft updated from external editor." next.feedback
-                    },
-                    effects
-            | Ok _, _ ->
-                { state with
-                    feedback =
-                        ClientFeedback.attention
-                            "The draft changed while the editor was open. Kept the current draft."
-                            state.feedback
-                },
-                []
+                    confirm "Draft updated from external editor." next, effects
+            | Ok _, _ -> attention "The draft changed while the editor was open. Kept the current draft." state, []
 
     let actAppendToComposer target text (state: ClientSnapshot) =
         let key =
@@ -835,10 +742,7 @@ module internal ClientActions =
 
     let actSessionControl create (state: ClientSnapshot) =
         if (conversation state).session.IsNone then
-            { state with
-                feedback = localFeedback ClientOperation.Control "Send the first message to create this Session." state
-            },
-            []
+            validationFailed ClientOperation.Control "Send the first message to create this Session." state
         else
             sendControl create state
 
@@ -915,19 +819,19 @@ module internal ClientActions =
         | _ when panel.settingField.IsSome || not state.coveredPanels.IsEmpty -> "Esc Back"
         | _ -> "Esc Close"
 
+    let private closeOmni state =
+        withInteraction
+            (fun interaction ->
+                { interaction with
+                    omniPalette = None
+                    focusIntent = FocusIntent.OmniClosed
+                })
+            state,
+        []
+
     let private tryDismissInteraction (state: ClientSnapshot) =
         match state.interaction.omniPalette, state.panel with
-        | Some _, _ ->
-            Some(
-                { state with
-                    interaction =
-                        { state.interaction with
-                            omniPalette = None
-                            focusIntent = FocusIntent.OmniClosed
-                        }
-                },
-                []
-            )
+        | Some _, _ -> Some(closeOmni state)
         | None,
           Some({
                    state = PanelPage.Hub { confirmation = Some _ }
@@ -1038,12 +942,12 @@ module internal ClientActions =
 
     let actEscape (state: ClientSnapshot) =
         let unprimed =
-            { state with
-                interaction =
-                    { state.interaction with
+            withInteraction
+                (fun interaction ->
+                    { interaction with
                         backtrackPrimed = false
-                    }
-            }
+                    })
+                state
 
         let convReaderKey = unprimed.readerKey
 
@@ -1052,25 +956,12 @@ module internal ClientActions =
         let activeRegion = unprimed.focusOrigin.region
 
         if unprimed.interaction.omniPalette.IsSome then
-            { unprimed with
-                interaction =
-                    { unprimed.interaction with
-                        omniPalette = None
-                        focusIntent = FocusIntent.OmniClosed
-                    }
-            },
-            []
+            closeOmni unprimed
         elif
             convReader.Selection.IsSome
             && (unprimed.panel.IsNone || activeRegion = FocusRegion.Conversation)
         then
-            { unprimed with
-                interaction =
-                    { unprimed.interaction with
-                        readers = unprimed.interaction.readers.Add(convReaderKey, convReader.ClearSelection())
-                    }
-            },
-            []
+            setReader convReaderKey (convReader.ClearSelection()) unprimed, []
         else
             match tryDismissInteraction unprimed with
             | Some result -> result

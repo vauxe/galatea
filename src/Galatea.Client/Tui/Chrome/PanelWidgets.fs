@@ -49,6 +49,7 @@ type internal PanelListRow<'item> =
 type internal PanelListInteraction =
     | ClickToActivate of controlKey: string
     | ClickToSelect of controlKey: string
+    | ClickToComplete of controlKey: string
     | EditorSelection of viewKey: string
 
 module internal ModelControls =
@@ -308,6 +309,7 @@ module internal PanelWidgets =
             match interaction with
             | PanelListInteraction.ClickToActivate key -> true, false, Some key
             | PanelListInteraction.ClickToSelect _ -> false, true, None
+            | PanelListInteraction.ClickToComplete key -> true, true, Some key
             | PanelListInteraction.EditorSelection key -> false, true, Some key
 
         let element =
@@ -328,7 +330,8 @@ module internal PanelWidgets =
 
         match interaction with
         | PanelListInteraction.ClickToActivate key -> element |> Ui.key key |> Ui.bind TerminalKeys.configureControl
-        | PanelListInteraction.ClickToSelect key -> element |> Ui.key key
+        | PanelListInteraction.ClickToSelect key
+        | PanelListInteraction.ClickToComplete key -> element |> Ui.key key
         | PanelListInteraction.EditorSelection _ -> element
 
     let styledListBox interaction sections selection pointerKeys rows =

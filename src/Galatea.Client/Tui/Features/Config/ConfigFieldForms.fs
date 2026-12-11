@@ -51,6 +51,8 @@ module internal DetailForms =
         choice id label (options [ "false"; "true" ])
 
     let raw value = defaultArg value ""
+    let mapRaw value project = value |> Option.map project |> raw
+    let bindRaw value project = value |> Option.bind project |> raw
     let boolText value = if value then "true" else "false"
     let optional value = if value = "" then None else Some value
     let listText = Option.defaultValue [] >> String.concat "\n"
@@ -154,30 +156,35 @@ module internal DetailForms =
         ]
 
     let profileValues (profile: Profile option) =
+        let readText = bindRaw profile
+
         [
             if profile.IsNone then
                 pf ProfileField.Name, ""
-            pf ProfileField.DisplayName, (profile |> Option.bind _.display_name |> raw)
-            pf ProfileField.Provider, (profile |> Option.bind _.provider |> raw)
-            pf ProfileField.Model, (profile |> Option.bind _.model |> raw)
-            pf ProfileField.ReasoningEffort, (profile |> Option.bind _.reasoning_effort |> raw)
-            pf ProfileField.PermissionMode, (profile |> Option.bind _.permission_mode |> Option.map _.key |> raw)
+            pf ProfileField.DisplayName, readText _.display_name
+            pf ProfileField.Provider, readText _.provider
+            pf ProfileField.Model, readText _.model
+            pf ProfileField.ReasoningEffort, readText _.reasoning_effort
+            pf ProfileField.PermissionMode, readText (_.permission_mode >> Option.map _.key)
             yield! toolsValues ConfigFieldId.ProfileTools (profile |> Option.bind _.tools)
-            pf ProfileField.RawPrompt, (profile |> Option.bind _.raw_prompt |> Option.map boolText |> raw)
-            pf ProfileField.SystemPrompt, (profile |> Option.map _.system_prompt |> raw)
+            pf ProfileField.RawPrompt, readText (_.raw_prompt >> Option.map boolText)
+            pf ProfileField.SystemPrompt, mapRaw profile _.system_prompt
         ]
 
     let profile original read =
+        let field = read << pf
+        let optionalField = field >> optional
+
         {
-            name = original |> Option.defaultWith (fun () -> read (pf ProfileField.Name))
-            display_name = optional (read (pf ProfileField.DisplayName))
-            provider = optional (read (pf ProfileField.Provider))
-            model = optional (read (pf ProfileField.Model))
-            reasoning_effort = optional (read (pf ProfileField.ReasoningEffort))
-            permission_mode = SessionPermissionMode.tryOfKey (read (pf ProfileField.PermissionMode))
+            name = original |> Option.defaultWith (fun () -> field ProfileField.Name)
+            display_name = optionalField ProfileField.DisplayName
+            provider = optionalField ProfileField.Provider
+            model = optionalField ProfileField.Model
+            reasoning_effort = optionalField ProfileField.ReasoningEffort
+            permission_mode = SessionPermissionMode.tryOfKey (field ProfileField.PermissionMode)
             tools = tools ConfigFieldId.ProfileTools read
-            raw_prompt = optional (read (pf ProfileField.RawPrompt)) |> Option.map ((=) "true")
-            system_prompt = read (pf ProfileField.SystemPrompt)
+            raw_prompt = optionalField ProfileField.RawPrompt |> Option.map ((=) "true")
+            system_prompt = field ProfileField.SystemPrompt
         }
         |> Profile.validate
 
@@ -225,20 +232,20 @@ module internal GroupForms =
 
     let groupMember index panel : GroupPresetMember * string option =
         let value key = read panel (mf (index, key))
+        let optionalValue = value >> optional
 
         let workspace = value GroupMemberField.Workspace |> GroupEditorModel.workspace
 
         {
             handle = (value GroupMemberField.Handle).Trim()
-            role_prompt = value GroupMemberField.RolePrompt |> optional
-            profile = value GroupMemberField.Profile |> optional
+            role_prompt = optionalValue GroupMemberField.RolePrompt
+            profile = optionalValue GroupMemberField.Profile
             is_coordinator = value GroupMemberField.Coordinator = "true"
             workspace = workspace
-            provider = value GroupMemberField.Provider |> optional
-            model = value GroupMemberField.Model |> optional
+            provider = optionalValue GroupMemberField.Provider
+            model = optionalValue GroupMemberField.Model
             reasoning_effort =
-                value GroupMemberField.Effort
-                |> optional
+                optionalValue GroupMemberField.Effort
                 |> Option.map Change.Set
                 |> Option.defaultValue Change.Keep
         },

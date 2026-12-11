@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open System.Collections.Immutable
 open System
 open Galatea.Protocol
 open Galatea.Terminal
@@ -11,8 +10,7 @@ module ComposerTray =
     open ClientConversations
     open ClientRequests
     open ClientDrafts
-
-    let private bindAction = TerminalKeys.bindAction
+    open ClientSnapshot
 
     let promptHistory state =
         let query = (composerEditor state).Text.Trim()
@@ -31,13 +29,12 @@ module ComposerTray =
         match state.interaction.historySearch with
         | None -> state
         | Some search ->
-            { state with
-                interaction =
-                    { state.interaction with
-                        composerTray = ComposerTray.None
-                        editors = state.interaction.editors.Add(search.key, search.original)
-                    }
-            }
+            state
+            |> withInteraction (fun interaction ->
+                { interaction with
+                    composerTray = ComposerTray.None
+                    editors = interaction.editors.Add(search.key, search.original)
+                })
 
     let referenceMembers (state: ClientSnapshot) =
         match state.activeGroup, state.interaction.reference with
@@ -76,12 +73,7 @@ module ComposerTray =
         if tray = state.interaction.composerTray then
             state
         else
-            { state with
-                interaction =
-                    { state.interaction with
-                        composerTray = tray
-                    }
-            }
+            withInteraction (fun interaction -> { interaction with composerTray = tray }) state
 
     let referenceSelected (state: ClientSnapshot) =
         let candidates = referenceCandidates state
@@ -176,47 +168,33 @@ module ComposerTray =
 
         match reference.focusReturn with
         | Some focus when panelScope state = reference.panelScope ->
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent = FocusIntent.Return(focus, true)
-                    }
-            }
+            withFocusIntent (FocusIntent.Return(focus, true)) next
         | _ -> next
 
     let afterEditorChange key previousText (editor: TextEditor) (next: ClientSnapshot) =
         let next =
-            match next.interaction.historySearch with
-            | Some search when search.key = key && previousText <> editor.Text ->
-                let prompts = promptHistory next
-                let selected = prompts |> Array.tryItem (selectedPrompt next prompts)
-
-                { next with
-                    interaction =
-                        { next.interaction with
-                            composerTray = ComposerTray.HistorySearch { search with selected = selected }
-                        }
-                }
-            | _ -> next
-
-        let next =
             if previousText = editor.Text then
                 next
             else
-                { next with
-                    interaction =
-                        { next.interaction with
-                            composerTray =
-                                match next.interaction.composerTray with
-                                | ComposerTray.Slash _ -> ComposerTray.None
-                                | tray -> tray
-                            slashDismissed =
-                                if editor.Text.StartsWith("/", StringComparison.Ordinal) then
-                                    next.interaction.slashDismissed |> Option.filter ((=) editor.Text)
-                                else
-                                    None
-                        }
-                }
+                let tray =
+                    match next.interaction.composerTray with
+                    | ComposerTray.HistorySearch search when search.key = key ->
+                        let prompts = promptHistory next
+                        let selected = prompts |> Array.tryItem (selectedPrompt next prompts)
+                        ComposerTray.HistorySearch { search with selected = selected }
+                    | ComposerTray.Slash _ -> ComposerTray.None
+                    | tray -> tray
+
+                next
+                |> withInteraction (fun interaction ->
+                    { interaction with
+                        composerTray = tray
+                        slashDismissed =
+                            if editor.Text.StartsWith("/", StringComparison.Ordinal) then
+                                interaction.slashDismissed |> Option.filter ((=) editor.Text)
+                            else
+                                None
+                    })
 
         match next.interaction.reference with
         | Some reference when key = composerKey next ->
@@ -258,12 +236,7 @@ module ComposerTray =
 
         let next =
             if reference.focusReturn.IsSome then
-                { next with
-                    interaction =
-                        { next.interaction with
-                            focusIntent = FocusIntent.Composer
-                        }
-                }
+                withFocusIntent FocusIntent.Composer next
             else
                 next
 
@@ -286,6 +259,12 @@ module ComposerTray =
 
     let shortcutsKey = "help:help:display"
 
+    let private shortcutsFocus =
+        {
+            key = Some shortcutsKey
+            region = FocusRegion.Panel
+        }
+
     let openShortcuts (state: ClientSnapshot) =
         let state = cancelPromptSearch state
 
@@ -295,59 +274,53 @@ module ComposerTray =
             let origin =
                 state.interaction.focusReturns.omni |> Option.defaultValue state.focusOrigin
 
-            let next = setTray ComposerTray.Shortcuts state
-            let terminal = next.interaction.terminal
+            let terminal = state.interaction.terminal
 
-            { next with
-                interaction =
-                    { next.interaction with
+            let next =
+                state
+                |> withInteraction (fun interaction ->
+                    { interaction with
+                        composerTray = ComposerTray.Shortcuts
                         terminal =
                             { terminal with
                                 View = terminal.View.WithScroll(shortcutsKey, 0)
                             }
-                        focusIntent =
-                            FocusIntent.Return(
-                                {
-                                    key = Some shortcutsKey
-                                    region = FocusRegion.Panel
-                                },
-                                false
-                            )
+                        focusIntent = FocusIntent.Return(shortcutsFocus, false)
                         focusReturns =
-                            { next.interaction.focusReturns with
+                            { interaction.focusReturns with
                                 shortcuts = Some origin
                             }
-                    }
-            },
-            []
+                    })
+
+            next, []
+
+    let dismissSlash text (state: ClientSnapshot) =
+        state
+        |> withInteraction (fun interaction ->
+            { interaction with
+                composerTray = ComposerTray.None
+                slashDismissed = Some text
+            })
 
     let closeTray (state: ClientSnapshot) =
         match state.interaction.composerTray with
         | ComposerTray.HistorySearch _ -> cancelPromptSearch state
         | ComposerTray.Reference reference -> closeReference reference state
         | ComposerTray.Shortcuts ->
-            let next = setTray ComposerTray.None state
-            let returns = next.interaction.focusReturns
-
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent =
-                            returns.shortcuts
-                            |> Option.map (fun focus -> FocusIntent.Return(focus, true))
-                            |> Option.defaultValue FocusIntent.Composer
-                        focusReturns = { returns with shortcuts = None }
-                    }
-            }
-        | ComposerTray.Slash _ ->
-            let next = setTray ComposerTray.None state
-
-            { next with
-                interaction =
-                    { next.interaction with
-                        slashDismissed = Some((composerEditor state).Text)
-                    }
-            }
+            state
+            |> withInteraction (fun interaction ->
+                { interaction with
+                    composerTray = ComposerTray.None
+                    focusIntent =
+                        interaction.focusReturns.shortcuts
+                        |> Option.map (fun focus -> FocusIntent.Return(focus, true))
+                        |> Option.defaultValue FocusIntent.Composer
+                    focusReturns =
+                        { interaction.focusReturns with
+                            shortcuts = None
+                        }
+                })
+        | ComposerTray.Slash _ -> dismissSlash (composerEditor state).Text state
         | _ -> setTray ComposerTray.None state
 
     let reconcile (before: ClientSnapshot) (state: ClientSnapshot) =
@@ -369,36 +342,20 @@ module ComposerTray =
             | FocusIntent.Return(focus, preserve) when
                 focus.region = FocusRegion.Panel && focus.key <> Some shortcutsKey
                 ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            focusIntent =
-                                FocusIntent.Return(
-                                    {
-                                        key = Some shortcutsKey
-                                        region = FocusRegion.Panel
-                                    },
-                                    preserve
-                                )
-                            focusReturns =
-                                { state.interaction.focusReturns with
-                                    shortcuts = Some focus
-                                }
-                        }
-                }
+                state
+                |> withInteraction (fun interaction ->
+                    { interaction with
+                        focusIntent = FocusIntent.Return(shortcutsFocus, preserve)
+                        focusReturns =
+                            { interaction.focusReturns with
+                                shortcuts = Some focus
+                            }
+                    })
             | _ -> state
         | ComposerTray.Shortcuts when ownerChanged || panelChanged ->
-            let next = setTray ComposerTray.None state
-
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusReturns =
-                            { next.interaction.focusReturns with
-                                shortcuts = None
-                            }
-                    }
-            }
+            state
+            |> setTray ComposerTray.None
+            |> withFocusReturns (fun returns -> { returns with shortcuts = None })
         | _ -> state
 
     let visiblePanel (state: ClientSnapshot) =
@@ -509,35 +466,22 @@ module ComposerTray =
     let shortcutHeight columns =
         UiMeasure.height (shortcutGrid columns Style.Default Style.Default) columns + 1
 
+    let private thenAct act action (next, effects) =
+        let finished, added = act action next
+        finished, effects @ added
+
     let acceptSlash act action (state: ClientSnapshot) =
         let setComposer editor =
             act (ClientAction.SetEditor(composerKey state, editor)) state
-
-        let thenAct action (next, effects) =
-            let finished, added = act action next
-            finished, effects @ added
 
         match action.disabledReason with
         | Some reason -> act (ClientAction.Notice reason) state
         | None when action.action = ClientAction.AskSideQuestion "" ->
             setComposer ((TextEditor "/btw ").MoveDocumentEnd())
-        | None -> setComposer (TextEditor()) |> thenAct action.action
-
-    let dismissSlash text (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    composerTray = ComposerTray.None
-                    slashDismissed = Some text
-                }
-        }
+        | None -> setComposer (TextEditor()) |> thenAct act action.action
 
     let route act finish setEditor event (state: ClientSnapshot) =
         let referenceOpen = state.interaction.reference.IsSome
-
-        let thenAct action (next, effects) =
-            let finished, added = act action next
-            finished, effects @ added
 
         match event with
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.InsertComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.SetEditor _ | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ | ClientAction.OpenExternalEditor as action) when
@@ -547,7 +491,7 @@ module ComposerTray =
                 let dismissed = act ClientAction.CloseComposerTray state
 
                 if state.panel.IsNone then
-                    dismissed |> thenAct action
+                    dismissed |> thenAct act action
                 else
                     dismissed
             )
@@ -584,18 +528,14 @@ module ComposerTray =
                         let next = updateEditor key (fun _ -> TextEditor()) state
                         let selected = inputHistory (shellMode state) state |> Array.tryHead
 
-                        { next with
-                            interaction =
-                                { next.interaction with
-                                    composerTray =
-                                        ComposerTray.HistorySearch
-                                            {
-                                                key = key
-                                                original = original
-                                                selected = selected
-                                            }
-                                }
-                        },
+                        setTray
+                            (ComposerTray.HistorySearch
+                                {
+                                    key = key
+                                    original = original
+                                    selected = selected
+                                })
+                            next,
                         [])
                 | None -> state, []
             )
@@ -826,6 +766,36 @@ module ComposerTray =
         let token index =
             rows |> List.tryItem index |> Option.bind snd
 
+        let headers =
+            rows
+            |> List.indexed
+            |> List.choose (fun (index, (_, token)) -> if token.IsNone then Some index else None)
+            |> Set.ofList
+
+        let selection =
+            rows
+            |> List.tryFindIndex (fun (_, token) -> token.IsSome && token = selected)
+            |> Option.defaultValue 0
+
+        let focus index =
+            token index
+            |> Option.iter (fun path -> dispatch (ClientAction.SelectReference(reference.queryId, path)))
+
+        let activate index =
+            token index
+            |> Option.iter (fun path -> dispatch (ClientAction.CompleteReference(reference.queryId, path)))
+
+        let pathStyle = TerminalTheme.foreground palette.EditedFile |> ListRangeStyle.Value
+
+        let labels =
+            rows
+            |> List.map (fun (label, token) ->
+                label,
+                (if Some label = token then
+                     [ 0, label.Length, pathStyle ]
+                 else
+                     []))
+
         let keys action =
             ClientKeys.keysFor action |> String.concat "/"
 
@@ -849,47 +819,13 @@ module ComposerTray =
                     yield (text "No matching paths")
 
             yield
-                (Ui.listBox
-                    {
-                        Items = Seq.map fst rows |> ImmutableArray.CreateRange
-                        StyledRanges =
-                            let style = TerminalTheme.foreground palette.EditedFile |> ListRangeStyle.Value
-
-                            rows
-                            |> List.indexed
-                            |> List.choose (fun (index, (label, token)) ->
-                                if Some label = token then
-                                    Some(index, [ 0, label.Length, style ])
-                                else
-                                    None)
-                            |> Map.ofList
-                        SectionHeaders =
-                            rows
-                            |> List.indexed
-                            |> List.choose (fun (i, (_, token)) -> if token.IsNone then Some i else None)
-                            |> Set.ofList
-                        Dividers = Set.empty
-                        ActivateOnClick = true
-                        ActiveWhenUnfocused = true
-                        ViewKey = Some "reference:completion"
-                        Selected =
-                            rows
-                            |> List.tryFindIndex (fun (_, token) -> token.IsSome && token = selected)
-                            |> Option.defaultValue 0
-                        OnFocus =
-                            fun index ->
-                                token index
-                                |> Option.iter (fun path ->
-                                    dispatch (ClientAction.SelectReference(reference.queryId, path)))
-                        OnActivate =
-                            fun index ->
-                                token index
-                                |> Option.iter (fun path ->
-                                    dispatch (ClientAction.CompleteReference(reference.queryId, path)))
-                    }
-                 |> Ui.pointerRows (List.map snd rows)
-                 |> Ui.key ("reference:completion")
-                 |> Ui.fixedHeight (max 1 (min (if group then 8 else 6) rows.Length)))
+                PanelWidgets.styledListBox
+                    (PanelListInteraction.ClickToComplete "reference:completion")
+                    (headers, Set.empty)
+                    (selection, focus, activate)
+                    (List.map snd rows)
+                    labels
+                |> Ui.fixedHeight (max 1 (min (if group then 8 else 6) rows.Length))
 
         ]
         |> Ui.vertical

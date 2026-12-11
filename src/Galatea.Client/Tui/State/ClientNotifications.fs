@@ -6,6 +6,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal ClientNotifications =
+    open ClientSnapshot
     open ClientConversations
     open ClientRequests
     open ClientReads
@@ -153,67 +154,47 @@ module internal ClientNotifications =
                     snapshot.session)
 
         let stateChangeFeedback =
+            let confirmation = confirm >> Some
+            let binding = snapshot.binding
+            let workdir = WorkspaceSnapshot.directory snapshot.workspace
+
             match previousOpt with
             | Some previous when state.active = ActiveSurface.Session key ->
-                if previous.binding.provider <> snapshot.binding.provider then
-                    Some(
-                        ClientFeedback.confirm (
-                            System.String.Format(
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                "Session model: {0} / {1}.",
-                                ((defaultArg snapshot.binding.provider "Current provider")),
-                                (snapshot.binding.model)
-                            )
-                        )
-                    )
-                elif previous.binding.model <> snapshot.binding.model then
-                    Some(ClientFeedback.confirm ($"Session model: {snapshot.binding.model}."))
-                elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
-                    Some(
-                        ClientFeedback.confirm (
-                            snapshot.binding.reasoning_effort
-                            |> Option.map ((fun value1 -> $"Reasoning effort: {value1}."))
-                            |> Option.defaultValue "Reasoning effort cleared."
-                        )
-                    )
-                elif
-                    WorkspaceSnapshot.directory previous.workspace
-                    <> WorkspaceSnapshot.directory snapshot.workspace
-                then
-                    Some(
-                        ClientFeedback.confirm (
-                            System.String.Format(
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                "Working directory: {0}.",
-                                ((defaultArg (WorkspaceSnapshot.directory snapshot.workspace) "(none)"))
-                            )
-                        )
-                    )
-                elif previous.binding.permission_mode <> snapshot.binding.permission_mode then
-                    Some(ClientFeedback.permissionMode snapshot.binding.permission_mode)
-                elif previous.binding.tools <> snapshot.binding.tools then
-                    Some(
-                        ClientFeedback.confirm (
-                            if snapshot.binding.tools.IsEmpty then
-                                "Allowed tools cleared."
-                            else
-                                System.String.Format(
-                                    System.Globalization.CultureInfo.InvariantCulture,
-                                    "Allowed tools: {0}.",
-                                    ((String.concat ", " snapshot.binding.tools))
-                                )
-                        )
-                    )
+                if previous.binding.provider <> binding.provider then
+                    let provider = defaultArg binding.provider "Current provider"
+                    confirmation $"Session model: {provider} / {binding.model}."
+                elif previous.binding.model <> binding.model then
+                    confirmation $"Session model: {binding.model}."
+                elif previous.binding.reasoning_effort <> binding.reasoning_effort then
+                    let text =
+                        binding.reasoning_effort
+                        |> Option.map (fun effort -> $"Reasoning effort: {effort}.")
+                        |> Option.defaultValue "Reasoning effort cleared."
+
+                    confirmation text
+                elif WorkspaceSnapshot.directory previous.workspace <> workdir then
+                    let directory = defaultArg workdir "(none)"
+                    confirmation $"Working directory: {directory}."
+                elif previous.binding.permission_mode <> binding.permission_mode then
+                    Some(withFeedback (ClientFeedback.permissionMode binding.permission_mode))
+                elif previous.binding.tools <> binding.tools then
+                    let text =
+                        if binding.tools.IsEmpty then
+                            "Allowed tools cleared."
+                        else
+                            let tools = String.concat ", " binding.tools
+                            $"Allowed tools: {tools}."
+
+                    confirmation text
                 elif previous.budget_limit <> snapshot.budget_limit then
-                    Some(
-                        ClientFeedback.confirm (
-                            match snapshot.budget_limit with
-                            | Some lim -> $"Token budget: {lim}."
-                            | None -> "Token budget cleared."
-                        )
-                    )
+                    let text =
+                        match snapshot.budget_limit with
+                        | Some lim -> $"Token budget: {lim}."
+                        | None -> "Token budget cleared."
+
+                    confirmation text
                 elif previous.state <> snapshot.state && snapshot.state = SessionRunState.Closed then
-                    Some(ClientFeedback.confirm ("Session closed."))
+                    confirmation "Session closed."
                 else
                     None
             | _ -> None
@@ -259,13 +240,7 @@ module internal ClientNotifications =
             else
                 next
 
-        let next =
-            match stateChangeFeedback with
-            | Some feedback ->
-                { next with
-                    feedback = feedback next.feedback
-                }
-            | None -> next
+        let next = Option.fold (fun state update -> update state) next stateChangeFeedback
 
         let next =
             if pathChanged then
@@ -277,60 +252,48 @@ module internal ClientNotifications =
 
         let next =
             if directoryChanged then
-                change
-                    key
-                    (fun view ->
-                        { view with
-                            gitBranchCache = None
-                            gitBranchRequest = None
-                            capabilities =
-                                view.capabilities
-                                |> Option.map (fun capabilities ->
-                                    { capabilities with
-                                        status = CapabilityStatus.Unavailable
-                                        cursor = None
-                                        notice = Some "Working directory changed."
-                                    })
-                        })
-                    next
+                let pending =
+                    next.pending
+                    |> Map.map (fun _ request ->
+                        match request.request with
+                        | Request.Settings(_, SettingsRequest.Capabilities _) when request.target = key ->
+                            { request with current = false }
+                        | _ -> request)
+
+                { next with pending = pending }
+                |> change key (fun view ->
+                    { view with
+                        gitBranchCache = None
+                        gitBranchRequest = None
+                        capabilities =
+                            view.capabilities
+                            |> Option.map (fun capabilities ->
+                                { capabilities with
+                                    status = CapabilityStatus.Unavailable
+                                    cursor = None
+                                    notice = Some "Working directory changed."
+                                })
+                    })
             else
                 next
 
         let next, effects =
-            { next with
-                pending =
-                    if directoryChanged then
-                        next.pending
-                        |> Map.map (fun _ pending ->
-                            if
-                                pending.target = key
-                                && (match pending.request with
-                                    | Request.Settings(_, SettingsRequest.Capabilities _) -> true
-                                    | _ -> false)
-                            then
-                                { pending with current = false }
-                            else
-                                pending)
-                    else
-                        next.pending
-            }
-            |> fun current ->
-                // A head this client has not read means it has not loaded the conversation or missed records, as
-                // after reconnecting.
-                let view = current.conversations[key]
+            // A head this client has not read means it has not loaded the conversation or missed records, as
+            // after reconnecting.
+            let view = next.conversations[key]
 
-                let wasLoaded =
-                    state.conversations.TryFind key
-                    |> Option.exists (fun previous -> previous.historyLoaded)
+            let wasLoaded =
+                state.conversations.TryFind key
+                |> Option.exists (fun previous -> previous.historyLoaded)
 
-                if
-                    (pathChanged || view.historyRepair.IsSome || missingHead snapshot current)
-                    && (key = current.selected || view.historyLoaded || wasLoaded)
-                    && (historyRead key current).IsNone
-                then
-                    history false key None None current
-                else
-                    current, []
+            if
+                (pathChanged || view.historyRepair.IsSome || missingHead snapshot next)
+                && (key = next.selected || view.historyLoaded || wasLoaded)
+                && (historyRead key next).IsNone
+            then
+                history false key None None next
+            else
+                next, []
 
         let notice =
             if
@@ -424,9 +387,7 @@ module internal ClientNotifications =
 
         let next =
             if wasDraft then
-                { next with
-                    feedback = ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename) next.feedback
-                }
+                withFeedback (ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename)) next
             else
                 next
 
@@ -512,12 +473,7 @@ module internal ClientNotifications =
                     |> PanelRouter.evictClosed
 
                 if next.selected = pending.target && active then
-                    { next with
-                        interaction =
-                            { next.interaction with
-                                focusIntent = FocusIntent.Composer
-                            }
-                    }
+                    withFocusIntent FocusIntent.Composer next
                     |> PanelRouter.update (fun panel ->
                         match panel.state with
                         | PanelPage.Rewind local ->
@@ -532,10 +488,7 @@ module internal ClientNotifications =
 
         let next, effects = requestSessionMetadata false pending.target session next
 
-        { next with
-            feedback = ClientFeedback.confirm "Conversation rewound." next.feedback
-        },
-        effects
+        confirm "Conversation rewound." next, effects
 
     let private acceptedAnswer session question (pending: PendingRequest) (next: ClientSnapshot) =
         let next, returnEffects =
@@ -553,10 +506,7 @@ module internal ClientNotifications =
         let next =
             match pending.context with
             | RequestContext.GroupAnswer cid when desiredGroupSubscription next <> Some cid -> next
-            | _ ->
-                { next with
-                    feedback = ClientFeedback.confirm "Answer recorded." next.feedback
-                }
+            | _ -> confirm "Answer recorded." next
 
         match pending.context with
         | RequestContext.GroupAnswer cid -> ClientGroups.settleAnswer cid session question next, returnEffects
@@ -564,6 +514,9 @@ module internal ClientNotifications =
             let next, metadataEffects = requestSessionMetadata false pending.target session next
             let next, historyEffects = history false pending.target None None next
             next, returnEffects @ metadataEffects @ historyEffects
+
+    let private activeSessionRequest (pending: PendingRequest) (state: ClientSnapshot) =
+        pending.current && state.active = ActiveSurface.Session pending.target
 
     let private receivedAccepted id session input sequence (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -584,9 +537,7 @@ module internal ClientNotifications =
                 let next, cleanup = acceptedAttachments message.attachments pending.target next
                 let next, effects = acceptedMessage id session input sequence pending message next
                 next, cleanup @ effects
-            | Request.Control(_, ControlRequest.Fork _) when
-                next.active = ActiveSurface.Session pending.target && pending.current
-                ->
+            | Request.Control(_, ControlRequest.Fork _) when activeSessionRequest pending next ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
             | Request.Control(_, ControlRequest.Bind(_, binding)) ->
@@ -594,16 +545,12 @@ module internal ClientNotifications =
                 | RequestContext.SaveDefaultAfterBind(version, section) ->
                     saveChatDefault pending.target true version section next
                 | RequestContext.Default when
-                    pending.current
-                    && next.active = ActiveSurface.Session pending.target
+                    activeSessionRequest pending next
                     && next.feedback.actionOwner = Some(requestOwner pending)
                     ->
                     match binding, next.feedback.progress with
                     | { model = Some model }, Some { severity = NoticeSeverity.InProgress } ->
-                        { next with
-                            feedback = ClientFeedback.confirm ("Session model: " + model + ".") next.feedback
-                        },
-                        []
+                        confirm ("Session model: " + model + ".") next, []
                     | _ -> next, []
                 | _ -> next, []
             | Request.Control(_, ControlRequest.Close _)
@@ -611,11 +558,7 @@ module internal ClientNotifications =
             | Request.AnswerPayload(_, question, _) -> acceptedAnswer session question pending next
             | Request.Control(_, ControlRequest.Compact _)
             | Request.Control(_, ControlRequest.Cancel _) -> next, []
-            | _ ->
-                { next with
-                    feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback
-                },
-                []
+            | _ -> progress "Sent · waiting for reply" next, []
 
     let private interveningLiveDetail (pending: PendingRequest) state =
         match pending.request, pending.context with
@@ -685,10 +628,7 @@ module internal ClientNotifications =
         | Some { context = RequestContext.SetupBind }, Some _ ->
             let notice = "Model saved · couldn't bind this Session. " + problem.text
 
-            { next with
-                feedback = ClientFeedback.attention notice next.feedback
-            },
-            []
+            attention notice next, []
         | Some {
                    context = RequestContext.ChatDefaultSave section
                    target = target
@@ -815,17 +755,9 @@ module internal ClientNotifications =
         | None, None ->
             let target = problem.session |> Option.map (fun session -> keyFor session next)
             let owner = FeedbackOwner.Server problem.session
+            let occurrence = string<int64>(next.feedback.sequence + 1L)
 
-            { next with
-                feedback =
-                    ClientFeedback.report
-                        owner
-                        (string<int64>(next.feedback.sequence + 1L))
-                        target
-                        problem.text
-                        next.feedback
-            },
-            []
+            withFeedback (ClientFeedback.report owner occurrence target problem.text) next, []
         | _ -> next, []
 
     let private receivedSettings id (settings: SettingsSnapshot) (state: ClientSnapshot) =
@@ -872,18 +804,14 @@ module internal ClientNotifications =
                 else
                     let next = configureProject next
 
-                    { next with
-                        feedback =
-                            if
-                                modelUnconfigured next
-                                && pending.target = next.selected
-                                && next.feedback.transient.IsNone
-                            then
-                                ClientFeedback.attention ClientFeedback.unconfiguredModelHint next.feedback
-                            else
-                                next.feedback
-                    },
-                    []
+                    if
+                        modelUnconfigured next
+                        && pending.target = next.selected
+                        && next.feedback.transient.IsNone
+                    then
+                        attention ClientFeedback.unconfiguredModelHint next, []
+                    else
+                        next, []
             elif
                 (match pending.request with
                  | Request.Settings(_, (SettingsRequest.Update _ | SettingsRequest.Reload)) -> true
@@ -1115,10 +1043,7 @@ module internal ClientNotifications =
                     next,
                 []
             | HistoryReply.InputDraft draft ->
-                let version =
-                    next.interaction.editors.TryFind(EditorKey.composer pending.target false)
-                    |> Option.map (fun editor -> editor.Version, editor.Text)
-                    |> Option.defaultValue (0L, "")
+                let version = messageDraftRevision pending.target next
 
                 match pending.context, pending.request with
                 | RequestContext.PrepareRewind(editorVersion, text),
@@ -1128,8 +1053,7 @@ module internal ClientNotifications =
                                           view = HistoryReadView.InputDraft input
                                       }) when
                     (editorVersion, text) = version
-                    && pending.current
-                    && next.active = ActiveSurface.Session pending.target
+                    && activeSessionRequest pending next
                     && (conversation next).session = Some session
                     && (next.panel
                         |> Option.exists (fun panel ->
@@ -1391,11 +1315,7 @@ module internal ClientNotifications =
     let private receivedRenamed id (state: ClientSnapshot) =
         match takePending id state with
         | None -> state, []
-        | Some(_, next) ->
-            { next with
-                feedback = ClientFeedback.confirm "Session renamed." next.feedback
-            },
-            []
+        | Some(_, next) -> confirm "Session renamed." next, []
 
     let private receivedDelta session turn reasoning text (state: ClientSnapshot) =
         let target = keyFor session state
@@ -1503,9 +1423,7 @@ module internal ClientNotifications =
                     settleStep message.session None next |> settleCompaction message.session
 
                 if settled.active = ActiveSurface.Session(keyFor message.session settled) then
-                    { settled with
-                        feedback = ClientFeedback.confirm "Context compacted." settled.feedback
-                    }
+                    confirm "Context compacted." settled
                 else
                     settled
             | MessageContent.Notice preview ->
@@ -1597,11 +1515,7 @@ module internal ClientNotifications =
             },
             []
         | ServerFrame.Event HostEvent.Stopping
-        | ServerFrame.Reply(_, HostReply.Quitting) ->
-            { state with
-                feedback = ClientFeedback.progress "Shutting down…" state.feedback
-            },
-            []
+        | ServerFrame.Reply(_, HostReply.Quitting) -> progress "Shutting down…" state, []
         | ServerFrame.Event(HostEvent.Host host) when state.hostInstance |> Option.exists ((<>) host.instance) ->
             state, []
         | ServerFrame.Event(HostEvent.Host host) -> { state with host = Some host }, []
@@ -1722,11 +1636,7 @@ module internal ClientNotifications =
                 receivedProblem problem next
         | ServerFrame.Event(HostEvent.StartupNotice(_, _, text)) when text = SettingsSnapshot.noModelNotice -> state, []
         | ServerFrame.Event(HostEvent.StartupNotice(instance, index, text)) ->
-            { state with
-                feedback =
-                    ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback
-            },
-            []
+            withFeedback (ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text) state, []
         | ServerFrame.Reply(id, HostReply.Settings(settings)) -> receivedSettings id settings state
         | ServerFrame.Reply(id, HostReply.AvailableModels(reply)) ->
             receiveAvailableModels id reply.provider (Ok reply.models) state
@@ -1764,7 +1674,4 @@ module internal ClientNotifications =
 
                 updateNotification (ServerFrame.Problem problem) state
 
-        { next with
-            feedback = ClientFeedback.attention reason next.feedback
-        },
-        effects
+        attention reason next, effects

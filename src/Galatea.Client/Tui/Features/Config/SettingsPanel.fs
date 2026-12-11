@@ -109,8 +109,7 @@ module internal SettingsPanel =
             | Some _ -> row (sf id) label value (openDetail target)
             | None -> row (sf id) label (if frame.request.IsSome then "Loading…" else "Unavailable") RowMode.ReadOnly
 
-        let providers =
-            config |> Option.map ConfigForms.providers |> Option.defaultValue Map.empty
+        let providers = SettingFields.configuredProviders settings
 
         let readiness =
             settings |> Option.map _.provider_readiness |> Option.defaultValue Map.empty
@@ -332,29 +331,15 @@ module internal SettingsPanel =
                 row
                     model
                     "Avatar model"
-                    (AvatarSettingFields.displayValue AvatarSettingField.Model state.preferences.avatar)
+                    (AvatarSettingFields.modelValue "disabled" state.preferences.avatar)
                     (path model)
 
                 let companion = state.preferences.companion
                 let character = FormField.Companion CompanionSettingField.Character
 
                 if state.preferences.avatar.IsSome then
-                    let display = FormField.Avatar AvatarSettingField.Display
-
-                    row
-                        display
-                        "Avatar display"
-                        (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
-                        defaultChoice
-
-                    let color = FormField.Avatar AvatarSettingField.Color
-
-                    row
-                        color
-                        "Avatar color"
-                        (AvatarSettingFields.displayValue AvatarSettingField.Color state.preferences.avatar)
-                        defaultChoice
-
+                    choiceRow (FormField.Avatar AvatarSettingField.Display) "Avatar display"
+                    choiceRow (FormField.Avatar AvatarSettingField.Color) "Avatar color"
                     row character "Companion" "inactive (3D set)" RowMode.ReadOnly
                 else
                     row
@@ -379,15 +364,9 @@ module internal SettingsPanel =
                         defaultChoice
 
                     if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
-                        let display = FormField.Companion CompanionSettingField.Display
-
-                        row display "Companion display" companion.Display.Key defaultChoice
-
-                        let color = FormField.Companion CompanionSettingField.Color
-                        row color "Companion color" companion.Color.Key defaultChoice
-
-                        let emotes = FormField.Companion CompanionSettingField.Emotes
-                        row emotes "Companion emotes" (if companion.Emotes then "on" else "off") defaultChoice
+                        choiceRow (FormField.Companion CompanionSettingField.Display) "Companion display"
+                        choiceRow (FormField.Companion CompanionSettingField.Color) "Companion color"
+                        choiceRow (FormField.Companion CompanionSettingField.Emotes) "Companion emotes"
 
                 choiceRow FormField.Notifications "Notifications"
             ]

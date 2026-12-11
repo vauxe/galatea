@@ -8,6 +8,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal ClientGroups =
+    open ClientSnapshot
     open ClientRequests
     open ClientState
 
@@ -256,9 +257,7 @@ module internal ClientGroups =
             let id, next = requestId state
 
             let next =
-                { next with
-                    feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupHistory) next.feedback
-                }
+                withFeedback (ClientFeedback.resolve (operationOwner cid ClientOperation.GroupHistory)) next
 
             sendBackground
                 cid
@@ -269,20 +268,13 @@ module internal ClientGroups =
         | _ -> state, []
 
     let private show cid state =
-        { state with
-            active = ActiveSurface.Group cid
-            interaction =
-                { state.interaction with
-                    focusIntent = FocusIntent.Composer
-                }
-            groupReturn = None
-            feedback =
-                { state.feedback with
-                    progress = None
-                    actionOwner = None
-                }
-        }
-        |> PanelRouter.showConversation
+        state
+        |> withFeedback (fun feedback ->
+            { feedback with
+                progress = None
+                actionOwner = None
+            })
+        |> switchSurface (ActiveSurface.Group cid) None FocusIntent.Composer
 
     let private subscriptionOwner cid =
         operationOwner cid ClientOperation.GroupSubscription
@@ -347,14 +339,7 @@ module internal ClientGroups =
             let key = ReaderKey.Group returning.groupId
             let reader = (state.interaction.reader key).RestoreBookmark returning.bookmark
 
-            openGroup
-                returning.groupId
-                { state with
-                    interaction =
-                        { state.interaction with
-                            readers = state.interaction.readers.Add(key, reader)
-                        }
-                }
+            state |> setReader key reader |> openGroup returning.groupId
         | _ -> state, []
 
     let private mergeMessage (message: GroupMessage) (view: GroupView) =
@@ -615,16 +600,9 @@ module internal ClientGroups =
                 let id, next = requestId state
                 let reason = "The group was deleted. Draft preserved in Alerts."
 
-                ClientDrafts.retain
-                    id
-                    (ActiveSurface.Group cid)
-                    editor
-                    []
-                    AdmissionState.NotSent
-                    { next with
-                        feedback =
-                            ClientFeedback.report (localOwner cid ClientOperation.Recovery) id None reason next.feedback
-                    }
+                next
+                |> withFeedback (ClientFeedback.report (localOwner cid ClientOperation.Recovery) id None reason)
+                |> ClientDrafts.retain id (ActiveSurface.Group cid) editor [] AdmissionState.NotSent
 
         let next =
             { state with
@@ -734,15 +712,15 @@ module internal ClientGroups =
                 else
                     None
 
-            let feedback =
-                ClientFeedback.report owner (defaultArg problem.id cid) target problem.text next.feedback
+            withFeedback
+                (fun feedback ->
+                    let reported =
+                        ClientFeedback.report owner (defaultArg problem.id cid) target problem.text feedback
 
-            { next with
-                feedback =
-                    { feedback with
+                    { reported with
                         actionOwner = Some owner
-                    }
-            },
+                    })
+                next,
             []
 
     let private listPage (summaries: GroupSummary list) nextCursor (state: ClientSnapshot) =

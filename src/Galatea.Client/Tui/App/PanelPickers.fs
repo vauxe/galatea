@@ -123,7 +123,7 @@ module internal PanelPickers =
                 match field with
                 | FormField.Session SettingField.Workdir -> Some workdir
                 | FormField.Avatar AvatarSettingField.Model ->
-                    Some(AvatarSettingFields.rawValue AvatarSettingField.Model state.preferences.avatar)
+                    Some(AvatarSettingFields.modelValue "" state.preferences.avatar)
                 | _ -> None
 
             match setting with

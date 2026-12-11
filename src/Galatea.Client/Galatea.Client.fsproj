@@ -139,6 +139,7 @@
     <Compile Include="Tui/Features/Config/ConfigDetailActions.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
+    <Compile Include="Tui/Chrome/PanelWidgets.fs" />
     <Compile Include="Tui/Surfaces/CommandRegistry.fs" />
     <Compile Include="Tui/Surfaces/OmniPalette.fs" />
     <Compile Include="Tui/Surfaces/ComposerTray.fs" />
@@ -153,7 +154,6 @@
     <Compile Include="Tui/App/PanelFocus.fs" />
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/ToolPresentation.fs" />
-    <Compile Include="Tui/Chrome/PanelWidgets.fs" />
     <Compile Include="Tui/Features/ToolsView.fs" />
     <Compile Include="Tui/Features/Question.fs" />
     <Compile Include="Tui/Features/Inspectors/StatusPanel.fs" />

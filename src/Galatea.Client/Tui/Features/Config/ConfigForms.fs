@@ -9,31 +9,6 @@ open Galatea.Terminal
 open Galatea.Avatar
 open Galatea.Protocol
 
-module internal SettingFields =
-    let providerChoices settings =
-        settings
-        |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
-        |> Option.map (Map.keys >> Seq.toList)
-        |> Option.defaultValue []
-
-    let providerModels (settings: SettingsSnapshot option) name =
-        settings
-        |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
-        |> Option.defaultValue []
-
-    let modelChoicesFor provider settings =
-        match provider with
-        | Some name -> providerModels settings name
-        | None ->
-            settings
-            |> Option.map (fun snapshot ->
-                snapshot.provider_models
-                |> Map.values
-                |> Seq.concat
-                |> Seq.distinct
-                |> Seq.toList)
-            |> Option.defaultValue []
-
 module internal SettingChoices =
     let private cellDisplay =
         function
@@ -99,20 +74,8 @@ module internal AvatarSettingFields =
             Color = StageColor.Color
         }
 
-    let rawValue field (avatar: AvatarOptions option) =
-        match avatar with
-        | None -> ""
-        | Some options ->
-            match field with
-            | AvatarSettingField.Model -> options.Model
-            | AvatarSettingField.Display -> AvatarOptions.displayKey options.Display
-            | AvatarSettingField.Color -> options.Color.Key
-
-    let displayValue field avatar =
-        match avatar, field with
-        | None, AvatarSettingField.Model -> "disabled"
-        | None, _ -> "not set"
-        | _ -> rawValue field avatar
+    let modelValue fallback (avatar: AvatarOptions option) =
+        avatar |> Option.map _.Model |> Option.defaultValue fallback
 
     let applyModel draft (preferences: ClientPreferences) =
         if draft = "" then
@@ -126,6 +89,7 @@ module internal AvatarSettingFields =
 
 module internal ConfigForms =
     open DetailForms
+    open SettingFields
 
     let private pf = ConfigFieldId.Provider
     let private modelField = ConfigFieldId.Model
@@ -179,7 +143,6 @@ module internal ConfigForms =
         | HookGroup.PostToolUse -> { hooks with post_tool_use = value }
         | HookGroup.Stop -> { hooks with stop = value }
 
-    let providers (config: ConfigDto) = defaultArg config.providers Map.empty
     let mounts (config: ConfigDto) = defaultArg config.mcp []
 
     let hookGroups =
@@ -226,20 +189,17 @@ module internal ConfigForms =
         function
         | SettingsDetail.AddProvider _
         | SettingsDetail.Provider _ ->
+            let kinds =
+                [
+                    ProviderKind.OpenAi
+                    ProviderKind.OpenAiCompat
+                    ProviderKind.Anthropic
+                    ProviderKind.ChatGpt
+                ]
+
             [
                 text (pf ProviderField.Name) "Provider name"
-                choice
-                    (pf ProviderField.Kind)
-                    "Dialect"
-                    (options (
-                        [
-                            ProviderPresets.openAi
-                            ProviderPresets.compatible
-                            ProviderPresets.anthropic
-                            ProviderPresets.chatGpt
-                        ]
-                        |> List.map (fun preset -> preset.kind.key)
-                    ))
+                choice (pf ProviderField.Kind) "Dialect" (kinds |> List.map _.key |> options)
                 text (pf ProviderField.KeyEnvironment) "API key environment variable"
                 text (pf ProviderField.KeyFile) "API key file path"
                 text (pf ProviderField.BaseUrl) "Base URL"
@@ -247,12 +207,7 @@ module internal ConfigForms =
             ]
         | SettingsDetail.Model _ ->
             [
-                let names =
-                    settings
-                    |> Option.map (fun (snapshot: SettingsSnapshot) ->
-                        providers snapshot.config |> Map.keys |> Seq.toList)
-                    |> Option.defaultValue []
-
+                let names = providerChoices settings
                 let providerField = modelField ModelField.Provider
                 let current = read providerField
 
@@ -270,11 +225,10 @@ module internal ConfigForms =
 
                 text (modelField ModelField.Model) "Model"
                 text (modelField ModelField.ReasoningEffort) "Reasoning effort"
-                let provider = read (modelField ModelField.Provider)
 
                 let choices =
                     settings
-                    |> Option.map (fun (snapshot: SettingsSnapshot) -> summaryChoices snapshot.config provider)
+                    |> Option.map (fun snapshot -> summaryChoices snapshot.config current)
                     |> Option.defaultValue [ "", "Default" ]
 
                 let label =
@@ -348,8 +302,7 @@ module internal ConfigForms =
         | SettingsDetail.Mount _ -> mountVisible read
         | _ -> fun _ -> true
 
-    let private number value =
-        value |> Option.map string<int64> |> raw
+    let private number value = mapRaw value string<int64>
 
     let private argText (arg: string) =
         if arg = "" || arg.Contains '\n' || arg.Contains '\r' || arg.StartsWith('"') then
@@ -406,13 +359,13 @@ module internal ConfigForms =
                 None
         | SettingsDetail.Model classifier, Some config ->
             let value = if classifier then config.classifier_model else config.model
+            let readText = bindRaw value
 
             [
-                modelField ModelField.Provider, (value |> Option.map _.provider |> raw)
-                modelField ModelField.Model, (value |> Option.map _.model |> raw)
-                modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
-                modelField ModelField.ReasoningSummary,
-                (value |> Option.bind _.reasoning_summary |> Option.map _.key |> raw)
+                modelField ModelField.Provider, mapRaw value _.provider
+                modelField ModelField.Model, mapRaw value _.model
+                modelField ModelField.ReasoningEffort, readText _.reasoning_effort
+                modelField ModelField.ReasoningSummary, readText (_.reasoning_summary >> Option.map _.key)
                 modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
                 modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number)
             ]
@@ -428,6 +381,7 @@ module internal ConfigForms =
         | SettingsDetail.Mount index, Some config ->
             let saved = index |> Option.bind (fun index -> List.tryItem index (mounts config))
             let auth = saved |> Option.bind _.auth
+            let readText = bindRaw saved
 
             let transport =
                 match saved with
@@ -441,55 +395,58 @@ module internal ConfigForms =
                 | None -> "none"
 
             [
-                mount MountField.Prefix, (saved |> Option.map _.prefix |> raw)
+                mount MountField.Prefix, mapRaw saved _.prefix
                 mount MountField.Transport, transport
                 mount MountField.Required, (saved |> Option.bind _.required |> Option.defaultValue false |> boolText)
-                mount MountField.Command, (saved |> Option.bind _.command |> raw)
+                mount MountField.Command, readText _.command
                 mount MountField.Arguments, (saved |> Option.bind _.args |> Option.map (List.map argText) |> listText)
                 mount MountField.Environment, (saved |> Option.bind _.env |> listText)
-                mount MountField.Url, (saved |> Option.bind _.url |> raw)
+                mount MountField.Url, readText _.url
                 mount MountField.Auth, authKind
-                mount MountField.AuthEnvironment, (auth |> Option.bind CredentialSource.environment |> raw)
-                mount MountField.TokenFile, (auth |> Option.bind CredentialSource.file |> raw)
+                mount MountField.AuthEnvironment, bindRaw auth CredentialSource.environment
+                mount MountField.TokenFile, bindRaw auth CredentialSource.file
             ]
         | SettingsDetail.Hook(group, index), Some config ->
             let value =
                 index |> Option.bind (fun index -> List.tryItem index (hookList group config))
 
             [
-                hook HookField.Command, (value |> Option.map _.command |> raw)
+                hook HookField.Command, mapRaw value _.command
                 hook HookField.Timeout, (value |> Option.bind _.timeout_ms |> number)
                 if group <> HookGroup.Stop then
-                    hook HookField.Matcher, (value |> Option.bind _.matcher |> raw)
+                    hook HookField.Matcher, bindRaw value _.matcher
             ]
         | SettingsDetail.Instructions, _ -> [ ConfigFieldId.Instructions, raw setup.instructions ]
         | _ -> []
 
     let private providerDto read =
+        let optionalField = pf >> read >> optional
+
         match ApiKeyDialect.tryOfKind (providerKind read) with
-        | None -> Ok(ProviderDto.ChatGpt(optional (read (pf ProviderField.AuthFile))))
+        | None -> Ok(ProviderDto.ChatGpt(optionalField ProviderField.AuthFile))
         | Some dialect ->
-            let keyEnv = optional (read (pf ProviderField.KeyEnvironment))
-            let keyFile = optional (read (pf ProviderField.KeyFile))
-            let endpoint = optional (read (pf ProviderField.BaseUrl))
+            let keyEnv = optionalField ProviderField.KeyEnvironment
+            let keyFile = optionalField ProviderField.KeyFile
+            let endpoint = optionalField ProviderField.BaseUrl
 
             CredentialSource.tryOfFields keyEnv keyFile
             |> Result.map (fun source -> ProviderDto.ApiKey(dialect, endpoint, source))
             |> Result.mapError (fun _ -> "Enter either an API key environment variable or a file path.")
 
     let private mountDto read =
-        let prefix = read (mount MountField.Prefix)
-        let required = Some(read (mount MountField.Required) = "true")
+        let field = read << mount
+        let prefix = field MountField.Prefix
+        let required = Some(field MountField.Required = "true")
 
-        match read (mount MountField.Transport) with
+        match field MountField.Transport with
         | "http" ->
             let auth =
-                match read (mount MountField.Auth) with
-                | "env" -> Some(CredentialSource.Environment(read (mount MountField.AuthEnvironment)))
-                | "file" -> Some(CredentialSource.File(read (mount MountField.TokenFile)))
+                match field MountField.Auth with
+                | "env" -> Some(CredentialSource.Environment(field MountField.AuthEnvironment))
+                | "file" -> Some(CredentialSource.File(field MountField.TokenFile))
                 | _ -> None
 
-            Ok(McpMountDto.Http(prefix, required, read (mount MountField.Url), auth))
+            Ok(McpMountDto.Http(prefix, required, field MountField.Url, auth))
         | _ ->
             let argument (value: string) =
                 if value.StartsWith('"') then
@@ -497,7 +454,7 @@ module internal ConfigForms =
                 else
                     Ok value
 
-            let args = read (mount MountField.Arguments)
+            let args = field MountField.Arguments
             let args = if args = "" then [] else lines args
 
             traverse argument args
@@ -505,9 +462,9 @@ module internal ConfigForms =
                 McpMountDto.Stdio(
                     prefix,
                     required,
-                    read (mount MountField.Command),
+                    field MountField.Command,
                     Some args,
-                    Some(entries (read (mount MountField.Environment)))
+                    Some(entries (field MountField.Environment))
                 ))
 
     let private integer read key label =
@@ -525,12 +482,16 @@ module internal ConfigForms =
             ConfigurationSection.Model
 
     let private model config read =
+        let field = read << modelField
+        let optionalField = field >> optional
+
         result {
-            let provider = read (modelField ModelField.Provider)
+            let provider = field ModelField.Provider
             do! check ((providers config).ContainsKey provider) "Choose a configured provider."
-            do! check (not (String.IsNullOrWhiteSpace(read (modelField ModelField.Model)))) "Enter a model ID."
-            let! window = integer read (modelField ModelField.ContextWindow) "Context window"
-            let! tokens = integer read (modelField ModelField.MaxTokens) "Max output tokens"
+            let model = field ModelField.Model
+            do! check (not (String.IsNullOrWhiteSpace model)) "Enter a model ID."
+            let! window = integer field ModelField.ContextWindow "Context window"
+            let! tokens = integer field ModelField.MaxTokens "Max output tokens"
 
             match tokens, window with
             | Some tokens, Some window ->
@@ -538,15 +499,15 @@ module internal ConfigForms =
             | _ -> ()
 
             let! summary =
-                optional (read (modelField ModelField.ReasoningSummary))
+                optionalField ModelField.ReasoningSummary
                 |> traverseOption (fun value ->
                     ReasoningSummary.tryOfKey value |> ofOption "Choose a reasoning summary.")
 
             return
                 {
                     provider = provider
-                    model = read (modelField ModelField.Model)
-                    reasoning_effort = optional (read (modelField ModelField.ReasoningEffort))
+                    model = model
+                    reasoning_effort = optionalField ModelField.ReasoningEffort
                     reasoning_summary = summary
                     context_window = window
                     max_tokens = tokens

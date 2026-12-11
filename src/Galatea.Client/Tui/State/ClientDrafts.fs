@@ -8,6 +8,7 @@ open Galatea.Terminal
 module internal ClientDrafts =
     open ClientConversations
     open ClientRequests
+    open ClientSnapshot
     open ClientState
 
     let private available surface (state: ClientSnapshot) =
@@ -72,13 +73,12 @@ module internal ClientDrafts =
                     discard = false
                 }
 
-            { next with
-                feedback = ClientFeedback.progress readingClipboard next.feedback
-                interaction =
-                    { next.interaction with
-                        attachmentRead = Some read
-                    }
-            },
+            next
+            |> progress readingClipboard
+            |> withInteraction (fun interaction ->
+                { interaction with
+                    attachmentRead = Some read
+                }),
             [ ClientEffect.ReadAttachment id ]
 
     let private releaseAttachments (attachments: PendingAttachment list) =
@@ -93,17 +93,16 @@ module internal ClientDrafts =
         match state.interaction.attachmentRead with
         | Some read when read.id = id ->
             let next =
-                { state with
-                    feedback =
-                        if state.feedback.transient = Some readingClipboard then
-                            { state.feedback with progress = None }
-                        else
-                            state.feedback
-                    interaction =
-                        { state.interaction with
-                            attachmentRead = None
-                        }
-                }
+                state
+                |> withFeedback (fun feedback ->
+                    if feedback.transient = Some readingClipboard then
+                        { feedback with progress = None }
+                    else
+                        feedback)
+                |> withInteraction (fun interaction ->
+                    { interaction with
+                        attachmentRead = None
+                    })
 
             match result, next.conversations.TryFind read.target with
             | Ok(Some image), Some view when not read.discard && view.attachments.Length < attachmentLimit ->
@@ -118,10 +117,7 @@ module internal ClientDrafts =
             | Ok(Some image), _ -> next, releaseAttachments [ image ]
             | _, _ when read.discard -> next, []
             | Ok None, _ when next.active = ActiveSurface.Session read.target ->
-                { next with
-                    feedback = ClientFeedback.attention "No image in clipboard." next.feedback
-                },
-                []
+                attention "No image in clipboard." next, []
             | Ok None, _ -> next, []
             | Error reason, _ -> attachmentError read.target reason next, []
         | _ ->
@@ -150,14 +146,12 @@ module internal ClientDrafts =
                 else
                     read)
 
-        removeAttachments
-            (fun _ -> true)
-            { state with
-                interaction =
-                    { state.interaction with
-                        attachmentRead = attachmentRead
-                    }
-            }
+        state
+        |> withInteraction (fun interaction ->
+            { interaction with
+                attachmentRead = attachmentRead
+            })
+        |> removeAttachments (fun _ -> true)
 
     let retain id surface editor attachments admission (state: ClientSnapshot) =
         let draft =
@@ -241,33 +235,21 @@ module internal ClientDrafts =
             | _ -> Ok None
 
         match view, messageReason target state, workdir with
-        | None, _, _ ->
-            { state with
-                feedback = localFeedback ClientOperation.Message "This chat is no longer available." state
-            },
-            []
-        | Some _, Some reason, _ ->
-            { state with
-                feedback = localFeedback ClientOperation.Message reason state
-            },
-            []
+        | None, _, _ -> validationFailed ClientOperation.Message "This chat is no longer available." state
+        | Some _, Some reason, _ -> validationFailed ClientOperation.Message reason state
         | Some view, None, _ when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) ->
             state, []
         | Some _, None, _ when
             int64 text.Length > ClientLimits.maxMessageUtf8Bytes
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
             ->
-            { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Message
-                        (if contextOnly then
-                             $"Shell output exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte message limit and remains local."
-                         else
-                             $"Message exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept.")
-                        state
-            },
-            []
+            let reason =
+                if contextOnly then
+                    $"Shell output exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte message limit and remains local."
+                else
+                    $"Message exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept."
+
+            validationFailed ClientOperation.Message reason state
         | Some _, None, _ when
             (state.pending
              |> Map.toSeq
@@ -278,26 +260,15 @@ module internal ClientDrafts =
             + (state.conversations |> Map.values |> Seq.sumBy (fun view -> view.queued.Length))
             >= messageAdmissionLimit
             ->
-            { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Message
-                        (if contextOnly then
-                             "Too many messages are waiting for confirmation. Shell output was kept here."
-                         else
-                             "Too many messages are waiting for confirmation. Your draft was kept.")
-                        state
-            },
-            []
+            let reason =
+                if contextOnly then
+                    "Too many messages are waiting for confirmation. Shell output was kept here."
+                else
+                    "Too many messages are waiting for confirmation. Your draft was kept."
+
+            validationFailed ClientOperation.Message reason state
         | Some _, None, Error _ ->
-            { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Message
-                        "Enter an absolute working directory. Your draft was kept."
-                        state
-            },
-            []
+            validationFailed ClientOperation.Message "Enter an absolute working directory. Your draft was kept." state
         | Some view, None, Ok workdir ->
             let creating =
                 state.pending
@@ -499,19 +470,17 @@ module internal ClientDrafts =
                 [ ClientEffect.Send pending.request ]
             | _ -> state, []
         | Some _ when state.connected -> state, []
+        | _ when state.connected -> validationFailed ClientOperation.Retry "No unconfirmed message to retry." state
         | _ ->
-            { state with
-                feedback =
-                    if state.connected then
-                        localFeedback ClientOperation.Retry "No unconfirmed message to retry." state
-                    else
-                        ClientFeedback.report
-                            FeedbackOwner.Connection
-                            (string<int64>(state.feedback.sequence + 1L))
-                            None
-                            "Reconnect to retry your message."
-                            state.feedback
-            },
+            withFeedback
+                (fun feedback ->
+                    ClientFeedback.report
+                        FeedbackOwner.Connection
+                        (string<int64>(feedback.sequence + 1L))
+                        None
+                        "Reconnect to retry your message."
+                        feedback)
+                state,
             []
 
     let restoreRecovered id (state: ClientSnapshot) =
@@ -549,10 +518,7 @@ module internal ClientDrafts =
                             (localOwner draft.surface.target ClientOperation.Recovery)
                             restored.feedback
 
-                { restored with
-                    feedback = ClientFeedback.confirm "Recovered message restored." feedback
-                },
-                []
+                confirm "Recovered message restored." { restored with feedback = feedback }, []
             else
                 validationFailed
                     ClientOperation.Recovery
@@ -563,8 +529,4 @@ module internal ClientDrafts =
     let copyRecovered id (state: ClientSnapshot) =
         match state.drafts.TryFind id with
         | Some(PromptDraft.Recovered draft) -> state, [ ClientEffect.Copy(state.active.target, draft.editor.Text) ]
-        | _ ->
-            { state with
-                feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state
-            },
-            []
+        | _ -> validationFailed ClientOperation.Recovery "Recovered message is unavailable." state

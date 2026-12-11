@@ -9,6 +9,27 @@ open Galatea.Terminal
 module internal ClientState =
     open ClientConversations
     open ClientRequests
+    open ClientSnapshot
+
+    let withFeedback change (state: ClientSnapshot) =
+        { state with
+            feedback = change state.feedback
+        }
+
+    let confirm text =
+        withFeedback (ClientFeedback.confirm text)
+
+    let progress text =
+        withFeedback (ClientFeedback.progress text)
+
+    let attention text =
+        withFeedback (ClientFeedback.attention text)
+
+    let validationFailed action text (state: ClientSnapshot) : ClientSnapshot * ClientEffect list =
+        { state with
+            feedback = localFeedback action text state
+        },
+        []
 
     /// Count both deferred creation messages and sent messages awaiting admission.
     /// Accepted messages waiting for a model reply do not consume this capacity.
@@ -79,9 +100,7 @@ module internal ClientState =
         | _ -> None
 
     let resolveLocal operation (state: ClientSnapshot) =
-        { state with
-            feedback = ClientFeedback.resolve (localOwner state.active.target operation) state.feedback
-        }
+        withFeedback (ClientFeedback.resolve (localOwner state.active.target operation)) state
 
     let resolveOperation operation (state: ClientSnapshot) =
         let feedback =
@@ -198,6 +217,23 @@ module internal ClientState =
     let conversation (state: ClientSnapshot) =
         ClientConversations.current state.selected state
 
+    let switchSurface active groupReturn focusIntent (state: ClientSnapshot) =
+        let lastSession =
+            match active with
+            | ActiveSurface.Session key -> key
+            | ActiveSurface.Group _ -> state.lastSession
+
+        { state with
+            active = active
+            lastSession = lastSession
+            groupReturn = groupReturn
+            interaction =
+                { state.interaction with
+                    focusIntent = focusIntent
+                }
+        }
+        |> PanelRouter.showConversation
+
     let awaitingProjectDefaults state =
         let view = conversation state
 
@@ -233,10 +269,7 @@ module internal ClientState =
                     | _ -> false)))
 
     let savingPreferences (state: ClientSnapshot) =
-        { state with
-            feedback = ClientFeedback.progress "Saving preferences…" state.feedback
-        },
-        []
+        progress "Saving preferences…" state, []
 
     let choiceTarget (state: ClientSnapshot) =
         match state.panel, state.coveredPanels with
@@ -735,6 +768,11 @@ module internal ClientState =
     let composerEditor (state: ClientSnapshot) =
         state.interaction.editor (composerKey state)
 
+    let messageDraftRevision target (state: ClientSnapshot) =
+        state.interaction.editors.TryFind(EditorKey.composer target false)
+        |> Option.map (fun editor -> editor.Version, editor.Text)
+        |> Option.defaultValue (0L, "")
+
     let composerFocused (state: ClientSnapshot) =
         let origin = state.focusOrigin
 
@@ -965,16 +1003,9 @@ module internal ClientState =
 
     let rename title state =
         match (conversation state).session with
-        | None ->
-            { state with
-                feedback = localFeedback ClientOperation.Rename "Send a message before naming this Session." state
-            },
-            []
+        | None -> validationFailed ClientOperation.Rename "Send a message before naming this Session." state
         | Some _ when String.IsNullOrWhiteSpace title ->
-            { state with
-                feedback = localFeedback ClientOperation.Rename "Enter a Session title." state
-            },
-            []
+            validationFailed ClientOperation.Rename "Enter a Session title." state
         | Some _ when
             state.pending
             |> Map.exists (fun _ pending ->
@@ -983,10 +1014,7 @@ module internal ClientState =
                     | Request.Rename _ -> true
                     | _ -> false))
             ->
-            { state with
-                feedback = localFeedback ClientOperation.Rename "A rename request is already pending." state
-            },
-            []
+            validationFailed ClientOperation.Rename "A rename request is already pending." state
         | Some session ->
             let id, state = requestId state
 
@@ -1231,9 +1259,7 @@ module internal ClientState =
             }
 
     let private clearGroupSubscriptionError cid (state: ClientSnapshot) =
-        { state with
-            feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupSubscription) state.feedback
-        }
+        withFeedback (ClientFeedback.resolve (operationOwner cid ClientOperation.GroupSubscription)) state
 
     let prepareEvent event (state: ClientSnapshot) =
         let state =
@@ -1262,9 +1288,7 @@ module internal ClientState =
             | ClientEvent.Received(ServerFrame.Reply(id, HostReply.Renamed(_))) ->
                 match state.pending.TryFind id with
                 | Some pending when pending.current ->
-                    { state with
-                        feedback = ClientFeedback.resolve (requestOwner pending) state.feedback
-                    }
+                    withFeedback (ClientFeedback.resolve (requestOwner pending)) state
                 | _ -> state
             | ClientEvent.Act action ->
                 localAction action
@@ -1282,12 +1306,12 @@ module internal ClientState =
         match event with
         | ClientEvent.Act ClientAction.Escape -> state
         | ClientEvent.Act _ when state.interaction.backtrackPrimed ->
-            { state with
-                interaction =
-                    { state.interaction with
+            withInteraction
+                (fun interaction ->
+                    { interaction with
                         backtrackPrimed = false
-                    }
-            }
+                    })
+                state
         | _ -> state
 
     let selectFeedback (state: ClientSnapshot) =
@@ -1308,12 +1332,6 @@ module internal ClientState =
                 state.feedback
 
         { state with feedback = feedback }
-
-    let validationFailed action text (state: ClientSnapshot) : ClientSnapshot * ClientEffect list =
-        { state with
-            feedback = localFeedback action text state
-        },
-        []
 
     let querySettings panelScope context request (state: ClientSnapshot) =
         let id, next =
@@ -1642,15 +1660,8 @@ module internal ClientState =
             else
                 text + " (chat " + target + ")"
 
-        { state with
-            feedback =
-                ClientFeedback.report
-                    (FeedbackOwner.ChatDefaultSave section)
-                    (string<int64>(state.feedback.sequence + 1L))
-                    None
-                    text
-                    state.feedback
-        }
+        let occurrence = string<int64>(state.feedback.sequence + 1L)
+        withFeedback (ClientFeedback.report (FeedbackOwner.ChatDefaultSave section) occurrence None text) state
 
     let chatDefaultFailure section target reason state =
         chatDefaultWarning section target ("Applied to this chat; saving global default failed: " + reason) state
@@ -1672,15 +1683,8 @@ module internal ClientState =
         elif savingDefaults state then
             failure "A default settings save is already pending."
         else
-            let state =
-                { state with
-                    feedback =
-                        ClientFeedback.resolve
-                            (localOwner target (ClientOperation.Settings SettingsOperation.Update))
-                            state.feedback
-                }
-
-            let id, next = requestId state
+            let owner = localOwner target (ClientOperation.Settings SettingsOperation.Update)
+            let id, next = state |> withFeedback (ClientFeedback.resolve owner) |> requestId
 
             sendAs
                 target
@@ -1736,13 +1740,6 @@ module internal ClientState =
             | _ -> None
 
         { next with
-            active = ActiveSurface.Session id
-            interaction =
-                { next.interaction with
-                    focusIntent = FocusIntent.Composer
-                }
-            lastSession = id
-            groupReturn = None
             feedback =
                 { next.feedback with
                     progress = None
@@ -1761,7 +1758,7 @@ module internal ClientState =
                 )
             presentationUpdates = Set.add id next.presentationUpdates
         }
-        |> PanelRouter.showConversation
+        |> switchSurface (ActiveSurface.Session id) None FocusIntent.Composer
         |> queryConfiguration true
 
     let compactingNotice = "Compacting context…"
@@ -1804,14 +1801,10 @@ module internal ClientState =
                 ->
                 sendAs pending.target pending.panelScope pending.context pending.request state
             | _ ->
-                { state with
-                    feedback =
-                        localFeedback
-                            ClientOperation.Control
-                            "A fork is awaiting confirmation. Use /fork before choosing another turn."
-                            state
-                },
-                []
+                validationFailed
+                    ClientOperation.Control
+                    "A fork is awaiting confirmation. Use /fork before choosing another turn."
+                    state
         | None ->
             let id, next = requestId state
             let request = Request.Control(id, control)
@@ -1834,6 +1827,13 @@ module internal ClientState =
         let request = controlRequest create state
         sendControlRequest None request state
 
+    let private sessionCurrent session (state: ClientSnapshot) =
+        state.sessions.detail session
+        |> Option.exists (fun snapshot ->
+            snapshot.state <> SessionRunState.Closed
+            && state.hostInstance = Some snapshot.instance
+            && state.sessions.confirmed session)
+
     let refreshSelectedSessionMetadata initiatedByUser (state: ClientSnapshot) =
         let state =
             if initiatedByUser then
@@ -1843,19 +1843,9 @@ module internal ClientState =
 
         match (conversation state).session with
         | None -> state, []
-        | Some session when
-            state.sessions.detail session
-            |> Option.exists (fun snapshot ->
-                snapshot.state <> SessionRunState.Closed
-                && state.hostInstance = Some snapshot.instance
-                && state.sessions.confirmed session)
-            ->
-            state, []
+        | Some session when sessionCurrent session state -> state, []
         | Some _ when not state.connected ->
-            { state with
-                feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load chat details." state
-            },
-            []
+            validationFailed ClientOperation.SessionMetadata "Reconnect to load chat details." state
         | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
         | Some session -> requestSessionMetadata initiatedByUser state.selected session state
 
@@ -1883,37 +1873,24 @@ module internal ClientState =
                     presentationUpdates = state.presentationUpdates.Add key
                 }
 
+        let surface = ActiveSurface.Session key
+        let groupReturn = if state.active = surface then state.groupReturn else None
+
+        let focusIntent =
+            if selectionChanged || state.activeGroup.IsSome then
+                FocusIntent.Composer
+            else
+                next.interaction.focusIntent
+
         let next =
-            { next with
-                active = ActiveSurface.Session key
-                interaction =
-                    { next.interaction with
-                        focusIntent =
-                            if selectionChanged || state.activeGroup.IsSome then
-                                FocusIntent.Composer
-                            else
-                                next.interaction.focusIntent
-                    }
-                lastSession = key
-                groupReturn =
-                    if state.active = ActiveSurface.Session key then
-                        state.groupReturn
-                    else
-                        None
-                feedback = { next.feedback with progress = None }
-            }
-            |> PanelRouter.showConversation
+            next
+            |> withFeedback (fun feedback -> { feedback with progress = None })
+            |> switchSurface surface groupReturn focusIntent
 
         let next, historyEffects = history userOwned key None None next
 
         let result, effects =
-            if
-                next.sessions.detail id
-                |> Option.exists (fun snapshot ->
-                    snapshot.state <> SessionRunState.Closed
-                    && next.hostInstance = Some snapshot.instance
-                    && next.sessions.confirmed id)
-            then
+            if sessionCurrent id next then
                 next, historyEffects
             else
                 let loading, metadataEffects = refreshSelectedSessionMetadata userOwned next
@@ -1921,13 +1898,7 @@ module internal ClientState =
                 loading, historyEffects @ metadataEffects
 
         if selectionChanged then
-            { result with
-                feedback =
-                    { result.feedback with
-                        actionOwner = None
-                    }
-            },
-            effects
+            withFeedback (fun feedback -> { feedback with actionOwner = None }) result, effects
         else
             result, effects
 

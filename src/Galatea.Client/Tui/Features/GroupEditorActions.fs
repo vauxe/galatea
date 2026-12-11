@@ -6,12 +6,18 @@ open Galatea.App.Common.ResultWorkflow
 module internal GroupEditorActions =
     open ClientRequests
 
-    let private edit editor (panel: ClientPanel) =
-        { panel with
-            state = PanelPage.GroupEditor(GroupDetail.Edit editor)
-        }
+    let private update editor =
+        PanelRouter.update (fun panel ->
+            { panel with
+                state = PanelPage.GroupEditor(GroupDetail.Edit editor)
+            })
 
-    let private update editor = PanelRouter.update (edit editor)
+    let coordinator (managing: GroupManagement) =
+        Change.apply
+            (managing.snapshot.members
+             |> List.tryFind _.is_coordinator
+             |> Option.map _.session_id)
+            managing.coordinatorChange
 
     let private seed (state: ClientSnapshot) =
         let editor = GroupEditorModel.Empty(GroupEditorMode.Create GroupCreation.Empty)
@@ -117,6 +123,14 @@ module internal GroupEditorActions =
                 state
 
     let private actEditor action (editor: GroupEditorModel) panel state =
+        let stayEditor next = update next state, []
+
+        let stayManage managing =
+            stayEditor
+                { editor with
+                    mode = GroupEditorMode.Manage managing
+                }
+
         match action, editor.mode with
         | GroupAction.ListPresets, GroupEditorMode.Create _ -> presetRequest GroupPresetRequest.List state
         | GroupAction.GetPreset name, GroupEditorMode.Create _ -> namedPreset GroupPresetRequest.Get name state
@@ -142,7 +156,7 @@ module internal GroupEditorActions =
             match creation.selectedPreset with
             | Some preset when creation.confirmPresetDelete -> namedPreset GroupPresetRequest.Delete preset.name state
             | Some _ ->
-                update
+                stayEditor
                     { editor with
                         mode =
                             GroupEditorMode.Create
@@ -150,12 +164,9 @@ module internal GroupEditorActions =
                                     confirmPresetDelete = true
                                 }
                     }
-                    state,
-                []
             | None -> state, []
         | GroupAction.Save, _ -> save editor panel state
         | GroupAction.Add, _ ->
-
             let index = editor.nextDraft
 
             let fields =
@@ -169,7 +180,7 @@ module internal GroupEditorActions =
                     profiles = None
                 }
 
-            update (GroupEditorModel.seed fields next) state, []
+            stayEditor (GroupEditorModel.seed fields next)
         | GroupAction.SelectInline index, _ when List.contains index editor.drafts ->
             let selection =
                 if inlineSelected index editor then
@@ -177,18 +188,16 @@ module internal GroupEditorActions =
                 else
                     Some(GroupEditorSelection.Inline index)
 
-            update
+            stayEditor
                 { editor with
                     selection = selection
                     profiles = None
                 }
-                state,
-            []
         | GroupAction.ChooseDirectory index, _ when inlineSelected index editor ->
             PanelPickers.openSetting (FormField.Group(GroupField.Member(index, GroupMemberField.Workdir))) state
         | GroupAction.LoadProfiles index, _ when inlineSelected index editor ->
             match editor.profiles with
-            | Some _ -> update { editor with profiles = None } state, []
+            | Some _ -> stayEditor { editor with profiles = None }
             | None -> ClientState.listProfiles state
         | GroupAction.PrefillProfile(index, profile), _ when
             inlineSelected index editor
@@ -201,12 +210,20 @@ module internal GroupEditorActions =
                 (Request.Profile(id, ProfileRequest.Get(ProfileName.create profile)))
                 next
         | GroupAction.RemoveDraftMember index, _ when List.contains index editor.drafts ->
+            let fields =
+                editor.fields
+                |> Map.filter (fun field _ ->
+                    match field with
+                    | GroupField.Member(id, _) -> id <> index
+                    | _ -> true)
+
             let next =
                 { editor with
                     drafts = List.filter ((<>) index) editor.drafts
+                    fields = fields
                 }
 
-            let next =
+            stayEditor (
                 if inlineSelected index editor then
                     { next with
                         selection = None
@@ -214,20 +231,9 @@ module internal GroupEditorActions =
                     }
                 else
                     next
-
-            let removeFields (panel: ClientPanel) =
-                let editors =
-                    editor.fields
-                    |> Map.filter (fun field _ ->
-                        match field with
-                        | GroupField.Member(id, _) -> id <> index
-                        | _ -> true)
-
-                edit { next with fields = editors } panel
-
-            PanelRouter.update removeFields state, []
+            )
         | GroupAction.PickExisting None, _ when editor.selection = Some GroupEditorSelection.ExistingSessions ->
-            update { editor with selection = None } state, []
+            stayEditor { editor with selection = None }
         | GroupAction.PickExisting cursor, _ when cursor.IsNone || editor.candidates.Next = cursor ->
             update
                 { editor with
@@ -255,41 +261,30 @@ module internal GroupEditorActions =
                 else
                     editor.existing
 
-            update { editor with existing = existing } state, []
+            stayEditor { editor with existing = existing }
         | GroupAction.SelectMember id, GroupEditorMode.Manage managing when
             managing.snapshot.members |> List.exists (fun m -> m.session_id = id)
             ->
-            update
+            stayEditor
                 { editor with
                     selection = Some(GroupEditorSelection.Member id)
                 }
-                state,
-            []
         | GroupAction.ConfirmDelete, GroupEditorMode.Manage managing ->
             let group = managing.snapshot
 
             PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.ConfirmDelete(group.group_id, group.title))) state,
             []
         | GroupAction.ToggleCoordinator id, GroupEditorMode.Manage managing ->
-            let current =
-                Change.apply
-                    (managing.snapshot.members
-                     |> List.tryFind _.is_coordinator
-                     |> Option.map _.session_id)
-                    managing.coordinatorChange
+            let selected =
+                if coordinator managing = Some id then
+                    Change.Clear
+                else
+                    Change.Set id
 
-            let selected = if current = Some id then Change.Clear else Change.Set id
-
-            update
-                { editor with
-                    mode =
-                        GroupEditorMode.Manage
-                            { managing with
-                                coordinatorChange = selected
-                            }
+            stayManage
+                { managing with
+                    coordinatorChange = selected
                 }
-                state,
-            []
         | (GroupAction.RemoveMember id | GroupAction.ToggleMuted id), GroupEditorMode.Manage managing ->
             match
                 managing.snapshot.members
@@ -303,24 +298,14 @@ module internal GroupEditorActions =
                     | _, None -> Some(GroupMemberEdit.SetMuted(id, not member_.muted))
                     | _ -> None
 
-                update
-                    { editor with
-                        mode =
-                            GroupEditorMode.Manage
-                                { managing with
-                                    memberEdits = Map.change id change managing.memberEdits
-                                    coordinatorChange =
-                                        if
-                                            action = GroupAction.RemoveMember id
-                                            && managing.coordinatorChange = Change.Set id
-                                        then
-                                            Change.Keep
-                                        else
-                                            managing.coordinatorChange
-                                }
+                stayManage
+                    { managing with
+                        memberEdits = Map.change id change managing.memberEdits
+                        coordinatorChange =
+                            match action, managing.coordinatorChange with
+                            | GroupAction.RemoveMember _, Change.Set current when current = id -> Change.Keep
+                            | _, current -> current
                     }
-                    state,
-                []
             | None -> state, []
         | _ -> state, []
 

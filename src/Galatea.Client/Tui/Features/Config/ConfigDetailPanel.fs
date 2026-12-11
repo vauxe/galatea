@@ -30,7 +30,7 @@ module internal ConfigDetailPanel =
                 [
                     "Configured providers",
                     [
-                        for KeyValue(name, provider) in ConfigForms.providers settings.config do
+                        for KeyValue(name, provider) in SettingFields.providers settings.config do
                             let status =
                                 match settings.provider_readiness.TryFind name with
                                 | Some info -> (if info.credential_present then "✓ " else "! ") + info.status

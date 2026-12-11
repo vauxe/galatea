@@ -5,6 +5,8 @@ open Galatea.Terminal
 
 /// Pure focus policy. UiApp resolves the requested key or region against the next frame.
 module ClientNavigation =
+    open ClientSnapshot
+
     let private regionStart region (targets: FocusTarget list) =
         targets |> List.tryFind (FocusTarget.isRegionStart region)
 
@@ -30,39 +32,28 @@ module ClientNavigation =
         let key = focus.key |> Option.defaultValue ""
         let region = focus.region.key
 
-        { state with
-            interaction =
-                { state.interaction with
-                    terminal =
-                        { terminal with
-                            FocusedKey = key
-                            FocusedRegion = region
-                            View =
-                                if preserveScroll || (key = terminal.FocusedKey && region = terminal.FocusedRegion) then
-                                    terminal.View
-                                else
-                                    terminal.View.ClearManualScrolls()
-                            // No position from the previous frame should select a new control.
-                            FocusedBounds = { Rect.Empty with X = -1; Y = -1 }
-                        }
-                }
-        }
+        let terminal =
+            { terminal with
+                FocusedKey = key
+                FocusedRegion = region
+                View =
+                    if preserveScroll || (key = terminal.FocusedKey && region = terminal.FocusedRegion) then
+                        terminal.View
+                    else
+                        terminal.View.ClearManualScrolls()
+                // No position from the previous frame should select a new control.
+                FocusedBounds = { Rect.Empty with X = -1; Y = -1 }
+            }
+
+        withInteraction (fun interaction -> { interaction with terminal = terminal }) state
 
     let private requestFocus = setFocus false
 
     let private region name state =
         requestFocus { key = None; region = name } state
 
-    let private clearOrigin state =
-        { state with
-            interaction =
-                { state.interaction with
-                    focusReturns =
-                        { state.interaction.focusReturns with
-                            surface = None
-                        }
-                }
-        }
+    let private clearOrigin =
+        withFocusReturns (fun returns -> { returns with surface = None })
 
     let private panelFocus key =
         requestFocus
@@ -120,17 +111,9 @@ module ClientNavigation =
                             region = FocusRegion.Composer
                         }
 
-                requestFocus
-                    focus
-                    { next with
-                        interaction =
-                            { next.interaction with
-                                focusReturns =
-                                    { next.interaction.focusReturns with
-                                        omni = None
-                                    }
-                            }
-                    }
+                next
+                |> withFocusReturns (fun returns -> { returns with omni = None })
+                |> requestFocus focus
             | FocusIntent.Unchanged -> next
 
         let result =
@@ -166,12 +149,7 @@ module ClientNavigation =
                 region FocusRegion.Composer result
             | _ -> result
 
-        { result with
-            interaction =
-                { result.interaction with
-                    focusIntent = FocusIntent.Unchanged
-                }
-        }
+        withFocusIntent FocusIntent.Unchanged result
 
     /// Resolve an unavailable key within its region, then return to the composer.
     let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =

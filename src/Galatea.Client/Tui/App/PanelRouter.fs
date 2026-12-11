@@ -13,6 +13,8 @@ type PanelOutcome =
     | ChoicePicker of ChoiceOutcome
 
 module internal PanelRouter =
+    open ClientSnapshot
+
     let update transform (state: ClientSnapshot) =
         match state.panel with
         | Some panel ->
@@ -31,16 +33,14 @@ module internal PanelRouter =
 
     let attention text = notify (PanelNotice.Attention text)
 
-    let private setView view (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    terminal =
-                        { state.interaction.terminal with
-                            View = view
-                        }
-                }
-        }
+    let private setView view =
+        withInteraction (fun interaction ->
+            { interaction with
+                terminal =
+                    { interaction.terminal with
+                        View = view
+                    }
+            })
 
     let tryCreate kind title =
         match kind with
@@ -76,12 +76,7 @@ module internal PanelRouter =
             let key = ReaderKey.Conversation panel.owner
             let reader = (state.interaction.reader key).RestoreScroll origin
 
-            { state with
-                interaction =
-                    { state.interaction with
-                        readers = state.interaction.readers.Add(key, reader)
-                    }
-            }
+            setReader key reader state
         | _ -> state
 
     let matchesRequest (pending: PendingRequest) (panel: ClientPanel) =
@@ -146,11 +141,8 @@ module internal PanelRouter =
 
         { next with
             panelStack = PanelStack.show ({ panel with view = UiViewState.Empty }, state.coveredPanels)
-            interaction =
-                { next.interaction with
-                    focusIntent = FocusIntent.PanelOpened
-                }
         }
+        |> withFocusIntent FocusIntent.PanelOpened
 
     let cover (state: ClientSnapshot) =
         let next, covered = deactivate state
@@ -186,14 +178,18 @@ module internal PanelRouter =
         let view =
             state.interaction.terminal.View.Prune(fun key -> PanelKeyScope.tryOwner key |> Option.forall live.Contains)
 
-        let next = setView view state
+        let terminal =
+            { state.interaction.terminal with
+                View = view
+            }
 
-        { next with
-            interaction =
-                { next.interaction with
+        withInteraction
+            (fun interaction ->
+                { interaction with
                     readers = readers
-                }
-        }
+                    terminal = terminal
+                })
+            state
 
     let restoreReaders (previous: ClientSnapshot) (state: ClientSnapshot) =
         let readers =
@@ -203,12 +199,7 @@ module internal PanelRouter =
                 | ReaderKey.Panel _ -> readers.Add(key, reader)
                 | _ -> readers)
 
-        { state with
-            interaction =
-                { state.interaction with
-                    readers = readers
-                }
-        }
+        withInteraction (fun interaction -> { interaction with readers = readers }) state
         |> evictClosed
 
     let private returnFocus (state: ClientSnapshot) =
@@ -231,31 +222,27 @@ module internal PanelRouter =
                         panelStack = PanelStack.create None rest
                     }
 
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent =
-                            match focus.key with
-                            | Some key when
-                                focus.region = FocusRegion.Panel
-                                && PanelKeyScope.tryOwner key = Some panel.scope
-                                ->
-                                FocusIntent.Return(focus, true)
-                            | _ -> FocusIntent.PanelOpened
-                    }
-            }
-            |> evictClosed
+            let intent =
+                match focus.key with
+                | Some key when
+                    focus.region = FocusRegion.Panel
+                    && PanelKeyScope.tryOwner key = Some panel.scope
+                    ->
+                    FocusIntent.Return(focus, true)
+                | _ -> FocusIntent.PanelOpened
+
+            next |> withFocusIntent intent |> evictClosed
         | [] ->
-            { next with
-                interaction =
-                    { next.interaction with
+            withInteraction
+                (fun interaction ->
+                    { interaction with
                         focusIntent = FocusIntent.Return(returnFocus state, false)
                         focusReturns =
-                            { next.interaction.focusReturns with
+                            { interaction.focusReturns with
                                 surface = None
                             }
-                    }
-            }
+                    })
+                next
             |> evictClosed
 
     let showConversation (state: ClientSnapshot) =
@@ -265,21 +252,25 @@ module internal PanelRouter =
 
         let next, _ = deactivate state
 
+        let intent =
+            match next.interaction.focusIntent with
+            | FocusIntent.Composer -> FocusIntent.Composer
+            | _ when state.panel.IsSome || not state.coveredPanels.IsEmpty ->
+                FocusIntent.Return(returnFocus state, false)
+            | intent -> intent
+
+        let returns =
+            { next.interaction.focusReturns with
+                surface = None
+                search = None
+            }
+
         { next with
             panelStack = PanelStack.empty
             interaction =
                 { next.interaction with
-                    focusIntent =
-                        match next.interaction.focusIntent with
-                        | FocusIntent.Composer -> FocusIntent.Composer
-                        | _ when state.panel.IsSome || not state.coveredPanels.IsEmpty ->
-                            FocusIntent.Return(returnFocus state, false)
-                        | intent -> intent
-                    focusReturns =
-                        { next.interaction.focusReturns with
-                            surface = None
-                            search = None
-                        }
+                    focusIntent = intent
+                    focusReturns = returns
                 }
         }
         |> evictClosed
@@ -305,15 +296,7 @@ module internal PanelRouter =
                 let origin =
                     state.interaction.focusReturns.omni |> Option.defaultValue state.focusOrigin
 
-                { next with
-                    interaction =
-                        { next.interaction with
-                            focusReturns =
-                                { next.interaction.focusReturns with
-                                    surface = Some origin
-                                }
-                        }
-                }
+                withFocusReturns (fun returns -> { returns with surface = Some origin }) next
             else
                 next
 
@@ -388,22 +371,16 @@ module internal PanelRouter =
                     panel)
             state
 
+    let private panelFocus (request: PanelFocusRequest) =
+        {
+            key = Some(request.scope.key request.local)
+            region = FocusRegion.Panel
+        }
+
     let applyFocus outcome (state: ClientSnapshot) =
         match outcome with
         | PanelOutcome.Focus request when state.panel |> Option.exists (fun panel -> panel.scope = request.scope.id) ->
-            { state with
-                interaction =
-                    { state.interaction with
-                        focusIntent =
-                            FocusIntent.Return(
-                                {
-                                    key = Some(request.scope.key request.local)
-                                    region = FocusRegion.Panel
-                                },
-                                false
-                            )
-                    }
-            }
+            withFocusIntent (FocusIntent.Return(panelFocus request, false)) state
         | _ -> state
 
     let focusOutcome local (panel: ClientPanel) =
@@ -431,12 +408,7 @@ module internal PanelRouter =
             state.coveredPanels
             |> List.map (fun (panel, focus) ->
                 match update panel with
-                | updated, PanelOutcome.Focus request ->
-                    updated,
-                    {
-                        key = Some(request.scope.key request.local)
-                        region = FocusRegion.Panel
-                    }
+                | updated, PanelOutcome.Focus request -> updated, panelFocus request
                 | updated, _ -> updated, focus)
 
         let next =
@@ -491,10 +463,7 @@ module internal PanelRouter =
         | Some panel when panel.scope = scope ->
             let page, outcome = updatePage message panel.state
 
-            let next =
-                { state with
-                    panelStack = PanelStack.show ({ panel with state = page }, state.coveredPanels)
-                }
+            let next = update (fun panel -> { panel with state = page }) state
 
             let next =
                 match panel.state, page, activeRequest next panel with

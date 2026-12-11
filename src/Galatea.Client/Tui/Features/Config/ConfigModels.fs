@@ -5,6 +5,34 @@ open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Terminal
 
+module internal SettingFields =
+    let providers (config: ConfigDto) = defaultArg config.providers Map.empty
+
+    let configuredProviders (settings: SettingsSnapshot option) =
+        settings
+        |> Option.map (fun snapshot -> providers snapshot.config)
+        |> Option.defaultValue Map.empty
+
+    let providerChoices = configuredProviders >> Map.keys >> Seq.toList
+
+    let providerModels (settings: SettingsSnapshot option) name =
+        settings
+        |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
+        |> Option.defaultValue []
+
+    let modelChoicesFor provider settings =
+        match provider with
+        | Some name -> providerModels settings name
+        | None ->
+            settings
+            |> Option.map (fun snapshot ->
+                snapshot.provider_models
+                |> Map.values
+                |> Seq.concat
+                |> Seq.distinct
+                |> Seq.toList)
+            |> Option.defaultValue []
+
 [<RequireQualifiedAccess>]
 type ModelPickerAction =
     | StepEffort of int
@@ -140,19 +168,12 @@ module internal ModelPickerModel =
             provider, (if provider = activeProvider then activeModel else None)
         | None, Some ModelSelection.Advanced -> None, None
         | None, None when activeModel.IsNone ->
-            let first =
-                settings
-                |> Option.bind _.config.providers
-                |> Option.bind (Map.keys >> Seq.tryHead)
+            let first = settings |> SettingFields.configuredProviders |> Map.keys |> Seq.tryHead
 
             let provider = first |> Option.orElse activeProvider
 
             let slug =
-                provider
-                |> Option.bind (fun name ->
-                    settings
-                    |> Option.bind (fun settings -> settings.provider_models.TryFind name)
-                    |> Option.bind List.tryHead)
+                provider |> Option.bind (SettingFields.providerModels settings >> List.tryHead)
 
             provider, slug
         | None, None -> activeProvider, activeModel
@@ -160,10 +181,7 @@ module internal ModelPickerModel =
     let discoveryProvider settings activeProvider activeModel model =
         highlighted settings activeProvider activeModel model
         |> fst
-        |> Option.filter (fun provider ->
-            settings
-            |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
-            |> Option.exists (Map.containsKey provider))
+        |> Option.filter (SettingFields.configuredProviders settings).ContainsKey
         |> Option.map Some
 
     let accept provider outcome currentProvider currentModel (model: ModelPickerModel) =

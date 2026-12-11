@@ -5,6 +5,8 @@ open Galatea.Avatar
 open Galatea.Terminal
 
 module internal Stage =
+    open ClientSnapshot
+
     let private safe = OmniPalette.safe
     let private bindAction = TerminalKeys.bindAction
 
@@ -28,18 +30,12 @@ module internal Stage =
         let available =
             state.preferences.avatar.IsSome || (DirectorInput.resolveCompanion state).IsSome
 
+        let setAvatar avatar =
+            withInteraction (fun interaction -> { interaction with avatar = avatar }) state
+
         match state.interaction.avatar, available with
-        | None, true ->
-            { state with
-                interaction =
-                    { state.interaction with
-                        avatar = Some AvatarInteraction.initial
-                    }
-            }
-        | Some avatar, false when not avatar.uiHidden ->
-            { state with
-                interaction = { state.interaction with avatar = None }
-            }
+        | None, true -> setAvatar (Some AvatarInteraction.initial)
+        | Some avatar, false when not avatar.uiHidden -> setAvatar None
         | _ -> state
 
     let update action (state: ClientSnapshot) =
@@ -48,22 +44,23 @@ module internal Stage =
             let avatar =
                 state.interaction.avatar |> Option.map (AvatarInteraction.update action)
 
-            let hidden = avatar |> Option.exists _.uiHidden
+            let isHidden = avatar |> Option.exists _.uiHidden
 
             let intent =
-                if hidden <> (state.interaction.avatar |> Option.exists _.uiHidden) then
+                if isHidden <> hidden state then
                     FocusIntent.Unchanged
                 else
                     state.interaction.focusIntent
 
-            { state with
-                interaction =
-                    { state.interaction with
+            let next =
+                state
+                |> withInteraction (fun interaction ->
+                    { interaction with
                         avatar = avatar
                         focusIntent = intent
-                    }
-            },
-            []
+                    })
+
+            next, []
         | ClientAction.PanAvatar(width, height, dx, dy) ->
             state,
             [
@@ -79,16 +76,15 @@ module internal Stage =
         let wasHidden = hidden before
         let isHidden = hidden next
 
-        let rememberOverlayFocus focus (snapshot: ClientSnapshot) =
-            { snapshot with
-                interaction =
-                    { snapshot.interaction with
-                        focusReturns =
-                            { snapshot.interaction.focusReturns with
-                                avatarOverlay = focus
-                            }
-                    }
-            }
+        let rememberOverlayFocus focus =
+            withFocusReturns (fun returns -> { returns with avatarOverlay = focus })
+
+        let avatarFocus =
+            Some
+                {
+                    key = None
+                    region = FocusRegion.Avatar
+                }
 
         let next, focus =
             match isHidden, wasHidden with
@@ -99,22 +95,12 @@ module internal Stage =
                     else
                         before.focusOrigin
 
-                rememberOverlayFocus (Some focus) result,
-                Some
-                    {
-                        key = None
-                        region = FocusRegion.Avatar
-                    }
+                rememberOverlayFocus (Some focus) result, avatarFocus
             | true, true ->
                 if result.focusOrigin.region = FocusRegion.Avatar then
                     result, None
                 else
-                    rememberOverlayFocus (Some(result.focusOrigin)) result,
-                    Some
-                        {
-                            key = None
-                            region = FocusRegion.Avatar
-                        }
+                    rememberOverlayFocus (Some result.focusOrigin) result, avatarFocus
             | false, true ->
                 let result = rememberOverlayFocus None result
 

@@ -1644,6 +1644,30 @@ type ClientSnapshot =
             region = FocusRegion.ofKey this.interaction.terminal.FocusedRegion
         }
 
+module internal ClientSnapshot =
+    let withInteraction change (state: ClientSnapshot) =
+        { state with
+            interaction = change state.interaction
+        }
+
+    let withFocusIntent intent =
+        withInteraction (fun interaction ->
+            { interaction with
+                focusIntent = intent
+            })
+
+    let withFocusReturns change =
+        withInteraction (fun interaction ->
+            { interaction with
+                focusReturns = change interaction.focusReturns
+            })
+
+    let setReader key reader =
+        withInteraction (fun interaction ->
+            { interaction with
+                readers = interaction.readers.Add(key, reader)
+            })
+
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
 type ClientEvent =

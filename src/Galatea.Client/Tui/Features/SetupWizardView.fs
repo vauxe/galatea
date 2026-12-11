@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open Galatea.App.Common
 open Galatea.App.Common.ChatGptLocal
 open Galatea.Avatar
+open Galatea.Protocol
 open Galatea.Terminal
 open SetupWizard
 
@@ -32,6 +33,15 @@ module internal SetupWizardView =
         | Landscape(_, width) -> Some(width, rows)
         | Portrait height -> Some(columns, height)
         | _ -> None
+
+    let private onKey dispatch (bindings: Bindings) key message =
+        bindings.Bind(KeyPress.Of key, fun () -> dispatch message)
+
+    let private span tone text = Ui.span text (color tone)
+    let private spanLine wrap spans = Ui.spans wrap [ spans ]
+
+    let private scroll key rows element =
+        Ui.scroll element |> Ui.key key |> Ui.fixedHeight rows
 
     let private entryInput key (palette: TerminalPalette) dispatch field (value: TextEditor) placeholder masked =
         let value = if masked then value.WithoutUndo() else value
@@ -179,8 +189,9 @@ module internal SetupWizardView =
                                     yield
                                         button key dispatch "region" title Msg.ToggleRegion
                                         |> Ui.bind (fun bindings ->
-                                            for key in [ "Left"; "Right" ] do
-                                                bindings.Bind(key, fun () -> dispatch Msg.ToggleRegion))
+                                            let bind = onKey dispatch bindings
+                                            bind Key.Left Msg.ToggleRegion
+                                            bind Key.Right Msg.ToggleRegion)
                                 | _ -> ()
                                 yield
                                     button
@@ -210,7 +221,9 @@ module internal SetupWizardView =
                 if state.loading.IsNone then
                     for reason in Option.toList state.baselineError do
                         yield coloredNote palette.Attention reason
-            | Some settings ->
+            | Some(settings: SettingsSnapshot) ->
+                let providers = SettingFields.providers settings.config
+
                 let saved, presets =
                     providerChoices (Some settings)
                     |> List.partition (function
@@ -224,8 +237,7 @@ module internal SetupWizardView =
                             match settings.provider_readiness.TryFind name with
                             | Some status when status.credential_present -> "✓ ready", ListRangeStyle.Accent
                             | Some _ when
-                                settings.config.providers
-                                |> Option.bind (Map.tryFind name)
+                                providers.TryFind name
                                 |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt)
                                 ->
                                 "! sign in", ListRangeStyle.Attention
@@ -277,17 +289,15 @@ module internal SetupWizardView =
         | ApiKey(provider, credential) ->
             let saved label value ready missing replace =
                 [
-                    Ui.spans
+                    spanLine
                         Wrap
                         [
-                            [
-                                TerminalTheme.fieldLabelSpan palette label
-                                Ui.span value (color palette.Foreground)
-                                if ready then
-                                    Ui.span "   ✓ ready" (color palette.Accent)
-                                else
-                                    Ui.span missing (color palette.Attention)
-                            ]
+                            TerminalTheme.fieldLabelSpan palette label
+                            span palette.Foreground value
+                            if ready then
+                                span palette.Accent "   ✓ ready"
+                            else
+                                span palette.Attention missing
                         ]
                     switch "paste" replace CredentialChoice.Paste
                 ]
@@ -310,7 +320,7 @@ module internal SetupWizardView =
         | ChatGpt(_, Checking _) -> [ coloredNote palette.Muted "● ChatGPT · Checking saved sign-in…" ]
         | ChatGpt(_, SigningIn(_, _, prompt, cancelling)) ->
             let label text =
-                Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan palette text ] ] |> Ui.noSelect
+                spanLine Wrap [ TerminalTheme.fieldLabelSpan palette text ] |> Ui.noSelect
 
             let copyable text =
                 Ui.bind (fun bindings -> bindings.DoubleClick <- Some(fun _ -> dispatch (Msg.CopyFrameText text)))
@@ -337,7 +347,7 @@ module internal SetupWizardView =
                             Link = prompt.url
                         }
 
-                    Ui.spans Wrap [ [ Ui.span prompt.url link ] ] |> copyable prompt.url
+                    spanLine Wrap [ Ui.span prompt.url link ] |> copyable prompt.url
                     coloredNote palette.Muted "Expires in 5 minutes." |> Ui.noSelect
             ]
         | ChatGpt(_, Registered status) ->
@@ -382,18 +392,16 @@ module internal SetupWizardView =
         let providerWidth =
             min (TextWidth.measure provider) (max (available / 2) (available - TextWidth.measure credential))
 
-        Ui.spans
+        spanLine
             Clip
             [
-                [
-                    Ui.span "◆ " (color palette.Accent)
-                    TerminalTheme.fieldLabelSpan palette providerLabel
-                    Ui.span (ClientChrome.abbreviate providerWidth provider) (color palette.Foreground)
-                    Ui.span " · " (color palette.Hairline)
-                    TerminalTheme.fieldLabelSpan palette credentialLabel
-                    Ui.span (ClientChrome.abbreviate (available - providerWidth) credential) (color palette.Foreground)
-                    Ui.span warning (color palette.Attention)
-                ]
+                span palette.Accent "◆ "
+                TerminalTheme.fieldLabelSpan palette providerLabel
+                span palette.Foreground (ClientChrome.abbreviate providerWidth provider)
+                span palette.Hairline " · "
+                TerminalTheme.fieldLabelSpan palette credentialLabel
+                span palette.Foreground (ClientChrome.abbreviate (available - providerWidth) credential)
+                span palette.Attention warning
             ]
 
     let private modelBody
@@ -494,8 +502,7 @@ module internal SetupWizardView =
                         ("Reasoning ‹ " + value + " ›")
                         value
                         (Msg.CycleReasoning >> dispatch)
-                    |> Ui.bind (fun bindings ->
-                        bindings.Bind(KeyPress.Of Key.Space, fun () -> dispatch (Msg.CycleReasoning 1)))
+                    |> Ui.bind (fun bindings -> onKey dispatch bindings Key.Space (Msg.CycleReasoning 1))
                 | ReasoningSupport.Unknown, Some value ->
                     coloredNote palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
                 | _ -> Ui.empty
@@ -532,10 +539,7 @@ module internal SetupWizardView =
 
             let status =
                 if statusHeight > statusRows then
-                    Ui.scroll status
-                    |> Ui.key (key "model-status")
-                    |> Ui.focusable
-                    |> Ui.fixedHeight statusRows
+                    scroll (key "model-status") statusRows status |> Ui.focusable
                 else
                     status |> Ui.fixedHeight statusRows
 
@@ -545,18 +549,19 @@ module internal SetupWizardView =
             let editor =
                 input
                 |> Ui.bind (fun bindings ->
-                    bindings.Bind(KeyPress.Of Key.Up, fun () -> dispatch (Msg.MoveModel -1))
-                    bindings.Bind(KeyPress.Of Key.Down, fun () -> dispatch (Msg.MoveModel 1))
-                    bindings.Bind(KeyPress.Of Key.PageUp, fun () -> dispatch (Msg.MoveModel -page))
-                    bindings.Bind(KeyPress.Of Key.PageDown, fun () -> dispatch (Msg.MoveModel page))
+                    let bind = onKey dispatch bindings
+                    bind Key.Up (Msg.MoveModel -1)
+                    bind Key.Down (Msg.MoveModel 1)
+                    bind Key.PageUp (Msg.MoveModel -page)
+                    bind Key.PageDown (Msg.MoveModel page)
 
                     if form.query.Text = "" then
                         TerminalKeys.bindAction bindings KeyActionId.SpaceBack (fun () -> dispatch Msg.Back)
 
                         match support with
                         | ReasoningSupport.Supported _ ->
-                            bindings.Bind(KeyPress.Of Key.Left, fun () -> dispatch (Msg.CycleReasoning -1))
-                            bindings.Bind(KeyPress.Of Key.Right, fun () -> dispatch (Msg.CycleReasoning 1))
+                            bind Key.Left (Msg.CycleReasoning -1)
+                            bind Key.Right (Msg.CycleReasoning 1)
                         | _ -> ())
                 |> entryFrame palette label
 
@@ -618,9 +623,7 @@ module internal SetupWizardView =
             | Provider {
                            choice = ProviderChoice.Existing name
                        } ->
-                (baseline data state)
-                |> Option.bind _.config.providers
-                |> Option.bind (Map.tryFind name)
+                (SettingFields.configuredProviders (baseline data state)).TryFind name
                 |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt)
             | Credential(ChatGpt _)
             | Model { credential = ChatGpt _ } -> true
@@ -653,7 +656,7 @@ module internal SetupWizardView =
                 let number = index + 1
 
                 if index > 0 then
-                    yield Ui.span connector (color palette.Hairline)
+                    yield span palette.Hairline connector
 
                 let marker, style =
                     if number = step then "◆", bold palette.Accent
@@ -668,8 +671,7 @@ module internal SetupWizardView =
 
                 yield Ui.span $"%s{marker} %d{number}%s{title}" style
         ]
-        |> List.singleton
-        |> Ui.spans Clip
+        |> spanLine Clip
 
     let private credentialDialogue =
         function
@@ -697,10 +699,13 @@ module internal SetupWizardView =
         let innerWidth = width - 4
 
         let primary = primary key palette dispatch
-        let keybar width full short = keybar width full short "Enter · Esc"
+        let button = button key dispatch
+
+        let keybar full short =
+            keybar innerWidth full short "Enter · Esc"
 
         let back =
-            button key dispatch "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
+            button "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
 
         let dialogue, keys, actions =
             match state.step with
@@ -720,7 +725,7 @@ module internal SetupWizardView =
                      let short =
                          "↑↓ · Tab · Enter · Esc " + backKey + (if canGoBack then " · ^C exit" else "")
 
-                     keybar innerWidth ("↑↓ select · Tab fields · Enter continue · Esc " + backKey) short),
+                     keybar ("↑↓ select · Tab fields · Enter continue · Esc " + backKey) short),
                 [
                     if state.loading.IsNone then
                         yield primary "advance" (if settings.IsSome then "Continue" else "Retry") Msg.Advance
@@ -733,22 +738,19 @@ module internal SetupWizardView =
                     | ChatGpt(_, Checking _) -> "Esc back · Ctrl+C exit", [ back ]
                     | ChatGpt(_, SigningIn(_, _, _, true)) -> "", []
                     | ChatGpt(_, SigningIn _) ->
-                        keybar innerWidth "Select text to copy · Esc cancel" "Esc cancel",
-                        [ button key dispatch "cancel-login" "Cancel sign-in" Msg.CancelLogin ]
+                        keybar "Select text to copy · Esc cancel" "Esc cancel",
+                        [ button "cancel-login" "Cancel sign-in" Msg.CancelLogin ]
                     | _ ->
                         let label, secondary =
                             match credential with
                             | ChatGpt(_, Registered { state = LocalState.ConsentRequired }) -> "Allow plan access", back
                             | ChatGpt(_, Registered status) when not (ready status) -> "Sign in with ChatGPT", back
                             | ChatGpt _ when state.mode = ManageChatGpt ->
-                                "Done", button key dispatch "choose-model" "Choose model…" Msg.ChooseChatGptModel
+                                "Done", button "choose-model" "Choose model…" Msg.ChooseChatGptModel
                             | ApiKey(_, Stored(_, false)) -> "Continue anyway", back
                             | _ -> "Continue", back
 
-                        keybar
-                            innerWidth
-                            "Enter continue · Tab switch · Esc back · Ctrl+C exit"
-                            "Enter · Tab · Esc back · ^C exit",
+                        keybar "Enter continue · Tab switch · Esc back · Ctrl+C exit" "Enter · Tab · Esc back · ^C exit",
                         [ primary "advance" label Msg.Advance; secondary ]
 
                 credentialDialogue credential, keys, actions
@@ -760,16 +762,12 @@ module internal SetupWizardView =
                         match reasoning data state form with
                         | ReasoningSupport.Supported _ when form.query.Text = "" ->
                             keybar
-                                innerWidth
                                 "↑↓ select · ←→ effort · Tab · Enter save · Esc back"
                                 "↑↓ · ←→ effort · Tab · Enter · Esc"
                         | _ ->
                             let esc = if form.query.Text = "" then "Esc back" else "Esc clear"
 
-                            keybar
-                                innerWidth
-                                ("↑↓ select · Tab switch · Enter save · " + esc)
-                                ("↑↓ · Tab · Enter · " + esc)
+                            keybar ("↑↓ select · Tab switch · Enter save · " + esc) ("↑↓ · Tab · Enter · " + esc)
                     else
                         let refresh =
                             if (discoverySource form.credential).IsSome then
@@ -777,18 +775,19 @@ module internal SetupWizardView =
                             else
                                 ""
 
-                        keybar innerWidth ("Enter save · Tab switch · " + refresh + "Esc back") "Enter · Tab · Esc back"
+                        keybar ("Enter save · Tab switch · " + refresh + "Esc back") "Enter · Tab · Esc back"
 
                 "Choose a default model.", keys, [ primary "advance" "Save & launch" Msg.Advance; back ]
             | Companion _ -> "", "", []
 
         let step = stepNumber state
 
-        let hint element =
+        let signingIn =
             match state.step with
-            | Credential(ChatGpt(_, SigningIn _)) -> Ui.noSelect element
-            | _ -> element
+            | Credential(ChatGpt(_, SigningIn _)) -> true
+            | _ -> false
 
+        let hint = if signingIn then Ui.noSelect else id
         let feedback = Option.map (feedback palette) state.feedback
 
         let editingModel =
@@ -819,33 +818,18 @@ module internal SetupWizardView =
                     if UiMeasure.height message innerWidth <= maxRows then
                         message
                     else
-                        Ui.scroll message
-                        |> Ui.key (key "feedback")
-                        |> Ui.focusable
-                        |> Ui.fixedHeight maxRows
+                        scroll (key "feedback") maxRows message |> Ui.focusable
 
                 Ui.vertical [ banner |> hint; navigation ]
 
         let chromeRows = 3 + UiMeasure.height footer innerWidth
         let maxScrollRows = availableRows - chromeRows
 
-        let headerElements =
-            [
-                yield
-                    Ui.spans
-                        Wrap
-                        [
-                            [
-                                Ui.span "▐ " (color palette.SecondaryAccent)
-                                Ui.span dialogue (color palette.Foreground)
-                            ]
-                        ]
-                    |> hint
-            ]
+        let header =
+            spanLine Wrap [ span palette.SecondaryAccent "▐ "; span palette.Foreground dialogue ]
+            |> hint
 
-        let headerRows =
-            headerElements
-            |> List.sumBy (fun element -> UiMeasure.height element innerWidth)
+        let headerRows = UiMeasure.height header innerWidth
 
         let body =
             match state.step with
@@ -855,7 +839,7 @@ module internal SetupWizardView =
                 modelBody key data innerWidth (maxScrollRows - headerRows) palette dispatch feedback state form
             | Companion _ -> []
 
-        let elements = headerElements @ body
+        let elements = header :: body
 
         // Size content-height lists here. The model list already uses the same height as its paging bindings.
         let controlRows =
@@ -880,14 +864,12 @@ module internal SetupWizardView =
         let cardHeight = chromeRows + scrollRows
 
         let body =
-            let scroll =
-                Ui.scroll bodyContent
-                |> Ui.key (key $"body-%d{step}")
-                |> Ui.fixedHeight scrollRows
+            let scroll = scroll (key $"body-%d{step}") scrollRows bodyContent
 
-            match state.step with
-            | Credential(ChatGpt(_, SigningIn _)) when bodyHeight > scrollRows -> Ui.focusable scroll
-            | _ -> scroll
+            if signingIn && bodyHeight > scrollRows then
+                Ui.focusable scroll
+            else
+                scroll
 
         let element =
             Ui.vertical
@@ -911,8 +893,9 @@ module internal SetupWizardView =
             |> Ui.bind (fun bindings ->
                 match state.step with
                 | Model form when form.save = Editing && (discoverySource form.credential).IsSome ->
-                    bindings.Bind("Ctrl+R", fun () -> dispatch Msg.RefreshModels)
-                    bindings.Bind("r", fun () -> dispatch Msg.RefreshModels)
+                    let refresh () = dispatch Msg.RefreshModels
+                    bindings.Bind("Ctrl+R", refresh)
+                    bindings.Bind("r", refresh)
                 | _ -> ())
 
         element, cardHeight

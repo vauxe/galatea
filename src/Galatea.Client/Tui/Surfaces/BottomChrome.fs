@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Text
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.Terminal
@@ -32,6 +31,8 @@ type ComposerFooter =
 
 module BottomChrome =
     let private singleLine = ClientChrome.singleLine
+    let private fg = TerminalTheme.foreground
+    let private span color text = Ui.span text (fg color)
 
     let internal horizonSegments (palette: TerminalPalette) columns (pulseFrame: int) (state: ClientSnapshot) =
         let columns = max 0 columns
@@ -39,38 +40,34 @@ module BottomChrome =
         let conversation = ClientState.conversation state
         let session = ClientState.selectedSession state
 
-        let ratioOpt =
+        let contextUsage =
             session
             |> Option.bind (fun value ->
                 match value.context.estimated_tokens with
-                | Some estimated when value.context.window_tokens > 0L ->
-                    Some(Math.Clamp(float estimated / float value.context.window_tokens, 0.0, 1.0))
+                | Some estimated when value.context.window_tokens > 0L -> Some(estimated, value.context.window_tokens)
                 | _ -> None)
 
-        let secondary = TerminalTheme.foreground palette.Muted
-        let accent = TerminalTheme.foreground palette.Accent
-        let attention = TerminalTheme.foreground palette.Attention
+        let ratioOpt =
+            contextUsage
+            |> Option.map (fun (estimated, window) -> Math.Clamp(float estimated / float window, 0.0, 1.0))
+
+        let secondary = fg palette.Muted
+        let accent = fg palette.Accent
+        let attention = fg palette.Attention
 
         let gaugeStyle =
             match ratioOpt with
-            | Some r when r >= 0.95 -> TerminalTheme.foreground palette.GaugeError
-            | Some r when r >= 0.85 -> TerminalTheme.foreground palette.GaugeWarning
-            | Some _ -> TerminalTheme.foreground palette.Gauge
+            | Some r when r >= 0.95 -> fg palette.GaugeError
+            | Some r when r >= 0.85 -> fg palette.GaugeWarning
+            | Some _ -> fg palette.Gauge
             | _ -> secondary
 
         let pctText = ratioOpt |> Option.map (fun r -> $"{(r * 100.0):F0}%%")
 
         let contextTokens =
-            session
-            |> Option.bind (fun value ->
-                match value.context.estimated_tokens with
-                | Some estimated when value.context.window_tokens > 0L ->
-                    Some(
-                        ClientChrome.formatTokens estimated
-                        + "/"
-                        + ClientChrome.formatTokens value.context.window_tokens
-                    )
-                | _ -> None)
+            contextUsage
+            |> Option.map (fun (estimated, window) ->
+                ClientChrome.formatTokens estimated + "/" + ClientChrome.formatTokens window)
 
         let chargedTokens =
             session
@@ -213,7 +210,7 @@ module BottomChrome =
 
                     if budget >= 8 || TextWidth.measure text <= budget then
                         let label = ClientChrome.abbreviate budget text
-                        let part = TerminalTheme.foreground palette.Foreground, label, None
+                        let part = fg palette.Foreground, label, None
                         ordered @ [ part ], width + overhead + TextWidth.measure label
                     else
                         ordered, width
@@ -237,48 +234,32 @@ module BottomChrome =
             match landmark with
             | Some label when columns - suffixWidth >= 8 ->
                 let label = " " + ClientChrome.abbreviate (columns - suffixWidth - 2) label + " "
-                [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
+                [ Ui.span label accent ], TextWidth.measure label
             | _ -> [], 0
 
         let trackWidth = max 0 (columns - prefixWidth - suffixWidth)
 
         let trackSpans =
-            if trackWidth >= 4 then
-                let emptyChar = '─'
-
+            // The window is the input budget before automatic compaction, so a full track means compaction.
+            let filled =
                 match ratioOpt with
-                | None ->
-                    [
-                        Ui.decoration (String(emptyChar, trackWidth)) (TerminalTheme.foreground palette.ComposerBorder)
-                    ]
-                | Some r ->
-                    let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
-                    let fillChar = "▰"
+                | Some ratio when trackWidth >= 4 ->
+                    Math.Clamp(int (Math.Round(ratio * float trackWidth)), 0, trackWidth)
+                | _ -> 0
 
-                    // The window is the input budget before automatic compaction, so a full track means compaction.
-                    let acc = ResizeArray<Color * StringBuilder>()
+            let filledText = String('▰', filled)
+            let emptyText = String('─', trackWidth - filled)
+            let border = fg palette.ComposerBorder
 
-                    let appendCell color (glyph: string) =
-                        if acc.Count > 0 && fst acc[acc.Count - 1] = color then
-                            (snd acc[acc.Count - 1]).Append(glyph) |> ignore
-                        else
-                            acc.Add(color, StringBuilder(glyph))
-
-                    for idx = 0 to trackWidth - 1 do
-                        if idx < filled then
-                            appendCell gaugeStyle.Foreground fillChar
-                        else
-                            appendCell palette.ComposerBorder (string<char> emptyChar)
-
-                    acc
-                    |> Seq.map (fun (color, sb) -> Ui.decoration (sb.ToString()) (TerminalTheme.foreground color))
-                    |> Seq.toList
-            elif trackWidth > 0 then
-                [
-                    Ui.decoration (String('─', trackWidth)) (TerminalTheme.foreground palette.ComposerBorder)
-                ]
+            if trackWidth > 0 && gaugeStyle = border then
+                [ Ui.decoration (filledText + emptyText) border ]
             else
-                []
+                [
+                    if filled > 0 then
+                        Ui.decoration filledText gaugeStyle
+                    if filled < trackWidth then
+                        Ui.decoration emptyText border
+                ]
 
         let suffixSpans =
             let rec controls =
@@ -547,11 +528,10 @@ module BottomChrome =
 
         let leftWidth = max 0 (columns - rightWidth - 5)
 
-        let segment color text action =
-            [ Ui.span text (TerminalTheme.foreground color) ], action
+        let segment color text action = [ span color text ], action
 
         let hairline text =
-            [ Ui.decoration text (TerminalTheme.foreground palette.ComposerBorder) ], None
+            [ Ui.decoration text (fg palette.ComposerBorder) ], None
 
         let muted text = segment palette.Muted text None
 
@@ -695,7 +675,7 @@ module BottomChrome =
 
         Ui.vertical
             [
-                Ui.inlineButton (TerminalTheme.foreground color) (label (glyph + " " + counts) title) (fun () ->
+                Ui.inlineButton (fg color) (label (glyph + " " + counts) title) (fun () ->
                     dispatch (ClientAction.ToggleTodo session))
                 |> Ui.key ComposerControl.Todo.key
                 |> Ui.fillWidth
@@ -718,8 +698,7 @@ module BottomChrome =
                                 let title =
                                     ClientChrome.abbreviate (max 0 (columns - TextWidth.measure prefix)) item.title
 
-                                Ui.spans Clip [ [ Ui.span (prefix + title) (TerminalTheme.foreground color) ] ]
-                                |> Ui.fixedHeight 1
+                                Ui.spans Clip [ [ span color (prefix + title) ] ] |> Ui.fixedHeight 1
                         ]
                         |> Ui.vertical
 
@@ -847,9 +826,9 @@ module BottomChrome =
 
                     [
                         [
-                            Ui.span hint (TerminalTheme.foreground palette.SecondaryAccent)
+                            span palette.SecondaryAccent hint
                             if title <> "" then
-                                Ui.span (" · " + title) (TerminalTheme.foreground palette.Muted)
+                                span palette.Muted (" · " + title)
                         ],
                         None
                     ]
@@ -864,8 +843,7 @@ module BottomChrome =
                                     (ClientChrome.latestLabel pulseFrame reader snapshot)
 
                             [
-                                [ Ui.span (label + " ") (TerminalTheme.foreground palette.Accent) ],
-                                Some("horizon.latest", ClientAction.JumpToLatest)
+                                [ span palette.Accent (label + " ") ], Some("horizon.latest", ClientAction.JumpToLatest)
                             ]
 
                     let remaining =
@@ -879,17 +857,15 @@ module BottomChrome =
                             (max 1 (min 28 (remaining - 10)))
                             (conversation.Workdir(snapshot.sessions))
 
-                    let style = TerminalTheme.foreground palette.Attention
-
                     let label = ClientChrome.abbreviate (max 0 (remaining - 2)) label
 
                     [
                         yield! landmark
                         [
-                            Ui.span (label + " ") style
+                            span palette.Attention (label + " ")
                             Ui.decoration
                                 (String('─', max 0 (remaining - TextWidth.measure label - 1)))
-                                (TerminalTheme.foreground palette.ComposerBorder)
+                                (fg palette.ComposerBorder)
                         ],
                         None
                     ]
@@ -907,7 +883,7 @@ module BottomChrome =
 
                         Ui.text " " |> Ui.fixedWidth 1
 
-                        Ui.inlineButton (TerminalTheme.foreground palette.Attention) sharing toggle
+                        Ui.inlineButton (fg palette.Attention) sharing toggle
                         |> Ui.key ComposerControl.Sharing.key
                         |> Ui.fixedWidth (sharingWidth - 1)
                         |> Ui.bind (fun bindings ->
@@ -921,8 +897,7 @@ module BottomChrome =
                         button "group:back" label (fun () -> dispatch ClientAction.ReturnToGroupOrParent)
                         |> Ui.fixedWidth backWidth
                     if alertWidth > 0 then
-                        Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
-                            dispatch ClientAction.OpenAttention)
+                        Ui.styledButton (fg palette.Attention) alert (fun () -> dispatch ClientAction.OpenAttention)
                         |> Ui.key "status.attention"
                         |> Ui.fixedWidth alertWidth
                         |> Ui.bind TerminalKeys.configureControl
@@ -1026,15 +1001,7 @@ module BottomChrome =
                                         for key, label, action in footerControls do
                                             button key label (fun () -> dispatch action)
                                         if controlsWidth > 0 then
-                                            Ui.spans
-                                                Clip
-                                                [
-                                                    [
-                                                        Ui.decoration
-                                                            " ──"
-                                                            (TerminalTheme.foreground palette.ComposerBorder)
-                                                    ]
-                                                ]
+                                            Ui.spans Clip [ [ Ui.decoration " ──" (fg palette.ComposerBorder) ] ]
                                             |> Ui.fixedWidth 3
                                     ]
                                 |> Ui.key "footer.supporting"

@@ -5,6 +5,7 @@ open Galatea.Protocol
 module internal ClientManagementReplies =
     open ClientState
     open ClientRequests
+    open ClientSnapshot
 
     let private finish id apply (state: ClientSnapshot) =
         match takePending id state with
@@ -161,16 +162,11 @@ module internal ClientManagementReplies =
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
 
-                if active then
-                    { loaded with
-                        interaction =
-                            { loaded.interaction with
-                                focusIntent = FocusIntent.PanelOpened
-                            }
-                    },
-                    []
-                else
-                    loaded, []
+                (if active then
+                     withFocusIntent FocusIntent.PanelOpened loaded
+                 else
+                     loaded),
+                []
             | ProfileReply.Saved profile ->
                 let changed =
                     complete
@@ -403,12 +399,9 @@ module internal ClientManagementReplies =
                     lastSession = id
                     groupReturn = None
                     conversations = next.conversations.Add(id, ClientConversations.fresh workdir)
-                    interaction =
-                        { next.interaction with
-                            focusIntent = FocusIntent.Composer
-                        }
                     presentationUpdates = next.presentationUpdates.Add id
                 }
+                |> withFocusIntent FocusIntent.Composer
                 |> PanelRouter.showConversation
             else
                 next
@@ -432,10 +425,7 @@ module internal ClientManagementReplies =
 
         let next, interrupted = removeSessions session next
 
-        let next =
-            { next with
-                feedback = ClientFeedback.confirm ($"Deleted {count} session(s).") next.feedback
-            }
+        let next = confirm $"Deleted {count} session(s)." next
 
         match next.panel with
         | Some({ state = PanelPage.Hub browser } as panel) when

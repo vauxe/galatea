@@ -9,6 +9,7 @@ module Composer =
     open ClientConversations
     open ClientRequests
     open ClientDrafts
+    open ClientSnapshot
 
     let private bindAction = TerminalKeys.bindAction
 
@@ -35,13 +36,7 @@ module Composer =
         let next =
             change state.selected (fun view -> { view with shellMode = enabled }) state
 
-        { next with
-            interaction =
-                { next.interaction with
-                    focusIntent = FocusIntent.ComposerMode
-                }
-        },
-        []
+        withFocusIntent FocusIntent.ComposerMode next, []
 
     let insertText part (state: ClientSnapshot) =
         let shell = shellMode state
@@ -61,10 +56,7 @@ module Composer =
         then
             match state.active with
             | ActiveSurface.Group _ ->
-                { state with
-                    feedback = localFeedback ClientOperation.GroupManagement "Available in a private session." state
-                },
-                []
+                validationFailed ClientOperation.GroupManagement "Available in a private session." state
             | ActiveSurface.Session _ -> setShellMode true state
         else
             let inserted = editor.Insert part
@@ -90,34 +82,29 @@ module Composer =
             if index < 0 then
                 next, []
             else
-                { next with
-                    interaction =
-                        { next.interaction with
-                            historyPositions = next.interaction.historyPositions.Add(key, (entries, index))
-                        }
-                },
+                let positions = next.interaction.historyPositions.Add(key, (entries, index))
+
+                withInteraction
+                    (fun interaction ->
+                        { interaction with
+                            historyPositions = positions
+                        })
+                    next,
                 []
 
     let runShell id command (state: ClientSnapshot) =
         let state = resolveLocal ClientOperation.Shell state
         let view = conversation state
 
+        let refuse message =
+            validationFailed ClientOperation.Shell message state
+
         if view.session.IsSome && (selectedSession state).IsNone then
-            { state with
-                feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state
-            },
-            []
+            refuse "Refresh chat details before running a command."
         elif String.IsNullOrEmpty(view.Workdir(state.sessions)) then
-            { state with
-                feedback = localFeedback ClientOperation.Shell "This Session has no workspace." state
-            },
-            []
+            refuse "This Session has no workspace."
         elif view.shellRunning.IsSome then
-            { state with
-                feedback =
-                    localFeedback ClientOperation.Shell "A user command is already running in this conversation." state
-            },
-            []
+            refuse "A user command is already running in this conversation."
         elif String.IsNullOrWhiteSpace command then
             state, []
         else
@@ -321,12 +308,14 @@ module Composer =
         && not (state.interaction.shortcutsOpen)
 
     let private toggleTodo (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    todoExpanded = not state.interaction.todoExpanded
-                }
-        },
+        let expanded = not state.interaction.todoExpanded
+
+        withInteraction
+            (fun interaction ->
+                { interaction with
+                    todoExpanded = expanded
+                })
+            state,
         []
 
     let route act finish actExitEmptyComposer event (state: ClientSnapshot) =

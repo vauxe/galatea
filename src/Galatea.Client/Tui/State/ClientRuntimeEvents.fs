@@ -8,6 +8,7 @@ open Galatea.Terminal
 module internal ClientRuntimeEvents =
     open ClientConversations
     open ClientRequests
+    open ClientSnapshot
     open ClientState
     open ClientDrafts
 
@@ -28,14 +29,7 @@ module internal ClientRuntimeEvents =
                 else
                     state.interaction.focusIntent
 
-            { state with
-                interaction =
-                    { state.interaction with
-                        readers = state.interaction.readers.Add(key, cleared)
-                        focusIntent = focus
-                    }
-            },
-            []
+            state |> setReader key cleared |> withFocusIntent focus, []
         | None -> state, []
 
     let onClipboardFinished operation target result (state: ClientSnapshot) =
@@ -305,11 +299,9 @@ module internal ClientRuntimeEvents =
                 metadataRefresh =
                     state.selected :: (state.conversations |> Map.keys |> Seq.toList)
                     |> List.distinct
-                feedback =
-                    ClientFeedback.confirm
-                        ("Reconnected.")
-                        (ClientFeedback.resolve FeedbackOwner.Connection state.feedback)
             }
+            |> withFeedback (ClientFeedback.resolve FeedbackOwner.Connection)
+            |> confirm "Reconnected."
 
         let next, browser =
             ClientGroups.list (PanelRouter.mapStatus (fun local -> { local with snapshot = None }) next)
