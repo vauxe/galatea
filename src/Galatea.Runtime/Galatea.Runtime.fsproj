@@ -68,7 +68,6 @@
     <PackageReference Include="AngleSharp" />
     <PackageReference Include="RecursiveAI.OneImage" />
     <PackageReference Include="ModelContextProtocol.Core" />
-    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
   </ItemGroup>
 
   <ItemGroup>

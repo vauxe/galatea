@@ -1,14 +1,14 @@
 namespace Galatea.App.Providers
 
 open System
+open System.Buffers
 open System.Buffers.Text
 open System.Collections.Generic
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text.Json
+open System.Threading.Tasks
 open Galatea.App.Common
-open Microsoft.IdentityModel.JsonWebTokens
-open Microsoft.IdentityModel.Tokens
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
 module internal ChatGptOAuth =
@@ -190,116 +190,221 @@ module internal ChatGptOAuth =
             return client, code
         }
 
-    let private tokenJson (encoded: string) =
-        // IdentityModel accepts repeated members and coerces some claim types.
-        use document =
-            JsonDocument.Parse(
-                ReadOnlyMemory(Base64UrlEncoder.DecodeBytes encoded),
-                JsonDocumentOptions(AllowDuplicateProperties = false)
-            )
+    let private base64UrlAlphabet =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".AsSpan())
 
-        document.RootElement.Clone()
+    let private isBase64Url (value: string) =
+        let characters = value.AsSpan()
 
-    let verifyIdentity (keys: JsonElement) client nonce (now: DateTimeOffset) (token: string) =
-        task {
-            let handler = JsonWebTokenHandler(MaximumTokenSizeInBytes = 131_072)
+        not characters.IsEmpty
+        // The .NET validator accepts whitespace and padding.
+        && characters.IndexOfAnyExcept(base64UrlAlphabet) < 0
+        && Base64Url.IsValid characters
 
-            let parsed =
-                try
-                    result {
-                        do! check (token.Length <= 131_072 && handler.CanReadToken token) "Invalid ChatGPT ID token."
-                        let jwt = handler.ReadJsonWebToken token
-                        do! check (not jwt.IsEncrypted) "Invalid ChatGPT ID token."
-                        let header = tokenJson jwt.EncodedHeader
-                        do! check (not (fst (header.TryGetProperty "crit"))) "Unsupported critical ID-token header."
-                        do! check (not (String.IsNullOrWhiteSpace jwt.Kid)) "Missing ChatGPT signing key ID."
+    let private decodeBase64Url (value: string) =
+        Base64Url.DecodeFromChars(value.AsSpan())
 
-                        do! check (keys.ValueKind = JsonValueKind.Object) "Invalid ChatGPT signing keys."
-                        let jwks = JsonWebKeySet(keys.GetRawText())
+    let private invalidToken = "Invalid ChatGPT ID token."
+    let private malformedTokenOrKeys = "Invalid ChatGPT ID token or signing keys."
+    let private unsupportedKey = "Unsupported ChatGPT signing algorithm or key."
+    let private rejectedToken = "ChatGPT ID-token signature or claims were rejected."
 
-                        let! key =
-                            match jwks.Keys |> Seq.filter (fun key -> key.Kid = jwt.Kid) |> Seq.toList with
-                            | [ key ] -> Ok key
-                            | _ -> Error "ChatGPT signing key was not found or was ambiguous."
+    let private tokenJson encoded =
+        decodeBase64Url encoded
+        |> Utf8.decode
+        |> StrictJson.parseObject "ChatGPT ID token"
+        |> Result.mapError (fun _ -> malformedTokenOrKeys)
 
-                        do! check (isNull key.Use || key.Use = "sig") "Invalid ID-token signing key use."
-                        do! check (isNull key.Alg || key.Alg = jwt.Alg) "ID-token signing algorithm mismatch."
+    let private signingKey keys kid algorithm =
+        let invalidSigningKeys = "Invalid ChatGPT signing keys."
 
-                        do!
-                            check
-                                (match jwt.Alg, key.Kty with
-                                 | "RS256", "RSA" -> key.KeySize >= 2048
-                                 | "ES256", "EC" -> key.Crv = "P-256"
-                                 | _ -> false)
-                                "Unsupported ChatGPT signing algorithm or key."
+        // A caller's JsonElement can contain malformed property names that make lookups throw.
+        let isValidObject (value: JsonElement) =
+            value.ValueKind = JsonValueKind.Object
+            && (value.EnumerateObject() |> Seq.forall StrictJson.validPropertyName)
 
-                        let claims = tokenJson jwt.EncodedPayload
-                        let! expires = int64Field "exp" claims
-                        let! notBefore = ProviderJson.field "nbf" claims |> traverseOption (integer "nbf")
-                        let! issued = int64Field "iat" claims
-                        let! audience = field "aud" claims
+        result {
+            do! check (isValidObject keys) invalidSigningKeys
 
-                        let! audiences =
-                            match StrictJson.text audience with
-                            | Some value -> Ok [ value ]
-                            | None -> array "aud" audience |> Result.bind (strings "aud")
+            let! entries =
+                ProviderJson.field "keys" keys
+                |> Option.bind ProviderJson.tryItems
+                |> Option.filter (List.forall isValidObject)
+                |> ofOption invalidSigningKeys
 
-                        do!
-                            check
-                                (match ProviderJson.field "azp" claims with
-                                 | Some party -> StrictJson.text party = Some client
-                                 | None -> audiences.Length <= 1)
-                                "ChatGPT ID-token authorized party did not match."
-
-                        match nonce with
-                        | Some expected ->
-                            let! actual = optional "nonce" claims
-                            do! check (actual = Some expected) "ChatGPT ID-token nonce did not match."
-                        | None -> ()
-
-                        let! subject = required "sub" claims
-                        let! email = optional "email" claims
-                        let seconds = now.ToUnixTimeSeconds()
-
-                        let parameters =
-                            TokenValidationParameters(
-                                ValidateIssuer = true,
-                                ValidIssuer = issuer,
-                                ValidateAudience = true,
-                                ValidAudience = client,
-                                IgnoreTrailingSlashWhenValidatingAudience = false,
-                                ValidateIssuerSigningKey = true,
-                                IssuerSigningKey = key,
-                                TryAllIssuerSigningKeys = false,
-                                RequireSignedTokens = true,
-                                RequireExpirationTime = true,
-                                ValidateLifetime = true,
-                                LifetimeValidator =
-                                    LifetimeValidator(fun _ _ _ _ ->
-                                        expires > seconds - 5L
-                                        && (notBefore |> Option.forall (fun value -> value <= seconds + 5L))
-                                        && issued <= seconds + 5L)
-                            )
-
-                        return jwt, parameters, { subject = subject; email = email }
-                    }
+            let! key =
+                match
+                    entries
+                    |> List.filter (fun entry -> ProviderJson.peekText "kid" entry = Some kid)
                 with
-                | :? ArgumentException
-                | :? FormatException
-                | :? JsonException
-                | :? SecurityTokenException -> Error "Invalid ChatGPT ID token or signing keys."
+                | [ key ] -> Ok key
+                | _ -> Error "ChatGPT signing key was not found or was ambiguous."
 
-            match parsed with
-            | Error reason -> return Error reason
-            | Ok(jwt, parameters, identity) ->
-                let! validated = handler.ValidateTokenAsync(jwt, parameters)
+            let permitsSigning =
+                ProviderJson.present "use" key
+                |> Option.forall (fun value -> StrictJson.text value = Some "sig")
 
-                return
-                    if validated.IsValid then
-                        Ok identity
-                    else
-                        Error "ChatGPT ID-token signature or claims were rejected."
+            let permitsVerification =
+                ProviderJson.present "key_ops" key
+                |> Option.forall (fun value ->
+                    match array "key_ops" value |> Result.bind (strings "key_ops") with
+                    | Ok operations -> List.contains "verify" operations
+                    | Error _ -> false)
+
+            do! check (permitsSigning && permitsVerification) "Invalid ID-token signing key use."
+
+            do!
+                check
+                    (ProviderJson.present "alg" key
+                     |> Option.forall (fun value -> StrictJson.text value = Some algorithm))
+                    "ID-token signing algorithm mismatch."
+
+            return key
         }
+
+    let private keyBytes name key =
+        ProviderJson.peekText name key
+        |> Option.filter isBase64Url
+        |> Option.map decodeBase64Url
+        |> ofOption unsupportedKey
+
+    let private verifySignature key algorithm (data: byte array) (signature: byte array) =
+        result {
+            match algorithm, ProviderJson.peekText "kty" key with
+            | "RS256", Some "RSA" ->
+                let! modulus = keyBytes "n" key
+                let! exponent = keyBytes "e" key
+
+                // Some providers report key size rounded to the next byte.
+                let minimumSize =
+                    modulus.Length > 256 || (modulus.Length = 256 && modulus[0] >= 0x80uy)
+
+                let validExponent =
+                    exponent[0] <> 0uy
+                    && exponent[exponent.Length - 1] &&& 1uy = 1uy
+                    && (exponent.Length > 1 || exponent[0] >= 3uy)
+
+                do! check (minimumSize && modulus[0] <> 0uy && validExponent) unsupportedKey
+
+                use rsa = RSA.Create()
+                rsa.ImportParameters(RSAParameters(Modulus = modulus, Exponent = exponent))
+                do! check (rsa.KeySize >= 2048) unsupportedKey
+
+                return!
+                    check
+                        (signature.Length = modulus.Length
+                         && rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+                        rejectedToken
+            | "ES256", Some "EC" when ProviderJson.peekText "crv" key = Some "P-256" ->
+                let! x = keyBytes "x" key
+                let! y = keyBytes "y" key
+                do! check (x.Length = 32 && y.Length = 32) unsupportedKey
+
+                use ec =
+                    ECDsa.Create(ECParameters(Curve = ECCurve.NamedCurves.nistP256, Q = ECPoint(X = x, Y = y)))
+
+                return!
+                    check
+                        (signature.Length = 64
+                         && ec.VerifyData(
+                             data,
+                             signature,
+                             HashAlgorithmName.SHA256,
+                             DSASignatureFormat.IeeeP1363FixedFieldConcatenation
+                         ))
+                        rejectedToken
+            | _ -> return! Error unsupportedKey
+        }
+
+    let private identityClaims client nonce (now: DateTimeOffset) claims =
+        result {
+            let! expires = int64Field "exp" claims
+            let! notBefore = ProviderJson.field "nbf" claims |> traverseOption (integer "nbf")
+            let! issued = int64Field "iat" claims
+            let! audience = field "aud" claims
+
+            let! audiences =
+                match StrictJson.text audience with
+                | Some value -> Ok [ value ]
+                | None -> array "aud" audience |> Result.bind (strings "aud")
+
+            do!
+                check
+                    (match ProviderJson.field "azp" claims with
+                     | Some party -> StrictJson.text party = Some client
+                     | None -> audiences.Length <= 1)
+                    "ChatGPT ID-token authorized party did not match."
+
+            match nonce with
+            | Some expected ->
+                let! actual = optional "nonce" claims
+                do! check (actual = Some expected) "ChatGPT ID-token nonce did not match."
+            | None -> ()
+
+            let! subject = required "sub" claims
+            let! email = optional "email" claims
+            let seconds = now.ToUnixTimeSeconds()
+
+            do!
+                check
+                    (ProviderJson.peekText "iss" claims = Some issuer
+                     && List.contains client audiences
+                     && expires > seconds - 5L
+                     && (notBefore |> Option.forall (fun value -> value <= seconds + 5L))
+                     && issued <= seconds + 5L)
+                    rejectedToken
+
+            return { subject = subject; email = email }
+        }
+
+    let verifyIdentity
+        (keys: JsonElement)
+        client
+        nonce
+        (now: DateTimeOffset)
+        (token: string)
+        : Task<Result<Identity, string>> =
+        let verified =
+            try
+                result {
+                    do! check (not (String.IsNullOrEmpty token) && token.Length <= 131_072) invalidToken
+
+                    let! encodedHeader, encodedPayload, encodedSignature =
+                        match token.Split('.', 4) with
+                        | [| header; payload; signature |] when
+                            isBase64Url header && isBase64Url payload && isBase64Url signature
+                            ->
+                            Ok(header, payload, signature)
+                        | _ -> Error invalidToken
+
+                    let! header = tokenJson encodedHeader
+                    do! check (not (fst (header.TryGetProperty "crit"))) "Unsupported critical ID-token header."
+
+                    do!
+                        check
+                            (not (fst (header.TryGetProperty "enc") || fst (header.TryGetProperty "zip")))
+                            invalidToken
+
+                    let! kid =
+                        required "kid" header
+                        |> Result.mapError (fun _ -> "Missing ChatGPT signing key ID.")
+
+                    let! algorithm = required "alg" header |> Result.mapError (fun _ -> unsupportedKey)
+                    let! key = signingKey keys kid algorithm
+
+                    let data = Utf8.encode (encodedHeader + "." + encodedPayload)
+                    do! verifySignature key algorithm data (decodeBase64Url encodedSignature)
+
+                    let! claims = tokenJson encodedPayload
+                    return! identityClaims client nonce now claims
+                }
+            with
+            | :? ArgumentException
+            | :? FormatException
+            | :? JsonException
+            | :? CryptographicException -> Error malformedTokenOrKeys
+
+        Task.FromResult verified
 
     let tokens (now: DateTimeOffset) (previous: Tokens option) root =
         result {

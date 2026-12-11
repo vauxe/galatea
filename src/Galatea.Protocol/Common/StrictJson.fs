@@ -138,7 +138,7 @@ module StrictJson =
                 Error(kind + " must be valid JSON")
             else
                 try
-                    Ok(JsonDocument.Parse(raw, JsonDocumentOptions(AllowDuplicateProperties = false)))
+                    Ok(JsonDocument.Parse(raw, JsonDocumentOptions(AllowDuplicateProperties = false, MaxDepth = 64)))
                 with
                 | :? JsonException
                 | :? ArgumentException -> Error(kind + " must be valid JSON")

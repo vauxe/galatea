@@ -87,28 +87,23 @@ let private createSourceWith refresh path =
 let private createSource path =
     ChatGptAuth.createTrackedSource (ChatGptAuth.AuthorizationLifetime()) path
 
+let private keySet (values: JsonElement list) =
+    TestJson.objectValue [ "keys", box values ]
+
 let private keys (rsa: RSA) =
     let key = rsa.ExportParameters false
 
-    TestJson.text (
+    [
         TestJson.objectValue
             [
-                "keys",
-                box (
-                    [|
-                        (TestJson.objectValue
-                            [
-                                "kty", box ("RSA")
-                                "kid", box ("test")
-                                "alg", box ("RS256")
-                                "n", box (base64 (nonNull key.Modulus))
-                                "e", box (base64 (nonNull key.Exponent))
-                            ])
-                    |]
-                )
+                "kty", box ("RSA")
+                "kid", box ("test")
+                "alg", box ("RS256")
+                "n", box (base64 (nonNull key.Modulus))
+                "e", box (base64 (nonNull key.Exponent))
             ]
-    )
-    |> objectOf
+    ]
+    |> keySet
 
 let private claims now =
     TestJson.text (
@@ -126,14 +121,15 @@ let private claims now =
     |> System.Text.Json.Nodes.JsonNode.Parse
     |> nonNull
 
-let private sign (rsa: RSA) (body: string) =
-    let header = Utf8.encode """{"alg":"RS256","kid":"test"}""" |> base64
-    let payload = Utf8.encode body |> base64
-    let data = header + "." + payload
+let private rsaHeader = Utf8.encode """{"alg":"RS256","kid":"test"}""" |> base64
 
+let private signRsa (rsa: RSA) data =
     data
     + "."
     + base64 (rsa.SignData(Utf8.encode data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+
+let private sign rsa (body: string) =
+    signRsa rsa (rsaHeader + "." + base64 (Utf8.encode body))
 
 let private unitTests =
     testList
@@ -448,6 +444,7 @@ let private unitTests =
                             for field, value in
                                 [
                                     "iss", "\"https://other.test\""
+                                    "iss", TestJson.text (issuer + "/")
                                     "aud", "[\"other\"]"
                                     "aud", "[false]"
                                     "aud", "[\"oaiapp_test\",\"other\"]"
@@ -464,6 +461,11 @@ let private unitTests =
                                 altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
                                 let! invalid = verify (altered.ToJsonString())
                                 Expect.isError invalid ("invalid " + field)
+
+                            let withoutIssuer = original.DeepClone().AsObject()
+                            withoutIssuer.Remove "iss" |> ignore
+                            let! missingIssuer = verify (withoutIssuer.ToJsonString())
+                            Expect.isError missingIssuer "issuer is required"
 
                             use other = RSA.Create 2048
                             let body = original.ToJsonString()
@@ -483,11 +485,61 @@ let private unitTests =
 
                             Expect.isError unsigned "unsigned token"
                         }
+                    testCaseTask "OIDC rejects malformed compact tokens and encryption or compression headers"
+                    <| fun () ->
+                        task {
+                            use rsa = RSA.Create 2048
+                            let jwks = keys rsa
+                            let now = DateTimeOffset.UtcNow
+                            let body = (claims (now.ToUnixTimeSeconds())).ToJsonString()
+                            let payload = base64 (Utf8.encode body)
+                            let input = rsaHeader + "." + payload
+                            let token = signRsa rsa input
+                            let signature = token.Split('.')[2]
+                            let malformedSubject = body.Replace("\"subject\"", "\"\\uD800\"")
+
+                            let verify = verifyIdentity jwks "oaiapp_test" (Some "nonce") now
+
+                            let signedHeader header =
+                                signRsa rsa (base64 (Utf8.encode header) + "." + payload)
+
+                            let jwe =
+                                String.concat
+                                    "."
+                                    [
+                                        base64 (Utf8.encode """{"alg":"dir","enc":"A256GCM"}""")
+                                        ""
+                                        base64 (Array.zeroCreate 12)
+                                        payload
+                                        base64 (Array.zeroCreate 16)
+                                    ]
+
+                            let! verified = verify token
+                            Expect.isOk verified "unmodified token verifies"
+
+                            for malformed, reason in
+                                [
+                                    input + "." + signature + "==", "padded Base64url signature"
+                                    input + "." + signature.Insert(3, " "), "whitespace in a Base64url signature"
+                                    input + "." + signature.Insert(3, "!"), "illegal Base64url character"
+                                    input + ".", "empty signature with RS256 header"
+                                    jwe, "five-part JWE"
+                                    signedHeader "[]", "non-object header"
+                                    signRsa rsa (rsaHeader + "." + base64 (Utf8.encode "[]")), "non-object payload"
+                                    sign rsa malformedSubject, "subject contains an unpaired surrogate"
+                                    signedHeader """{"alg":"RS256","kid":"test","enc":"A256GCM"}""", "enc header"
+                                    signedHeader """{"alg":"RS256","kid":"test","zip":"DEF"}""", "zip header"
+                                ] do
+                                let! refused = verify malformed
+                                Expect.isError refused reason
+                        }
                     testCaseTask "OIDC accepts ES256 and rejects ambiguous or ineligible signing keys"
                     <| fun () ->
                         task {
                             use ec = ECDsa.Create ECCurve.NamedCurves.nistP256
                             let point = ec.ExportParameters(false).Q
+                            let x = nonNull point.X
+                            let y = nonNull point.Y
 
                             let key =
                                 (TestJson.objectValue
@@ -497,22 +549,28 @@ let private unitTests =
                                         "alg", box ("ES256")
                                         "use", box ("sig")
                                         "crv", box ("P-256")
-                                        "x", box (base64 (nonNull point.X))
-                                        "y", box (base64 (nonNull point.Y))
+                                        "x", box (base64 x)
+                                        "y", box (base64 y)
                                     ])
-
-                            let keySet values =
-                                TestJson.text (TestJson.objectValue [ "keys", box (values) ]) |> objectOf
 
                             let now = DateTimeOffset.UtcNow
 
                             let payload =
                                 claims (now.ToUnixTimeSeconds()) |> _.ToJsonString() |> Utf8.encode |> base64
 
-                            let verify jwks header =
-                                let input = base64 (Utf8.encode header) + "." + payload
-                                let signature = ec.SignData(Utf8.encode input, HashAlgorithmName.SHA256)
+                            let signingInput header =
+                                base64 (Utf8.encode header) + "." + payload
+
+                            let signature format input =
+                                ec.SignData(Utf8.encode input, HashAlgorithmName.SHA256, format)
+
+                            let verifySignature jwks input signature =
                                 verifyIdentity jwks "oaiapp_test" (Some "nonce") now (input + "." + base64 signature)
+
+                            let verify jwks header =
+                                let input = signingInput header
+                                let signed = signature DSASignatureFormat.IeeeP1363FixedFieldConcatenation input
+                                verifySignature jwks input signed
 
                             let header = """{"alg":"ES256","kid":"ec"}"""
                             let! verified = verify (keySet [ key ]) header
@@ -534,17 +592,89 @@ let private unitTests =
                             let! malformed = verify (objectOf """{"keys":[false]}""") header
                             Expect.isError malformed "malformed JWKS returns a refusal"
 
+                            let malformedEntry = key.GetRawText().Insert(1, """"bad\uD800name":0,""")
+
+                            for raw, reason in
+                                [
+                                    """{"ke\uD800s":[]}""", "unpaired surrogate in a JWKS property name"
+                                    "{\"keys\":[" + malformedEntry + "]}", "unpaired surrogate in a JWK property name"
+                                ] do
+                                let! refused = verify (JsonElement.Parse raw) header
+                                Expect.equal refused (Error "Invalid ChatGPT signing keys.") reason
+
+                            let keyWith fields = keySet [ TestJson.overlay key fields ]
+
+                            let! mayVerify = verify (keyWith [ "key_ops", box [| "verify" |] ]) header
+                            Expect.isOk mayVerify "key_ops permits verification"
+
+                            for operations, reason in
+                                [
+                                    [| box "sign" |], "key_ops must include verify"
+                                    [| box "verify"; box 1 |], "key_ops entries must be strings"
+                                ] do
+                                let! refused = verify (keyWith [ "key_ops", box operations ]) header
+                                Expect.equal refused (Error "Invalid ID-token signing key use.") reason
+
+                            let zero = base64 (Array.zeroCreate 32)
+
+                            for fields, reason in
+                                [
+                                    [ "x", box zero; "y", box zero ], "P-256 point is off the curve"
+                                    [ "x", box (base64 (Array.append [| 0uy |] x)) ], "P-256 x must be 32 bytes"
+                                    [ "y", box (base64 (Array.append [| 0uy |] y)) ], "P-256 y must be 32 bytes"
+                                ] do
+                                let! refused = verify (keyWith fields) header
+                                Expect.isError refused reason
+
+                            let input = signingInput header
+                            let p1363 = signature DSASignatureFormat.IeeeP1363FixedFieldConcatenation input
+                            let der = signature DSASignatureFormat.Rfc3279DerSequence input
+
+                            for encoded, reason in
+                                [
+                                    Array.take 63 p1363, "63-byte ES256 signature"
+                                    Array.append p1363 [| 0uy |], "65-byte ES256 signature"
+                                    der, "DER-encoded ES256 signature"
+                                ] do
+                                let! refused = verifySignature (keySet [ key ]) input encoded
+
+                                Expect.equal
+                                    refused
+                                    (Error "ChatGPT ID-token signature or claims were rejected.")
+                                    reason
+
                             use small = RSA.Create 1024
-
-                            let! weak =
-                                verifyIdentity
-                                    (keys small)
-                                    "oaiapp_test"
-                                    None
-                                    now
-                                    (sign small ((claims (now.ToUnixTimeSeconds())).ToJsonString()))
-
+                            let smallKeys = keys small
+                            let smallToken = sign small ((claims (now.ToUnixTimeSeconds())).ToJsonString())
+                            let! weak = verifyIdentity smallKeys "oaiapp_test" None now smallToken
                             Expect.isError weak "RSA keys must be at least 2,048 bits"
+
+                            let modulus = nonNull (small.ExportParameters(false).Modulus)
+                            let padded = Array.append (Array.zeroCreate (256 - modulus.Length)) modulus
+                            let smallKey = (smallKeys.GetProperty "keys")[0]
+                            let paddedKeys = keySet [ TestJson.overlay smallKey [ "n", box (base64 padded) ] ]
+                            let! paddedWeak = verifyIdentity paddedKeys "oaiapp_test" None now smallToken
+
+                            Expect.equal
+                                paddedWeak
+                                (Error "Unsupported ChatGPT signing algorithm or key.")
+                                "zero padding cannot make a weak RSA modulus eligible"
+
+                            use rsa = RSA.Create 2048
+                            let rsaKey = ((keys rsa).GetProperty "keys")[0]
+                            let rsaToken = sign rsa ((claims (now.ToUnixTimeSeconds())).ToJsonString())
+
+                            for badExponent, reason in
+                                [
+                                    [| 1uy |], "RSA exponent 1 must be rejected"
+                                    [| 2uy |], "even RSA exponent must be rejected"
+                                ] do
+                                let invalidExponentKeys =
+                                    keySet [ TestJson.overlay rsaKey [ "e", box (base64 badExponent) ] ]
+
+                                let! refused = verifyIdentity invalidExponentKeys "oaiapp_test" None now rsaToken
+
+                                Expect.equal refused (Error "Unsupported ChatGPT signing algorithm or key.") reason
                         }
                     testCaseTask "missing plan consent retains identity but cannot authorize inference"
                     <| fun () ->
