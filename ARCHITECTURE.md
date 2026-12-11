@@ -202,4 +202,11 @@ All five production projects link `src/Shared/Sync.fs` for in-process `System.Th
 
 ## Evolution
 
-Add mechanisms only for concrete requirements backed by a named failure mode and acceptance test. Prefer existing provider, tool, or OS capabilities over new harness policy, and delete strategies that no longer improve measured outcomes.
+Galatea is built as a local, single-binary craftsman tool (closer in restraint to `git`, `sqlite`, or `ripgrep` than to a feature-heavy platform). Every change should follow six design standards:
+
+- **Subtraction before addition**: Add mechanisms only for concrete requirements backed by a named failure mode and acceptance test. Prefer existing OS, provider, or tool capabilities over new harness policy, and delete strategies that no longer improve measured outcomes.
+- **Honest security boundaries**: Enforce real host boundaries in the OS kernel or host-owned primitives rather than brittle string parsing or security theater. Size defenses to the single-user threat model instead of multi-tenant DoS models, state bare-host ceilings plainly, and leave container-grade isolation to external containers.
+- **Deep modules, zero shadow plumbing**: Keep interfaces thin with one owner per boundary and one authoritative definition per shared pure value type. Narrow edge-case contracts rather than layering fragile glue around external SDKs or forwarding shadow DTOs across layers.
+- **Quiet reliability**: Let reversible, isolated everyday work run without interruption. Settle crashes deterministically (`Unknown` or `Cancelled`) without replaying effects, clean up isolated artifacts automatically, and interrupt the user only for genuine boundary crossings or decisions.
+- **Mechanical sympathy for both OS and model**: Preserve the single-executable NativeAOT footprint (fast cold start, low RSS, zero extra infrastructure daemons) and optimize where latency and cost actually live—frozen prefixes for prompt caching, minimal orthogonal standing tools, bounded outputs, and standard interfaces models already master.
+- **Granite core, removable periphery**: Keep the F1–F4 core small, pure, and slow to change; confine peripheral features (Avatar, MCP, Skills, provider dialects, CLI subcommands) to their owning boundaries so any of them can be deleted cleanly without disturbing the core.
