@@ -15,28 +15,15 @@ open System.Threading.Tasks
 open Galatea.Agent
 
 module internal Credentials =
-    let apiKeyError message : ProviderError =
-        {
-            kind = ProviderErrorKind.Authentication
-            message = message
-            started = false
-            retryOverride = None
-            retryAfter = None
-        }
-
     let missingKey (name: string) =
-        apiKeyError
+        ProviderErrors.beforeRequest
+            ProviderErrorKind.Authentication
             $"Credential environment variable is not set: %s{name}. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
 
-    let missingRegistration (path: string) : ProviderError =
-        {
-            kind = ProviderErrorKind.Authentication
-            message =
-                $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
-            started = false
-            retryOverride = None
-            retryAfter = None
-        }
+    let missingRegistration (path: string) =
+        ProviderErrors.beforeRequest
+            ProviderErrorKind.Authentication
+            $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
 
 module internal ImageFiles =
     /// One snapshot per file; repeated occurrences still consume their full wire share.
@@ -293,7 +280,7 @@ module ProviderScope =
             | ProviderDefinition.ApiKey(_, _, CredentialSource.File path) ->
                 ApiKeyStore.read path
                 |> Result.map (apiKey "api-key-file" path)
-                |> Result.mapError Credentials.apiKeyError
+                |> Result.mapError (ProviderErrors.beforeRequest ProviderErrorKind.Authentication)
                 |> Task.FromResult
 
         let dialect = ProviderKinds.dialect configuration.kind

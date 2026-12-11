@@ -87,9 +87,7 @@ module internal Presentation =
         | Event.TaskChanged task ->
             let snapshot, presentation = snapshotOf context observed presentation
 
-            ServerFrame.Event(HostEvent.Task(BackendProjection.taskRecord context task))
-            :: snapshot,
-            presentation
+            ServerFrame.Event(HostEvent.Task(BackendProjection.taskRecord task)) :: snapshot, presentation
         | Event.SessionFault(id, reason) ->
             [
                 ServerFrame.Problem
@@ -127,12 +125,6 @@ module internal Presentation =
         | Event.GroupUpdated _
         | Event.GroupMessage _
         | Event.GroupDeleted _ -> [], presentation
-
-/// How a selector names a root Session.
-module internal Selectors =
-    /// A deterministic plain file name for a root selector.
-    let session (selector: string) =
-        SessionId(SessionTarget.ofSelector selector)
 
 module internal Controls =
     /// Settings after a binding change. `directory` is the resolved working directory of a changed workdir.

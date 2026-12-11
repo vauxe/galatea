@@ -1,10 +1,6 @@
 namespace Galatea.Protocol
 
-open System
-open System.Collections.Generic
-open System.Text.Json
 open Galatea.App.Common
-open Galatea.App.Common.ResultWorkflow
 
 [<RequireQualifiedAccess>]
 type ProviderDto =
@@ -130,6 +126,29 @@ type HooksDto =
 
 type ShellDto = { pass_env: string list option }
 
+type ModelDto =
+    {
+        provider: string
+        model: string
+        max_tokens: int64 option
+        context_window: int64 option
+        reasoning_effort: string option
+        reasoning_summary: ReasoningSummary option
+    }
+
+module internal ModelDto =
+    let select provider model effort previous =
+        let existing = previous |> Option.filter (fun value -> value.provider = provider)
+
+        {
+            provider = provider
+            model = model
+            max_tokens = existing |> Option.bind _.max_tokens
+            context_window = existing |> Option.bind _.context_window
+            reasoning_effort = defaultArg effort (existing |> Option.bind _.reasoning_effort)
+            reasoning_summary = existing |> Option.bind _.reasoning_summary
+        }
+
 type ConfigDto =
     {
         providers: Map<string, ProviderDto> option
@@ -169,15 +188,6 @@ type SettingsOperation =
     | Reload
     | Capabilities
     | AvailableModels
-
-module SettingsOperation =
-    let name =
-        function
-        | SettingsOperation.Get -> "get"
-        | SettingsOperation.Update -> "update"
-        | SettingsOperation.Reload -> "reload"
-        | SettingsOperation.Capabilities -> "capabilities"
-        | SettingsOperation.AvailableModels -> "available_models"
 
 module internal ProtocolFields =
     let boundedNonblank maximum =

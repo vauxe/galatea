@@ -6,7 +6,7 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Tui
 open Galatea.Terminal
 

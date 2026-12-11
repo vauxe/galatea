@@ -14,7 +14,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 
 open Galatea.App.ClientAvatarFixture
 
@@ -224,7 +224,7 @@ let private journeys =
                 task {
                     use packs = new Packs()
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let broken = Path.Combine(packs.Directory, "broken")
@@ -327,7 +327,7 @@ let private journeys =
                     use packs = new Packs()
                     packs.Add("claude", Colors.mediumSeaGreen)
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let terminal = TestPresentation(width = 84, height = 24)
@@ -417,7 +417,7 @@ let private journeys =
                 task {
                     use packs = new Packs()
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let terminal = TestPresentation(width = 84, height = 24)
@@ -479,7 +479,7 @@ let private journeys =
                     use packs = new Packs()
                     Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let terminal = TestPresentation(width = 84, height = 24)
@@ -572,7 +572,7 @@ let private journeys =
                 task {
                     use packs = new Packs()
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let model = Path.Combine(packs.Root, "fixture.pmx")
@@ -725,7 +725,7 @@ let private journeys =
                 task {
                     use packs = new Packs()
 
-                    ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                    ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                     |> ok
 
                     let background = 245uy, 241uy, 233uy

@@ -85,8 +85,8 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList

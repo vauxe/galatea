@@ -172,7 +172,6 @@ module internal PathPickerView =
                             picker.selectedPath
                             select
                             Map.empty
-                            []
                             entries
                         |> Ui.bind (fun bindings ->
                             bindTree bindings

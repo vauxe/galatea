@@ -12,7 +12,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.App
 open Galatea.App.Common
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tests
@@ -25,14 +25,6 @@ let private isComposerRow (row: string) =
 /// Reconstruct PTY output; raw ANSI diffs do not contain complete visible lines.
 type private PtyScreen() =
     let terminal = VirtualTerminal(90, 24)
-
-    let color value =
-        match value with
-        | Default -> Nullable()
-        | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
-        | Indexed index ->
-            let r, g, b = ColorPalette.rgbOfIndex index
-            Nullable(TestColor.FromRgb(r, g, b))
 
     member _.Write(bytes: byte[], count: int) =
         terminal.Write(ReadOnlySpan(bytes, 0, count))
@@ -48,18 +40,7 @@ type private PtyScreen() =
         else
             None
 
-    member _.Cell(x, y) =
-        let cell = terminal[x, y]
-
-        {
-            Text = cell.Text
-            Foreground = color cell.Style.Foreground
-            Background = color cell.Style.Background
-            Attributes = cell.Style.Attributes
-        }
-
-    interface IDisposable with
-        member _.Dispose() = ()
+    member _.Cell(x, y) = TestCell.FromCell terminal[x, y]
 
 // PTY reads can expose a partial frame; clicks need coordinates from a stable visible layout.
 let private clickStableText (screen: PtyScreen) pump write button (label: string) =
@@ -89,50 +70,12 @@ let private clickStableText (screen: PtyScreen) pump write button (label: string
     let column, line = location.Value
     write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
 
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type private WindowSize =
-    val mutable rows: uint16
-    val mutable columns: uint16
-    val mutable xPixels: uint16
-    val mutable yPixels: uint16
-
-    new(rows, columns) =
-        {
-            rows = rows
-            columns = columns
-            xPixels = 0us
-            yPixels = 0us
-        }
-
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type private PollDescriptor =
-    val mutable fd: int
-    val mutable events: int16
-    val mutable returned: int16
-
-    new(fd) = { fd = fd; events = 1s; returned = 0s }
-
 module private Linux =
     [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
     extern int setControllingTerminal(int fd, nativeint request, nativeint argument)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int execvp(nativeint executable, nativeint argv)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int ioctl(int fd, nativeint request, WindowSize& size)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern nativeint read(int fd, byte[] buffer, nativeint count)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern nativeint write(int fd, byte[] buffer, nativeint count)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int poll(PollDescriptor& descriptor, nativeint count, int timeout)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int close(int fd)
 
 let private checkedCall name result =
     if result <> 0 then
@@ -153,12 +96,15 @@ let tryRunPtyExec (argv: string array) =
             Some 1
     | _ -> None
 
+let private setPtySize label descriptor width height =
+    let mutable size = WindowSize(Rows = uint16 height, Columns = uint16 width)
+    checkedCall label (Libc.ioctl (descriptor, 0x5414un, &size))
+
 let private startPty assembly arguments repository agentDirectory (environmentOverrides: Map<string, string>) =
     let master, slave = UnixPty.openPty ()
 
     try
-        let mutable size = WindowSize(24us, 90us)
-        checkedCall "TIOCSWINSZ" (Linux.ioctl (slave, 0x5414n, &size))
+        setPtySize "TIOCSWINSZ" slave 90 24
 
         let environment =
             UnixPty.environment ()
@@ -172,17 +118,152 @@ let private startPty assembly arguments repository agentDirectory (environmentOv
         let pid =
             UnixPty.spawn master slave [ 0..2 ] (Some repository) true command environment
 
-        Linux.close slave |> ignore
+        Libc.close slave |> ignore
         pid, master
     with _ ->
-        Linux.close slave |> ignore
-        Linux.close master |> ignore
+        Libc.close slave |> ignore
+        Libc.close master |> ignore
         reraise ()
 
 let private startClientWith =
     startPty (Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
 
 let private startClient = startClientWith [ "attach" ]
+
+[<NoEquality; NoComparison>]
+type private PtyOutput =
+    | CaptureBytes of MemoryStream * backgroundReply: string option
+    | CaptureText of StringBuilder
+    | ReplyPerChunk of backgroundReply: string
+
+type private PtyDeadline =
+    | BeforePump of TimeSpan
+    | AfterPump of TimeSpan
+
+type private PtyDriver(launch, output, writeMessage) =
+    let screen = PtyScreen()
+    let buffer = Array.zeroCreate<byte> 65536
+    let descriptors = Array.zeroCreate<PollDescriptor> 1
+    let pid, master = launch ()
+
+    let mutable exitStatus = None
+    let mutable cursorSearch = 0
+    let mutable backgroundSearch = 0
+
+    do descriptors[0] <- PollDescriptor(Descriptor = master, Events = 1s)
+
+    let outputText () =
+        match output with
+        | CaptureBytes(bytes, _) -> Encoding.UTF8.GetString(bytes.ToArray())
+        | CaptureText text -> text.ToString()
+        | ReplyPerChunk _ -> ""
+
+    let write (text: string) =
+        let bytes = Encoding.UTF8.GetBytes text
+        let written = Libc.writeBytes (master, bytes, unativeint bytes.Length)
+        Expect.equal written (nativeint bytes.Length) writeMessage
+
+    let replyToQuery (rendered: string) (query: string) offset reply =
+        let found = rendered.IndexOf(query, offset, StringComparison.Ordinal)
+
+        if found >= 0 then
+            write reply
+            found + query.Length
+        else
+            offset
+
+    let replyToCapturedQueries backgroundReply =
+        let rendered = outputText ()
+        cursorSearch <- replyToQuery rendered "\u001b[6n" cursorSearch "\u001b[1;1R"
+
+        backgroundReply
+        |> Option.iter (fun reply -> backgroundSearch <- replyToQuery rendered "\u001b]11;?" backgroundSearch reply)
+
+    member _.Screen = screen
+    member _.BackgroundSearch = backgroundSearch
+    member _.ExitStatus = exitStatus
+    member _.OutputText() = outputText ()
+    member _.Write(text) = write text
+
+    member _.Tail() =
+        let value = outputText ()
+        value.Substring(max 0 (value.Length - 3000))
+
+    member _.ReadScreen() =
+        let ready = Libc.poll (descriptors, 20)
+
+        if ready > 0 && descriptors[0].Returned &&& 1s <> 0s then
+            let count = int (Libc.read (master, buffer, unativeint buffer.Length))
+
+            if count > 0 then
+                match output with
+                | CaptureBytes(bytes, backgroundReply) ->
+                    bytes.Write(buffer, 0, count)
+                    screen.Write(buffer, count)
+                    replyToCapturedQueries backgroundReply
+                | CaptureText text ->
+                    screen.Write(buffer, count)
+                    text.Append(Encoding.UTF8.GetString(buffer, 0, count)) |> ignore
+                    replyToCapturedQueries None
+                | ReplyPerChunk backgroundReply ->
+                    let raw = Encoding.UTF8.GetString(buffer, 0, count)
+                    replyToQuery raw "\u001b[6n" 0 "\u001b[1;1R" |> ignore
+                    replyToQuery raw "\u001b]11;?" 0 backgroundReply |> ignore
+                    screen.Write(buffer, count)
+
+    member _.PollChild() =
+        if exitStatus.IsNone then
+            let mutable status = 0
+
+            if UnixPty.waitpid (pid, &status, 1) = pid then
+                exitStatus <- Some status
+
+        exitStatus
+
+    member this.Pump(allowExit) =
+        this.ReadScreen()
+
+        match this.PollChild() with
+        | Some status when not allowExit ->
+            match output with
+            | CaptureText _ -> failtestf "Spatial PTY exited with %d: %O" status (outputText ())
+            | _ -> failtestf "client exited %O: %s" exitStatus (this.Tail())
+        | _ -> ()
+
+    member this.WaitFor(condition, deadline, timedOut) =
+        let timer = Stopwatch.StartNew()
+
+        while not (condition ()) do
+            match deadline with
+            | BeforePump limit ->
+                if timer.Elapsed > limit then
+                    timedOut ()
+
+                this.Pump false
+            | AfterPump limit ->
+                this.Pump false
+
+                if timer.Elapsed >= limit then
+                    timedOut ()
+
+    member this.PumpFor(duration) =
+        let timer = Stopwatch.StartNew()
+
+        while timer.Elapsed < duration do
+            this.Pump false
+
+    member _.Resize(width, height) =
+        screen.Resize(width, height)
+        setPtySize "resize PTY" master width height
+        checkedCall "SIGWINCH" (UnixPty.kill (pid, 28))
+
+    member _.Close() =
+        if exitStatus.IsNone then
+            UnixPty.kill (pid, 9) |> ignore
+            let mutable status = 0
+            UnixPty.waitpid (pid, &status, 0) |> ignore
+
+        Libc.close master |> ignore
 
 let private fieldAt (item: JsonElement) (path: string) =
     (Some item, path.Split '.')
@@ -278,7 +359,17 @@ type private PtyBackend(directory: string) =
     member _.HistorySession id = history[id]
     member _.Requests = requests
     member _.Subscriptions = subscriptions
-    member _.Errors = errors
+
+    member _.NextRequest(until, description) =
+        until (fun () -> not requests.IsEmpty || not errors.IsEmpty) description
+
+        match errors.TryDequeue() with
+        | true, error -> failtestf "socket backend failed: %s" error
+        | _ -> ()
+
+        match requests.TryDequeue() with
+        | true, request -> request
+        | _ -> failtest "socket backend ended without request"
 
     member _.Emit(packet: string) =
         let notification =
@@ -341,6 +432,15 @@ type private PtyBackend(directory: string) =
                 :> Task
             )
 
+let private awaitSocketClientExit (backend: PtyBackend) (pty: PtyDriver) =
+    task {
+        let timer = Stopwatch.StartNew()
+
+        while pty.ExitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
+            do! backend.FinishHistoryReads()
+            pty.Pump true
+    }
+
 let private run setupOnly () =
     task {
         let data = TestPaths.temporaryPath "galatea-tui-pty-"
@@ -354,9 +454,7 @@ let private run setupOnly () =
 
         let agent = Path.Combine(data, "galatea")
         Directory.CreateDirectory agent |> ignore
-        let mutable master = -1
-        let mutable pid = 0
-        let mutable exitStatus: int option = None
+        let mutable driver: PtyDriver option = None
 
         try
             use backend = new PtyBackend(agent)
@@ -371,96 +469,39 @@ let private run setupOnly () =
                         "NO_PROXY", "localhost,127.0.0.1"
                     ]
 
-            let childPid, masterFd = launch repository agent offlineDiscovery
-            pid <- childPid
-            master <- masterFd
-            let requests = backend.Requests
-            let readerErrors = backend.Errors
             use output = new MemoryStream()
-            use screen = new PtyScreen()
 
-            let outputText () =
-                Encoding.UTF8.GetString(output.ToArray())
+            let pty =
+                PtyDriver(
+                    (fun () -> launch repository agent offlineDiscovery),
+                    CaptureBytes(output, Some "\u001b]11;rgb:fafa/f8f8/f5f5\u001b\\"),
+                    "PTY accepted input"
+                )
 
-            let tail () =
-                let value = outputText ()
-                value.Substring(max 0 (value.Length - 3000))
-
-            let writeBytes (bytes: byte[]) =
-                let written = Linux.write (master, bytes, nativeint bytes.Length)
-                Expect.equal written (nativeint bytes.Length) "PTY accepted input"
-
-            let write (text: string) =
-                writeBytes (Encoding.UTF8.GetBytes text)
-
-            let mutable cursorSearch = 0
-            let mutable backgroundSearch = 0
-
-            let pollChild () =
-                if exitStatus.IsNone then
-                    let mutable status = 0
-                    let found = UnixPty.waitpid (pid, &status, 1)
-
-                    if found = pid then
-                        exitStatus <- Some status
-
-            let pump allowExit =
-                let mutable descriptor = PollDescriptor(master)
-                let ready = Linux.poll (&descriptor, 1n, 20)
-
-                if ready > 0 && descriptor.returned &&& 1s <> 0s then
-                    let chunk = Array.zeroCreate<byte> 65536
-                    let count = int (Linux.read (master, chunk, nativeint chunk.Length))
-
-                    if count > 0 then
-                        output.Write(chunk, 0, count)
-                        screen.Write(chunk, count)
-                        let rendered = outputText ()
-                        let query = rendered.IndexOf("\u001b[6n", cursorSearch, StringComparison.Ordinal)
-
-                        if query >= 0 then
-                            write "\u001b[1;1R"
-                            cursorSearch <- query + 4
-
-                        let backgroundQuery =
-                            rendered.IndexOf("\u001b]11;?", backgroundSearch, StringComparison.Ordinal)
-
-                        if backgroundQuery >= 0 then
-                            write "\u001b]11;rgb:fafa/f8f8/f5f5\u001b\\"
-                            backgroundSearch <- backgroundQuery + 6
-
-                pollChild ()
-
-                if not allowExit && exitStatus.IsSome then
-                    failtestf "client exited %O: %s" exitStatus (tail ())
+            driver <- Some pty
+            let requests = backend.Requests
+            let screen = pty.Screen
+            let write = pty.Write
+            let pump = pty.Pump
+            let tail = pty.Tail
 
             let until condition description =
-                let timer = Stopwatch.StartNew()
-
-                while not (condition ()) do
-                    if timer.Elapsed > TimeSpan.FromSeconds 8. then
+                pty.WaitFor(
+                    condition,
+                    BeforePump(TimeSpan.FromSeconds 8.),
+                    fun () ->
                         failtestf
                             "timeout: %s (%d PTY bytes, %d pending requests). Screen:\n%s"
                             description
                             output.Length
                             requests.Count
                             (String.Join("\n", screen.Rows))
-
-                    pump false
+                )
 
             let clickTextButton label =
                 clickStableText screen (fun () -> pump false) write 0 label
 
-            let nextRequest () =
-                until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "request"
-
-                match readerErrors.TryDequeue() with
-                | true, error -> failtestf "socket backend failed: %s" error
-                | _ -> ()
-
-                match requests.TryDequeue() with
-                | true, request -> request
-                | _ -> failtest "socket backend ended without request"
+            let nextRequest () = backend.NextRequest(until, "request")
 
             let emit packet = task { return! backend.Emit packet }
 
@@ -509,7 +550,7 @@ let private run setupOnly () =
                     let composerY =
                         rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("❯ "))
 
-                    backgroundSearch > 0
+                    pty.BackgroundSearch > 0
                     && rows[23].Contains "? keys"
                     && rows[23].Contains "─"
                     && not (String.IsNullOrWhiteSpace rows[composerY - 1])
@@ -523,7 +564,7 @@ let private run setupOnly () =
                 Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
                 |> ClientChrome.abbreviate 18
 
-            Expect.isGreaterThan backgroundSearch 0 "the real console adapter queried its host background"
+            Expect.isGreaterThan pty.BackgroundSearch 0 "the real console adapter queried its host background"
             Expect.isFalse (screen.Contains "New session") "the draft has no placeholder session title"
             Expect.isFalse (initialFooter.Contains "Idle") "PTY supporting footer omits routine state"
             Expect.stringContains initialFooter directoryName "PTY supporting footer identifies the working directory"
@@ -835,10 +876,7 @@ let private run setupOnly () =
 
                 do! emit (Protocol.encode (HistoryResponseFixtures.reply session "turn" 3L "committed-answer"))
                 until (fun () -> screen.Contains "committed-answer") "committed reply"
-                let mutable resized = WindowSize(18us, 40us)
-                screen.Resize(40, 18)
-                checkedCall "resize PTY" (Linux.ioctl (master, 0x5414n, &resized))
-                checkedCall "SIGWINCH" (UnixPty.kill (pid, 28))
+                pty.Resize(40, 18)
                 let mutable narrowRows = [||]
 
                 until
@@ -950,10 +988,7 @@ let private run setupOnly () =
 
 
                 let shortWait () =
-                    let timer = Stopwatch.StartNew()
-
-                    while timer.Elapsed < TimeSpan.FromMilliseconds 150. do
-                        pump false
+                    pty.PumpFor(TimeSpan.FromMilliseconds 150.)
 
                 // Let the client record the Escape cancellation receipt before the next cancel.
                 shortWait ()
@@ -1051,7 +1086,7 @@ let private run setupOnly () =
                 Expect.isTrue (screen.Contains "Stop tasks & exit") "the second choice explains that work stops"
                 write "\r"
                 shortWait ()
-                Expect.isNone exitStatus "the client waits for both message admissions before exiting"
+                Expect.isNone pty.ExitStatus "the client waits for both message admissions before exiting"
 
                 do!
                     emit (
@@ -1085,23 +1120,12 @@ let private run setupOnly () =
                         )
                     )
 
-            let timer = Stopwatch.StartNew()
-
-            while exitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
-                do! backend.FinishHistoryReads()
-                pump true
-
-            Expect.isSome exitStatus ("Ctrl+D exits the empty composer: " + tail ())
-            Expect.equal exitStatus (Some 0) ("client exits cleanly: " + tail ())
-            return Expect.isTrue (outputText().Contains("\u001b[?1049h")) "client enters the full-screen buffer"
+            do! awaitSocketClientExit backend pty
+            Expect.isSome pty.ExitStatus ("Ctrl+D exits the empty composer: " + tail ())
+            Expect.equal pty.ExitStatus (Some 0) ("client exits cleanly: " + tail ())
+            return Expect.isTrue (pty.OutputText().Contains("\u001b[?1049h")) "client enters the full-screen buffer"
         finally
-            if pid > 0 && exitStatus.IsNone then
-                UnixPty.kill (pid, 9) |> ignore
-                let mutable status = 0
-                UnixPty.waitpid (pid, &status, 0) |> ignore
-
-            if master >= 0 then
-                Linux.close master |> ignore
+            driver |> Option.iter (fun pty -> pty.Close())
 
             if Directory.Exists data then
                 Directory.Delete(data, true)
@@ -1152,76 +1176,37 @@ let private runKeyboardWorkflow remoteClipboard () =
                     "GALATEA_TEST_CLIPBOARD", clipboard
                 ]
 
-        let mutable master = -1
-        let mutable pid = 0
-        let mutable exitStatus: int option = None
+        let mutable driver: PtyDriver option = None
 
         try
             use backend = new PtyBackend(agent)
-            let childPid, masterFd = startClient workspace agent environment
-            pid <- childPid
-            master <- masterFd
-            let requests = backend.Requests
-            let readerErrors = backend.Errors
             use output = new MemoryStream()
-            use screen = new PtyScreen()
 
-            let outputText () =
-                Encoding.UTF8.GetString(output.ToArray())
+            let pty =
+                PtyDriver(
+                    (fun () -> startClient workspace agent environment),
+                    CaptureBytes(output, None),
+                    "PTY accepted keyboard input"
+                )
 
-            let tail () =
-                let value = outputText ()
-                value.Substring(max 0 (value.Length - 3000))
+            driver <- Some pty
+            let requests = backend.Requests
+            let screen = pty.Screen
+            let write = pty.Write
+            let pump = pty.Pump
+            let tail = pty.Tail
 
-            let write (text: string) =
-                let bytes = Encoding.UTF8.GetBytes text
-                let written = Linux.write (master, bytes, nativeint bytes.Length)
-                Expect.equal written (nativeint bytes.Length) "PTY accepted keyboard input"
-
-            let mutable cursorSearch = 0
-
-            let pump allowExit =
-                let mutable descriptor = PollDescriptor(master)
-                let ready = Linux.poll (&descriptor, 1n, 20)
-
-                if ready > 0 && descriptor.returned &&& 1s <> 0s then
-                    let chunk = Array.zeroCreate<byte> 65536
-                    let count = int (Linux.read (master, chunk, nativeint chunk.Length))
-
-                    if count > 0 then
-                        output.Write(chunk, 0, count)
-                        screen.Write(chunk, count)
-                        let rendered = outputText ()
-                        let query = rendered.IndexOf("\u001b[6n", cursorSearch, StringComparison.Ordinal)
-
-                        if query >= 0 then
-                            write "\u001b[1;1R"
-                            cursorSearch <- query + 4
-
-                if exitStatus.IsNone then
-                    let mutable status = 0
-                    let found = UnixPty.waitpid (pid, &status, 1)
-
-                    if found = pid then
-                        exitStatus <- Some status
-
-                if not allowExit && exitStatus.IsSome then
-                    failtestf "client exited %O: %s" exitStatus (tail ())
+            let timedOut description =
+                failtestf
+                    "timeout: %s. Received %d bytes, %d requests. Last output: %O. Screen:\n%s"
+                    description
+                    output.Length
+                    requests.Count
+                    (tail ())
+                    (String.Join("\n", screen.Rows))
 
             let until condition description =
-                let timer = Stopwatch.StartNew()
-
-                while not (condition ()) do
-                    if timer.Elapsed > TimeSpan.FromSeconds 8. then
-                        failtestf
-                            "timeout: %s. Received %d bytes, %d requests. Last output: %O. Screen:\n%s"
-                            description
-                            output.Length
-                            requests.Count
-                            (tail ())
-                            (String.Join("\n", screen.Rows))
-
-                    pump false
+                pty.WaitFor(condition, BeforePump(TimeSpan.FromSeconds 8.), fun () -> timedOut description)
 
             let untilStable condition duration description =
                 let timer = Stopwatch.StartNew()
@@ -1231,13 +1216,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                       |> Option.exists (fun since -> timer.Elapsed - since >= duration)
                       |> not do
                     if timer.Elapsed > TimeSpan.FromSeconds 8. then
-                        failtestf
-                            "timeout: %s. Received %d bytes, %d requests. Last output: %O. Screen:\n%s"
-                            description
-                            output.Length
-                            requests.Count
-                            (tail ())
-                            (String.Join("\n", screen.Rows))
+                        timedOut description
 
                     if condition () then
                         if stableSince.IsNone then
@@ -1251,21 +1230,10 @@ let private runKeyboardWorkflow remoteClipboard () =
                 clickStableText screen (fun () -> pump false) write button label
 
             let settle () =
-                let timer = Stopwatch.StartNew()
-
-                while timer.Elapsed < TimeSpan.FromMilliseconds 250. do
-                    pump false
+                pty.PumpFor(TimeSpan.FromMilliseconds 250.)
 
             let nextRequest description =
-                until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) (description + " protocol request")
-
-                match readerErrors.TryDequeue() with
-                | true, error -> failtestf "socket backend failed: %s" error
-                | _ -> ()
-
-                match requests.TryDequeue() with
-                | true, request -> request
-                | _ -> failtest "socket backend ended without request"
+                backend.NextRequest(until, description + " protocol request")
 
             let emit packet = task { return! backend.Emit packet }
 
@@ -2244,7 +2212,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             Expect.equal (text "args.target.id" shellShare) "child-id" "shell output shares with the selected child"
             write "\u0004"
             settle ()
-            Expect.isNone exitStatus "the client waits for shell-share admission before exiting"
+            Expect.isNone pty.ExitStatus "the client waits for shell-share admission before exiting"
 
             do!
                 send (
@@ -2254,21 +2222,10 @@ let private runKeyboardWorkflow remoteClipboard () =
                     )
                 )
 
-            let timer = Stopwatch.StartNew()
-
-            while exitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
-                do! backend.FinishHistoryReads()
-                pump true
-
-            return Expect.equal exitStatus (Some 0) ("PTY workflow exits cleanly: " + tail ())
+            do! awaitSocketClientExit backend pty
+            return Expect.equal pty.ExitStatus (Some 0) ("PTY workflow exits cleanly: " + tail ())
         finally
-            if pid > 0 && exitStatus.IsNone then
-                UnixPty.kill (pid, 9) |> ignore
-                let mutable status = 0
-                UnixPty.waitpid (pid, &status, 0) |> ignore
-
-            if master >= 0 then
-                Linux.close master |> ignore
+            driver |> Option.iter (fun pty -> pty.Close())
 
             if Directory.Exists data then
                 Directory.Delete(data, true)
@@ -2382,36 +2339,16 @@ printf 'edited PTY draft' > "$1"
                                                 "GALATEA_TEST_CLIPBOARD_URI", selection
                                             ]
 
-                                    let pid, master = startClientWith arguments root data env
-                                    use screen = new PtyScreen()
-                                    let buffer = Array.zeroCreate<byte> 65_536
-                                    let mutable exited = false
-
-                                    let write (text: string) =
-                                        let bytes = Encoding.UTF8.GetBytes text
-
-                                        Expect.equal
-                                            (Linux.write (master, bytes, nativeint bytes.Length))
-                                            (nativeint bytes.Length)
+                                    let pty =
+                                        PtyDriver(
+                                            (fun () -> startClientWith arguments root data env),
+                                            ReplyPerChunk "\u001b]11;rgb:0000/0000/0000\u0007",
                                             "PTY input"
+                                        )
 
-                                    let readScreen () =
-                                        let mutable descriptor = PollDescriptor(master)
-                                        let ready = Linux.poll (&descriptor, 1n, 20)
-
-                                        if ready > 0 && descriptor.returned &&& 1s <> 0s then
-                                            let count = int (Linux.read (master, buffer, nativeint buffer.Length))
-
-                                            if count > 0 then
-                                                let raw = Encoding.UTF8.GetString(buffer, 0, count)
-
-                                                if raw.Contains "\u001b[6n" then
-                                                    write "\u001b[1;1R"
-
-                                                if raw.Contains "\u001b]11;?" then
-                                                    write "\u001b]11;rgb:0000/0000/0000\u0007"
-
-                                                screen.Write(buffer, count)
+                                    let screen = pty.Screen
+                                    let write = pty.Write
+                                    let readScreen = pty.ReadScreen
 
                                     let screenShows text =
                                         readScreen ()
@@ -2598,20 +2535,13 @@ printf 'edited PTY draft' > "$1"
 
                                         do!
                                             waitForExitCondition "the attached client exits" (fun () ->
-                                                let mutable status = 0
-                                                exited <- UnixPty.waitpid (pid, &status, 1) = pid
-
-                                                if exited then
+                                                match pty.PollChild() with
+                                                | Some status ->
                                                     Expect.equal status 0 "the terminal exits cleanly"
-
-                                                exited)
+                                                    true
+                                                | None -> false)
                                     finally
-                                        if not exited then
-                                            UnixPty.kill (pid, 9) |> ignore
-                                            let mutable status = 0
-                                            UnixPty.waitpid (pid, &status, 0) |> ignore
-
-                                        Linux.close master |> ignore
+                                        pty.Close()
                                 }
 
                             do! runClient [ "attach" ] None false
@@ -2827,7 +2757,7 @@ let private runSpatialNavigation groupJourney () =
         let directory = TestPaths.temporaryPath "hub-pty-"
         Directory.CreateDirectory directory |> ignore
 
-        let pid, master =
+        let launch () =
             startPty
                 (Path.Combine(AppContext.BaseDirectory, "Galatea.App.Tests.dll"))
                 [
@@ -2840,53 +2770,24 @@ let private runSpatialNavigation groupJourney () =
                 directory
                 Map.empty
 
-        use screen = new PtyScreen()
-        let buffer = Array.zeroCreate<byte> 65536
-        let output = StringBuilder()
-        let mutable queryOffset = 0
-        let mutable exited = false
+        let pty =
+            PtyDriver(launch, CaptureText(StringBuilder()), "real PTY writes the input bytes")
 
-        let write (text: string) =
-            let bytes = Encoding.UTF8.GetBytes text
-            let written = Linux.write (master, bytes, nativeint bytes.Length)
-            Expect.equal written (nativeint bytes.Length) "real PTY writes the input bytes"
-
-        let pump () =
-            let mutable descriptor = PollDescriptor(master)
-            let ready = Linux.poll (&descriptor, 1n, 20)
-
-            if ready > 0 && descriptor.returned &&& 1s <> 0s then
-                let count = int (Linux.read (master, buffer, nativeint buffer.Length))
-
-                if count > 0 then
-                    screen.Write(buffer, count)
-                    output.Append(Encoding.UTF8.GetString(buffer, 0, count)) |> ignore
-
-                    let position =
-                        output.ToString().IndexOf("\u001b[6n", queryOffset, StringComparison.Ordinal)
-
-                    if position >= 0 then
-                        write "\u001b[1;1R"
-                        queryOffset <- position + 4
-
-            let mutable status = 0
-
-            if UnixPty.waitpid (pid, &status, 1) = pid then
-                exited <- true
-                failtestf "Spatial PTY exited with %d: %O" status (output.ToString())
+        let screen = pty.Screen
+        let write = pty.Write
+        let pump () = pty.Pump false
 
         let await label ready =
-            let timer = Stopwatch.StartNew()
-
-            while not (ready ()) do
-                pump ()
-
-                if timer.Elapsed >= TimeSpan.FromSeconds 7. then
+            pty.WaitFor(
+                ready,
+                AfterPump(TimeSpan.FromSeconds 7.),
+                fun () ->
                     failtestf
                         "Spatial PTY expected %s. Clipboard: %O. Screen:\n%s"
                         label
                         screen.Clipboard
                         (String.Join("\n", screen.Rows))
+            )
 
         let visible text =
             await text (fun () -> screen.Contains text)
@@ -2990,12 +2891,7 @@ let private runSpatialNavigation groupJourney () =
                 write "\u001b[D"
                 horizon "Spatial root"
         finally
-            if not exited then
-                UnixPty.kill (pid, 9) |> ignore
-                let mutable status = 0
-                UnixPty.waitpid (pid, &status, 0) |> ignore
-
-            Linux.close master |> ignore
+            pty.Close()
             Directory.Delete directory
     }
 

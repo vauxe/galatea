@@ -236,10 +236,10 @@ module internal GroupCommands =
 
             let promotion =
                 match changes.coordinator with
-                | GroupCoordinatorChange.Set id -> Some(SessionId id)
+                | Change.Set id -> Some(SessionId id)
                 | _ -> None
 
-            let clear = changes.coordinator = GroupCoordinatorChange.Clear
+            let clear = changes.coordinator = Change.Clear
 
             let edits =
                 match promotion with

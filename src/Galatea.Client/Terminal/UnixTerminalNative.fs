@@ -63,9 +63,6 @@ module internal Libc =
     [<DllImport("libc", SetLastError = true)>]
     extern int ttyname_r(int descriptor, byte[] buffer, unativeint count)
 
-    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
-    extern int ``open``([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, int flags)
-
     [<DllImport("libc", EntryPoint = "open", ExactSpelling = true, SetLastError = true)>]
     extern int openBytes(byte[] path, int flags)
 

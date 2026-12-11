@@ -11,7 +11,7 @@ open System.IO
 open Galatea.App
 open System.Text.Json.Nodes
 open Galatea.App.Common
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private statusText state =
     StatusPanel.sections (TerminalTheme.createForBackground None) state
@@ -1191,7 +1191,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -1305,7 +1305,6 @@ let private presentationTests =
                             Dividers = Set.empty
                             ActivateOnClick = true
                             StyledRanges = Map.empty
-                            ValueColumns = ImmutableArray.Empty
                             ActiveWhenUnfocused = false
                             ViewKey = None
                             Selected = 1
@@ -1470,8 +1469,6 @@ let private presentationTests =
         ]
 
 
-open Galatea.App.ClientPanelScreenTestFixture
-
 let private contextBarTests =
     testList
         "context bar/unit"
@@ -1505,7 +1502,7 @@ let private contextBarTests =
                 Expect.equal (segments |> List.last |> snd) 8 "reserved output is distinct from free usable space"
 
                 let state =
-                    initial ()
+                    unconfigured ()
                     |> ClientConversations.change "draft" (fun view ->
                         (view |> ConversationState.bind ("context-session")))
                     |> PanelRouter.openPanel (PanelPage.Context(Some value))

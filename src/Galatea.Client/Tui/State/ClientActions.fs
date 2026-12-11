@@ -952,30 +952,28 @@ module internal ClientActions =
 
             Some(actSearchHistory None cleared)
         | None, Some currentPanel ->
-            let clearFilter field =
-                ClientPanelUpdate.update (PanelAction.SetFieldText(field, "")) state
-
             match panelDismissFilter state currentPanel with
             | Some(field, list) ->
-                let cleared =
-                    clearFilter field |> PanelRouter.requestFocus (fun _ -> list.terminalKey)
+                let focusList = PanelRouter.requestFocus (fun _ -> list.terminalKey)
+
+                let clearField () =
+                    ClientPanelUpdate.update (PanelAction.SetFieldText(field, "")) state
+                    |> focusList
 
                 Some(
-                    match currentPanel.name with
-                    | PanelKind.Hub -> HubActions.search None cleared
-                    | PanelKind.Tools -> refreshCapabilities "" cleared
-                    | PanelKind.PathPicker ->
+                    match currentPanel.state with
+                    | PanelPage.Hub _ -> HubActions.search None (clearField ())
+                    | PanelPage.Tools _ -> refreshCapabilities "" (clearField ())
+                    | PanelPage.PathPicker picker ->
                         PanelRouter.update
                             (fun panel ->
-                                match panel.state with
-                                | PanelPage.PathPicker picker ->
-                                    { panel with
-                                        state = PanelPage.PathPicker(PathPicker.clearFilter picker)
-                                    }
-                                | _ -> panel)
-                            cleared,
+                                { panel with
+                                    state = PanelPage.PathPicker(PathPicker.clearFilter picker)
+                                })
+                            state
+                        |> focusList,
                         []
-                    | _ -> cleared, []
+                    | _ -> clearField (), []
                 )
             | None when currentPanel.name = PanelKind.PathPicker -> Some(PanelPickers.act PathPickerAction.Cancel state)
             | None when currentPanel.name = PanelKind.ChoicePicker ->
@@ -1141,6 +1139,9 @@ module internal ClientActions =
                 | None -> refresh current
             | _ -> current, []
 
+        let wasCovered scope =
+            before.coveredPanels |> List.exists (fun (panel, _) -> panel.scope = scope)
+
         let next, panelEffects =
             match next.panel with
             | Some({
@@ -1153,15 +1154,10 @@ module internal ClientActions =
             | Some {
                        state = PanelPage.PathPicker({ root = None; reading = None } as picker)
                        scope = scope
-                   } when before.coveredPanels |> List.exists (fun (covered, _) -> covered.scope = scope) ->
-                PanelPickers.resume picker next
+                   } when wasCovered scope -> PanelPickers.resume picker next
             | Some({
                        state = PanelPage.ProfileDetail _ | PanelPage.GroupEditor _
-                   } as panel) when
-                before.coveredPanels
-                |> List.exists (fun (covered, _) -> covered.scope = panel.scope)
-                ->
-                initializePanel panel next
+                   } as panel) when wasCovered panel.scope -> initializePanel panel next
             | Some({
                        state = PanelPage.Status { snapshot = None }
                    } as panel) when before.panel |> Option.forall (fun previous -> previous.scope <> panel.scope) ->

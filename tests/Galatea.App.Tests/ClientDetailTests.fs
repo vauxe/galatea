@@ -6,7 +6,7 @@ open Expecto
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 open System.Text.Json.Nodes
 open Galatea.Terminal
@@ -141,7 +141,7 @@ let private existingTests =
                         "the collection displays the saved version"
 
                     Expect.equal
-                        (ClientConfigTestFixture.detailSelection collection)
+                        (ClientTestFixture.Config.detailSelection collection)
                         (Some "provider:primary")
                         "saved row selected"
 
@@ -640,7 +640,7 @@ let private existingTests =
                     let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings(saved))) saving
 
                     Expect.equal
-                        (ClientConfigTestFixture.detailSelection returned.panel.Value)
+                        (ClientTestFixture.Config.detailSelection returned.panel.Value)
                         (Some "0")
                         "the surviving mount is selected"
 
@@ -671,7 +671,7 @@ let private existingTests =
                     let returned, _ = receive (ServerFrame.Reply(id, HostReply.Settings(saved))) saving
 
                     Expect.equal
-                        (ClientConfigTestFixture.detailSelection returned.panel.Value)
+                        (ClientTestFixture.Config.detailSelection returned.panel.Value)
                         (Some(group.key + ":add"))
                         "selection stays in Stop"
 
@@ -768,7 +768,7 @@ let private existingTests =
                             "move returns to the refreshed hook list"
 
                         Expect.equal
-                            (ClientConfigTestFixture.detailSelection returned.panel.Value)
+                            (ClientTestFixture.Config.detailSelection returned.panel.Value)
                             (Some(group.key + ":0"))
                             "focus follows the moved hook"
 
@@ -1150,7 +1150,7 @@ let private existingTests =
 
                 testCase "live Tools refreshes and toggles settle independently"
                 <| fun () ->
-                    let initial = ClientConfigTestFixture.session ()
+                    let initial = ClientTestFixture.Config.session ()
 
                     let entry: CapabilityEntry =
                         {
@@ -1187,7 +1187,7 @@ let private existingTests =
 
                     let loading, refresh = act (ClientAction.RefreshCapabilities("", None)) ready
                     let binding, effects = act (ClientAction.ToggleTool "probe") loading
-                    let id, _ = ClientConfigTestFixture.binding effects
+                    let id, _ = ClientTestFixture.Config.binding effects
 
                     Expect.equal (sent refresh |> List.exactlyOne |> Request.id) "p-9" "older catalog request"
                     Expect.equal id "p-10" "newer Bind crosses a digit boundary"
@@ -1810,8 +1810,6 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientPanelScreenTestFixture
-
 let private readOnlyPanelsTests =
     testList
         "read-only panels/unit"
@@ -1819,7 +1817,7 @@ let private readOnlyPanelsTests =
             testCase "read-only Status and pre-turn Context expose focusable scroll targets without tabs or Back"
             <| fun () ->
                 for kind in [ PanelKind.Status; PanelKind.Context ] do
-                    let state = initial () |> apply (ClientAction.OpenPanel kind)
+                    let state = unconfigured () |> apply (ClientAction.OpenPanel kind)
                     let screen, tree = frame 80 24 ignore state
                     let panel = state.panel.Value
 
@@ -1873,7 +1871,8 @@ let private readOnlyPanelsTests =
                         tasks = []
                     }
 
-                let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
+                let opened, effects =
+                    unconfigured () |> act (ClientAction.OpenPanel PanelKind.Status)
 
                 let id =
                     effects
@@ -1950,7 +1949,7 @@ let private readOnlyPanelsTests =
                 let callId = RecordProjection.callKey issuer.id task.call_id
 
                 let state =
-                    Galatea.App.ClientPanelTestFixture.initial ()
+                    ClientTestFixture.Panel.initial ()
                     |> receive (ServerFrame.Event(HostEvent.Message issuer))
                     |> fst
                     |> receive (ServerFrame.Event(HostEvent.Task task))
@@ -1962,7 +1961,9 @@ let private readOnlyPanelsTests =
                     |> Map.values
                     |> Seq.find (fun item -> item.call = Some callId)
 
-                let panel = PanelView.prepare ignore palette None state state.panel.Value 80 24
+                let panel =
+                    PanelView.prepare ignore defaultPalette None state state.panel.Value 80 24
+
                 let reader = panel.readers |> Map.values |> Seq.exactlyOne
                 let markdown = (reader.Entries |> List.exactlyOne).text
 
@@ -1979,7 +1980,7 @@ let private readOnlyPanelsTests =
 
 
 open Galatea.TestSupport
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private panelInteractionTests =
     testList

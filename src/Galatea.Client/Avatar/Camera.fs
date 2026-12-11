@@ -69,22 +69,3 @@ module Camera =
                 state.Pan - right * (float32 deltaColumns * 0.5f * unitsPerRow)
                 + up * (float32 deltaRows * unitsPerRow)
         }
-
-    let projection face height bounds (state: SceneState) width rows pixelAspect =
-        let target, distance =
-            targetAndDistance face height bounds state width rows pixelAspect
-
-        let scale = float32 rows * 1.57f
-        let cy, sy, cp, sp = cos state.Yaw, sin state.Yaw, cos state.Pitch, sin state.Pitch
-
-        fun (point: Vector3) ->
-            // Portraits orbit the face; full framing orbits the neutral body center.
-            let v = point - target
-            let x, z = cy * v.X + sy * v.Z, -sy * v.X + cy * v.Z
-            let vz = sp * v.Y + cp * z + distance
-
-            Vector3(
-                float32 width * 0.5f + x * scale / (vz * pixelAspect),
-                float32 rows * 0.5f - (cp * v.Y - sp * z) * scale / vz,
-                vz
-            )

@@ -116,7 +116,6 @@ let tests =
                                 {
                                     Items = [ "› … literal" ] |> ImmutableArray.CreateRange
                                     StyledRanges = Map.empty
-                                    ValueColumns = ImmutableArray.Empty
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
@@ -141,10 +140,12 @@ let tests =
                             Ui.listBox
                                 {
                                     Items = [ "first"; "second" ] |> ImmutableArray.CreateRange
-                                    StyledRanges = Map.empty
-                                    ValueColumns =
-                                        [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
-                                        |> ImmutableArray.CreateRange
+                                    StyledRanges =
+                                        Map.ofList
+                                            [
+                                                0, [ 0, 5, ListRangeStyle.Value custom ]
+                                                1, [ 0, 6, ListRangeStyle.Value custom ]
+                                            ]
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
@@ -187,7 +188,6 @@ let tests =
                                     Items = [ "first"; "second"; "third" ] |> ImmutableArray.CreateRange
                                     StyledRanges =
                                         Map.ofList [ for row in 0..2 -> row, [ 1, 1, ListRangeStyle.Styled segment ] ]
-                                    ValueColumns = ImmutableArray.Empty
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
@@ -275,7 +275,6 @@ let tests =
                             {
                                 Items = [ for index in 0..19 -> string index ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = Set.empty
                                 Dividers = Set.empty
                                 ActivateOnClick = true
@@ -349,7 +348,6 @@ let tests =
                             {
                                 Items = [ "Session"; "Model"; ""; "Global"; "Provider" ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = set [ 0; 3 ]
                                 Dividers = set [ 2 ]
                                 ActivateOnClick = true
@@ -419,21 +417,16 @@ let tests =
                             }
                             |> ImmutableArray.CreateRange
 
-                        let columns =
-                            seq {
-                                for _ in 0 .. last - 3 do
-                                    yield None
-
-                                yield Some(2, ListValueTone.Styled suffix)
-                            }
-                            |> ImmutableArray.CreateRange
-
                         let list =
                             Ui.listBox
                                 {
                                     Items = items
-                                    ValueColumns = columns
-                                    StyledRanges = Map.ofList [ last - 1, [ 1, 1, ListRangeStyle.Styled accent ] ]
+                                    StyledRanges =
+                                        Map.ofList
+                                            [
+                                                last - 2, [ 2, 2, ListRangeStyle.Value suffix ]
+                                                last - 1, [ 1, 1, ListRangeStyle.Styled accent ]
+                                            ]
                                     SectionHeaders = Set.singleton (last - 3)
                                     Dividers = Set.singleton (last - 4)
                                     ActivateOnClick = true
@@ -465,6 +458,35 @@ let tests =
 
                         let actual = draw theme 12 5 "list" list
                         Expect.equal actual.RawCells expected.RawCells "every glyph, style and selection flag"
+
+                    testCase "a value keeps its grapheme boundary at a clipped wide glyph"
+                    <| fun () ->
+                        let suffix = "́中"
+                        let style = Style.foreground (Indexed 3uy)
+                        let theme = Theme.Plain
+
+                        let list =
+                            Ui.listBox
+                                {
+                                    Items = ImmutableArray.Create("x " + suffix)
+                                    StyledRanges = Map.ofList [ 0, [ 2, suffix.Length, ListRangeStyle.Value style ] ]
+                                    SectionHeaders = Set.empty
+                                    Dividers = Set.empty
+                                    ActivateOnClick = true
+                                    ActiveWhenUnfocused = false
+                                    ViewKey = None
+                                    Selected = -1
+                                    OnFocus = ignore
+                                    OnActivate = ignore
+                                }
+
+                        for width in [ 5; 6 ] do
+                            let expected = CellBuffer(width, 1)
+                            expected.Write(0, 0, "  ", theme.SecondaryAccent) |> ignore
+                            expected.Write(2, 0, "x ", theme.Text) |> ignore
+                            expected.Write(4, 0, suffix, style) |> ignore
+                            let actual = draw theme width 1 "" list
+                            Expect.equal actual.RawCells expected.RawCells "the value cannot combine with the label"
 
                     testCase "one wrapped source keeps each arranged width and the spaces skipped at a soft break"
                     <| fun () ->
@@ -512,7 +534,6 @@ let tests =
                                     ]
                                     |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = set [ 0; 3; 4 ]
                                 Dividers = set [ 2 ]
                                 ActivateOnClick = true

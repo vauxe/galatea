@@ -5,12 +5,11 @@ open System.Text.Json
 open Expecto
 open Galatea.Protocol
 open Galatea.Tui
-open Galatea.App.ClientPresentationFixture
+open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 open System.IO
 open Galatea.App
 open Galatea.Terminal
-open Galatea.App.ClientTransitionFixture
 
 let private retainedId (item: ClientItem) =
     let id = item.record.Value
@@ -40,7 +39,7 @@ let private toolItem id kind sequence state text =
      }
      |> fun item ->
          if kind = ItemKind.Tool then
-             ClientViewTestFixture.editTool
+             ClientTestFixture.View.editTool
                  (fun tool ->
                      { tool with
                          identity = ToolIdentity.ofName "shell"
@@ -166,7 +165,7 @@ let private existingTests =
                     let source =
                         toolItem "detail" ItemKind.Tool 1L ItemState.Returned "one\ntwo\nthree\nfour"
 
-                    let initial = withItem source |> ClientPresentationFixture.initialize 60 20
+                    let initial = withItem source |> ClientTestFixture.initialize
                     let key = initial.readerKey
                     let toggle = ClientEvent.Act(ClientAction.Reader(key, ReaderAction.ExpandFocused))
 
@@ -443,7 +442,7 @@ let private existingTests =
                             conversations = populated.conversations.Add("other", populated.conversations["main"])
                         }
 
-                    let before = ClientPresentationFixture.initialize 80 24 populated
+                    let before = ClientTestFixture.initialize populated
 
                     let other = before.conversations["other"]
 
@@ -464,7 +463,7 @@ let private existingTests =
                                 )
                         }
 
-                    let after = ClientPresentationFixture.refresh before 80 24 changed
+                    let after = ClientTestFixture.refresh before changed
 
                     Expect.isTrue
                         (obj.ReferenceEquals(before.interaction.readers, after.interaction.readers))
@@ -481,7 +480,7 @@ let private existingTests =
                     let state =
                         toolItem "summary" ItemKind.Summary 12L ItemState.Complete text
                         |> withItem
-                        |> ClientPresentationFixture.initialize 80 24
+                        |> ClientTestFixture.initialize
 
                     let entry =
                         state.interaction.readers[ReaderKey.Conversation "main"].Entry("summary")
@@ -594,15 +593,15 @@ let private existingTests =
                             call = None
                             availability = Some ContentAvailability.Exact
                          }
-                         |> ClientViewTestFixture.editTool (fun tool ->
+                         |> ClientTestFixture.View.editTool (fun tool ->
                              { tool with
                                  identity = ToolIdentity.ofName "open"
                              })
-                         |> ClientViewTestFixture.editTool (fun tool ->
+                         |> ClientTestFixture.View.editTool (fun tool ->
                              { tool with
                                  arguments = Some """{"path":"src/A.fs"}"""
                              })
-                         |> ClientViewTestFixture.withToolSummary (
+                         |> ClientTestFixture.View.withToolSummary (
                              Some
                                  {
                                      action = "Read"
@@ -612,7 +611,7 @@ let private existingTests =
                          ))
 
                     let project item =
-                        let state = withItem item |> ClientPresentationFixture.initialize 120 40
+                        let state = withItem item |> ClientTestFixture.initialize
 
                         state.interaction.readers[ReaderKey.Conversation "main"].Entries
                         |> List.find (fun entry -> entry.id = item.id)
@@ -632,8 +631,8 @@ let private existingTests =
                     let legacy =
                         project (
                             { source with label = "open" }
-                            |> ClientViewTestFixture.editTool (fun tool -> { tool with summary = None })
-                            |> ClientViewTestFixture.editTool (fun tool ->
+                            |> ClientTestFixture.View.editTool (fun tool -> { tool with summary = None })
+                            |> ClientTestFixture.View.editTool (fun tool ->
                                 { tool with
                                     identity = ToolIdentity.Unspecified
                                 })
@@ -701,7 +700,9 @@ let private existingTests =
 
                         let source, expectedFields =
                             if kind = ItemKind.Tool then
-                                ClientViewTestFixture.withToolDiff (Some { text = "+preview"; complete = false }) source,
+                                ClientTestFixture.View.withToolDiff
+                                    (Some { text = "+preview"; complete = false })
+                                    source,
                                 [ RecordField.Text; RecordField.Diff ]
                             else
                                 source, [ RecordField.Reasoning ]
@@ -722,7 +723,7 @@ let private existingTests =
 
                         let search =
                             withItem source
-                            |> ClientPresentationFixture.initialize 80 24
+                            |> ClientTestFixture.initialize
                             |> apply (ClientAction.OpenPanel PanelKind.Search)
 
                         let search =
@@ -794,7 +795,7 @@ let private existingTests =
                             conversations = initial.conversations.Add("welcome", owner)
                         }
 
-                    let state = ClientPresentationFixture.initialize 120 40 initial
+                    let state = ClientTestFixture.initialize initial
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
@@ -1015,7 +1016,7 @@ let private existingTests =
                     let state =
                         withItem item
                         |> PanelRouter.openPanel (PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics inspection))
-                        |> ClientPanelTestFixture.resolveFocused
+                        |> ClientTestFixture.Panel.resolveFocused
 
                     let parts = state.panel.Value.ControlKey "parts"
 
@@ -1026,10 +1027,10 @@ let private existingTests =
                             }
                             state
 
-                    let before, _ = ClientPanelTestFixture.frame 120 64 ignore focused
+                    let before, _ = ClientTestFixture.Panel.frame 120 64 ignore focused
                     Expect.stringContains before "Load exact part text" "unloaded part offers a read"
 
-                    let selected, effects = ClientPanelTestFixture.routeFocused "Down" focused
+                    let selected, effects = ClientTestFixture.Panel.routeFocused "Down" focused
                     Expect.isEmpty effects "moving focus does not request text"
 
                     match selected.panel.Value.state with
@@ -1037,7 +1038,7 @@ let private existingTests =
                         Expect.equal local.inspection.selectedPartIndex (Some 1) "focus selects the part"
                     | _ -> failtest "Expected Diagnostics"
 
-                    let after, _ = ClientPanelTestFixture.frame 120 64 ignore selected
+                    let after, _ = ClientTestFixture.Panel.frame 120 64 ignore selected
                     Expect.isFalse (after.Contains "Load exact part text") "the full part is loaded"
                     Expect.stringContains after "Copy exact part text" "the loaded part remains copyable"
 
@@ -1045,7 +1046,7 @@ let private existingTests =
                 <| fun () ->
                     let item =
                         toolItem "entry" ItemKind.Tool 1L ItemState.Complete "preview"
-                        |> ClientViewTestFixture.editTool (fun tool -> { tool with arguments = Some "preview" })
+                        |> ClientTestFixture.View.editTool (fun tool -> { tool with arguments = Some "preview" })
 
                     let inspection =
                         { ItemInspectionState.empty with
@@ -1057,7 +1058,7 @@ let private existingTests =
                         |> PanelRouter.openPanel (PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics inspection))
 
                     let screen state =
-                        ClientPanelTestFixture.frame 120 64 ignore state |> fst
+                        ClientTestFixture.Panel.frame 120 64 ignore state |> fst
 
                     Expect.stringContains (screen state) "Load exact arguments" "available action"
 
@@ -1363,12 +1364,6 @@ let private existingTests =
                                 )
                         }
 
-                    let panels =
-                        {
-                            dispatch = ignore
-                            palette = TerminalTheme.createForBackground None
-                        }
-
                     let prepare text =
                         current <-
                             { current with
@@ -1381,8 +1376,7 @@ let private existingTests =
                                         ClientFeedback.empty
                             }
 
-                        let prepared =
-                            PanelView.prepare panels.dispatch panels.palette None current current.panel.Value 80 24
+                        let prepared = preparePanels ignore defaultPalette current 80 24
 
                         current <- ClientTransition.commitPreparedReaders prepared.readers current
 
@@ -1636,7 +1630,7 @@ let private existingTests =
                                 )
                         }
 
-                    let projected = ClientPresentationFixture.initialize 80 24 state
+                    let projected = ClientTestFixture.initialize state
 
                     let reader = projected.interaction.readers[(ReaderKey.Conversation "main")]
 
@@ -1677,7 +1671,7 @@ let private existingTests =
                                 )
                         }
 
-                    let expandedProjected = ClientPresentationFixture.initialize 80 24 expandedState
+                    let expandedProjected = ClientTestFixture.initialize expandedState
 
                     let expandedRendered =
                         expandedProjected.interaction.readers[(ReaderKey.Conversation "main")].Rows
@@ -1722,9 +1716,9 @@ let private existingTests =
                     Expect.equal firstText chunk "the earlier revision remains independently readable"
                 testCase "a text cursor clears before layout when its tool joins an exploration group"
                 <| fun () ->
-                    let first = ClientViewTestFixture.tool "item1" "read" "/src/readme.md"
-                    let second = ClientViewTestFixture.tool "item2" "skill" "guide"
-                    let initial = withItem first |> initialize 80 24
+                    let first = ClientTestFixture.View.tool "item1" "read" "/src/readme.md"
+                    let second = ClientTestFixture.View.tool "item2" "skill" "guide"
+                    let initial = withItem first |> initialize
                     let key = initial.readerKey
                     let position = TranscriptPosition.Text { entryId = first.id; offset = 0 }
                     let reader = (initial.interaction.reader key).SetCursor position
@@ -1735,9 +1729,7 @@ let private existingTests =
                         ClientTransition.commitPreparedReaders (Map.ofList [ key, reader ]) initial
 
                     let merged =
-                        initial
-                        |> ClientConversations.add initial.selected second
-                        |> refresh initial 80 24
+                        initial |> ClientConversations.add initial.selected second |> refresh initial
 
                     let reader = merged.interaction.reader key
                     Expect.isNone reader.Cursor "the merged-away cursor clears before forcing the projection"
@@ -1787,7 +1779,7 @@ let private existingTests =
                         }
 
                     let changed = addChunk first
-                    let reconciled = ClientPresentationFixture.refresh first 80 24 changed
+                    let reconciled = ClientTestFixture.refresh first changed
 
                     let textContent = reconciled.conversations["main"].items[id].textContent
 
@@ -1815,8 +1807,7 @@ let private existingTests =
                                 }
                         }
 
-                    let headerChanged =
-                        addChunk header |> ClientPresentationFixture.refresh header 80 24
+                    let headerChanged = addChunk header |> ClientTestFixture.refresh header
 
                     match headerChanged.conversations["main"].items[id].textContent with
                     | ClientText.Segmented(_, _, materialized) ->
@@ -1837,7 +1828,7 @@ let private existingTests =
                     let first =
                         ClientState.create "/project" "main" |> delta (String.replicate 4096 "x")
 
-                    let first = ClientPresentationFixture.initialize 80 24 first
+                    let first = ClientTestFixture.initialize first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1881,7 +1872,7 @@ let private existingTests =
 
                     let first = ClientState.create "/project" "main" |> delta "A👩"
 
-                    let first = ClientPresentationFixture.initialize 80 24 first
+                    let first = ClientTestFixture.initialize first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1926,7 +1917,7 @@ let private existingTests =
                                     }
                                 )
                         }
-                        |> ClientPresentationFixture.refresh previous 80 24
+                        |> ClientTestFixture.refresh previous
 
                     let reverted = pending |> replace "A👩‍🔬" |> replace "A👩‍💻"
 
@@ -1979,7 +1970,7 @@ let private existingTests =
                                 )
                         }
 
-                    let visible = ClientPresentationFixture.initialize 80 24 populated
+                    let visible = ClientTestFixture.initialize populated
 
                     let isMaterialized state =
                         match state.conversations["main"].items["message:1"].textContent with
@@ -1991,7 +1982,7 @@ let private existingTests =
                     let hidden =
                         ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Settings)) visible
                         |> fst
-                        |> ClientPresentationFixture.refresh visible 80 24
+                        |> ClientTestFixture.refresh visible
 
 
                     let changed, _ =
@@ -2001,7 +1992,7 @@ let private existingTests =
                             ))
                             hidden
 
-                    let reconciled = ClientPresentationFixture.refresh hidden 80 24 changed
+                    let reconciled = ClientTestFixture.refresh hidden changed
 
 
                     Expect.isFalse
@@ -2021,7 +2012,7 @@ let private existingTests =
                         effects
                         |> List.pick (function
                             | ClientEffect.Send(HistoryRequest(id, body)) when
-                                ClientJson.text "kind" (body.GetProperty("view")) = "record_text"
+                                TestJson.fieldText "kind" (body.GetProperty("view")) = "record_text"
                                 ->
                                 Some id
                             | _ -> None)
@@ -2181,7 +2172,7 @@ let private existingTests =
                         effects
                         |> List.pick (function
                             | ClientEffect.Send(HistoryRequest(id, body)) when
-                                ClientJson.text "kind" (body.GetProperty("view")) = "record_text"
+                                TestJson.fieldText "kind" (body.GetProperty("view")) = "record_text"
                                 ->
                                 Some(id, body)
                             | _ -> None)
@@ -2215,7 +2206,7 @@ let private existingTests =
                     let oldId, oldBody = request effects
 
                     Expect.equal
-                        (ClientJson.text "record" (oldBody.GetProperty("view")))
+                        (TestJson.fieldText "record" (oldBody.GetProperty("view")))
                         "observation:old"
                         "the first read targets the old CallObservation"
 
@@ -2252,12 +2243,12 @@ let private existingTests =
                     let newId, newBody = request effects
 
                     Expect.equal
-                        (ClientJson.text "record" (newBody.GetProperty("view")))
+                        (TestJson.fieldText "record" (newBody.GetProperty("view")))
                         "observation:new"
                         "old read does not block the new one"
 
                     Expect.equal
-                        (ClientJson.number "offset" (newBody.GetProperty("view").GetProperty("range")))
+                        (TestJson.fieldInt64 "offset" (newBody.GetProperty("view").GetProperty("range")))
                         0L
                         "new CallObservation starts at byte zero"
 
@@ -2290,7 +2281,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -2339,7 +2330,7 @@ let private presentationTests =
                         { tool "read-b" "read" "/src/B.fs" with
                             textContent = ClientText.ofString "second file"
                         }
-                    |> ClientPresentationFixture.initialize 100 24
+                    |> ClientTestFixture.initialize
 
                 let group = (state.interaction.reader state.readerKey).Entries.Head
                 let inspected = state |> apply (ClientAction.InspectConversationItem group.id)
@@ -2359,7 +2350,7 @@ let private presentationTests =
                 let state =
                     ready ()
                     |> ClientConversations.add "s" (tool "read-a" "read" "/src/A.fs")
-                    |> ClientPresentationFixture.initialize 100 24
+                    |> ClientTestFixture.initialize
 
                 let reader = (state.interaction.reader state.readerKey).Layout(98, 20)
                 let entry = reader.Entries.Head
@@ -2384,7 +2375,7 @@ let private presentationTests =
                 let updated =
                     state
                     |> ClientConversations.add "s" (tool "read-b" "read" "/src/B.fs")
-                    |> ClientPresentationFixture.refresh state 100 24
+                    |> ClientTestFixture.refresh state
 
                 let reader = updated.interaction.reader updated.readerKey
                 Expect.equal reader.SelectedText selected.SelectedText "selected header text survives"
@@ -2427,7 +2418,7 @@ let private presentationTests =
                     UiLayout.tryFind (fun node -> node.Element.Key = "horizon.latest") tree
                     |> Option.get
 
-                Galatea.App.ClientPanelTestFixture.clickAt rule.Bounds.X rule.Bounds.Y tree state
+                Galatea.App.ClientTestFixture.Panel.clickAt rule.Bounds.X rule.Bounds.Y tree state
                 |> ignore
 
                 Expect.equal
@@ -2436,8 +2427,6 @@ let private presentationTests =
                     "landmark click uses the same pure action"
         ]
 
-
-open Galatea.App.ClientViewTestFixture
 
 let private historyId effects =
     effects
@@ -2493,7 +2482,7 @@ let private frame width height state =
         ClientPresentation.prepareReaderLayouts layout (Set.singleton state.readerKey) bounds state
 
     let buffer, arranged = render width height false prepared
-    prepared, buffer, ClientViewTestFixture.bounds "conversation" arranged
+    prepared, buffer, ClientTestFixture.View.bounds "conversation" arranged
 
 let private select input (state: ClientSnapshot) =
     apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rewind(RewindMsg.Select input))) state

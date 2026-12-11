@@ -1,7 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open Galatea.App.Common.ResultWorkflow
 
 type CapabilityEntry =
     {

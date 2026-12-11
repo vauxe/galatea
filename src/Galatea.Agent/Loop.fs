@@ -45,19 +45,58 @@ module internal ToolArguments =
         else
             None
 
-    let text (root: JsonElement) (name: string) =
+    let property (root: JsonElement) (name: string) =
         match root.TryGetProperty name with
-        | true, value -> tryText value
+        | true, value -> Some value
         | _ -> None
 
-    let optionalBool (root: JsonElement) (name: string) fallback =
-        match root.TryGetProperty name with
-        | false, _ -> Some fallback
-        | true, v when v.ValueKind = JsonValueKind.True -> Some true
-        | true, v when v.ValueKind = JsonValueKind.False -> Some false
-        | _ -> None
+    let fields (root: JsonElement) =
+        root.EnumerateObject() |> Seq.map _.Name |> List.ofSeq
 
-    let requiredText tool root name =
+    let unique fields = List.distinct fields = fields
+
+    let only allowed fields =
+        unique fields && List.forall (fun name -> List.contains name allowed) fields
+
+    let text root name =
+        property root name |> Option.bind tryText
+
+    let optional root name decode fallback =
+        match property root name with
+        | None -> Some fallback
+        | Some value -> decode value
+
+    let optionalBool root name fallback =
+        let decode (value: JsonElement) =
+            match value.ValueKind with
+            | JsonValueKind.True -> Some true
+            | JsonValueKind.False -> Some false
+            | _ -> None
+
+        optional root name decode fallback
+
+    let tryInt64 (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Number then
+            match value.TryGetInt64() with
+            | true, number -> Some number
+            | _ -> None
+        else
+            None
+
+    let arrayWithin limit decode (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Array || value.GetArrayLength() > limit then
+            None
+        else
+            let items = value.EnumerateArray() |> Seq.choose decode |> List.ofSeq
+
+            if items.Length = value.GetArrayLength() then
+                Some items
+            else
+                None
+
+    let array decode value = arrayWithin Int32.MaxValue decode value
+
+    let requiredText tool name root =
         match text root name with
         | Some value -> Ok value
         | None -> Error $"%s{tool} requires a string '%s{name}'."
@@ -121,6 +160,13 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let budgetSpent (session: Session) =
         session.budget
         |> Option.exists (fun budget -> Usage.spent session.spent >= budget)
+
+    let internal rootBudgetSpent session (current: Session) =
+        session current.root |> Option.exists budgetSpent
+
+    let internal sessionBudgetSpent session (current: Session) =
+        budgetSpent current
+        || (current.id <> current.root && rootBudgetSpent session current)
 
     let isConcurrencySafe (kind: ToolKind) : bool =
         match kind with
@@ -194,8 +240,8 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let askUser (arguments: string) =
         let decode (root: JsonElement) =
             let options =
-                match root.TryGetProperty "options" with
-                | true, value when value.ValueKind = JsonValueKind.Array ->
+                match ToolArguments.property root "options" with
+                | Some value when value.ValueKind = JsonValueKind.Array ->
                     value.EnumerateArray()
                     |> Seq.choose ToolArguments.tryText
                     |> Seq.filter (String.IsNullOrWhiteSpace >> not)

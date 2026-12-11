@@ -11,9 +11,8 @@ open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientPresentationFixture
-open Galatea.App.TerminalInteractionTests
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.TerminalTestFixture
 
 let private question =
     {
@@ -63,19 +62,13 @@ let private inspect columns lines initial verify =
             output |> List.iter effects.Enqueue
             invalidate ()
 
-        let panels =
-            {
-                dispatch = dispatch
-                palette = TerminalTheme.createForBackground None
-            }
-
         let presentation = TestPresentation(columns, lines)
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
         let mutable prepared = Map.empty
 
         let view () =
-            let frame = ClientPresentationFixture.preparePanels panels state columns lines
+            let frame = preparePanels dispatch defaultPalette state columns lines
             prepared <- frame.readers
             frame.element
 

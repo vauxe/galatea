@@ -1192,7 +1192,7 @@ let private skillTests =
 
                 Expect.stringContains adapter.spec.description "demo: Demonstrates Skills." "the catalog is described"
 
-                let! listed = run adapter h JsonFixture.empty
+                let! listed = run adapter h TestJson.emptyObject
                 Expect.stringContains (returnedText listed) "- demo: Demonstrates Skills." "the catalog is listed"
                 let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
                 Expect.stringContains (returnedText loaded) "Follow the demo steps." "the instructions are loaded"
@@ -1241,7 +1241,7 @@ let private skillTests =
                              notice.Contains("built-in Skill '" + name + "' takes precedence")))
                         name
 
-                let! list = run adapter h JsonFixture.empty
+                let! list = run adapter h TestJson.emptyObject
                 Expect.stringContains (returnedText list) "- galatea-guide:" "listed by name"
                 Expect.stringContains adapter.spec.description "- galatea-guide:" "advertised to the model"
 
@@ -1359,7 +1359,7 @@ let private skillTests =
             task {
                 let adapter, notices = createSkill (Path.Combine(h.directory, "none")) |> ok
                 Expect.isEmpty notices "a missing directory is accepted"
-                let! listed = run adapter h JsonFixture.empty
+                let! listed = run adapter h TestJson.emptyObject
                 Expect.stringContains (returnedText listed) "- galatea-guide:" "bundled Skills are listed"
             }
     ]
@@ -1918,8 +1918,7 @@ let private shellTests =
                             Environment.SetEnvironmentVariable("PATH", h.directory)
                             let actual = Sandbox.require h.sessionDirectory
 
-                            let trusted =
-                                Sandbox.requireLinux HostFilePath.trustedLinuxExecutable h.sessionDirectory
+                            let trusted = Sandbox.requireLinux Sandbox.trustedLinuxExecutable h.sessionDirectory
 
                             Expect.equal actual trusted "only system candidates considered"
                         finally
@@ -2693,10 +2692,7 @@ let private propertyTests =
                 let candidate = Path.Combine(directory, "bwrap")
                 File.CreateSymbolicLink(candidate, "/usr/bin/true") |> ignore
 
-                Expect.equal
-                    (HostFilePath.trustedLinuxExecutable candidate)
-                    (Some "/usr/bin/true")
-                    "resolved system target"
+                Expect.equal (Sandbox.trustedLinuxExecutable candidate) (Some "/usr/bin/true") "resolved system target"
 
                 File.Delete candidate
                 let parent = Directory.CreateDirectory(Path.Combine(directory, "writable")).FullName
@@ -2705,12 +2701,12 @@ let private propertyTests =
                 File.CreateSymbolicLink(candidate, target) |> ignore
                 File.SetUnixFileMode(parent, enum 0o777)
                 File.SetUnixFileMode(target, enum 0o755)
-                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "world-writable resolved parent"
+                Expect.isNone (Sandbox.trustedLinuxExecutable candidate) "world-writable resolved parent"
                 File.SetUnixFileMode(parent, enum 0o770)
-                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "group-writable resolved parent"
+                Expect.isNone (Sandbox.trustedLinuxExecutable candidate) "group-writable resolved parent"
                 File.SetUnixFileMode(parent, enum 0o700)
                 File.SetUnixFileMode(target, enum 0o757)
-                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "writable target")
+                Expect.isNone (Sandbox.trustedLinuxExecutable candidate) "writable target")
 
         testCase "Linux setsid candidates must be regular executable files"
         <| fun () ->

@@ -34,41 +34,29 @@ module internal HostBuiltIns =
 
     let todo arguments =
         let parseItem (item: JsonElement) =
-            if item.ValueKind <> JsonValueKind.Object then
+            if item.ValueKind <> JsonValueKind.Object || item.GetPropertyCount() <> 2 then
                 None
             else
-                let fields = item.EnumerateObject() |> Seq.truncate 3 |> List.ofSeq
-
-                match fields with
-                | [ _; _ ] ->
-                    match
-                        ToolArguments.text item "title",
-                        ToolArguments.text item "status" |> Option.bind TodoStatus.parse
-                    with
-                    | Some title, Some status when
-                        not (String.IsNullOrWhiteSpace title)
-                        && Encoding.UTF8.GetByteCount title <= 200
-                        && not (title |> Seq.exists (fun c -> Char.IsControl c || c = '\u2028' || c = '\u2029'))
-                        ->
-                        Some { title = title; status = status }
-                    | _ -> None
+                match
+                    ToolArguments.text item "title", ToolArguments.text item "status" |> Option.bind TodoStatus.parse
+                with
+                | Some title, Some status when
+                    not (String.IsNullOrWhiteSpace title)
+                    && Encoding.UTF8.GetByteCount title <= 200
+                    && not (title |> Seq.exists (fun c -> Char.IsControl c || c = '\u2028' || c = '\u2029'))
+                    ->
+                    Some { title = title; status = status }
                 | _ -> None
 
-        let parse (root: JsonElement) =
-            match root.EnumerateObject() |> Seq.truncate 2 |> List.ofSeq with
-            | [ field ] when field.NameEquals "items" && field.Value.ValueKind = JsonValueKind.Array ->
-                let items = field.Value
-
-                if items.GetArrayLength() > 12 then
-                    Error "todo accepts at most 12 items."
-                else
-                    let parsed = items.EnumerateArray() |> Seq.choose parseItem |> List.ofSeq
-
-                    if parsed.Length = items.GetArrayLength() then
-                        Ok parsed
-                    else
-                        Error
-                            "Each todo item requires only a nonblank single-line title of at most 200 UTF-8 bytes and a valid status."
+        let parse root =
+            match ToolArguments.property root "items" with
+            | Some items when root.GetPropertyCount() = 1 && items.ValueKind = JsonValueKind.Array ->
+                match ToolArguments.arrayWithin 12 parseItem items with
+                | Some parsed -> Ok parsed
+                | None when items.GetArrayLength() > 12 -> Error "todo accepts at most 12 items."
+                | None ->
+                    Error
+                        "Each todo item requires only a nonblank single-line title of at most 200 UTF-8 bytes and a valid status."
             | _ -> Error "todo requires a single 'items' array."
 
         match ToolArguments.parse BuiltInTool.Todo parse arguments with
@@ -166,9 +154,6 @@ module internal HostBuiltIns =
             host.config.publish (Event.SessionChanged child)
             next)
 
-    let private rootBudgetSpent (store: Store) (current: Session) =
-        store.Session current.root |> Option.exists Loop.budgetSpent
-
     let private writableParent (catalog: ToolCatalog) (parent: Session) =
         if parent.settings.mode = PermissionMode.Plan then
             Error "Plan mode is read-only and cannot spawn writable child Sessions."
@@ -226,7 +211,7 @@ module internal HostBuiltIns =
             Error "The Session is closed."
         elif parent.parent.IsSome then
             Error "Only a Root Session can create a child."
-        elif rootBudgetSpent host.store parent then
+        elif Loop.rootBudgetSpent host.store.Session parent then
             Error "The Session budget is spent."
         elif writable && mode = PermissionMode.Plan then
             Error "Plan mode is read-only and cannot spawn writable child Sessions."
@@ -371,9 +356,9 @@ module internal HostBuiltIns =
 
     let private sendToAgent host (current: Session) origin arguments yieldTurn (cancellation: CancellationToken) =
         let parse root =
-            ToolArguments.requiredText BuiltInTool.AgentSend root "session"
+            ToolArguments.requiredText BuiltInTool.AgentSend "session" root
             |> Result.bind (fun target ->
-                ToolArguments.requiredText BuiltInTool.AgentSend root "message"
+                ToolArguments.requiredText BuiltInTool.AgentSend "message" root
                 |> Result.bind (fun message ->
                     match ToolArguments.optionalBool root "wait" false with
                     | Some wait -> Ok(SessionId target, message, wait)
@@ -393,7 +378,10 @@ module internal HostBuiltIns =
                         |> Option.exists (fun parent -> parent.settings.mode = PermissionMode.Plan))
                     ->
                     Outcome.Failed "Plan mode cannot send work to a writable child Session."
-                | Some child when child.parent = Some current.id && rootBudgetSpent host.store current ->
+                | Some child when
+                    child.parent = Some current.id
+                    && Loop.rootBudgetSpent host.store.Session current
+                    ->
                     Outcome.Failed "The Session budget is spent."
                 | Some child when
                     child.parent = Some current.id
@@ -413,8 +401,8 @@ module internal HostBuiltIns =
             |> Task.FromResult
 
     let private manageArguments arguments =
-        let parse (root: JsonElement) =
-            let fields = root.EnumerateObject() |> Seq.map _.Name |> List.ofSeq
+        let parse root =
+            let fields = ToolArguments.fields root
             let field = ToolArguments.text root
             let bindingFields = fields |> List.filter (fun f -> f <> "action" && f <> "session")
 
@@ -445,7 +433,7 @@ module internal HostBuiltIns =
                 | _ -> None
 
             match field "session", action with
-            | Some id, Some action when not (String.IsNullOrWhiteSpace id) && List.distinct fields = fields ->
+            | Some id, Some action when not (String.IsNullOrWhiteSpace id) && ToolArguments.unique fields ->
                 Ok(id, action)
             | _ -> Error "Invalid agent_manage arguments."
 
@@ -553,8 +541,7 @@ module internal HostBuiltIns =
         }
 
     let private stopFromTool host id arguments =
-        let parse root =
-            ToolArguments.requiredText BuiltInTool.TaskStop root "task"
+        let parse = ToolArguments.requiredText BuiltInTool.TaskStop "task"
 
         match ToolArguments.parse BuiltInTool.TaskStop parse arguments with
         | Error reason -> Task.FromResult(Outcome.Failed reason)
@@ -575,6 +562,44 @@ module internal HostBuiltIns =
                 Task.FromResult(Outcome.Returned [ Part.Text "Stop requested." ])
             | None -> Task.FromResult(Outcome.Failed "No task with that ID belongs to this Session or its descendants.")
 
+    [<RequireQualifiedAccess>]
+    type private GroupCall =
+        | Post of string * string list * bool
+        | Read of int64 * int64 list option * int
+
+    let private groupArguments name arguments =
+        let decode root =
+            let fields = ToolArguments.fields root
+            let only allowed = ToolArguments.only allowed fields
+
+            let optional key decode fallback =
+                ToolArguments.optional root key decode fallback
+
+            let number = ToolArguments.tryInt64 >> Option.filter (fun n -> n >= 0L)
+            let invalid = Error $"Invalid %s{name} arguments."
+
+            match name with
+            | BuiltInTool.GroupPost when only [ "message"; "wake"; "wait" ] ->
+                match
+                    ToolArguments.text root "message",
+                    optional "wake" (ToolArguments.array ToolArguments.tryText) [],
+                    ToolArguments.optionalBool root "wait" false
+                with
+                | Some message, Some names, Some wait -> Ok(GroupCall.Post(message, names, wait))
+                | _ -> invalid
+            | BuiltInTool.GroupRead when only [ "after"; "seqs"; "limit" ] ->
+                match
+                    optional "after" number 0L,
+                    optional "seqs" (ToolArguments.array number >> Option.map Some) None,
+                    optional "limit" number 64L
+                with
+                | Some after, Some seqs, Some limit when limit > 0L ->
+                    Ok(GroupCall.Read(after, seqs, int (min 1000L limit)))
+                | _ -> invalid
+            | _ -> invalid
+
+        ToolArguments.parse name decode arguments
+
     let private runGroup host id origin name arguments (yieldTurn: YieldSignal) (token: CancellationToken) =
         let runtime = host.runtime
         let store = host.store
@@ -585,7 +610,7 @@ module internal HostBuiltIns =
         task {
             let caller = runtime.Run(fun () -> if active () then store.GroupMember id else None)
 
-            match caller, GroupToolArguments.parse name arguments with
+            match caller, groupArguments name arguments with
             | None, _ -> return failed "An open, unmuted Group member is required."
             | _, Error reason -> return failed reason
             | Some m, Ok call ->
@@ -609,16 +634,7 @@ module internal HostBuiltIns =
                                     if wait then
                                         yieldTurn.RequestGroupPost()
 
-                                    match runtime.GroupTurn id with
-                                    | Some active when active.wake.groupId = group ->
-                                        runtime.SetGroupTurn(
-                                            id,
-                                            { active with
-                                                post = GroupTurnPost.Published
-                                            }
-                                        )
-                                    | _ -> ()
-
+                                    runtime.SetGroupPost(id, GroupTurnPost.Published, group = group)
                                     result))
 
                     match result with

@@ -13,9 +13,9 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open Galatea.App.ClientAvatarFixture
 
 let private hiddenInputTests =
@@ -84,16 +84,7 @@ let private hiddenInputTests =
                                     return Option.get stage
                                 }
 
-                        let focus =
-                            { new IFocusControl with
-                                member _.FocusNext() = ()
-                                member _.FocusPrevious() = ()
-                                member _.FocusVertical _ = ()
-                                member _.FocusHorizontal _ = ()
-                                member _.Focus _ = ()
-                            }
-
-                        let bindings = Bindings(focus)
+                        let bindings = Bindings(FocusControlStub.noop)
                         stage.Configure |> List.iter (fun configure -> configure bindings)
 
                         let handle (input: string) =
@@ -159,22 +150,9 @@ let private hiddenInputTests =
 
                         if pmx then
                             let fallback =
-                                ClientPresentationFixture.renderView
-                                    {
-                                        columns = 80
-                                        lines = 24
-                                        palette = palette
-                                        pulse = 0
-                                        dispatch = actions.Add
+                                ClientTestFixture.renderView (frameInputs palette 80 24 actions.Add) hidden
 
-
-                                        terminalLink = None
-                                        nextCompanionCharacter = None
-                                        renderAvatar = None
-                                    }
-                                    hidden
-
-                            let bindings = Bindings(focus)
+                            let bindings = Bindings(FocusControlStub.noop)
                             fallback.Configure |> List.iter (fun configure -> configure bindings)
 
                             let binding key =
@@ -226,15 +204,8 @@ let private optionVInput =
             let mutable backdrop = true
 
             let view () =
-                ClientPresentationFixture.renderView
-                    {
-                        columns = 84
-                        lines = 24
-                        palette = palette
-                        pulse = 0
-                        dispatch = fun action -> snapshot <- apply action snapshot
-                        terminalLink = None
-                        nextCompanionCharacter = None
+                ClientTestFixture.renderView
+                    { frameInputs palette 84 24 (fun action -> snapshot <- apply action snapshot) with
                         renderAvatar =
                             Some(fun _ _ avatar ->
                                 if backdrop then
@@ -330,16 +301,8 @@ let private hintTests =
                     let actions = ResizeArray<ClientAction>()
 
                     let element =
-                        ClientPresentationFixture.renderView
-                            {
-                                columns = 84
-                                lines = 24
-                                palette = palette
-                                pulse = 0
-                                dispatch = actions.Add
-
-
-                                terminalLink = None
+                        ClientTestFixture.renderView
+                            { frameInputs palette 84 24 actions.Add with
                                 nextCompanionCharacter = Some "claude"
                                 renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
                             }
@@ -364,15 +327,6 @@ let private hintTests =
                         }
 
                     let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
-
-                    let focus =
-                        { new IFocusControl with
-                            member _.FocusNext() = ()
-                            member _.FocusPrevious() = ()
-                            member _.FocusVertical _ = ()
-                            member _.FocusHorizontal _ = ()
-                            member _.Focus _ = ()
-                        }
 
                     let restore = ClientAction.Avatar(AvatarAction.SetUiHidden false)
 
@@ -401,12 +355,12 @@ let private hintTests =
                         actions.Clear()
 
                         let hit =
-                            Galatea.App.ClientPanelTestFixture.clickAt node.Bounds.X node.Bounds.Y tree snapshot
+                            Galatea.App.ClientTestFixture.Panel.clickAt node.Bounds.X node.Bounds.Y tree snapshot
 
                         Expect.equal hit key "chip is the actual hit target"
                         Expect.sequenceEqual actions [ action ] "each chip dispatches its own action"
 
-                    let bindings = Bindings(focus)
+                    let bindings = Bindings(FocusControlStub.noop)
                     element.Configure |> List.iter (fun configure -> configure bindings)
 
                     for chord, action in
@@ -438,14 +392,8 @@ let private hintTests =
                     }
 
                 let stageBar width snapshot =
-                    ClientPresentationFixture.renderView
-                        {
-                            columns = width
-                            lines = 24
-                            palette = palette
-                            pulse = 0
-                            dispatch = ignore
-                            terminalLink = None
+                    ClientTestFixture.renderView
+                        { frameInputs palette width 24 ignore with
                             nextCompanionCharacter = Some "claude"
                             renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
                         }
@@ -545,14 +493,8 @@ let private hintTests =
                         80, false, None, false
                     ] do
                     let element =
-                        ClientPresentationFixture.renderView
-                            {
-                                columns = width
-                                lines = 24
-                                palette = palette
-                                terminalLink = None
-                                pulse = 0
-                                dispatch = actions.Add
+                        ClientTestFixture.renderView
+                            { frameInputs palette width 24 actions.Add with
                                 nextCompanionCharacter = candidate
                                 renderAvatar =
                                     if backdrop then
@@ -615,7 +557,7 @@ let private settingsTests =
 
                         let client =
                             Task.Run(fun () ->
-                                ClientPresentationFixture.updatePreferences path (fun disk ->
+                                ClientTestFixture.updatePreferences path (fun disk ->
                                     locked.SetResult()
                                     release.Wait(timeout.Token)
                                     ClientPreferences.mergeEdit baseline edited disk))
@@ -652,9 +594,7 @@ let private settingsTests =
                         File.Delete(path + ".lock")
                         File.CreateSymbolicLink(path + ".lock", path) |> ignore
 
-                        Expect.isError
-                            (ClientPresentationFixture.updatePreferences path id)
-                            "refuses a linked lock file"
+                        Expect.isError (ClientTestFixture.updatePreferences path id) "refuses a linked lock file"
                     })
             testCase "client choices cycle sorted packs display and emotes and persist atomically"
             <| fun () ->
@@ -678,7 +618,7 @@ let private settingsTests =
                             | ClientEffect.SavePreferences(id, preferences) -> Some(id, preferences)
                             | _ -> None)
 
-                    ClientPresentationFixture.savePreferences packs.Preferences updated |> ok
+                    ClientTestFixture.savePreferences packs.Preferences updated |> ok
 
                     snapshot <-
                         ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok updated)) pending

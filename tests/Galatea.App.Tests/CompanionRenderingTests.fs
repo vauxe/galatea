@@ -1372,9 +1372,7 @@ let private incrementalTests =
                     <| fun () ->
                         use fixture = new PackFixture()
 
-                        fixture.Manifest(
-                            """{"schema_version":1,"id":"deepseek","display_name":"Whale","author":"Test Artist","license":"CC BY-NC-SA 4.0","license_file":"LICENSE.txt","model_match":["deepseek"],"canvas":{"width":288,"height":432},"face_rect":{"x":119,"y":67,"width":64,"height":48,"rotation_deg":31},"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","calm_blink":"blue.png","calm_lip_small":"lip.png","weary_open":"blue.png"}},"overlays":{"sparkle":"green.png"}}"""
-                        )
+                        fixture.Manifest incrementalManifest
 
                         writePng
                             (Path.Combine(fixture.Root, "pose.png"))

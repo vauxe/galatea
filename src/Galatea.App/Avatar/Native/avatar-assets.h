@@ -15,8 +15,9 @@ typedef struct Renderer Renderer;
 #ifdef __cplusplus
 extern "C" {
 #endif
-Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset_count, int textures,
-                            int materials, const char *selection, char *error, int capacity);
+/* The entry point version covers the frame submission ABI. */
+Renderer *avatar_gpu_create_from_assets_v2(const AvatarAsset *assets, int asset_count,
+    int textures, int materials, const char *selection, char *error, int capacity);
 #ifdef __cplusplus
 }
 #endif

@@ -307,7 +307,7 @@ int main(int argc,char **argv) {
   int result = 1;
 
   if (!read_assets(assets, argv[1], argv[2])) goto cleanup;
-  r=avatar_gpu_create_from_assets(assets,AVATAR_ASSET_COUNT,0,1,argc==4?argv[3]:NULL,error,sizeof(error));
+  r=avatar_gpu_create_from_assets_v2(assets,AVATAR_ASSET_COUNT,0,1,argc==4?argv[3]:NULL,error,sizeof(error));
   if(!r){fprintf(stderr,"%s\n",error);goto cleanup;}
   printf("GPU: %s\n",avatar_gpu_description(r));
   const AvatarAsset *required[AVATAR_ASSET_COUNT] = {0};

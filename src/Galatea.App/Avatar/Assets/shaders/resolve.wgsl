@@ -1,6 +1,6 @@
 // Resolve HDR lighting, contact SSAO, silky bangs drop shadow, depth-offset razor rim light, bloom, AgX grading, and contours.
 struct Frame {
-    focus: vec4<f32>, camera: vec4<f32>, projection: vec4<f32>, viewport: vec4<f32>, floorLight: vec4<f32>,
+    focus: vec4<f32>, camera: vec4<f32>, projection: vec4<f32>, viewport: vec4<f32>,
     key: vec4<f32>, environment: vec4<f32>, shadowCenter: vec4<f32>, studio: vec4<f32>,
     head: vec4<f32>, headForward: vec4<f32>, post: vec4<f32>,
 }

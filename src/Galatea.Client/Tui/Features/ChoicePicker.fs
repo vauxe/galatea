@@ -22,13 +22,14 @@ module internal ChoicePickerView =
 
         let listRows = max 1 (context.height - descriptionRows)
 
-        let columns =
-            if picker.colorEffortLevels then
-                picker.options
-                |> List.map (fun option ->
-                    Some(0, ListValueTone.Styled(TerminalTheme.reasoningEffortStyle context.palette option.key)))
-            else
-                []
+        let ranges =
+            Map.ofList
+                [
+                    if picker.colorEffortLevels then
+                        for index, option in List.indexed picker.options do
+                            let style = TerminalTheme.reasoningEffortStyle context.palette option.key
+                            index, [ 0, option.label.Length, ListRangeStyle.Value style ]
+                ]
 
         {
             header = PanelHeader.Title(picker.title, "")
@@ -44,8 +45,7 @@ module internal ChoicePickerView =
                             listRows
                             picker.selected
                             (ChoicePickerAction.Select >> act)
-                            Map.empty
-                            columns
+                            ranges
 
                     yield! Option.toList description
                 ]

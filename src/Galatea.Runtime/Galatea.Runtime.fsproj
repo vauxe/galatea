@@ -9,6 +9,8 @@
     <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
     <Compile Include="Media/GifValidation.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
+    <Compile Include="Providers/ApiKeyStore.fs" />
+    <Compile Include="Providers/HttpBody.fs" />
     <Compile Include="Providers/ProviderTypes.fs" />
     <Compile Include="Providers/ProviderErrors.fs" />
     <Compile Include="Providers/ChatGptOAuth.fs" />
@@ -23,7 +25,6 @@
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
     <Compile Include="Providers/ProviderScope.fs" />
-    <Compile Include="Tools/McpContracts.fs" />
     <Compile Include="Tools/Sandbox.fs" />
     <Compile Include="Tools/ExecutionEnvironment.fs" />
     <Compile Include="Tools/ShellProcess.fs" />
@@ -32,13 +33,13 @@
     <Compile Include="Tools/ToolInput.fs" />
     <Compile Include="Tools/FileTools.fs" />
     <Compile Include="Tools/ShellTool.fs" />
+    <Compile Include="Tools/HttpPool.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />
     <Compile Include="Tools/SkillTool.fs" />
     <Compile Include="Tools/HtmlToMarkdown.fs" />
     <Compile Include="Tools/WebFetchTool.fs" />
     <Compile Include="Tools/ToolSet.fs" />
     <Compile Include="Transport/BackendDiscovery.fs" />
-    <Compile Include="Transport/ClientTransport.fs" />
     <Compile Include="Transport/SocketInput.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />

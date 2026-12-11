@@ -1,22 +1,10 @@
 module internal Galatea.Protocol.FrameCodec
 
-open System.Text.Json
 open Galatea.App.Common
 open ProtocolFields
 open ProtocolCodecs
 
 module J = JsonCodec
-
-let private objectField key (element: JsonElement) =
-    if element.ValueKind <> JsonValueKind.Object then
-        None
-    else
-        match StrictJson.uniqueProperty key element with
-        | Ok(ValueSome value) -> Some value
-        | _ -> None
-
-let private textField key =
-    objectField key >> Option.bind StrictJson.text
 
 let version = 6
 
@@ -183,7 +171,7 @@ let request: J.Codec<Request> =
 
     J.variants
         [ "op" ]
-        (textField "op")
+        (StrictJson.tryTextProperty "op")
         [
             getSessionCase
             continueSessionCase
@@ -300,7 +288,7 @@ let event: J.Codec<HostEvent> =
 
     J.variants
         [ "event" ]
-        (textField "event")
+        (StrictJson.tryTextProperty "event")
         [
             summaryCase
             removeCase
@@ -450,7 +438,7 @@ let reply: J.Codec<string * HostReply> =
 
     J.variants
         [ "result"; "op" ]
-        (objectField "result" >> Option.bind (textField "op"))
+        (StrictJson.tryProperty "result" >> Option.bind (StrictJson.tryTextProperty "op"))
         [
             detailCase
             historyCase
@@ -546,10 +534,16 @@ let server =
                 })
 
     let discriminate e =
-        match textField "type" e with
-        | Some "event" when textField "event" e = Some "session.error" -> Some "session.error"
-        | Some "reply" -> Some(if (objectField "error" e).IsSome then "error" else "result")
-        | Some "event" when textField "event" e = Some "host.error" -> Some "host.error"
+        match StrictJson.tryTextProperty "type" e with
+        | Some "event" when StrictJson.tryTextProperty "event" e = Some "session.error" -> Some "session.error"
+        | Some "reply" ->
+            Some(
+                if (StrictJson.tryProperty "error" e).IsSome then
+                    "error"
+                else
+                    "result"
+            )
+        | Some "event" when StrictJson.tryTextProperty "event" e = Some "host.error" -> Some "host.error"
         | Some "event" -> Some "event"
         | _ -> None
 
@@ -561,17 +555,3 @@ let server =
             | ProblemOwner.Request id -> writeRejected (id, (p.code, p.text))
             | ProblemOwner.Session session -> writeSessionFailure (session, p.code, p.text)
             | ProblemOwner.Host -> writeFailure (p.code, p.text))
-
-let frame =
-    let inbound, writeInbound = J.variant "request" Choice1Of2 request
-    let outbound, writeOutbound = J.variant "server" Choice2Of2 server
-
-    let discriminate e =
-        match textField "type" e with
-        | Some "request" -> Some "request"
-        | Some("reply" | "event") -> Some "server"
-        | _ -> None
-
-    J.variants [ "type" ] discriminate [ inbound; outbound ] (function
-        | Choice1Of2 r -> writeInbound r
-        | Choice2Of2 s -> writeOutbound s)

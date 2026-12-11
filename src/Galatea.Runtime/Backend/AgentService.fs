@@ -15,6 +15,52 @@ open Galatea.App.Tools
 open Galatea.App.Providers
 open Galatea.App.Common.ResultWorkflow
 
+module internal SessionBindings =
+    let fromProfile profile requested field =
+        requested |> Option.orElseWith (fun () -> profile |> Option.bind field)
+
+    let private freeze (configuration: ClientSettings.State) (model: ProviderConfiguration) (settings: Settings) =
+        { settings with
+            providerProfile = configuration.Bindings.Snapshot(Some model)
+            model = model.model
+            effort = model.reasoningEffort
+        }
+
+    let select
+        (configuration: ClientSettings.State)
+        config
+        fallback
+        (profile: Profile option)
+        (request: ModelBindingRequest)
+        =
+        let provider = fromProfile profile request.provider _.provider
+        let model = fromProfile profile request.model _.model
+
+        let effort =
+            fromProfile profile request.effort (fun p -> p.reasoning_effort |> Option.map Some)
+
+        Config.selectModel configuration.LookupWindow config fallback provider model effort
+        |> Result.map (function
+            | Some selected -> freeze configuration selected
+            | None ->
+                fun settings ->
+                    { settings with
+                        model = defaultArg model settings.model
+                        effort = defaultArg effort settings.effort
+                    })
+
+    let rebind (configuration: ClientSettings.State) current config (request: ModelBindingRequest) =
+        configuration.Bindings.Read current
+        |> Result.bind (fun fallback ->
+            Config.rebindModel
+                configuration.LookupWindow
+                (config ())
+                fallback
+                request.provider
+                request.model
+                request.effort)
+        |> Result.map (Option.map (freeze configuration))
+
 [<NoComparison>]
 type private ReservationAttempt =
     | Acquired of IDisposable
@@ -119,49 +165,33 @@ type internal AgentService
         result {
             let parent = request.parent
             let! profile = traverseOption (Profiles.get directory) request.profile
-
-            let choose value field =
-                value |> Option.orElseWith (fun () -> profile |> Option.bind field)
-
-            let effort =
-                request.effort
-                |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
-
             let! fallback = configuration.Bindings.Read parent
 
-            let! selected =
-                Config.selectModel
-                    configuration.LookupWindow
+            let! applyModel =
+                SessionBindings.select
+                    configuration
                     configuration.Current
                     fallback
-                    (choose request.provider _.provider)
-                    (choose request.model _.model)
-                    effort
+                    profile
+                    {
+                        provider = request.provider
+                        model = request.model
+                        effort = request.effort
+                    }
 
             return
-                { parent with
-                    providerProfile = configuration.Bindings.Snapshot selected
-                    model =
-                        selected
-                        |> Option.map _.model
-                        |> Option.orElse (choose request.model _.model)
-                        |> Option.defaultValue parent.model
-                    effort =
-                        match selected with
-                        | Some binding -> binding.reasoningEffort
-                        | None -> effort |> Option.defaultValue parent.effort
+                { applyModel parent with
                     profile = request.profile |> Option.orElse parent.profile
                     rawPrompt =
                         profile
                         |> Option.map (fun p -> defaultArg p.raw_prompt false)
                         |> Option.defaultValue parent.rawPrompt
                     instructions =
-                        request.instructions
-                        |> Option.orElseWith (fun () -> profile |> Option.map _.system_prompt)
-                        |> Option.orElseWith (fun () -> parent.instructions)
+                        SessionBindings.fromProfile profile request.instructions (fun role -> Some role.system_prompt)
+                        |> Option.orElse parent.instructions
                     tools =
-                        request.tools
-                        |> Option.orElseWith (fun () -> profile |> Option.bind _.tools |> Option.map Set.ofList)
+                        SessionBindings.fromProfile profile request.tools (fun role ->
+                            role.tools |> Option.map Set.ofList)
                         |> Option.defaultValue parent.tools
                     mode =
                         profile
@@ -201,27 +231,9 @@ type internal AgentService
             resolveSpawn = resolveSpawn
             resolveBindModel =
                 fun settings request ->
-                    result {
-                        let! fallback = configuration.Bindings.Read settings
-
-                        let! selected =
-                            Config.rebindModel
-                                configuration.LookupWindow
-                                configuration.Current
-                                fallback
-                                request.provider
-                                request.model
-                                request.effort
-
-                        let! selected = selected |> ofOption "A configured provider is required."
-
-                        return
-                            { settings with
-                                providerProfile = configuration.Bindings.Snapshot(Some selected)
-                                model = selected.model
-                                effort = selected.reasoningEffort
-                            }
-                    }
+                    SessionBindings.rebind configuration settings (fun () -> configuration.Current) request
+                    |> Result.bind (ofOption "A configured provider is required.")
+                    |> Result.map (fun applyModel -> applyModel settings)
             worktrees.canRead =
                 fun reader ct ->
                     let readable = readableWorktrees reader ct
@@ -353,8 +365,6 @@ type internal AgentService
             instance = instance
             group = None
             worktree = None
-            // A display subject: the command or path exactly as the call wrote it.
-            subject = fun _ arguments -> CallArguments.displaySubject arguments
             inlineToolFacts = fun stored call -> store.InlineToolFacts(stored, call)
             toolKind =
                 fun name ->

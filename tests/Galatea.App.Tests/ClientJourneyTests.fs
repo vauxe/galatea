@@ -4,41 +4,16 @@ open System
 open System.Diagnostics
 open System.Collections.Concurrent
 open System.IO
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
 let private waitUnit (work: Task) = task { return! work }
-
-let private read (reader: ClientConnectionFixture) cancellation =
-    task { return! reader.ReadRequest(cancellation) }
-
-let private send (writer: ClientConnectionFixture) notification cancellation =
-    task { return! writer.Notify(notification, cancellation) }
-
-let private respond (writer: ClientConnectionFixture) kind id (json: string) cancellation =
-    task {
-        use document = JsonDocument.Parse json
-
-        return!
-            send
-                writer
-                ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
-                  else
-                      (if kind = "history" then
-                           HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
-                       else
-                           QueryResponseFixtures.notification (kind, id, document.RootElement))))
-                cancellation
-
-    }
 
 let private settings =
     SettingsFixtures.json
@@ -58,20 +33,20 @@ let private sessionNotice id selector title state =
             }
     )
 
-let private nextUserRequest reader (writer: ClientConnectionFixture) cancellation =
+let private nextUserRequest (reader: ClientConnectionFixture) (writer: ClientConnectionFixture) cancellation =
     let rec loop () =
         task {
-            let! awaited7 = read reader cancellation
+            let! awaited7 = reader.ReadRequest(cancellation)
 
             match awaited7 with
             | Request.GetSession(id, target) ->
                 do! writer.Notify(writer.DetailReply(id, target), cancellation)
                 return! loop ()
-            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
-                do! respond writer "settings" id settings cancellation
+            | SettingsRequest(id, body) when TestJson.fieldText "kind" body = "get" ->
+                do! writer.NotifyQuery("settings", id, settings, cancellation)
                 return! loop ()
             | HistoryRequest(id, _) ->
-                do! respond writer "history" id """{"entries":[]}""" cancellation
+                do! writer.NotifyQuery("history", id, """{"entries":[]}""", cancellation)
                 return! loop ()
             | request -> return request
         }
@@ -105,7 +80,7 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
                 Directory.CreateDirectory dir |> ignore
                 let path = Path.Combine(dir, "tui.json")
 
-                match ClientPresentationFixture.writePreferences path value with
+                match ClientTestFixture.writePreferences path value with
                 | Ok() -> dir, path
                 | Error err -> failtestf "Failed to write test preferences: %s" err)
 
@@ -133,15 +108,15 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
                 (Galatea.TestSupport.withAsyncCleanup
                     (fun () ->
                         task {
-                            let! awaited14 = read reader cancellation.Token
+                            let! awaited14 = reader.ReadRequest(cancellation.Token)
 
                             match awaited14 with
-                            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
+                            | SettingsRequest(id, body) when TestJson.fieldText "kind" body = "get" ->
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Reply(id, HostReply.Settings(startupSettings)))
+                                    writer.Notify(
+                                        ServerFrame.Reply(id, HostReply.Settings(startupSettings)),
                                         cancellation.Token
+                                    )
                             | request -> failtestf "Expected startup settings query, got %O" request
 
                             do! presentation.WaitFor("❯ ", cancellation.Token) |> waitUnit
@@ -332,10 +307,10 @@ let tests =
                                     | other -> failtestf "Expected profile list, got %O" other
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])))
+                                    writer.Notify(
+                                        ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
                                 presentation.Push "n"
@@ -373,10 +348,10 @@ let tests =
                                     "plain Enter is a newline in profile prompts"
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Saved saved)))
+                                    writer.Notify(
+                                        ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Saved saved)),
                                         cancellation
+                                    )
 
                                 do! presentation.TabToMetric("profile-detail:button:detail:start", cancellation)
                                 presentation.Push "\r"
@@ -416,9 +391,8 @@ let tests =
                                         SessionPermissionMode.Bypass, "bypass"
                                     ] do
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Event(
+                                        writer.Notify(
+                                            ServerFrame.Event(
                                                 HostEvent.Session
                                                     { session with
                                                         binding =
@@ -426,8 +400,9 @@ let tests =
                                                                 permission_mode = mode
                                                             }
                                                     }
-                                            ))
+                                            ),
                                             cancellation
+                                        )
 
                                     let! frame, x, y =
                                         presentation.WaitForFrame(
@@ -475,7 +450,7 @@ let tests =
                                         state = SessionRunState.Running
                                     }
 
-                                do! send writer (ServerFrame.Event(HostEvent.Session root)) cancellation
+                                do! writer.Notify(ServerFrame.Event(HostEvent.Session root), cancellation)
 
                                 for worker in
                                     [
@@ -485,7 +460,7 @@ let tests =
                                             preview = "Needs approval"
                                         }
                                     ] do
-                                    do! send writer (ServerFrame.Event(HostEvent.Session worker)) cancellation
+                                    do! writer.Notify(ServerFrame.Event(HostEvent.Session worker), cancellation)
 
                                     let! frame, bounds =
                                         presentation.WaitForFrame(
@@ -503,15 +478,15 @@ let tests =
                                     Expect.isFalse (rows[bounds.Y].Contains "New session") "no empty-title fallback"
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Event(
+                                    writer.Notify(
+                                        ServerFrame.Event(
                                             HostEvent.Session
                                                 { child with
                                                     state = SessionRunState.Idle
                                                 }
-                                        ))
+                                        ),
                                         cancellation
+                                    )
 
                                 do!
                                     presentation.WaitUntil(
@@ -531,7 +506,7 @@ let tests =
                                     | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
-                                do! send writer (ServerFrame.Event(HostEvent.Session session)) cancellation
+                                do! writer.Notify(ServerFrame.Event(HostEvent.Session session), cancellation)
                                 do! presentation.WaitFor("Key bindings", cancellation)
                                 presentation.Push("\u001b[Z")
 
@@ -546,9 +521,8 @@ let tests =
                                 | other -> failtestf "Expected permission binding, got %O" other
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Event(
+                                    writer.Notify(
+                                        ServerFrame.Event(
                                             HostEvent.Session
                                                 { session with
                                                     binding =
@@ -556,27 +530,27 @@ let tests =
                                                             permission_mode = SessionPermissionMode.Plan
                                                         }
                                                 }
-                                        ))
+                                        ),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("plan", cancellation) |> waitUnit
                                 presentation.Push("\u001bp")
 
-                                let! model = read reader cancellation
+                                let! model = reader.ReadRequest(cancellation)
 
                                 match model with
                                 | Request.Settings(id, SettingsRequest.Get None) ->
-                                    do! respond writer "settings" id settings cancellation
+                                    do! writer.NotifyQuery("settings", id, settings, cancellation)
                                 | other -> failtestf "Expected model picker settings, got %O" other
 
-                                match! read reader cancellation with
+                                match! reader.ReadRequest(cancellation) with
                                 | Request.Settings(id, SettingsRequest.AvailableModels(Some provider)) when
                                     provider.value = "openai"
                                     ->
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Reply(
+                                        writer.Notify(
+                                            ServerFrame.Reply(
                                                 id,
                                                 HostReply.AvailableModels(
                                                     {
@@ -584,8 +558,9 @@ let tests =
                                                         models = []
                                                     }
                                                 )
-                                            ))
+                                            ),
                                             cancellation
+                                        )
                                 | other -> failtestf "Expected OpenAI discovery, got %O" other
 
                                 do! presentation.WaitFor("No models returned by openai", cancellation)
@@ -603,7 +578,11 @@ let tests =
                     <| fun () ->
                         withClient (fun presentation reader writer _ _ cancellation ->
                             task {
-                                do! send writer (sessionNotice "history" "main" None SessionRunState.Idle) cancellation
+                                do!
+                                    writer.Notify(
+                                        sessionNotice "history" "main" None SessionRunState.Idle,
+                                        cancellation
+                                    )
 
                                 for sequence, id, parent, prompt in
                                     [
@@ -613,14 +592,14 @@ let tests =
                                         4L, "four", Some "three", "review newest"
                                     ] do
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Event(
+                                        writer.Notify(
+                                            ServerFrame.Event(
                                                 HostEvent.Message(
                                                     HistoryResponseFixtures.user "history" id parent sequence prompt
                                                 )
-                                            ))
+                                            ),
                                             cancellation
+                                        )
 
                                 do! presentation.WaitFor("review newest", cancellation) |> waitUnit
                                 presentation.Push("unfinished\u0012")
@@ -985,14 +964,14 @@ let tests =
 
 
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "ended"
                                                     "main"
                                                     (Some "Finished work")
-                                                    SessionRunState.Closed)
+                                                    SessionRunState.Closed,
                                                 cancellation
+                                            )
 
                                         presentation.Push("retained draft")
                                         do! presentation.WaitFor("Cannot send:", cancellation) |> waitUnit
@@ -1027,25 +1006,25 @@ let tests =
 
 
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "active"
                                                     "main"
                                                     (Some "Current work")
-                                                    SessionRunState.Running)
+                                                    SessionRunState.Running,
                                                 cancellation
+                                            )
 
 
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "waiting"
                                                     "waiting"
                                                     (Some "Needs attention")
-                                                    SessionRunState.Waiting)
+                                                    SessionRunState.Waiting,
                                                 cancellation
+                                            )
 
                                         presentation.Push("keep this draft")
 
@@ -1093,7 +1072,7 @@ let tests =
                                         match awaited28 with
                                         | Request.Sessions(id, payload) ->
                                             Expect.equal payload.attention_only true "attention is a backend filter"
-                                            do! respond writer "sessions" id "{\"entries\":[]}" cancellation
+                                            do! writer.NotifyQuery("sessions", id, "{\"entries\":[]}", cancellation)
                                         | request -> failtestf "Expected attention Sessions query, got %O" request
 
                                         do! presentation.WaitFor("No matching sessions.", cancellation) |> waitUnit
@@ -1188,9 +1167,8 @@ let tests =
                                                     "captured output shared"
 
                                                 return!
-                                                    send
-                                                        writer
-                                                        (ServerFrame.Reply(
+                                                    writer.Notify(
+                                                        ServerFrame.Reply(
                                                             message.id,
                                                             HostReply.Accepted(
                                                                 AdmissionKind.Message,
@@ -1198,8 +1176,9 @@ let tests =
                                                                 "shell-input",
                                                                 1L
                                                             )
-                                                        ))
+                                                        ),
                                                         cancellation
+                                                    )
 
                                             | other -> return failtestf "Expected shared shell result, got %O" other
                                         })
@@ -1443,26 +1422,26 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(
+                                            writer.Notify(
+                                                ServerFrame.Event(
                                                     HostEvent.Host
                                                         {
                                                             instance = "fixture"
 
                                                         }
-                                                ))
+                                                ),
                                                 cancellation
+                                            )
 
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "running"
                                                     "main"
                                                     (Some "Running chat")
-                                                    SessionRunState.Running)
+                                                    SessionRunState.Running,
                                                 cancellation
+                                            )
 
                                         do! presentation.WaitFor("Running chat", cancellation) |> waitUnit
                                         presentation.Push("\u0010quit\r")
@@ -1490,14 +1469,14 @@ let tests =
                                         match request with
                                         | Request.QuitAgent id ->
                                             do!
-                                                send
-                                                    writer
-                                                    (ServerFrame.Reply("unrelated", HostReply.Quitting))
+                                                writer.Notify(
+                                                    ServerFrame.Reply("unrelated", HostReply.Quitting),
                                                     cancellation
+                                                )
 
                                             do! expectNoUserRequest reader writer cancellation
                                             Expect.isFalse (restored ()) "an unrelated reply leaves the window open"
-                                            do! send writer (ServerFrame.Reply(id, HostReply.Quitting)) cancellation
+                                            do! writer.Notify(ServerFrame.Reply(id, HostReply.Quitting), cancellation)
 
                                             return!
                                                 presentation.WaitUntil(
@@ -1633,10 +1612,10 @@ let tests =
                                 let session = "reader-focus"
 
                                 do!
-                                    send
-                                        writer
-                                        (sessionNotice session "main" (Some "Reader focus") SessionRunState.Running)
+                                    writer.Notify(
+                                        sessionNotice session "main" (Some "Reader focus") SessionRunState.Running,
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("Waiting for model…", cancellation) |> waitUnit
 
@@ -1649,10 +1628,10 @@ let tests =
                                 let reasoning = [ 1..8 ] |> List.map (sprintf "trace-%d") |> String.concat "\n"
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Event(HostEvent.Delta(session, None, true, reasoning)))
+                                    writer.Notify(
+                                        ServerFrame.Event(HostEvent.Delta(session, None, true, reasoning)),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("trace-8", cancellation) |> waitUnit
 
@@ -1669,10 +1648,10 @@ let tests =
                                 let reply = String.concat "\n" [ for index in 1..70 -> sprintf "body-%02d" index ]
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Event(HostEvent.Delta(session, None, false, reply)))
+                                    writer.Notify(
+                                        ServerFrame.Event(HostEvent.Delta(session, None, false, reply)),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("body-70", cancellation) |> waitUnit
                                 do! presentation.TabToMetric("conversation", cancellation)
@@ -1714,15 +1693,15 @@ let tests =
                                 let session = "copy-toast"
 
                                 do!
-                                    send
-                                        writer
-                                        (sessionNotice session "main" (Some "Copy toast") SessionRunState.Idle)
+                                    writer.Notify(
+                                        sessionNotice session "main" (Some "Copy toast") SessionRunState.Idle,
                                         cancellation
+                                    )
 
                                 let reply =
                                     HistoryResponseFixtures.assistant session "reply" None 1L "copy from this turn" []
 
-                                do! send writer (ServerFrame.Event(HostEvent.Message reply)) cancellation
+                                do! writer.Notify(ServerFrame.Event(HostEvent.Message reply), cancellation)
                                 do! presentation.WaitFor("copy from this turn", cancellation) |> waitUnit
 
                                 let copy () = presentation.Push("/copy\r")
@@ -1764,15 +1743,15 @@ let tests =
                                             + "\nLast line is kept exactly: END-OF-NOTICE."
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Problem
+                                            writer.Notify(
+                                                ServerFrame.Problem
                                                     {
                                                         owner = ProblemOwner.Host
                                                         code = ProblemCode.Refused
                                                         text = original
-                                                    })
+                                                    },
                                                 cancellation
+                                            )
 
 
                                         do!
@@ -1992,25 +1971,25 @@ let tests =
                                 withClient (fun presentation reader writer _ _ cancellation ->
                                     task {
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "previous-session"
                                                     "main"
                                                     (Some "Previous task")
-                                                    SessionRunState.Running)
+                                                    SessionRunState.Running,
                                                 cancellation
+                                            )
 
 
                                         do!
-                                            send
-                                                writer
-                                                (HistoryResponseFixtures.reply
+                                            writer.Notify(
+                                                HistoryResponseFixtures.reply
                                                     "previous-session"
                                                     "previous-call"
                                                     1L
-                                                    "Earlier answer")
+                                                    "Earlier answer",
                                                 cancellation
+                                            )
 
                                         do! presentation.WaitFor("Earlier answer", cancellation) |> waitUnit
                                         presentation.Push("\u0010new session\r")
@@ -2126,14 +2105,14 @@ let tests =
 
 
                                         do!
-                                            send
-                                                writer
-                                                (sessionNotice
+                                            writer.Notify(
+                                                sessionNotice
                                                     "created-session"
                                                     "main"
                                                     (Some "Created task")
-                                                    SessionRunState.Idle)
+                                                    SessionRunState.Idle,
                                                 cancellation
+                                            )
 
                                         do! presentation.WaitFor("Created task", cancellation) |> waitUnit
                                         presentation.Push("\u0010compact\r")
@@ -2167,10 +2146,10 @@ let tests =
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ])))
+                                    writer.Notify(
+                                        ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [ "reviewer" ])),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("reviewer", cancellation)
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
@@ -2196,10 +2175,10 @@ let tests =
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
                                 do!
-                                    send
-                                        writer
-                                        (ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])))
+                                    writer.Notify(
+                                        ServerFrame.Reply(id, HostReply.Profile(ProfileReply.Listed [])),
                                         cancellation
+                                    )
 
                                 do! presentation.WaitFor("No profiles saved yet.", cancellation)
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
@@ -2217,15 +2196,15 @@ let tests =
                         withClient (fun presentation reader writer _ _ cancellation ->
                             task {
                                 presentation.Push "/config\r"
-                                let! requested = read reader cancellation
+                                let! requested = reader.ReadRequest(cancellation)
 
                                 match requested with
                                 | SettingsRequest(id, _) ->
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults)))
+                                        writer.Notify(
+                                            ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.defaults)),
                                             cancellation
+                                        )
                                 | other -> failtestf "Expected Config query, got %O" other
 
                                 do! presentation.WaitFor("openai / echo", cancellation)
@@ -2271,11 +2250,15 @@ let tests =
                                     }
 
                                 presentation.Push "/config\r"
-                                let! requested = read reader cancellation
+                                let! requested = reader.ReadRequest(cancellation)
 
                                 match requested with
                                 | SettingsRequest(id, _) ->
-                                    do! send writer (ServerFrame.Reply(id, HostReply.Settings(settings))) cancellation
+                                    do!
+                                        writer.Notify(
+                                            ServerFrame.Reply(id, HostReply.Settings(settings)),
+                                            cancellation
+                                        )
                                 | other -> failtestf "Expected Config query, got %O" other
 
                                 do! presentation.WaitFor("openai / echo", cancellation)
@@ -2323,7 +2306,7 @@ let tests =
                                         version = "moved"
                                     }
 
-                                do! send writer (ServerFrame.Reply(id, HostReply.Settings(updated))) cancellation
+                                do! writer.Notify(ServerFrame.Reply(id, HostReply.Settings(updated)), cancellation)
                                 do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
 
                                 Expect.stringStarts
@@ -2364,13 +2347,13 @@ let tests =
                                 match requested with
                                 | Request.Sessions(id, _) ->
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Reply(
+                                        writer.Notify(
+                                            ServerFrame.Reply(
                                                 id,
                                                 HostReply.Sessions(SessionPage.create [ entry ] None)
-                                            ))
+                                            ),
                                             cancellation
+                                        )
                                 | other -> failtestf "Expected Sessions query, got %O" other
 
                                 do! presentation.WaitFor("Archived session", cancellation)
@@ -2424,9 +2407,8 @@ let tests =
 
                                         // The waiting task of the model's call is the approval the question asks for.
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(
+                                            writer.Notify(
+                                                ServerFrame.Event(
                                                     HostEvent.Message(
                                                         HistoryResponseFixtures.assistant
                                                             "sess-gate"
@@ -2441,13 +2423,13 @@ let tests =
                                                                     "{}"
                                                             ]
                                                     )
-                                                ))
+                                                ),
                                                 cancellation
+                                            )
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(
+                                            writer.Notify(
+                                                ServerFrame.Event(
                                                     HostEvent.Task(
                                                         HistoryResponseFixtures.task
                                                             "sess-gate"
@@ -2456,10 +2438,16 @@ let tests =
                                                             "shell"
                                                             TaskRunState.Waiting
                                                     )
-                                                ))
+                                                ),
                                                 cancellation
+                                            )
 
-                                        do! send writer (ServerFrame.Event(HostEvent.Session baseSession)) cancellation
+                                        do!
+                                            writer.Notify(
+                                                ServerFrame.Event(HostEvent.Session baseSession),
+                                                cancellation
+                                            )
+
                                         do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
                                         do! presentation.WaitForFocusedRegion("composer", cancellation)
@@ -2484,9 +2472,8 @@ let tests =
                                         match approvedReq with
                                         | Request.Answer(reqId, "sess-gate", "a1/call-approve", "Approve once") ->
                                             do!
-                                                send
-                                                    writer
-                                                    (ServerFrame.Reply(
+                                                writer.Notify(
+                                                    ServerFrame.Reply(
                                                         reqId,
                                                         HostReply.Accepted(
                                                             AdmissionKind.Answer,
@@ -2494,8 +2481,9 @@ let tests =
                                                             "a1/call-approve",
                                                             1L
                                                         )
-                                                    ))
+                                                    ),
                                                     cancellation
+                                                )
                                         | other -> failtestf "Expected Approve once answer request, got %O" other
 
                                         // Ordinary structured question supports Down + Enter choice without Alt chords.
@@ -2512,10 +2500,10 @@ let tests =
                                             }
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(HostEvent.Session ordinarySession))
+                                            writer.Notify(
+                                                ServerFrame.Event(HostEvent.Session ordinarySession),
                                                 cancellation
+                                            )
 
                                         do!
                                             presentation.WaitUntil(
@@ -2552,7 +2540,13 @@ let tests =
 
                                             match req with
                                             | Request.Sessions(sid, _) ->
-                                                do! respond writer "sessions" sid """{"entries":[]}""" cancellation
+                                                do!
+                                                    writer.NotifyQuery(
+                                                        "sessions",
+                                                        sid,
+                                                        """{"entries":[]}""",
+                                                        cancellation
+                                                    )
                                             | other -> ordinaryReq <- Some other
 
                                         match ordinaryReq.Value with
@@ -2589,13 +2583,17 @@ let tests =
                                                 parent = Some "sess-root"
                                             }
 
-                                        do! send writer (ServerFrame.Event(HostEvent.Session rootSession)) cancellation
+                                        do!
+                                            writer.Notify(
+                                                ServerFrame.Event(HostEvent.Session rootSession),
+                                                cancellation
+                                            )
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(HostEvent.Session childSession))
+                                            writer.Notify(
+                                                ServerFrame.Event(HostEvent.Session childSession),
                                                 cancellation
+                                            )
 
                                         do! presentation.WaitFor("Root session", cancellation) |> waitUnit
                                         do! presentation.WaitFor("subagent", cancellation) |> waitUnit
@@ -2750,9 +2748,8 @@ let tests =
                                         let bindingId = Request.id requested
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Reply(
+                                            writer.Notify(
+                                                ServerFrame.Reply(
                                                     bindingId,
                                                     HostReply.Accepted(
                                                         AdmissionKind.Control,
@@ -2760,8 +2757,9 @@ let tests =
                                                         "control-" + bindingId,
                                                         0L
                                                     )
-                                                ))
+                                                ),
                                                 cancellation
+                                            )
 
                                         let! saved = nextUserRequest reader writer cancellation
 
@@ -2791,16 +2789,15 @@ let tests =
                                                 }
 
                                             do!
-                                                send
-                                                    writer
-                                                    (ServerFrame.Reply(id, HostReply.Settings(updated)))
+                                                writer.Notify(
+                                                    ServerFrame.Reply(id, HostReply.Settings(updated)),
                                                     cancellation
+                                                )
                                         | other -> failtestf "Expected a model default update, got %O" other
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(
+                                            writer.Notify(
+                                                ServerFrame.Event(
                                                     HostEvent.Session
                                                         { rootSession with
                                                             binding =
@@ -2808,8 +2805,9 @@ let tests =
                                                                     reasoning_effort = Some "xhigh"
                                                                 }
                                                         }
-                                                ))
+                                                ),
                                                 cancellation
+                                            )
 
                                         do!
                                             presentation.WaitUntil(
@@ -2924,9 +2922,9 @@ let tests =
                                         ServerFrame.Event(HostEvent.Session { snapshot with head = Some "a8" })
                                     | other -> failtestf "Expected Session fixture, got %O" other
 
-                                do! send writer session cancellation
+                                do! writer.Notify(session, cancellation)
 
-                                let! initialRead = read reader cancellation
+                                let! initialRead = reader.ReadRequest(cancellation)
 
                                 let messages =
                                     [
@@ -2955,16 +2953,16 @@ let tests =
                                 match initialRead with
                                 | HistoryRequest(id, _) ->
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Reply(
+                                        writer.Notify(
+                                            ServerFrame.Reply(
                                                 id,
                                                 HostReply.History(
                                                     writer.HistorySession id,
                                                     HistoryResponseFixtures.page messages [] (Some "older")
                                                 )
-                                            ))
+                                            ),
                                             cancellation
+                                        )
                                 | other -> failtestf "Expected history, got %O" other
 
                                 let! full =
@@ -3012,12 +3010,12 @@ let tests =
                                 presentation.Push "\u001b[B"
                                 do! presentation.WaitFor("0 subsequent turns", cancellation)
                                 do! promptVisible "Scrub prompt 08"
-                                let! olderRead = read reader cancellation
+                                let! olderRead = reader.ReadRequest(cancellation)
 
                                 match olderRead with
                                 | HistoryRequest(id, body) ->
                                     Expect.equal
-                                        (ClientJson.text
+                                        (TestJson.fieldText
                                             "cursor"
                                             (body.GetProperty("view").GetProperty("conversation_query")))
                                         "older"
@@ -3026,16 +3024,16 @@ let tests =
                                     let older = HistoryResponseFixtures.user "scrub" "u1" None 1L "Scrub oldest prompt"
 
                                     do!
-                                        send
-                                            writer
-                                            (ServerFrame.Reply(
+                                        writer.Notify(
+                                            ServerFrame.Reply(
                                                 id,
                                                 HostReply.History(
                                                     writer.HistorySession id,
                                                     HistoryResponseFixtures.page [ older ] [] None
                                                 )
-                                            ))
+                                            ),
                                             cancellation
+                                        )
                                 | other -> failtestf "Expected automatic Rewind history, got %O" other
 
                                 do! presentation.WaitFor("Scrub oldest prompt", cancellation)
@@ -3068,7 +3066,7 @@ let tests =
                                         cancellation
                                     )
 
-                                let! draftRead = read reader cancellation
+                                let! draftRead = reader.ReadRequest(cancellation)
 
                                 match draftRead with
                                 | Request.ReadHistory(_,
@@ -3149,19 +3147,19 @@ let tests =
                                                     cursor = None
                                                 }
 
-                                        do! send writer (ServerFrame.Event(HostEvent.Session session)) cancellation
-                                        let! histReq = read reader cancellation
+                                        do! writer.Notify(ServerFrame.Event(HostEvent.Session session), cancellation)
+                                        let! histReq = reader.ReadRequest(cancellation)
 
                                         match histReq with
                                         | HistoryRequest(id, _) ->
                                             do!
-                                                send
-                                                    writer
-                                                    (ServerFrame.Reply(
+                                                writer.Notify(
+                                                    ServerFrame.Reply(
                                                         id,
                                                         HostReply.History("sess-rewind", historyPage)
-                                                    ))
+                                                    ),
                                                     cancellation
+                                                )
                                         | other -> failtestf "Expected initial history read, got %O" other
 
                                         do! presentation.WaitFor("latest answer", cancellation) |> waitUnit
@@ -3181,22 +3179,22 @@ let tests =
                                             "latest prompt"
                                             "latest prompt starts selected"
 
-                                        let! older = read reader cancellation
+                                        let! older = reader.ReadRequest(cancellation)
 
                                         match older with
                                         | HistoryRequest(id, body) ->
                                             Expect.equal
-                                                (ClientJson.text
+                                                (TestJson.fieldText
                                                     "cursor"
                                                     (body.GetProperty("view").GetProperty("conversation_query")))
                                                 "older-page"
                                                 "opening Rewind reads the preceding history page"
 
                                             do!
-                                                send
-                                                    writer
-                                                    (ServerFrame.Reply(id, HostReply.History("sess-rewind", olderPage)))
+                                                writer.Notify(
+                                                    ServerFrame.Reply(id, HostReply.History("sess-rewind", olderPage)),
                                                     cancellation
+                                                )
                                         | other -> failtestf "Expected earlier history, got %O" other
 
                                         do! presentation.WaitFor("first prompt", cancellation) |> waitUnit
@@ -3209,7 +3207,7 @@ let tests =
                                         presentation.Push "\u001b[A"
                                         do! presentation.WaitFor("1 subsequent turn", cancellation) |> waitUnit
                                         presentation.Push "f"
-                                        let! forkReq = read reader cancellation
+                                        let! forkReq = reader.ReadRequest(cancellation)
 
                                         match forkReq with
                                         | Request.Control(_, ControlRequest.Fork("sess-rewind", _, Some "rec-1")) -> ()

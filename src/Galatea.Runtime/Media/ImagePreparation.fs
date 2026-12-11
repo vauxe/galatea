@@ -22,6 +22,13 @@ module internal ImagePreparation =
     let private littleEndian = "II"B
     let private gifHeader = "GIF8"B
 
+    let extension fallback =
+        function
+        | "image/jpeg" -> ".jpg"
+        | "image/png" -> ".png"
+        | "image/webp" -> ".webp"
+        | _ -> fallback
+
     // Match the high-detail 32-pixel patch grid and prompt budget.
     let private dimensions width height =
         let maximum, patches = 2048, 2500L

@@ -13,9 +13,8 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
 
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open Galatea.App.ClientAvatarFixture
 
 let private preferencesTests =
@@ -38,7 +37,7 @@ let private preferencesTests =
                     File.WriteAllText(packs.Preferences, sprintf """{"companion":{"display":"%s"}}""" legacy)
                     let loaded = ClientPreferences.load packs.Preferences |> ok
                     Expect.equal loaded.companion.Display CellDisplay.Chars "legacy cell display"
-                    ClientPresentationFixture.savePreferences packs.Preferences loaded |> ok
+                    ClientTestFixture.savePreferences packs.Preferences loaded |> ok
 
                     Expect.isFalse
                         ((File.ReadAllText packs.Preferences).Contains "companion")
@@ -77,7 +76,7 @@ let private preferencesTests =
                                         }
                                 }
 
-                            ClientPresentationFixture.savePreferences packs.Preferences preferences |> ok
+                            ClientTestFixture.savePreferences packs.Preferences preferences |> ok
                             use json = System.Text.Json.JsonDocument.Parse(File.ReadAllText packs.Preferences)
                             let companion = json.RootElement.GetProperty("companion")
 
@@ -94,7 +93,7 @@ let private preferencesTests =
 
                             Expect.equal (ClientPreferences.load packs.Preferences |> ok) preferences "round trip"
 
-                ClientPresentationFixture.savePreferences packs.Preferences ClientPreferences.defaults
+                ClientTestFixture.savePreferences packs.Preferences ClientPreferences.defaults
                 |> ok
 
                 Expect.isFalse ((File.ReadAllText packs.Preferences).Contains "companion") "default omitted"
@@ -128,7 +127,7 @@ let private preferencesTests =
                             }
                     }
 
-                Expect.isError (ClientPresentationFixture.savePreferences packs.Preferences bad) "invalid save refused"
+                Expect.isError (ClientTestFixture.savePreferences packs.Preferences bad) "invalid save refused"
         ]
 
 let private bridgeTests =

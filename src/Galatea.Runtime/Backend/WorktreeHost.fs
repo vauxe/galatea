@@ -160,14 +160,7 @@ module internal WorktreeHost =
                             .WaitAsync(ResourceCleanup.timeout)
                             .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
 
-                    finished.ContinueWith(
-                        (fun (work: Task) -> work.Exception |> ignore),
-                        CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted
-                        ||| TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default
-                    )
-                    |> ignore
+                    TaskSignal.observeFault finished
 
                     ct.ThrowIfCancellationRequested()
 

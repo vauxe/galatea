@@ -50,3 +50,63 @@ module Protocol =
     let encode = JsonCodec.encodeToString FrameCodec.server
     let encodeStatus = JsonCodec.encodeToString ProtocolCodecs.hostStatusSnapshot
     let encodeWorktreeReply = JsonCodec.encodeToString ProtocolCodecs.worktreeReply
+
+/// Client encoding and notification decoding for the shared client protocol.
+module ClientProtocol =
+    let encode (request: Request) =
+        JsonCodec.encodeToString FrameCodec.request request
+
+    let internal matchesTextRange (range: HistoryRange) total (slice: RecordTextSlice) =
+        slice.range_start = range.offset
+        && slice.range_end >= range.offset
+        && slice.range_end <= slice.total_bytes
+        && (total |> Option.forall ((=) slice.total_bytes))
+        && slice.range_end - range.offset <= int64 range.maximumBytes
+        && (RequestChecks.utf8Length slice.text
+            |> Option.exists (fun length -> int64 length = slice.range_end - range.offset))
+        && slice.complete = (slice.range_end = slice.total_bytes)
+        && (slice.complete || slice.range_end > range.offset)
+
+    let private replyId root =
+        if StrictJson.tryTextProperty "type" root = Some "reply" then
+            StrictJson.tryTextProperty "id" root
+            |> Option.filter (RequestChecks.identity "$.id" >> Result.isOk)
+        else
+            None
+
+    let private unsupportedVersion root =
+        StrictJson.tryProperty "v" root
+        |> Option.bind StrictJson.tryInt32
+        |> Option.filter ((<>) FrameCodec.version)
+
+    let private readError root text =
+        match unsupportedVersion root with
+        | Some version ->
+            ClientReadError.Connection(
+                $"Protocol version mismatch: the running host speaks v{version} and this client requires v{FrameCodec.version}."
+                + " Stop the old host before reconnecting."
+            )
+        | None ->
+            match replyId root with
+            | Some id -> ClientReadError.InvalidReply(id, text)
+            | None -> ClientReadError.Connection text
+
+    /// Decodes one notification line. A malformed query reply reports its error to the waiting request.
+    let internal readFrame maximumBytes (line: string) =
+        RequestChecks.parseLine
+            maximumBytes
+            "ServerFrame is not valid UTF-8 text."
+            "ServerFrame exceeds its byte limit."
+            line
+        |> Result.mapError ClientReadError.Connection
+        |> Result.bind (fun document ->
+            use document = document
+            let root = document.RootElement
+
+            JsonCodec.decode FrameCodec.server root
+            |> Result.mapError string
+            |> Result.bind (function
+                | notification when not (Response.consistent notification) ->
+                    Error "Conflicting targets in host frame."
+                | notification -> Ok notification)
+            |> Result.mapError (readError root))

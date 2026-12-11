@@ -2274,8 +2274,7 @@ let private httpTests =
                                             Galatea.Protocol.Request.Control(
                                                 id,
                                                 Galatea.Protocol.ControlRequest.Bind(
-                                                    (Backend.Selectors.session "discovery"
-                                                     |> Backend.BackendProjection.sessionText),
+                                                    Galatea.Protocol.SessionTarget.ofSelector "discovery",
                                                     { Galatea.Protocol.BindingRequest.empty with
                                                         provider = provider
                                                         model = Some model
@@ -2344,7 +2343,9 @@ let private httpTests =
                             use store = Store.Open(Config.storeDirectory directory)
 
                             let frozen =
-                                store.Session(Backend.Selectors.session "discovery") |> Option.get |> _.settings
+                                store.Session(SessionId(Galatea.Protocol.SessionTarget.ofSelector "discovery"))
+                                |> Option.get
+                                |> _.settings
 
                             let persisted =
                                 Config.ModelBindings().Read frozen |> Result.defaultWith failtest |> Option.get

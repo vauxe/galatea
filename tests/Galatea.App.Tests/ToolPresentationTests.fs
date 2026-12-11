@@ -9,7 +9,7 @@ open System.Collections.Generic
 open System.IO
 open Galatea.App
 open Galatea.Terminal
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private contains expected actual description =
     Expect.stringContains actual expected description
@@ -40,11 +40,11 @@ let private existingTests =
                 <| fun () ->
                     let entry =
                         ((item "custom tool" ItemKind.Tool 1L ItemState.Returned "ok")
-                         |> ClientViewTestFixture.editTool (fun tool ->
+                         |> ClientTestFixture.View.editTool (fun tool ->
                              { tool with
                                  identity = ToolIdentity.ofName "custom"
                              })
-                         |> ClientViewTestFixture.withToolDiff (
+                         |> ClientTestFixture.View.withToolDiff (
                              Some
                                  {
                                      text = "+```preview"
@@ -191,7 +191,7 @@ let private existingTests =
                             1L
                             ItemState.Returned
                             "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}"
-                        |> ClientViewTestFixture.editTool (fun tool ->
+                        |> ClientTestFixture.View.editTool (fun tool ->
                             { tool with
                                 arguments = Some "{\"command\":\"git status\"}"
                             })
@@ -210,7 +210,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -230,7 +230,7 @@ let private presentationTests =
                 let state =
                     items
                     |> List.fold (fun state item -> ClientConversations.add state.selected item state) (ready ())
-                    |> ClientPresentationFixture.initialize 100 24
+                    |> ClientTestFixture.initialize
 
                 let reader = state.interaction.reader state.readerKey
                 Expect.equal reader.Entries.Length 3 "one exploration branch plus two side-effect calls"
@@ -268,9 +268,7 @@ let private presentationTests =
                     )
 
                 let state =
-                    ready ()
-                    |> ClientConversations.add "s" edit
-                    |> ClientPresentationFixture.initialize 160 24
+                    ready () |> ClientConversations.add "s" edit |> ClientTestFixture.initialize
 
                 let reader = state.interaction.reader state.readerKey
                 let wide = reader.Layout(160, 24)
@@ -296,9 +294,7 @@ let private presentationTests =
 
                 let render source expanded =
                     let state =
-                        ready ()
-                        |> ClientConversations.add "s" source
-                        |> ClientPresentationFixture.initialize 100 24
+                        ready () |> ClientConversations.add "s" source |> ClientTestFixture.initialize
 
                     let state =
                         if expanded then
@@ -343,9 +339,7 @@ let private presentationTests =
                     let source = item "Reasoning" ItemKind.Reasoning 1L status text
 
                     let state =
-                        ready ()
-                        |> ClientConversations.add "s" source
-                        |> ClientPresentationFixture.initialize 80 24
+                        ready () |> ClientConversations.add "s" source |> ClientTestFixture.initialize
 
                     let entry = (state.interaction.reader state.readerKey).Entries.Head
                     Expect.equal entry.label ("Reasoning · " + expected) text
@@ -356,9 +350,7 @@ let private presentationTests =
                     item "Reasoning" ItemKind.Reasoning 1L ItemState.Interrupted "Checking the layout"
 
                 let state =
-                    ready ()
-                    |> ClientConversations.add "s" source
-                    |> ClientPresentationFixture.initialize 29 24
+                    ready () |> ClientConversations.add "s" source |> ClientTestFixture.initialize
 
                 let reader = state.interaction.reader state.readerKey
 
@@ -382,17 +374,17 @@ let private presentationTests =
                         })
                     |> withToolDiff (Some { text = "-old\n+new"; complete = true })
 
-                let expanded width source =
+                let expanded source =
                     let state =
                         ready ()
                         |> ClientConversations.add "s" source
-                        |> ClientPresentationFixture.initialize width 24
+                        |> ClientTestFixture.initialize
                         |> apply (ClientAction.ToggleDetails source.id)
 
                     state.interaction.reader state.readerKey
 
                 let headings source =
-                    let reader = expanded 100 source
+                    let reader = expanded source
 
                     reader.Layout(100, 24).Rows
                     |> Array.choose (fun row -> if row.style = Subheading then Some row.text else None)
@@ -432,7 +424,7 @@ let private presentationTests =
                     item "edit" ItemKind.Tool 1L ItemState.Returned ""
                     |> withToolDiff (Some { text = "-old\n+new"; complete = true })
 
-                let entry = (expanded 80 source).Entries.Head
+                let entry = (expanded source).Entries.Head
                 Expect.isTrue entry.expanded "the tool is open"
                 Expect.equal entry.text "### Diff\n\n```diff\n-old\n+new\n```" "the patch is the only section"
         ]

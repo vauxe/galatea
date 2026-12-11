@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open System.Collections.Immutable
 open Galatea.App.Common
 open Galatea.App.Common.ChatGptLocal
 open Galatea.Avatar
@@ -8,6 +7,7 @@ open Galatea.Terminal
 open SetupWizard
 
 module internal SetupWizardView =
+    open PanelWidgets
     open SetupControls
 
     type Layout =
@@ -38,17 +38,9 @@ module internal SetupWizardView =
         let change next = dispatch (Msg.Edit(field, next))
 
         let spec =
-            {
-                Editor = value
-                OnChange = change
-                Prompt = "❯ "
-                PromptStyle = color palette.Accent
+            { Ui.lineInput palette "❯ " value change with
                 Placeholder = placeholder
                 ShowPlaceholderWhenFocused = true
-                Wrap = false
-                Multiline = false
-                MinimumRows = 1
-                MaximumRows = 1
             }
 
         (if masked then Ui.maskedEditor spec else Ui.editor spec)
@@ -71,15 +63,7 @@ module internal SetupWizardView =
             TerminalKeys.configureEditorAccept (fun () -> dispatch Msg.Advance) bindings)
 
     let private entryFrame (palette: TerminalPalette) label input =
-        input
-        |> Ui.pad 1 1 0 0
-        |> TerminalTheme.inputWell palette
-        |> Ui.border
-            {
-                Style = color palette.Muted
-                FocusedStyle = Some(bold palette.SecondaryAccent)
-                Title = label
-            }
+        PanelWidgets.inputFrame palette label (Ui.pad 1 1 0 0 input)
 
     let private entry key palette dispatch field value label placeholder masked =
         entryInput key palette dispatch field value placeholder masked
@@ -87,13 +71,13 @@ module internal SetupWizardView =
 
     type private ChoiceRow<'a> =
         | Heading of string
-        | Item of 'a * label: string * badge: string * ListValueTone
+        | Item of 'a * label: string * badge: string * ListRangeStyle
 
-    let private choices key focusable width id rows selected pointerKeys onFocus onActivate =
+    let private choices interaction width rows selected pointerKeys onFocus onActivate =
         let format =
             function
-            | Heading title -> title, None
-            | Item(_, label, badge, tone) ->
+            | Heading title -> title, []
+            | Item(_, label, badge, style) ->
                 // The list draws its selection marker in the first two cells.
                 let available = max 1 (width - 2)
 
@@ -105,9 +89,7 @@ module internal SetupWizardView =
                     |> ClientChrome.abbreviate (max 1 (available - TextWidth.measure badge - 1))
 
                 let gap = max 0 (available - TextWidth.measure label - TextWidth.measure badge)
-                label + String.replicate gap " " + badge, Some(label.Length + gap, tone)
-
-        let items, columns = List.map format rows |> List.unzip
+                label + String.replicate gap " " + badge, [ label.Length + gap, badge.Length, style ]
 
         let headers =
             rows
@@ -122,29 +104,19 @@ module internal SetupWizardView =
             | Some(Item(value, _, _, _)) -> action value
             | _ -> ()
 
-        let element =
-            Ui.listBox
-                {
-                    Items = items |> ImmutableArray.CreateRange
-                    SectionHeaders = headers
-                    Dividers = Set.empty
-                    ActivateOnClick = false
-                    StyledRanges = Map.empty
-                    ValueColumns = columns |> ImmutableArray.CreateRange
-                    ActiveWhenUnfocused = true
-                    ViewKey = if focusable then None else Some(key id)
-                    Selected =
-                        rows
-                        |> List.tryFindIndex (function
-                            | Item(value, _, _, _) -> value = selected
-                            | _ -> false)
-                        |> Option.defaultValue -1
-                    OnFocus = invoke onFocus
-                    OnActivate = invoke onActivate
-                }
-            |> Ui.pointerRows pointerKeys
+        let selectedIndex =
+            rows
+            |> List.tryFindIndex (function
+                | Item(value, _, _, _) -> value = selected
+                | _ -> false)
+            |> Option.defaultValue -1
 
-        if focusable then element |> Ui.key (key id) else element
+        PanelWidgets.styledListBox
+            interaction
+            (headers, Set.empty)
+            (selectedIndex, invoke onFocus, invoke onActivate)
+            pointerKeys
+            (List.map format rows)
 
     let private providerControls key width (palette: TerminalPalette) dispatch (form: ProviderForm) =
         let entry = entry key palette dispatch
@@ -237,7 +209,7 @@ module internal SetupWizardView =
             | None ->
                 if state.loading.IsNone then
                     for reason in Option.toList state.baselineError do
-                        yield note palette.Attention reason
+                        yield coloredNote palette.Attention reason
             | Some settings ->
                 let saved, presets =
                     providerChoices (Some settings)
@@ -250,15 +222,15 @@ module internal SetupWizardView =
                     | ProviderChoice.Existing name ->
                         let badge, tone =
                             match settings.provider_readiness.TryFind name with
-                            | Some status when status.credential_present -> "✓ ready", ListValueTone.Accent
+                            | Some status when status.credential_present -> "✓ ready", ListRangeStyle.Accent
                             | Some _ when
                                 settings.config.providers
                                 |> Option.bind (Map.tryFind name)
                                 |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt)
                                 ->
-                                "! sign in", ListValueTone.Attention
-                            | Some _ -> "! needs key", ListValueTone.Attention
-                            | None -> "unchecked", ListValueTone.Muted
+                                "! sign in", ListRangeStyle.Attention
+                            | Some _ -> "! needs key", ListRangeStyle.Attention
+                            | None -> "unchecked", ListRangeStyle.Muted
 
                         Item(choice, name, badge, tone)
                     | ProviderChoice.Preset preset ->
@@ -267,7 +239,7 @@ module internal SetupWizardView =
                             elif preset = ProviderPresets.compatible then "custom URL"
                             else "API key"
 
-                        Item(choice, preset.label, badge, ListValueTone.Muted)
+                        Item(choice, preset.label, badge, ListRangeStyle.Muted)
 
                 let rows =
                     [
@@ -281,9 +253,16 @@ module internal SetupWizardView =
                 let choose = Msg.SelectProvider >> dispatch
 
                 yield
-                    choices key true width "providers" rows form.choice [] choose (fun choice ->
-                        choose choice
-                        dispatch Msg.Advance)
+                    choices
+                        (PanelListInteraction.ClickToSelect(key "providers"))
+                        width
+                        rows
+                        form.choice
+                        []
+                        choose
+                        (fun choice ->
+                            choose choice
+                            dispatch Msg.Advance)
 
                 yield providerControls key width palette dispatch form
         ]
@@ -328,7 +307,7 @@ module internal SetupWizardView =
                     then
                         switch "keep-key" "Keep existing key" CredentialChoice.ExistingFile
                 ]
-        | ChatGpt(_, Checking _) -> [ note palette.Muted "● ChatGPT · Checking saved sign-in…" ]
+        | ChatGpt(_, Checking _) -> [ coloredNote palette.Muted "● ChatGPT · Checking saved sign-in…" ]
         | ChatGpt(_, SigningIn(_, _, prompt, cancelling)) ->
             let label text =
                 Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan palette text ] ] |> Ui.noSelect
@@ -339,16 +318,16 @@ module internal SetupWizardView =
             [
                 if not cancelling then
                     (match prompt with
-                     | None -> note palette.Accent "● ChatGPT · Starting sign-in…"
-                     | Some { browserOpened = true } -> note palette.Accent "● ChatGPT · Waiting for browser…"
-                     | Some _ -> note palette.Accent "● ChatGPT · Waiting for sign-in…")
+                     | None -> coloredNote palette.Accent "● ChatGPT · Starting sign-in…"
+                     | Some { browserOpened = true } -> coloredNote palette.Accent "● ChatGPT · Waiting for browser…"
+                     | Some _ -> coloredNote palette.Accent "● ChatGPT · Waiting for sign-in…")
                     |> Ui.noSelect
                 for prompt in Option.toList prompt do
                     match prompt.sshCommand with
                     | Some ssh ->
                         label "1. SSH tunnel"
 
-                        note palette.Foreground ssh |> copyable ssh
+                        coloredNote palette.Foreground ssh |> copyable ssh
 
                         label "2. Sign-in link"
                     | None -> label "Sign-in link"
@@ -359,7 +338,7 @@ module internal SetupWizardView =
                         }
 
                     Ui.spans Wrap [ [ Ui.span prompt.url link ] ] |> copyable prompt.url
-                    note palette.Muted "Expires in 5 minutes." |> Ui.noSelect
+                    coloredNote palette.Muted "Expires in 5 minutes." |> Ui.noSelect
             ]
         | ChatGpt(_, Registered status) ->
             let tone =
@@ -462,11 +441,12 @@ module internal SetupWizardView =
                             else
                                 ""
 
-                        yield note palette.Muted (ModelControls.loadingModels target previous.IsSome + detail)
+                        yield coloredNote palette.Muted (ModelControls.loadingModels target previous.IsSome + detail)
                     | Some(AvailableModelState.Ready []) ->
-                        yield note palette.Muted (ModelControls.emptyCatalog target + ". Enter a model ID.")
+                        yield coloredNote palette.Muted (ModelControls.emptyCatalog target + ". Enter a model ID.")
                     | Some(AvailableModelState.Failed(reason, _)) ->
-                        yield note palette.Attention ("Could not fetch models (" + reason + "). Enter a model ID.")
+                        yield
+                            coloredNote palette.Attention ("Could not fetch models (" + reason + "). Enter a model ID.")
                     | Some(AvailableModelState.Ready _) when hasCatalog && query <> "" ->
                         let catalogMatches =
                             candidates
@@ -476,7 +456,7 @@ module internal SetupWizardView =
                             |> List.length
 
                         yield
-                            note
+                            coloredNote
                                 palette.Muted
                                 (if catalogMatches = 0 then
                                      "No matching models. Enter saves custom ID."
@@ -484,7 +464,7 @@ module internal SetupWizardView =
                                      "1 matching model"
                                  else
                                      $"{catalogMatches} matching models")
-                    | None when not hasCatalog -> yield note palette.Muted "Enter a model ID."
+                    | None when not hasCatalog -> yield coloredNote palette.Muted "Enter a model ID."
                     | _ -> ()
 
                     yield! Option.toList feedback
@@ -517,7 +497,7 @@ module internal SetupWizardView =
                     |> Ui.bind (fun bindings ->
                         bindings.Bind(KeyPress.Of Key.Space, fun () -> dispatch (Msg.CycleReasoning 1)))
                 | ReasoningSupport.Unknown, Some value ->
-                    note palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
+                    coloredNote palette.Muted ("Reasoning effort: " + value + " (saved · unverified for this model)")
                 | _ -> Ui.empty
 
             let retry =
@@ -593,9 +573,9 @@ module internal SetupWizardView =
                                     else
                                         slug
 
-                                Item(index, display, badge, ListValueTone.Muted)
+                                Item(index, display, badge, ListRangeStyle.Muted)
                             | ModelCandidate.Custom slug ->
-                                Item(index, "Use custom ID: " + slug, "custom", ListValueTone.Muted))
+                                Item(index, "Use custom ID: " + slug, "custom", ListRangeStyle.Muted))
 
                     let pointerKeys =
                         candidates
@@ -604,10 +584,8 @@ module internal SetupWizardView =
                             | ModelCandidate.Custom slug -> Some("custom:" + slug))
 
                     choices
-                        key
-                        false
+                        (PanelListInteraction.EditorSelection(key "models"))
                         width
-                        "models"
                         rows
                         (selectedModelIndex candidates form)
                         pointerKeys
@@ -920,7 +898,7 @@ module internal SetupWizardView =
                             | Credential(ChatGpt(provider, _)) -> provider.name
                             | _ -> ""
 
-                        note palette.Accent ("ChatGPT sign-in · " + name)
+                        coloredNote palette.Accent ("ChatGPT sign-in · " + name)
                     else
                         progressRail data innerWidth palette state
                     body
@@ -1015,7 +993,6 @@ module internal SetupWizardView =
                 TerminalKeys.bindAction bindings KeyActionId.SpaceBack (fun () -> dispatch Msg.Back)
                 bindings.Bind("Ctrl+S", fun () -> dispatch Msg.Advance)
                 bindings.Bind("Enter", fun () -> dispatch Msg.Advance)
-                bindings.Bind("Up", fun () -> bindings.Focus.FocusVertical -1)
-                bindings.Bind("Down", fun () -> bindings.Focus.FocusVertical 1)
+                TerminalKeys.configureVerticalFocus bindings
 
             bindings.Bind("Ctrl+C", fun () -> dispatch Msg.Cancel))

@@ -102,6 +102,25 @@ type GroupListState =
         | GroupListState.Failed(query, _) -> query
 
 [<RequireQualifiedAccess>]
+type QuestionModel =
+    | Private of question: QuestionSnapshot option * selected: string option
+    | Group of (string * string) option
+
+module QuestionModel =
+    let refresh current incoming =
+        match current, incoming with
+        | QuestionModel.Private(Some previous, selected), QuestionModel.Private(Some next, _) when previous.id = next.id ->
+            QuestionModel.Private(Some next, selected)
+        | _ -> incoming
+
+    let select row =
+        function
+        | QuestionModel.Private(question, _) -> QuestionModel.Private(question, Some row)
+        | group -> group
+
+    let answerKey id = "question:entry:answer:" + id
+
+[<RequireQualifiedAccess>]
 [<NoComparison>]
 type PanelPage =
     | Setup of SetupWizard.Model
@@ -1484,14 +1503,17 @@ type ClientSnapshot =
     member this.panel = this.panelStack.panel
     member this.coveredPanels = this.panelStack.covered
 
+    member internal this.panels =
+        Seq.append (Option.toList this.panel) (Seq.map fst this.coveredPanels)
+
     member this.setup =
         match this.panel with
         | Some { state = PanelPage.Setup wizard } -> Some wizard
         | _ -> None
 
     member this.themePicker =
-        Option.toList this.panel @ List.map fst this.coveredPanels
-        |> List.tryPick (fun panel ->
+        this.panels
+        |> Seq.tryPick (fun panel ->
             match panel.state with
             | PanelPage.ChoicePicker {
                                          destination = ChoiceDestination.ThemeShortcut
@@ -1513,9 +1535,6 @@ type ClientSnapshot =
             |> Option.map _.instance)
 
     member private this.boundSessions = this.conversations.Values |> Seq.choose _.session
-
-    member private this.panels =
-        Seq.append (Option.toList this.panel) (Seq.map fst this.coveredPanels)
 
     member private this.sessionPages =
         [

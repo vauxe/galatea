@@ -205,8 +205,6 @@ module EditorLayout =
 
         if result < 0 then row.Finish else result
 
-    let hit text row column = hitWithMask false text row column
-
     let private findOffset (boundaries: ImmutableArray<EditorBoundary>) offset =
         let mutable low = 0
         let mutable high = boundaries.Length - 1

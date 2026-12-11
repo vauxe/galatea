@@ -60,7 +60,6 @@ let private context: ProjectionContext =
     {
         group = None
         instance = "instance"
-        subject = fun _ arguments -> Some arguments
         inlineToolFacts = fun _ _ -> None
         toolKind = fun _ -> None
         suggest = fun _ _ _ -> None
@@ -239,7 +238,7 @@ let private bodyGen =
 /// The same Session as protocol records, for the client-side projection.
 let private records (view: SessionView) =
     view.chain |> List.map (BackendProjection.messageRecord context (fun _ -> None)),
-    view.tasks |> List.map (BackendProjection.taskRecord context)
+    view.tasks |> List.map BackendProjection.taskRecord
 
 let private projectionTests =
     testList
@@ -620,7 +619,7 @@ let private projectionTests =
                         finishedAt = Some at
                     }
 
-                match (BackendProjection.taskRecord context task).state with
+                match (BackendProjection.taskRecord task).state with
                 | TaskRunState.Done result ->
                     Expect.isFalse result.complete "background saved preview is also incomplete"
                 | other -> failtestf "Expected done task: %O" other
@@ -807,7 +806,7 @@ let private projectionTests =
 
                 let call =
                     let records = SessionRecords.addMessages messages SessionRecords.empty
-                    SessionRecords.call records (BackendProjection.taskRecord context view.tasks.Head)
+                    SessionRecords.call records (BackendProjection.taskRecord view.tasks.Head)
 
                 Expect.equal call.call "m3/c2" "a task's Call is keyed by the turn that issued it"
                 Expect.equal call.state CallRunState.Settled "a done task settles its Call"
@@ -6784,7 +6783,7 @@ let private hostStatusTests =
                                     SessionLineage.Root(Some "archive"),
                                     Some "Archive",
                                     at,
-                                    id = Selectors.session "archive"
+                                    id = SessionId(SessionTarget.ofSelector "archive")
                                 )
                                 |> Result.defaultWith failtest
 
@@ -7736,7 +7735,7 @@ let private subscriptionTests =
                                     SessionLineage.Root(Some selector),
                                     None,
                                     at,
-                                    id = Selectors.session selector
+                                    id = SessionId(SessionTarget.ofSelector selector)
                                 )
                                 |> Result.defaultWith failtest
 
@@ -9028,7 +9027,7 @@ let private batchStorageTests =
                         Expect.stringContains (problemOf fresh) "existing Session" "new roots use SessionSetup"
 
                         Expect.isNone
-                            (store.Session(Selectors.session "fresh-idle"))
+                            (store.Session(SessionId(SessionTarget.ofSelector "fresh-idle")))
                             "invalid overrides create no root"
                     })
 
@@ -9371,15 +9370,15 @@ let private batchStorageTests =
                             | ServerFrame.Problem problem -> Expect.equal problem.code ProblemCode.Refused "bad input"
                             | other -> failtestf "Expected input refusal, got %O" other
 
-                            Expect.isNone (store.Session(Selectors.session selector)) "validation runs before creation"
+                            Expect.isNone
+                                (store.Session(SessionId(SessionTarget.ofSelector selector)))
+                                "validation runs before creation"
+
                             let! retried = send (request [ "valid.txt" ])
 
                             match retried with
                             | ServerFrame.Reply(_, HostReply.Accepted(_, id, _, _)) ->
-                                Expect.equal
-                                    id
-                                    (BackendProjection.sessionText (Selectors.session selector))
-                                    "same selector accepted with setup"
+                                Expect.equal id (SessionTarget.ofSelector selector) "same selector accepted with setup"
                             | other -> failtestf "Expected the fixed first message to succeed, got %O" other
                     })
 
@@ -9391,7 +9390,7 @@ let private batchStorageTests =
                         let attachment = Path.Combine(directory, "attachment.txt")
                         File.WriteAllText(attachment, "staged data")
                         let selector = "staged-root"
-                        let createdId = Selectors.session selector
+                        let createdId = SessionId(SessionTarget.ofSelector selector)
 
                         let newRequest =
                             Request.Message

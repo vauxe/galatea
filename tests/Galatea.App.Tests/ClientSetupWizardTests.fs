@@ -329,7 +329,7 @@ let private waitFor (device: TestTerminalDevice) text (cancellation: Cancellatio
 /// Returns whether the wizard saved a model before it closed.
 let private interactWith
     (device: TestTerminalDevice)
-    (terminal: TerminalInteractionTests.TestPresentation)
+    (terminal: TerminalTestFixture.TestPresentation)
     services
     preferences
     (journey: TestTerminalDevice -> CancellationToken -> Task)
@@ -338,7 +338,7 @@ let private interactWith
         task {
             let path = Path.Combine(home, "tui.json")
 
-            ClientPresentationFixture.savePreferences path preferences
+            ClientTestFixture.savePreferences path preferences
             |> Result.defaultWith failtest
 
             use peer = new ClientConnectionFixture()
@@ -398,7 +398,7 @@ let private interactWith
 
 let private interact width height services preferences journey =
     let device = TestTerminalDevice(width, height)
-    interactWith device (TerminalInteractionTests.TestPresentation(device)) services preferences journey
+    interactWith device (TerminalTestFixture.TestPresentation(device)) services preferences journey
 
 /// A setup control key without the owning panel scope.
 let private unscoped (key: string) =
@@ -406,7 +406,7 @@ let private unscoped (key: string) =
     | Some _ -> key.Substring(key.IndexOf ':' + 1)
     | None -> key
 
-let private waitFocus (terminal: TerminalInteractionTests.TestPresentation) token key =
+let private waitFocus (terminal: TerminalTestFixture.TestPresentation) token key =
     terminal.WaitForFrame(
         $"focus on {key}",
         (fun frame ->
@@ -435,7 +435,7 @@ let private runOpenAiStep4Terminal models selected journey =
         }
 
     let device = TestTerminalDevice(100, 30)
-    let terminal = TerminalInteractionTests.TestPresentation(device)
+    let terminal = TerminalTestFixture.TestPresentation(device)
 
     async {
         let! _ =
@@ -527,7 +527,7 @@ let private setupCardBounds tree =
     |> Option.defaultWith (fun () -> failtest "Expected the setup card")
 
 let private modelCardBounds tree =
-    setupCardBounds tree, (ClientPanelScreenTestFixture.find "setup:ModelId" tree).Bounds
+    setupCardBounds tree, (ClientTestFixture.find "setup:ModelId" tree).Bounds
 
 let private companionStep () =
     let start = startScenario ClientPreferences.defaults (Some initial) |> fst
@@ -588,7 +588,7 @@ let private wizardScreen width height wizard =
         renderScenario palette ignore wizard width height SetupWizardView.Compact None
 
     draw width height (focusScenario wizard) frame
-    |> ClientViewTestFixture.screen
+    |> ClientTestFixture.screen
     |> fst
 
 let private unitTests =
@@ -830,7 +830,7 @@ let private unitTests =
 
                 let buffer, tree = draw 120 36 (focusScenario credential) frame
 
-                match (ClientPanelScreenTestFixture.find "setup:Key" tree).Element.Node with
+                match (ClientTestFixture.find "setup:Key" tree).Element.Node with
                 | Edit(spec, true) -> Expect.equal spec.Placeholder "Hidden input" "masked key input"
                 | _ -> failtest "Expected the masked paste editor"
 
@@ -915,7 +915,7 @@ let private unitTests =
 
                         let _, tree = draw 120 36 (focusScenario state) frame
 
-                        match (ClientPanelScreenTestFixture.find id tree).Element.Node with
+                        match (ClientTestFixture.find id tree).Element.Node with
                         | Button button ->
                             Expect.equal button.Label caption "action for this credential"
                             button.Activate()
@@ -1272,7 +1272,7 @@ let private unitTests =
                         }
                 }
 
-            let session = ClientPanelTestFixture.initial ()
+            let session = ClientTestFixture.Panel.initial ()
 
             let opening =
                 { session with
@@ -1296,7 +1296,7 @@ let private unitTests =
                 loaded |> detail (SettingsDetail.Collection SettingsCollection.Providers)
 
             let edit field value =
-                ClientPanelTestFixture.set (FormField.Detail(ConfigFieldId.Provider field)) value
+                ClientTestFixture.setField (FormField.Detail(ConfigFieldId.Provider field)) value
 
             let form =
                 collection
@@ -1304,13 +1304,13 @@ let private unitTests =
                 |> edit ProviderField.AuthFile path
 
             let click state =
-                ClientPanelTestFixture.invoke
+                ClientTestFixture.Panel.invoke
                     "Enter"
-                    (ClientPanelTestFixture.panelKey (PanelKeys.button PanelKind.SettingsDetail "detail:chatgpt") state)
+                    (ClientTestFixture.Panel.panelKey (PanelKeys.button PanelKind.SettingsDetail "detail:chatgpt") state)
                     state
 
             let screen state =
-                ClientPanelTestFixture.frame 120 42 ignore state |> fst
+                ClientTestFixture.Panel.frame 120 42 ignore state |> fst
 
             Expect.stringContains (screen form) "Save and sign in" "new form"
             Expect.stringContains (screen form) path "editable registration path"
@@ -1419,7 +1419,7 @@ let private unitTests =
                 Expect.equal closed.panel.Value.scope collection.panel.Value.scope "Providers restored"
 
                 Expect.equal
-                    (ClientConfigTestFixture.detailSelection closed.panel.Value)
+                    (ClientTestFixture.Config.detailSelection closed.panel.Value)
                     (Some "provider:chatgpt")
                     "account selected"
 
@@ -1744,7 +1744,7 @@ let private unitTests =
                 renderScenarioGallery tile palette ignore partial 120 36 SetupWizardView.Compact None
 
             let screen, _ =
-                draw 120 36 (focusScenario partial) frame |> ClientViewTestFixture.screen
+                draw 120 36 (focusScenario partial) frame |> ClientTestFixture.screen
 
             Expect.sequenceEqual drawn [ "glm", true ] "newly installed pack requests a silhouette immediately"
 
@@ -1791,7 +1791,7 @@ let private unitTests =
                 let buffer, tree = draw 120 36 (focusScenario wizard) view
 
                 let node i =
-                    ClientPanelScreenTestFixture.find $"setup:tile-%d{i}" tree
+                    ClientTestFixture.find $"setup:tile-%d{i}" tree
 
                 let hub = (node 4).Bounds
 
@@ -1820,8 +1820,8 @@ let private unitTests =
                 tree
 
             let hover i tree =
-                let tile = ClientPanelScreenTestFixture.find $"setup:tile-%d{i}" tree
-                let bindings = ClientPanelScreenTestFixture.configured tile
+                let tile = ClientTestFixture.find $"setup:tile-%d{i}" tree
+                let bindings = ClientTestFixture.configured tile
                 Expect.isNone bindings.Click "download tiles have no click action"
                 bindings.HoverEnter.Value()
 
@@ -1835,8 +1835,8 @@ let private unitTests =
 
             Expect.isEmpty effects "picking cannot select or cancel"
             Expect.equal outcome Continue "picking cannot advance"
-            let cancel = ClientPanelScreenTestFixture.find "setup:cancel-download" revealed
-            (ClientPanelScreenTestFixture.configured cancel).HoverEnter.Value()
+            let cancel = ClientTestFixture.find "setup:cancel-download" revealed
+            (ClientTestFixture.configured cancel).HoverEnter.Value()
             render 1 None [ "deepseek", true ] |> hover 2
             render 1 None [ "deepseek", true ] |> ignore
             wizard <- step (finish "gemini") wizard
@@ -1877,7 +1877,7 @@ let private unitTests =
 
             let _, tree = draw 120 36 (focusScenario start) frame
 
-            match (ClientPanelScreenTestFixture.find "setup:providers" tree).Element.Node with
+            match (ClientTestFixture.find "setup:providers" tree).Element.Node with
             | ListBox list ->
                 let labels =
                     list.Items |> Seq.map (fun row -> row.Split("  ") |> Array.head) |> Seq.toList
@@ -2073,7 +2073,7 @@ let private unitTests =
                         Expect.equal width expectedWidth "card width"
                         let screen = String.concat "\n" lines
 
-                        let body = ClientPanelScreenTestFixture.find "setup:body-2" tree
+                        let body = ClientTestFixture.find "setup:body-2" tree
                         Expect.isFalse (UiLayout.isFocusable body.Element) "the provider body stays out of Tab order"
 
                         let region = UiLayout.tryFind (fun node -> node.Element.Key = "setup:region") tree
@@ -2086,7 +2086,7 @@ let private unitTests =
                         Expect.equal region.IsSome regional "region is only available on regional presets"
 
                         for button in Option.toList region do
-                            let advanced = ClientPanelScreenTestFixture.find "setup:advanced" tree
+                            let advanced = ClientTestFixture.find "setup:advanced" tree
 
                             let wrapRows =
                                 if width - 4 < button.Bounds.Width + 1 + advanced.Bounds.Width then
@@ -2104,7 +2104,7 @@ let private unitTests =
                         let visibleLabel = if columns < 32 then label[..4] else label
                         Expect.stringContains screen ("❯ " + visibleLabel) "selected row is visible"
                         Expect.stringContains screen "[Continue]" "footer fits"
-                        let list = ClientPanelScreenTestFixture.find "setup:providers" tree
+                        let list = ClientTestFixture.find "setup:providers" tree
 
                         Expect.stringContains
                             lines[list.Bounds.Y - 1]
@@ -2116,7 +2116,7 @@ let private unitTests =
                         match choice with
                         | ProviderChoice.Preset preset when preset.kind <> ProviderKind.ChatGpt ->
                             Expect.stringContains screen "Base URL" "all API-key presets show their endpoint"
-                            let input = ClientPanelScreenTestFixture.find "setup:Endpoint" tree
+                            let input = ClientTestFixture.find "setup:Endpoint" tree
                             Expect.equal input.Clip.Height 1 "editor is visible"
 
                             match input.Element.Node with
@@ -2159,11 +2159,7 @@ let private unitTests =
                                     "no endpoint or account-file jargon"
                         | _ -> Expect.isFalse (screen.Contains "Base URL") "no endpoint input"
 
-                        left,
-                        top,
-                        width,
-                        bottom - top + 1,
-                        (ClientPanelScreenTestFixture.find "setup:providers" tree).Bounds
+                        left, top, width, bottom - top + 1, (ClientTestFixture.find "setup:providers" tree).Bounds
 
                     let bounds = providerChoices start.baseline |> List.map geometry |> List.distinct
                     Expect.hasLength bounds 1 "card position, size and list viewport stay fixed"
@@ -2442,8 +2438,8 @@ let private unitTests =
 
                 let key = SetupControls.key (string<Field> field)
                 let _, tree = draw 100 36 key (view ())
-                let node = ClientPanelScreenTestFixture.find key tree
-                let bindings = ClientPanelScreenTestFixture.configured node
+                let node = ClientTestFixture.find key tree
+                let bindings = ClientTestFixture.configured node
 
                 Expect.equal
                     bindings.OnEditorPointerSelection.IsSome
@@ -2484,7 +2480,7 @@ let private unitTests =
                 renderScenario palette ignore credential 80 24 SetupWizardView.Compact None
 
             let buffer, tree = draw 80 24 "setup:Key" frame
-            let field = (ClientPanelScreenTestFixture.find "setup:Key" tree).Bounds
+            let field = (ClientTestFixture.find "setup:Key" tree).Bounds
             Expect.stringContains (buffer.RowText field.Y) "•••••••" "key is masked"
 
             let selection =
@@ -2581,17 +2577,19 @@ let private unitTests =
             match modelList.Element.Node with
             | ListBox spec ->
                 let columns =
-                    List.map2
-                        (fun (row: string) split ->
-                            let index, tone = Option.get split in row[.. index - 1].TrimEnd(), row[index..], tone)
-                        (Seq.toList spec.Items)
-                        (Seq.toList spec.ValueColumns)
+                    spec.Items
+                    |> Seq.mapi (fun rowIndex row ->
+                        let start, length, tone = List.exactlyOne spec.StyledRanges[rowIndex]
+                        let value = row[start..]
+                        Expect.equal length value.Length "the range covers the full source"
+                        row[.. start - 1].TrimEnd(), value, tone)
+                    |> Seq.toList
 
                 Expect.equal
                     columns
                     [
-                        "configured-model", "configured", ListValueTone.Muted
-                        ProviderPresets.anthropic.model.Value, "recommended", ListValueTone.Muted
+                        "configured-model", "configured", ListRangeStyle.Muted
+                        ProviderPresets.anthropic.model.Value, "recommended", ListRangeStyle.Muted
                     ]
                     "ID at left, muted source at right"
             | _ -> failtest "Missing model list"
@@ -2714,7 +2712,7 @@ let private unitTests =
                     let view = renderScenario palette dispatch wizard 29 42 SetupWizardView.Compact None
 
                     let buffer, tree = drawWithPalette palette 29 42 key view
-                    let button = Galatea.App.ClientConfigTestFixture.find key tree
+                    let button = Galatea.App.ClientTestFixture.find key tree
                     let x, y = button.Bounds.X, button.Bounds.Y
                     let label = "Reasoning ‹ " + effort + " ›"
                     let tier = TerminalTheme.reasoningEffortStyle palette effort
@@ -2732,7 +2730,7 @@ let private unitTests =
                     let foreground = buffer[x, y].Style.Foreground
                     colors.Add foreground
 
-                    Galatea.App.ClientConfigTestFixture.press "Right" button
+                    Galatea.App.ClientTestFixture.Config.press "Right" button
 
                 if background.IsSome then
                     Expect.equal (colors |> Seq.distinct |> Seq.length) 5 "every focused tier changes color"
@@ -2862,9 +2860,7 @@ let private unitTests =
                 let key = SetupControls.key "ModelId"
                 let _, tree = draw 110 40 key frame
 
-                let bindings =
-                    ClientPanelScreenTestFixture.find key tree
-                    |> ClientPanelScreenTestFixture.configured
+                let bindings = ClientTestFixture.find key tree |> ClientTestFixture.configured
 
                 (bindings.TryFind(KeyPress.Of Key.Enter) |> Option.get) ()
                 Expect.equal (Seq.exactlyOne actions) Msg.Advance "Enter saves the highlighted candidate directly"
@@ -3182,8 +3178,7 @@ let private unitTests =
                 let _, tree = draw 50 18 "setup:ModelId" frame
 
                 let bindings =
-                    ClientPanelScreenTestFixture.find "setup:ModelId" tree
-                    |> ClientPanelScreenTestFixture.configured
+                    ClientTestFixture.find "setup:ModelId" tree |> ClientTestFixture.configured
 
                 (bindings.TryFind(KeyPress.Of(Key.Left, Modifiers.Alt)) |> Option.get) ()
 
@@ -3303,9 +3298,7 @@ let private unitTests =
                             | _ -> false)
                         |> Option.get
 
-                    let bindings =
-                        ClientPanelScreenTestFixture.find focus tree
-                        |> ClientPanelScreenTestFixture.configured
+                    let bindings = ClientTestFixture.find focus tree |> ClientTestFixture.configured
 
                     let press key =
                         messages.Clear()
@@ -3362,7 +3355,7 @@ let private unitTests =
                 verify "scrolling feedback" "Try again." longFeedback |> ignore
 
                 let _, tree = render ignore longFeedback
-                let status = ClientPanelScreenTestFixture.find "setup:model-status" tree
+                let status = ClientTestFixture.find "setup:model-status" tree
 
                 match status.Element.Node, status.Children with
                 | Scroll _, [ content ] ->
@@ -3817,7 +3810,7 @@ let private unitTests =
 
             let visible view =
                 let tree = UiLayout.arrange view focus.FocusedKey frame bounds bounds
-                (ClientPanelScreenTestFixture.find focus.FocusedKey tree).Clip.Height
+                (ClientTestFixture.find focus.FocusedKey tree).Clip.Height
 
             Expect.equal (visible scrolled.View) 0 "manual scroll would hide the editor"
             Expect.equal (visible focus.View) 1 "newly focused editor is visible"
@@ -4099,10 +4092,10 @@ let private unitTests =
                     Expect.isFalse buffer[x, y].NoSelect "URL is selectable"
                     Expect.isFalse (flattened.Contains "[Copy") "copy buttons removed"
 
-                    let body = ClientPanelScreenTestFixture.find "setup:body-3" tree
+                    let body = ClientTestFixture.find "setup:body-3" tree
                     Expect.isFalse (UiLayout.isFocusable body.Element) "a sign-in body that fits stays out of Tab order"
 
-                    let cancel = ClientPanelScreenTestFixture.find "setup:cancel-login" tree
+                    let cancel = ClientTestFixture.find "setup:cancel-login" tree
                     Expect.equal cancel.Clip cancel.Bounds "cancel is fully visible beside the stage"
 
             for stale in
@@ -4707,7 +4700,7 @@ let private unitTests =
 
             let frame = renderScenario palette ignore wizard 80 24 SetupWizardView.Compact None
 
-            let screen, _ = draw 80 24 "" frame |> ClientViewTestFixture.screen
+            let screen, _ = draw 80 24 "" frame |> ClientTestFixture.screen
             Expect.stringContains screen "Checking local companions…" "local discovery in progress"
             Expect.isFalse (screen.Contains "Download") "no download offer or explanation flashes"
         testCaseTask "Scan diagnostics reach both the download offer and installed roster"
@@ -4761,7 +4754,7 @@ let private unitTests =
                 Expect.equal (screen.Split("Galatea").Length - 1) 1 "one title in the border"
                 Expect.isFalse (screen.Contains "G A L A T E A") "no letter-spaced duplicate"
                 Expect.isFalse (screen.Contains "Living in") "no tagline"
-                let body = ClientPanelScreenTestFixture.find "setup:roster-body" tree
+                let body = ClientTestFixture.find "setup:roster-body" tree
                 Expect.equal body.Children.Head.Bounds.Height body.Bounds.Height "all copy fits without scrolling"
                 let actions = row "[Download 8 companions]"
                 Expect.stringContains lines[actions] "[Skip · Text only]" "both complete action labels fit"
@@ -4855,7 +4848,7 @@ let private unitTests =
                     let buffer, tree = draw width height "" frame
 
                     for key in [ "download"; secondary ] do
-                        let button = ClientPanelScreenTestFixture.find ("setup:" + key) tree
+                        let button = ClientTestFixture.find ("setup:" + key) tree
 
                         match button.Element.Node with
                         | Button spec ->
@@ -4947,7 +4940,7 @@ let private unitTests =
                 let buffer, tree = draw w h (focusScenario focused) screen
 
                 let node i =
-                    (ClientPanelScreenTestFixture.find $"setup:tile-%d{i}" tree).Bounds
+                    (ClientTestFixture.find $"setup:tile-%d{i}" tree).Bounds
 
                 let copy = [ for y in 0 .. h - 1 -> buffer.RowText y ] |> String.concat "\n"
 
@@ -5060,7 +5053,7 @@ let private unitTests =
 
             let bounds = { X = 0; Y = 0; Width = 14; Height = 6 }
             let tree = UiLayout.arrange UiViewState.Empty key tiny bounds bounds
-            let bindings = ClientPanelScreenTestFixture.configured tree
+            let bindings = ClientTestFixture.configured tree
             Expect.isNone (bindings.TryFind(KeyPress.Of Key.Enter)) "tiny mode holds the current step"
             Expect.isSome (bindings.TryFind(KeyPress.Of Key.Escape)) "Escape can always leave setup"
 
@@ -5121,7 +5114,7 @@ let private unitTests =
                             (foreground, background, dim)
                             text
 
-                    let input = (ClientPanelScreenTestFixture.find focus tree).Bounds
+                    let input = (ClientTestFixture.find focus tree).Bounds
                     let surface = if bg.IsSome then palette.Surface else Color.Default
                     check input.Y input.Y "❯" palette.Accent surface false
                     check summary (rule - 1) "Provider" palette.Muted Color.Default (palette.Muted = Color.Default)
@@ -5197,7 +5190,7 @@ let private unitTests =
                     Expect.equal top (rows + (height - rows - cardHeight) / 2) "balanced in lower pane"
                 | _ -> Expect.isLessThanOrEqual (abs (left - (width - right - 1))) 1 "horizontally centered"
 
-                let scroll = ClientPanelScreenTestFixture.find "setup:body-2" tree
+                let scroll = ClientTestFixture.find "setup:body-2" tree
 
                 if height >= 18 then
                     Expect.equal (scroll.Children.Head.Bounds.Height) scroll.Bounds.Height "body fits at natural height"
@@ -5446,10 +5439,10 @@ let private unitTests =
             Expect.notEqual (pose 5000L workspace).Pose PoseSlot.Proud "completion expires"
             Expect.isTrue (Composer.showsStarter workspace) "empty configured workspace offers a starter"
             let actions = ResizeArray<ClientAction>()
-            let screen, tree = ClientPanelScreenTestFixture.frame 100 30 actions.Add workspace
+            let screen, tree = ClientTestFixture.frame 100 30 actions.Add workspace
             Expect.stringContains screen "@ files" "workspace shortcuts appear with the starter"
 
-            match (ClientPanelScreenTestFixture.find "conversation:starter" tree).Element.Node with
+            match (ClientTestFixture.find "conversation:starter" tree).Element.Node with
             | Button button -> button.Activate()
             | _ -> failtest "Expected clickable starter"
 
@@ -5480,7 +5473,7 @@ let private terminalTests =
                 let pack = fixture.Load()
                 use peer = new ClientConnectionFixture()
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                let terminal = TerminalInteractionTests.TestPresentation(120, 36)
+                let terminal = TerminalTestFixture.TestPresentation(120, 36)
                 let scan = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let services =
@@ -5577,7 +5570,7 @@ let private terminalTests =
             task {
                 use peer = new ClientConnectionFixture()
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                let terminal = TerminalInteractionTests.TestPresentation(90, 60)
+                let terminal = TerminalTestFixture.TestPresentation(90, 60)
 
                 let copied = Collections.Concurrent.ConcurrentQueue<string>()
 
@@ -5699,7 +5692,7 @@ let private terminalTests =
                     TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                 let path = Path.Combine(fixture.Root, "tui.json")
-                let terminal = TerminalInteractionTests.TestPresentation(120, 36)
+                let terminal = TerminalTestFixture.TestPresentation(120, 36)
                 let pack = fixture.Load()
                 let local = SetupCommand.services fixture.Root
 
@@ -5875,7 +5868,7 @@ let private terminalTests =
         testCaseAsync "Single-line setup fields edit and traverse from the keyboard"
         <| async {
             let device = TestTerminalDevice(100, 30)
-            let terminal = TerminalInteractionTests.TestPresentation(device)
+            let terminal = TerminalTestFixture.TestPresentation(device)
 
             let! result =
                 interactWith device terminal (fixtureServices initial) ClientPreferences.defaults (fun device token ->
@@ -6102,7 +6095,7 @@ let private terminalTests =
             let! result =
                 interactWith
                     device
-                    (TerminalInteractionTests.TestPresentation(device))
+                    (TerminalTestFixture.TestPresentation(device))
                     services
                     preferences
                     (fun device token ->
@@ -6211,7 +6204,7 @@ let private terminalTests =
                             "compact has no stage"
 
                     for key in [ "providers"; "advance"; "back" ] do
-                        let node = ClientPanelScreenTestFixture.find (SetupControls.key key) tree
+                        let node = ClientTestFixture.find (SetupControls.key key) tree
                         Expect.isGreaterThan node.Clip.Height 0 "controls remain visible after resize"
             }
 
@@ -6683,7 +6676,7 @@ let private terminalTests =
                         prepareWizardFrame director 100 30 palette companion drawing ignore snapshot wizard
 
                     let tree = UiLayout.arrange UiViewState.Empty key screen bounds bounds
-                    (ClientPanelScreenTestFixture.find key tree).Bounds
+                    (ClientTestFixture.find key tree).Bounds
 
                 let preview = controls false
                 controls true |> ignore
@@ -6830,7 +6823,7 @@ let private terminalTests =
 
                 let device = TestTerminalDevice(columns, rows)
                 device.Environment <- device.Environment.Add("SSH_TTY", "/dev/pts/1")
-                let terminal = TerminalInteractionTests.TestPresentation(device)
+                let terminal = TerminalTestFixture.TestPresentation(device)
 
                 let! _ =
                     interactWith device terminal services ClientPreferences.defaults (fun device token ->
@@ -6842,10 +6835,10 @@ let private terminalTests =
 
                             let click point = mouse 0 'M' point + mouse 0 'm' point
 
-                            let doubleClick label (frame: TerminalInteractionTests.TestFrame) =
+                            let doubleClick label (frame: TerminalTestFixture.TestFrame) =
                                 frame.FindText label |> Option.map (fun point -> click point + click point)
 
-                            let drag startLabel endLabel (frame: TerminalInteractionTests.TestFrame) =
+                            let drag startLabel endLabel (frame: TerminalTestFixture.TestFrame) =
                                 (frame.FindText startLabel, frame.FindText endLabel)
                                 ||> Option.map2 (fun start (x, y) ->
                                     let endpoint = x + TextWidth.measure endLabel - 1, y

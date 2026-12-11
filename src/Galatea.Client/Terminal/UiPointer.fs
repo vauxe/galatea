@@ -252,7 +252,6 @@ type internal UiPointer
                     && target.Row = candidate.Row
                     && target.Hit = candidate.Hit)
                 |> Option.bind (fun _ -> activeClickOwner current event target)
-                |> Option.filter (fun _ -> (bindingsFor target.Owner).AcceptClick(mouseArgs press.Event target.Owner 1))
                 |> Option.bind (fun owner ->
                     if
                         Option.isSome finish

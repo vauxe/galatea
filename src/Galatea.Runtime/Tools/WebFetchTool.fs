@@ -166,14 +166,7 @@ module internal WebFetchTool =
                 // A synchronous selector holds its slot until it returns, even if its caller cancels.
                 let pending = Task.Run(lookup)
 
-                pending.ContinueWith(
-                    (fun (failed: Task<_>) -> failed.Exception |> ignore),
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted
-                    ||| TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default
-                )
-                |> ignore
+                TaskSignal.observeFault pending
 
                 let! endpoint = pending.WaitAsync cancellation
                 cancellation.ThrowIfCancellationRequested()

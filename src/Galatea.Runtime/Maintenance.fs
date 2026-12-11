@@ -5,6 +5,8 @@ open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
 open Microsoft.Data.Sqlite
+open Microsoft.Win32.SafeHandles
+open Galatea
 open Galatea.App.Backend
 open Galatea.App.Transport
 open Galatea.App.Common
@@ -37,6 +39,7 @@ type internal WorkspaceMigrationReport =
     }
 
 module internal Maintenance =
+    open Galatea.Agent.StoreMigrationExtensions
 
     /// Failures of path and file operations; everything else is a defect and propagates.
     let private guardIO (body: unit -> Result<'a, string>) =
@@ -220,6 +223,180 @@ module internal Maintenance =
                     }
 
             collect Set.empty [] (distinctDirectoryPairs plan)
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private mkdirat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, uint32 mode)
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int private linkat(
+        int parent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name,
+        int targetParent,
+        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string target,
+        int flags
+    )
+
+    let private openDirectoryNoFollow parent name =
+        let flags = UnixFileStatus.openFlags ()
+        UnixFileStatus.openat (parent, name, flags.openDirectory ||| flags.noFollow)
+
+    let private directoryRemovalFlag = if OperatingSystem.IsMacOS() then 0x80 else 0x200
+
+    let private unlinkOwned parent name expected flags =
+        if UnixFileStatus.matchesAt parent name expected then
+            if UnixFileStatus.unlinkat (parent, name, flags) = 0 then
+                true
+            else
+                let error = Marshal.GetLastPInvokeError()
+                let notEmpty = if OperatingSystem.IsMacOS() then 66 else 39
+
+                if error <> 2 && (flags = 0 || (error <> notEmpty && error <> 17)) then
+                    UnixFileStatus.failIo "remove copied file or directory" error
+
+                false
+        else
+            false
+
+    let private removeOwned parent name expected flags =
+        if unlinkOwned parent name expected flags then
+            UnixFileStatus.sync parent
+
+    let private copyFileBelowNoOverwrite root register sourceDirectory targetDirectory name =
+        let flags = UnixFileStatus.openFlags ()
+
+        use source =
+            new SafeFileHandle(
+                nativeint (openDirectoryNoFollow root sourceDirectory |> UnixFileStatus.checkOpenDescriptor),
+                true
+            )
+
+        use input = UnixFileStatus.withDescriptor source (fun fd -> SafeFs.openAt fd name)
+        let sourceMode = File.GetUnixFileMode input.SafeFileHandle
+
+        let targetFd = openDirectoryNoFollow root targetDirectory
+
+        let targetFd =
+            if targetFd < 0 && Marshal.GetLastPInvokeError() = 2 then
+                if mkdirat (root, targetDirectory, 0o700u) = 0 then
+                    match UnixFileStatus.statusAt root targetDirectory with
+                    | Some created when created.mode &&& 0xf000us = 0x4000us ->
+                        register (fun () -> removeOwned root targetDirectory created directoryRemovalFlag)
+                        UnixFileStatus.sync root
+                    | _ -> raise (IOException $"Created directory '{targetDirectory}' changed unexpectedly.")
+                else
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if error <> 17 then
+                        UnixFileStatus.failIo "create directory" error
+
+                openDirectoryNoFollow root targetDirectory
+            else
+                targetFd
+
+        use target =
+            new SafeFileHandle(nativeint (UnixFileStatus.checkOpenDescriptor targetFd), true)
+
+        let targetEntry = (UnixFileStatus.statusHandle target).Value
+
+        UnixFileStatus.withDescriptor target (fun targetFd ->
+            let destinationExists () =
+                match UnixFileStatus.statusAt targetFd name with
+                | Some entry when entry.mode &&& 0xf000us = 0x8000us -> true
+                | Some _ -> raise (IOException $"Destination '{name}' must be a regular file without links.")
+                | None -> false
+
+            if destinationExists () then
+                false
+            else
+                let temporary = "." + Guid.NewGuid().ToString("N") + ".galatea.tmp"
+
+                let fd =
+                    UnixFileStatus.openAtCreate
+                        targetFd
+                        temporary
+                        (flags.writeOnly
+                         ||| flags.closeOnExec
+                         ||| flags.create
+                         ||| flags.exclusive
+                         ||| flags.noFollow)
+                        0o600
+                    |> UnixFileStatus.checkOpenDescriptor
+
+                use handle = new SafeFileHandle(nativeint fd, true)
+                let created = (UnixFileStatus.statusHandle handle).Value
+
+                try
+                    use output = new FileStream(handle, FileAccess.Write)
+                    input.CopyTo output
+                    File.SetUnixFileMode(output.SafeFileHandle, sourceMode)
+                    output.Flush true
+
+                    if not (UnixFileStatus.matchesAt targetFd temporary created) then
+                        raise (IOException "Prepared temporary file changed before publication.")
+
+                    if linkat (targetFd, temporary, targetFd, name, 0) = 0 then
+                        register (fun () ->
+                            if UnixFileStatus.matchesAt root targetDirectory targetEntry then
+                                use parent =
+                                    new SafeFileHandle(
+                                        nativeint (
+                                            openDirectoryNoFollow root targetDirectory
+                                            |> UnixFileStatus.checkOpenDescriptor
+                                        ),
+                                        true
+                                    )
+
+                                if
+                                    UnixFileStatus.statusHandle parent
+                                    |> Option.exists (UnixFileStatus.sameEntry targetEntry)
+                                then
+                                    UnixFileStatus.withDescriptor parent (fun fd -> removeOwned fd name created 0))
+
+                        true
+                    else
+                        let error = Marshal.GetLastPInvokeError()
+
+                        if error = 17 && destinationExists () then
+                            false
+                        else
+                            UnixFileStatus.failIo "publish file" error
+                finally
+                    unlinkOwned targetFd temporary created 0 |> ignore
+                    UnixFileStatus.sync targetFd)
+
+    /// Keeps successful copies only if the operation that uses them succeeds.
+    let private withCopyRollback root action =
+        SafeFs.withFileParent root (fun parent name ->
+            use directory =
+                new SafeFileHandle(
+                    nativeint (openDirectoryNoFollow parent name |> UnixFileStatus.checkOpenDescriptor),
+                    true
+                )
+
+            UnixFileStatus.withDescriptor directory (fun fd ->
+                let mutable undo = []
+                let register remove = undo <- remove :: undo
+                let mutable keep = false
+
+                try
+                    let result = action (copyFileBelowNoOverwrite fd register)
+                    keep <- Result.isOk result
+                    result
+                finally
+                    if not keep then
+                        let mutable failure = None
+
+                        for remove in undo do
+                            try
+                                remove ()
+                            with
+                            | :? IOException
+                            | :? UnauthorizedAccessException as error ->
+                                if failure.IsNone then
+                                    failure <-
+                                        Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+
+                        failure |> Option.iter (fun error -> error.Throw())))
 
     let private executeMemoryMigration copy (entries: MemoryMigrationEntry list) =
         entries
@@ -405,7 +582,7 @@ module internal Maintenance =
                                     return entries
                                 else
                                     return!
-                                        SafeFs.withCopyRollback (Path.Combine(dataRoot, "memory")) (fun copy ->
+                                        withCopyRollback (Path.Combine(dataRoot, "memory")) (fun copy ->
                                             let copied = executeMemoryMigration copy entries
                                             commit () |> Result.map (fun () -> copied))
                             }

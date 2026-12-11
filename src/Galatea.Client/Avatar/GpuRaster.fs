@@ -107,7 +107,6 @@ module GpuRaster =
         val mutable Yaw: float32
         val mutable Pitch: float32
         val mutable PixelAspect: float32
-        val mutable FloorAnchor: Vector2
         val mutable Zoom: float32
         val mutable FarPlane: float32
         val mutable ModelHeight: float32
@@ -129,7 +128,7 @@ module GpuRaster =
         let Library = "galatea-avatar-gpu"
 
         [<DllImport(Library)>]
-        extern nativeint avatar_gpu_create_from_assets(
+        extern nativeint avatar_gpu_create_from_assets_v2(
             [<In>] AvatarAsset[] assets,
             int assetCount,
             int textures,
@@ -201,7 +200,6 @@ module GpuRaster =
         [<DllImport(Library)>]
         extern int avatar_gpu_submit_cells(
             Handle renderer,
-            nativeint vertices,
             int columns,
             int rows,
             [<In>] AvatarFrameDescriptor& parameters
@@ -313,7 +311,7 @@ module GpuRaster =
 
             let pointer =
                 try
-                    Native.avatar_gpu_create_from_assets (
+                    Native.avatar_gpu_create_from_assets_v2 (
                         table,
                         table.Length,
                         textureCount,
@@ -855,9 +853,6 @@ module GpuRaster =
             let target, distance =
                 Camera.targetAndDistance face modelHeight fullBounds state width height pixelAspect
 
-            let floorPoint =
-                (Camera.projection face modelHeight fullBounds state width height pixelAspect) Vector3.Zero
-
             // Camera-adaptive shadow sphere scale maximizes facial shadow texel density in portraits.
             let shadowScale =
                 match state.Composition with
@@ -887,7 +882,6 @@ module GpuRaster =
                 Yaw = state.Yaw,
                 Pitch = state.Pitch,
                 PixelAspect = pixelAspect,
-                FloorAnchor = Vector2(floorPoint.X, floorPoint.Y),
                 Zoom = state.Zoom,
                 FarPlane = modelHeight * 100.f,
                 ModelHeight = modelHeight,
@@ -957,7 +951,7 @@ module GpuRaster =
                 if capture then
                     Native.avatar_gpu_submit_capture (handle, columns, rows, &parameters)
                 else
-                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, &parameters)
+                    Native.avatar_gpu_submit_cells (handle, columns, rows, &parameters)
 
             if submitted = viewportUnavailable then
                 RenderedViewport.Unavailable, Array.empty

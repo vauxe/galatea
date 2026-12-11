@@ -17,7 +17,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.Transport
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 
 let private request (text: string) =
@@ -70,7 +70,7 @@ let private chatGptProviderForm root =
         |> refresh original
 
     let openDetail detail =
-        ClientTransitionFixture.apply (ClientAction.Detail(DetailAction.Open detail))
+        ClientTestFixture.apply (ClientAction.Detail(DetailAction.Open detail))
 
     let form =
         client
@@ -247,7 +247,7 @@ let private integrationTests =
                     let host, original, form = chatGptProviderForm root
 
                     let set field =
-                        ClientPanelTestFixture.set (FormField.Detail(ConfigFieldId.Provider field))
+                        ClientTestFixture.setField (FormField.Detail(ConfigFieldId.Provider field))
 
                     let save = act (ClientAction.Detail DetailAction.ChatGptSignIn)
                     let checking, verify = save form
@@ -668,14 +668,7 @@ let private settingsLayout terminalLink (state: ClientSnapshot) dispatch =
     let panel = state.panel.Value
 
     let content =
-        ClientPresentationFixture.renderPanel
-            dispatch
-            (TerminalTheme.createForBackground None)
-            terminalLink
-            state
-            panel
-            100
-            35
+        ClientTestFixture.renderPanel dispatch (TerminalTheme.createForBackground None) terminalLink state panel 100 35
 
     let bounds =
         {
@@ -977,11 +970,17 @@ let private unitTests =
                         spec.Items |> Seq.findIndex (fun row -> row.StartsWith("Companion display  "))
 
                     let colorIndex = display + 1
-                    let displayColumn, _ = spec.ValueColumns[display] |> Option.get
-                    let colorColumn, _ = spec.ValueColumns[colorIndex] |> Option.get
-                    Expect.equal (spec.Items[display].Substring displayColumn) "‹ pixel ›" "display label"
+                    let displayColumn, displayLength, _ = List.exactlyOne spec.StyledRanges[display]
+                    let colorColumn, colorLength, _ = List.exactlyOne spec.StyledRanges[colorIndex]
+
+                    let displayValue = spec.Items[display].Substring displayColumn
+                    Expect.equal displayValue "‹ pixel ›" "display label"
+                    Expect.equal displayLength displayValue.Length "the range covers the display value"
+
                     Expect.stringStarts spec.Items[colorIndex] "Companion color  " "row order"
-                    Expect.equal (spec.Items[colorIndex].Substring colorColumn) $"‹ %s{color.Key} ›" "color label"
+                    let colorValue = spec.Items[colorIndex].Substring colorColumn
+                    Expect.equal colorValue $"‹ %s{color.Key} ›" "color label"
+                    Expect.equal colorLength colorValue.Length "the range covers the color value"
 
             testCase "Config rediscovers companion packs only after a saved mode change"
             <| fun () ->
@@ -1052,14 +1051,13 @@ let private unitTests =
                 let spec = renderedList filtered events.Add
                 Expect.hasLength spec.Items 2 "only Companion remains under Client"
                 let index = 1
-                let column, tone = spec.ValueColumns[index] |> Option.get
+                let column, length, tone = List.exactlyOne spec.StyledRanges[index]
 
-                Expect.equal
-                    (spec.Items[index].Substring column)
-                    "inactive (3D set)"
-                    "inactive status is shown as the value"
+                let value = spec.Items[index].Substring column
+                Expect.equal value "inactive (3D set)" "inactive status is shown as the value"
+                Expect.equal length value.Length "the range covers the full status"
 
-                Expect.equal tone ListValueTone.Muted "inactive status is muted"
+                Expect.equal tone ListRangeStyle.Muted "inactive status is muted"
 
                 spec.OnFocus index
 
@@ -1067,7 +1065,7 @@ let private unitTests =
                     events |> Seq.fold (fun current action -> act action current |> fst) filtered
 
                 Expect.equal
-                    (ClientConfigTestFixture.settingsSelection selected.panel.Value)
+                    (ClientTestFixture.Config.settingsSelection selected.panel.Value)
                     (Some character.key)
                     "Companion row key"
 
@@ -1108,9 +1106,10 @@ let private unitTests =
                         "Companion emotes", "‹ off ›"
                     ] do
                     let index = spec.Items |> Seq.findIndex (fun row -> row.StartsWith(label + "  "))
-                    let column, tone = spec.ValueColumns[index] |> Option.get
+                    let column, length, tone = List.exactlyOne spec.StyledRanges[index]
                     Expect.equal (spec.Items[index].Substring column) value label
-                    Expect.equal tone ListValueTone.SecondaryAccent "restored row is editable"
+                    Expect.equal length value.Length "the range covers the full choice"
+                    Expect.equal tone ListRangeStyle.SecondaryAccent "restored row is editable"
 
                 let off =
                     { restored with
@@ -1328,7 +1327,7 @@ let private unitTests =
                     let path = Path.Combine(root, "tui.json")
 
                     let result =
-                        ClientPresentationFixture.savePreferences path requested
+                        ClientTestFixture.savePreferences path requested
                         |> Result.map (fun () -> requested)
 
                     result |> ok |> ignore
@@ -1426,7 +1425,7 @@ let private unitTests =
                 Expect.equal picker.panel.Value.name PanelKind.ChoicePicker "Enter opens the dock"
 
                 Expect.equal
-                    (ClientConfigTestFixture.choiceSelection picker.panel.Value)
+                    (ClientTestFixture.Config.choiceSelection picker.panel.Value)
                     (Some "auto")
                     "current value selected"
 
@@ -1529,11 +1528,11 @@ let private unitTests =
                     act (ClientAction.UpdatePanel(PanelAction.SetFieldText(dim, value))) editing
                     |> fst
 
-                let stepped, effects = ClientPanelTestFixture.routeFocused "Left" editing
+                let stepped, effects = ClientTestFixture.Panel.routeFocused "Left" editing
                 Expect.isEmpty effects "stepping in the form waits for save"
                 Expect.equal (ClientState.pageText dim "" stepped) "55" "Left changes the draft"
 
-                let clamped, _ = ClientPanelTestFixture.routeFocused "Right" (set "98")
+                let clamped, _ = ClientTestFixture.Panel.routeFocused "Right" (set "98")
                 Expect.equal (ClientState.pageText dim "" clamped) "100" "Right clamps the draft"
 
                 for invalid in [ ""; "-1"; "101"; "34.5" ] do
@@ -1674,7 +1673,7 @@ let private unitTests =
                     Expect.equal closed.panel.Value.scope providers.panel.Value.scope "back to Providers"
 
                     Expect.equal
-                        (ClientConfigTestFixture.detailSelection closed.panel.Value)
+                        (ClientTestFixture.Config.detailSelection closed.panel.Value)
                         (Some("preset:" + preset.name))
                         "back to the originating preset row"
 
@@ -1690,7 +1689,7 @@ let private unitTests =
                         "focus returns to the settings list"
 
                     Expect.equal
-                        (ClientConfigTestFixture.settingsSelection returned.panel.Value)
+                        (ClientTestFixture.Config.settingsSelection returned.panel.Value)
                         (Some((FormField.SettingsRow SettingsRowId.Providers).key))
                         "Providers stays selected"
 
@@ -2728,7 +2727,7 @@ let private reasoningSummaryConfig =
         ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -2772,7 +2771,7 @@ let private presentationTests =
 
 
 open Galatea.TestSupport
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private panelInteractionTests =
     testList
@@ -2877,7 +2876,7 @@ let private panelInteractionTests =
 
                     let index = indexOf "Reasoning effort"
                     let row = spec.Items[index]
-                    let start, _ = Option.get spec.ValueColumns[index]
+                    let start, _, _ = List.exactlyOne spec.StyledRanges[index]
                     let previous = list.Bounds.X + 2 + TextWidth.measure (row.Substring(0, start))
                     let following = list.Bounds.X + 2 + TextWidth.measure row - 1
                     let tools = FormField.Session SettingField.Tools

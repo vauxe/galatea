@@ -5,7 +5,7 @@ open Expecto
 open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open System
 open System.Collections.Generic
 open System.IO
@@ -35,9 +35,7 @@ let private query text state =
 
 let private answered id state =
     note
-        (HistoryResponseFixtures.notification
-            "s"
-            (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ]))
+        (HistoryResponseFixtures.notification "s" (id, TestJson.objectValue [ "entries", box ([||]: obj array) ]))
         state
 
 let private existingTests =
@@ -595,7 +593,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList

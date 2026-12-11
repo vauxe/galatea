@@ -400,6 +400,24 @@ let worktreeReclamationTests =
                 let acquisitions = ConcurrentQueue<SessionId>()
                 let worker = FakeModel()
                 let parentModel = commandModel ignore
+                let reserved, register = signal (), signal ()
+
+                let acquire (SessionId id) dir (lease: WorktreeCheckout) (ct: CancellationToken) =
+                    task {
+                        if id = "1" then
+                            reserved.SetResult()
+                            do! register.Task.WaitAsync ct
+
+                        let wt =
+                            {
+                                id = id
+                                baseCommit = "base"
+                                repoRoot = dir
+                                path = "/trees/" + id
+                            }
+
+                        return lease.Register(wt, DateTimeOffset.UtcNow) |> Result.map (fun () -> wt)
+                    }
 
                 use f =
                     fixtureWithStore (fun store c ->
@@ -408,30 +426,36 @@ let worktreeReclamationTests =
                             model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
                             worktrees.acquire =
                                 fun id dir lease ct ->
-                                    acquisitions.Enqueue id
-                                    acquireWorktree store id dir (Some lease) ct
+                                    if dir = "/reservation" then
+                                        acquire id dir lease ct
+                                    else
+                                        acquisitions.Enqueue id
+                                        acquireWorktree store id dir (Some lease) ct
                             worktrees.seal = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None })
                         })
 
                 let reserve n =
-                    let id = string n
+                    f.host.AcquireWorktree (SessionId(string n)) "/reservation" CancellationToken.None
 
-                    let wt: WorktreeRef =
-                        {
-                            id = id
-                            baseCommit = "base"
-                            repoRoot = "/work"
-                            path = "/trees/" + id
-                        }
+                let first = reserve 1
 
-                    f.host.Runtime.ReserveCheckout(f.store, f.config.worktrees.maxActive)
-                    |> Result.bind (fun lease ->
-                        use lease = lease
-                        lease.Register(wt, f.config.clock ()))
-                    |> Result.map (fun () -> wt)
+                try
+                    do! reserved.Task.WaitAsync within
 
-                let! attempts = [| for i in 1..12 -> Task.Run(fun () -> reserve i) |] |> Task.WhenAll
-                let wt = attempts |> Array.choose Result.toOption |> Array.exactlyOne
+                    let! attempts =
+                        [|
+                            for i in 2..12 -> Task.Run<Result<WorktreeRef, string>>(fun () -> reserve i)
+                        |]
+                        |> Task.WhenAll
+                        |> fun completed -> completed.WaitAsync within
+
+                    Expect.isTrue (Array.forall Result.isError attempts) "in-flight reservation exhausts capacity"
+                    Expect.equal (f.store.ActiveWorktreeCount()) 0 "checkout has not registered yet"
+                finally
+                    register.TrySetResult() |> ignore
+
+                let! first = first
+                let wt = first |> Result.defaultWith failtest
                 Expect.equal (f.store.ActiveWorktreeCount()) 1 "single reservation won"
                 let parent = createdIn f (settings PermissionMode.Bypass)
 

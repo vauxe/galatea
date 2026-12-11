@@ -9,6 +9,7 @@ open Galatea.App.Common
 
 /// Loaded CPU assets; no GPU calls or terminal types.
 module MaterialProfile =
+    open ProfileJson
     open ResultWorkflow
 
     [<RequireQualifiedAccess>]
@@ -172,20 +173,8 @@ module MaterialProfile =
 
         [| center.X; center.Y; center.Z; radius |]
 
-    let private scalar name value =
-        StrictJson.trySingle value |> ofOption ("Expected a number for " + name + ".")
-
-    let private triple name detail (element: JsonElement) =
-        result {
-            do! check (element.ValueKind = JsonValueKind.Array && element.GetArrayLength() = 3) detail
-            let! x = scalar name element[0]
-            let! y = scalar name element[1]
-            let! z = scalar name element[2]
-            return [| x; y; z |]
-        }
-
-    let private between minimum maximum value =
-        Single.IsFinite value && value >= minimum && value <= maximum
+    let private triple name detail element =
+        vector name detail element |> Result.map (fun v -> [| v.X; v.Y; v.Z |])
 
     let private srgbTriple name element =
         result {
@@ -197,21 +186,10 @@ module MaterialProfile =
     let private text name element =
         StrictJson.text element |> ofOption (name + " requires a string.")
 
-    let private property (name: string) (element: JsonElement) =
-        match element.TryGetProperty name with
-        | true, value -> Some value
-        | false, _ -> None
+    let private required = ProfileJson.required "material profile"
 
-    let private required name element =
-        property name element |> ofOption ("Missing material profile field: " + name)
-
-    let private fields allowed (element: JsonElement) =
-        result {
-            do! check (element.ValueKind = JsonValueKind.Object) "Expected a material profile object."
-
-            for field in element.EnumerateObject() do
-                do! check (List.contains field.Name allowed) ("Unknown material profile field: " + field.Name)
-        }
+    let private fields =
+        ProfileJson.fields "material profile" "Expected a material profile object."
 
     let private optionalScalar element name fallback =
         match property name element with

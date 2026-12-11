@@ -4,7 +4,7 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private fill (state: ClientSnapshot) =
     [ 1 .. ClientState.messageAdmissionLimit ]

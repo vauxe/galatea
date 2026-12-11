@@ -3,9 +3,45 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
+open System.Text.RegularExpressions
 open Galatea.App.Common
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
+
+module internal YamlFrontmatter =
+    let delimiters delimiter =
+        Regex(
+            $"\\A{delimiter}\\r?\\n(?<yaml>[\\s\\S]*?)^{delimiter}(?:\\r?\\n|\\z)",
+            RegexOptions.Multiline ||| RegexOptions.CultureInvariant
+        )
+
+    let split (delimiters: Regex) (text: string) =
+        let header = delimiters.Match text
+
+        if header.Success then
+            Some(header.Groups["yaml"].Value, header.Length)
+        else
+            None
+
+    let mapping (text: string) documentError mappingError invalidYaml =
+        try
+            use reader = new StringReader(text)
+            let yaml = YamlStream()
+            yaml.Load reader
+
+            if yaml.Documents.Count <> 1 then
+                Error documentError
+            else
+                match yaml.Documents[0].RootNode with
+                | :? YamlMappingNode as root -> Ok root
+                | _ -> Error mappingError
+        with :? YamlException as failure ->
+            Error(invalidYaml failure.Message)
+
+    let scalarText (node: YamlNode) =
+        match node with
+        | :? YamlScalarNode as scalar -> scalar.Value |> Option.ofObj
+        | _ -> None
 
 [<RequireQualifiedAccess>]
 [<NoEquality; NoComparison>]
@@ -24,6 +60,8 @@ type internal ActivatedSkill =
 module internal Skills =
     [<Literal>]
     let maximumInstructionBytes = 256 * 1024
+
+    let private frontmatter = YamlFrontmatter.delimiters @"[^\S\n]*---[^\S\n]*"
 
     let private invalidSkill source reason = Error($"{source}: {reason}")
 
@@ -47,22 +85,16 @@ module internal Skills =
 
     let private fields (mapping: YamlMappingNode) : (string * YamlNode) list =
         mapping.Children
-        |> Seq.choose (fun pair ->
-            match pair.Key with
-            | :? YamlScalarNode as key -> key.Value |> Option.ofObj |> Option.map (fun value -> value, pair.Value)
-            | _ -> None)
+        |> Seq.choose (fun pair -> YamlFrontmatter.scalarText pair.Key |> Option.map (fun key -> key, pair.Value))
         |> Seq.toList
 
     let private scalarField name (values: (string * YamlNode) list) =
         values
         |> List.choose (fun (key, value) ->
             if key = name then
-                match value with
-                | :? YamlScalarNode as scalar ->
-                    match scalar.Value |> Option.ofObj with
-                    | Some text -> Some(Ok text)
-                    | None -> Some(Error($"{name} must be a string"))
-                | _ -> Some(Error($"{name} must be a string"))
+                match YamlFrontmatter.scalarText value with
+                | Some text -> Some(Ok text)
+                | None -> Some(Error($"{name} must be a string"))
             else
                 None)
 
@@ -91,11 +123,8 @@ module internal Skills =
                 if
                     metadata.Children
                     |> Seq.forall (fun pair ->
-                        match pair.Key, pair.Value with
-                        | (:? YamlScalarNode as key), (:? YamlScalarNode as value) ->
-                            Option.isSome (Option.ofObj key.Value)
-                            && Option.isSome (Option.ofObj value.Value)
-                        | _ -> false)
+                        (YamlFrontmatter.scalarText pair.Key).IsSome
+                        && (YamlFrontmatter.scalarText pair.Value).IsSome)
                 then
                     Ok()
                 else
@@ -104,46 +133,40 @@ module internal Skills =
             | _ -> invalidSkill source "metadata must occur at most once")
 
     let private metadata source (body: string) =
-        let lines =
-            body.TrimStart('\uFEFF').Replace("\r\n", "\n", StringComparison.Ordinal).Split '\n'
+        let normalized =
+            body.TrimStart('\uFEFF').Replace("\r\n", "\n", StringComparison.Ordinal)
+
+        let lines = normalized.Split('\n', 3)
 
         if lines.Length < 3 || lines[0].Trim() <> "---" then
             invalidSkill source "SKILL.md must start with YAML frontmatter"
         else
-            match
-                lines
-                |> Array.mapi (fun index line -> index, line)
-                |> Array.tryPick (fun (index, line) ->
-                    if index > 0 && line.Trim() = "---" then
-                        Some index
-                    else
-                        None)
-            with
+            match YamlFrontmatter.split frontmatter normalized with
             | None -> invalidSkill source "SKILL.md frontmatter is not closed"
-            | Some closing ->
-                try
-                    use reader = new StringReader(lines[1 .. closing - 1] |> String.concat "\n")
-                    let yaml = YamlStream()
-                    yaml.Load reader
-
-                    if yaml.Documents.Count <> 1 then
-                        invalidSkill source "frontmatter must contain one YAML document"
+            | Some(yaml, _) ->
+                let yaml =
+                    if yaml.EndsWith '\n' then
+                        yaml.Substring(0, yaml.Length - 1)
                     else
-                        match yaml.Documents[0].RootNode with
-                        | :? YamlMappingNode as mapping ->
-                            let values = fields mapping
+                        yaml
 
-                            match scalarField "name" values, scalarField "description" values with
-                            | [ Ok name ], [ Ok description ] when
-                                validName name
-                                && not (String.IsNullOrWhiteSpace description)
-                                && UnicodeText.scalarCount description <= 1024
-                                ->
-                                validateOptional source values |> Result.map (fun () -> name, description)
-                            | _ -> invalidSkill source "name and description must be unique and valid"
-                        | _ -> invalidSkill source "frontmatter must be a YAML mapping"
-                with :? YamlException as failure ->
-                    invalidSkill source ("frontmatter is invalid YAML: " + failure.Message)
+                YamlFrontmatter.mapping
+                    yaml
+                    "frontmatter must contain one YAML document"
+                    "frontmatter must be a YAML mapping"
+                    (fun detail -> "frontmatter is invalid YAML: " + detail)
+                |> Result.mapError (fun reason -> $"{source}: {reason}")
+                |> Result.bind (fun mapping ->
+                    let values = fields mapping
+
+                    match scalarField "name" values, scalarField "description" values with
+                    | [ Ok name ], [ Ok description ] when
+                        validName name
+                        && not (String.IsNullOrWhiteSpace description)
+                        && UnicodeText.scalarCount description <= 1024
+                        ->
+                        validateOptional source values |> Result.map (fun () -> name, description)
+                    | _ -> invalidSkill source "name and description must be unique and valid")
 
     let private readInstructions source =
         BoundedIO.tryFile (fun () ->

@@ -34,8 +34,7 @@ let private text name (value: JsonElement) =
     else
         (TestJson.payload value).GetProperty(name: string).GetString()
 
-let private hasId id (value: JsonElement) =
-    Galatea.Tui.ClientJson.notificationId value = Some id
+let private hasId id (value: JsonElement) = TestJson.notificationId value = Some id
 
 let private procfsAlive pid =
     let path = $"/proc/%d{pid}/stat"
@@ -3336,7 +3335,7 @@ let tests =
 
                                         let! awaited32 =
                                             client.Until(fun event ->
-                                                Galatea.Tui.ClientJson.assistantReply event
+                                                TestJson.assistantReply event
                                                 |> Option.exists (fun (owner, reply) ->
                                                     Some owner = Option.ofObj session && reply = "Mock reply: hello"))
 
@@ -3970,7 +3969,7 @@ let tests =
                                             DateTimeOffset.UtcNow,
                                             ?id =
                                                 (if parent.IsNone then
-                                                     Some(Galatea.App.Backend.Selectors.session selector)
+                                                     Some(SessionId(SessionTarget.ofSelector selector))
                                                  else
                                                      None)
                                         )

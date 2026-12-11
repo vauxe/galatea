@@ -11,11 +11,10 @@ open Galatea.TestSupport
 open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.App.Transport
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Tui
-open Galatea.App.ClientPresentationFixture
+open Galatea.App.ClientTestFixture
 open Galatea.Terminal
-open Galatea.App.ClientTransitionFixture
 
 let rec private pageActions =
     function
@@ -89,20 +88,14 @@ let private withSessionPanel entries check =
             }
 
 
-        let actions =
-            {
-                dispatch =
-                    (fun action ->
-                        let next, _ = ClientTransition.update 0L (ClientEvent.Act action) state
+        let dispatch action =
+            let next, _ = ClientTransition.update 0L (ClientEvent.Act action) state
 
-                        if next.selected <> state.selected then
-                            selected.Enqueue next.selected
+            if next.selected <> state.selected then
+                selected.Enqueue next.selected
 
-                        state <- next)
-                palette = TerminalTheme.createForBackground None
-            }
+            state <- next
 
-        let panels = actions
         let presentation = TestPresentation(100, 20)
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
@@ -111,7 +104,7 @@ let private withSessionPanel entries check =
                 presentation
                 (fun () ->
                     if state.panel.IsSome then
-                        ClientPresentationFixture.renderPanels panels state 68 18
+                        renderPanels dispatch defaultPalette state 68 18
                     else
                         Ui.empty)
                 cancellation.Token
@@ -123,7 +116,7 @@ let private withSessionPanel entries check =
                     { state with
                         sessions = QueryResponseFixtures.listed nextEntries
                     }
-                    |> ClientConfigTestFixture.settlePanelRequests
+                    |> ClientTestFixture.settlePanelRequests
                     |> PanelRouter.update (
                         ClientPanel.updateSessions (
                             HubModel.accept
@@ -135,7 +128,7 @@ let private withSessionPanel entries check =
 
         let updateStatus request notice =
             app.Post(fun () ->
-                let next = ClientConfigTestFixture.settlePanelRequests state
+                let next = ClientTestFixture.settlePanelRequests state
 
                 let next =
                     match request with
@@ -192,7 +185,7 @@ let private existingTests =
                 <| fun () ->
                     let initial =
                         ClientState.create (absolutePath "/project") "draft"
-                        |> ClientPresentationFixture.initialize 100 24
+                        |> ClientTestFixture.initialize
                         |> PanelRouter.openPanel (
                             PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics ItemInspectionState.empty)
                         )
@@ -277,7 +270,7 @@ let private existingTests =
                         (obj.ReferenceEquals(item.Rows[0], (item.Layout(47, 15)).Rows[0]))
                         "item drawing reuses completed rows at the arranged width"
 
-                    let updated = ClientPresentationFixture.initialize 100 24 prepared
+                    let updated = ClientTestFixture.initialize prepared
 
                     Expect.isTrue
                         (obj.ReferenceEquals(item.Rows[0], updated.interaction.readers[itemKey].Rows[0]))
@@ -336,11 +329,7 @@ let private existingTests =
                     let before = interactionValues initial.interaction
                     let mutable dispatched = []
 
-                    let panels =
-                        {
-                            dispatch = (fun action -> dispatched <- action :: dispatched)
-                            palette = TerminalTheme.createForBackground None
-                        }
+                    let dispatch action = dispatched <- action :: dispatched
 
                     for name in
                         [
@@ -363,7 +352,7 @@ let private existingTests =
                             }
 
                         for width, height in [ 80, 20; 30, 8 ] do
-                            let element = ClientPresentationFixture.renderPanels panels snapshot width height
+                            let element = renderPanels dispatch defaultPalette snapshot width height
 
                             let bounds =
                                 { Rect.Empty with
@@ -374,7 +363,7 @@ let private existingTests =
                             let terminal = snapshot.interaction.terminal
                             let tree = UiLayout.arrange terminal.View terminal.FocusedKey element bounds bounds
                             let cells = CellBuffer(width, height)
-                            let theme = TerminalTheme.theme panels.palette
+                            let theme = TerminalTheme.theme defaultPalette
 
                             UiDraw.draw
                                 theme
@@ -592,14 +581,12 @@ let private existingTests =
                                 offset = start && style = ListRangeStyle.Styled(Style.foreground palette.Accent))
                             "the Worktree label precedes its detail and excerpt"
 
-                    let state = ClientPanelTestFixture.groups ()
-                    let _, tree = ClientPanelTestFixture.frame 150 40 ignore state
+                    let state = ClientTestFixture.Panel.groups ()
+                    let _, tree = ClientTestFixture.Panel.frame 150 40 ignore state
 
-                    match
-                        (ClientPanelTestFixture.find (ClientPanelTestFixture.main PanelKind.Hub) tree).Element.Node
-                    with
+                    match (ClientTestFixture.find (ClientTestFixture.Panel.main PanelKind.Hub) tree).Element.Node with
                     | ListBox spec ->
-                        let label = ClientPanelTestFixture.group.title
+                        let label = ClientTestFixture.Panel.group.title
 
                         let index =
                             spec.Items
@@ -1090,22 +1077,11 @@ let private existingTests =
 
                         let mutable invalidate = ignore
 
-                        let inputs: TerminalClientView.FrameInputs =
-                            {
-                                columns = 100
-                                lines = 24
-                                palette = TerminalTheme.createForBackground None
-                                pulse = 0
-                                dispatch =
-                                    fun action ->
-                                        state <- apply action state
-                                        invalidate ()
+                        let dispatch action =
+                            state <- apply action state
+                            invalidate ()
 
-
-                                terminalLink = None
-                                nextCompanionCharacter = None
-                                renderAvatar = None
-                            }
+                        let inputs = frameInputs defaultPalette 100 24 dispatch
 
                         let presentation = TestPresentation(100, 24)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -1113,7 +1089,7 @@ let private existingTests =
                         let app, running =
                             startView
                                 presentation
-                                (fun () -> ClientPresentationFixture.renderView inputs state)
+                                (fun () -> ClientTestFixture.renderView inputs state)
                                 cancellation.Token
 
                         invalidate <- app.Invalidate
@@ -1161,31 +1137,24 @@ let private existingTests =
                         let mutable state = opened
                         let mutable invalidate = ignore
 
-                        let actions =
-                            {
-                                dispatch =
-                                    (fun action ->
-                                        let next, effects = ClientTransition.update 0L (ClientEvent.Act action) state
+                        let dispatch action =
+                            let next, effects = ClientTransition.update 0L (ClientEvent.Act action) state
 
-                                        for effect in effects do
-                                            match effect with
-                                            | ClientEffect.Send(Request.Rename(_, request)) ->
-                                                titles.Enqueue request.title
-                                            | _ -> ()
+                            for effect in effects do
+                                match effect with
+                                | ClientEffect.Send(Request.Rename(_, request)) -> titles.Enqueue request.title
+                                | _ -> ()
 
-                                        state <- next
-                                        invalidate ())
-                                palette = TerminalTheme.createForBackground None
-                            }
+                            state <- next
+                            invalidate ()
 
-                        let panels = actions
                         let presentation = TestPresentation(100, 20)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let app, running =
                             startView
                                 presentation
-                                (fun () -> ClientPresentationFixture.renderPanels panels state 68 18)
+                                (fun () -> renderPanels dispatch defaultPalette state 68 18)
                                 cancellation.Token
 
                         invalidate <- app.Invalidate
@@ -1501,7 +1470,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private workspace groups =
     let state = sessions ()

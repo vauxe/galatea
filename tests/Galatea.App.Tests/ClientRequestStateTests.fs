@@ -3,7 +3,7 @@ module Galatea.App.ClientRequestStateTests
 open Expecto
 open Galatea.Protocol
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private requests effects =
     effects
@@ -25,9 +25,7 @@ let private historyQuery =
         }
 
 let private historyReply id =
-    HistoryResponseFixtures.notification
-        "s"
-        (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ])
+    HistoryResponseFixtures.notification "s" (id, TestJson.objectValue [ "entries", box ([||]: obj array) ])
 
 let tests =
     testList

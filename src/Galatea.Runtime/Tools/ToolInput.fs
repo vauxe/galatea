@@ -28,44 +28,37 @@ module internal ToolJson =
     let parseObject allowed arguments =
         parseAnyObject arguments |> Result.bind (onlyFields allowed)
 
-    let private field (root: JsonElement) (name: string) =
-        match root.TryGetProperty name with
-        | true, value when value.ValueKind <> JsonValueKind.Null -> Some value
-        | _ -> None
+    let private present root name =
+        StrictJson.tryProperty name root
+        |> Option.filter (fun value -> value.ValueKind <> JsonValueKind.Null)
 
-    let optionalString (root: JsonElement) name =
-        match field root name with
-        | None -> Ok None
-        | Some value ->
-            StrictJson.text value
-            |> ofOption $"'%s{name}' must be a string."
-            |> Result.map Some
+    let optionalString root name =
+        present root name
+        |> traverseOption (fun value -> StrictJson.text value |> ofOption $"'%s{name}' must be a string.")
 
     let requiredString root name =
         optionalString root name |> Result.bind (ofOption $"'%s{name}' is required.")
 
-    let optionalInt (root: JsonElement) name minimum maximum =
-        match field root name with
-        | None -> Ok None
-        | Some value ->
-            let mutable number = 0
+    let optionalInt root name minimum maximum =
+        present root name
+        |> traverseOption (fun value ->
+            match StrictJson.tryInt32 value with
+            | Some number when number >= minimum && number <= maximum -> Ok number
+            | _ -> Error $"'%s{name}' must be an integer from %d{minimum} through %d{maximum}.")
 
-            if
-                value.ValueKind = JsonValueKind.Number
-                && value.TryGetInt32(&number)
-                && number >= minimum
-                && number <= maximum
-            then
-                Ok(Some number)
-            else
-                Error $"'%s{name}' must be an integer from %d{minimum} through %d{maximum}."
+    let private readBool name (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.True -> Ok true
+        | JsonValueKind.False -> Ok false
+        | _ -> Error $"'%s{name}' must be a boolean."
 
-    let optionalBool (root: JsonElement) name =
-        match field root name with
-        | None -> Ok None
-        | Some value when value.ValueKind = JsonValueKind.True -> Ok(Some true)
-        | Some value when value.ValueKind = JsonValueKind.False -> Ok(Some false)
-        | Some _ -> Error $"'%s{name}' must be a boolean."
+    let optionalBool root name =
+        present root name |> traverseOption (readBool name)
+
+    let flag root name =
+        StrictJson.tryProperty name root
+        |> traverseOption (readBool name)
+        |> Result.map (Option.defaultValue false)
 
 /// Path resolution shared by permission targets and execution, so both see the same file.
 module internal ToolPaths =

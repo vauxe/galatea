@@ -604,39 +604,23 @@ module SetupWizard =
         configuredModels data state credential @ Option.toList (presetModel credential)
 
     let private catalogModels data state (form: ModelForm) =
-        [
-            for item in Option.defaultValue [] form.models do
-                item.slug, item.display_name
-            for slug in suggestions data state form.credential do
-                slug, slug
-        ]
+        AvailableModels.candidates (Option.defaultValue [] form.models) (suggestions data state form.credential)
         |> List.distinctBy fst
 
     let hasCatalogModels data state form =
         not (catalogModels data state form).IsEmpty
 
     let modelCandidates (data: Data) state (form: ModelForm) =
-        let catalog = catalogModels data state form
-
-        if catalog.IsEmpty then
-            []
-        else
+        match catalogModels data state form with
+        | [] -> []
+        | catalog ->
             let query = text form.query
 
-            let matching =
-                catalog
-                |> List.filter (fun (slug, name) -> query = "" || AvailableModel.matches query slug name)
-                |> List.map ModelCandidate.Catalog
-
-            let exactCatalogMatch =
-                query <> ""
-                && catalog
-                   |> List.exists (fun (slug, _) -> String.Equals(slug, query, StringComparison.Ordinal))
-
-            if query <> "" && not exactCatalogMatch then
-                matching @ [ ModelCandidate.Custom query ]
-            else
-                matching
+            [
+                yield! AvailableModels.matching query catalog |> List.map ModelCandidate.Catalog
+                if query <> "" && not (List.exists (fst >> (=) query) catalog) then
+                    yield ModelCandidate.Custom query
+            ]
 
     let selectedModelIndex (candidates: ModelCandidate list) (form: ModelForm) =
         if candidates.IsEmpty then
@@ -705,16 +689,11 @@ module SetupWizard =
             |> Option.bind _.reasoning_effort
             |> Option.filter ModelReasoning.isEffort
 
-        let support = modelReasoning form slug
-
-        let current =
-            match support with
-            | ReasoningSupport.Supported _ when form.reasoningEdited -> form.reasoningEffort
-            | _ -> saved
+        let chosen = if form.reasoningEdited then form.reasoningEffort else saved
 
         { form with
             reasoningEffort =
-                AvailableModels.reconcileEffort support true current
+                AvailableModels.reconcileEffort (modelReasoning form slug) chosen saved
                 |> Option.filter ModelReasoning.isEffort
         }
 

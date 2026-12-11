@@ -9,7 +9,7 @@ open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 
 /// A client whose send operation can be held while input and notifications continue.
 type private BlockedPeer() =
@@ -201,14 +201,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TestTerminalClient.runWith
-                                    terminal.Device
-                                    terminal.Attachments
-                                    (fun _ -> Ok())
-                                    "/tmp"
-                                    "main"
-                                    connection
-                                    lifetime.Token
+                                TestTerminalClient.runIn terminal "/tmp" "main" connection lifetime.Token
 
                             do!
                                 (Galatea.TestSupport.withAsyncCleanup
@@ -259,14 +252,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TestTerminalClient.runWith
-                                    terminal.Device
-                                    terminal.Attachments
-                                    (fun _ -> Ok())
-                                    "/tmp"
-                                    "main"
-                                    connection
-                                    lifetime.Token
+                                TestTerminalClient.runIn terminal "/tmp" "main" connection lifetime.Token
 
                             do!
                                 (Galatea.TestSupport.withAsyncCleanup
@@ -362,14 +348,7 @@ let tests =
                             let terminal = TestPresentation()
 
                             let running =
-                                TestTerminalClient.runWith
-                                    terminal.Device
-                                    terminal.Attachments
-                                    (fun _ -> Ok())
-                                    "/tmp"
-                                    "main"
-                                    connection
-                                    lifetime.Token
+                                TestTerminalClient.runIn terminal "/tmp" "main" connection lifetime.Token
 
                             do!
                                 (Galatea.TestSupport.withAsyncCleanup

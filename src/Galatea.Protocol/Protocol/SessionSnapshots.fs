@@ -1,7 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open System.Text.Json.Serialization
 open Galatea.App.Common
 
 type HostSnapshot = { instance: string }

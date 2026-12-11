@@ -6,6 +6,23 @@ open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
 
+module internal TaskSignal =
+    let create<'T> () =
+        TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let createCompletion () =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let observeFault (work: Task) =
+        work.ContinueWith(
+            (fun (failed: Task) -> failed.Exception |> ignore),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted
+            ||| TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore
+
 /// An admitted operation can be cancelled by the host while its worker is releasing it.
 type internal OperationCancellation(source: CancellationTokenSource) =
     let gate = Lock()

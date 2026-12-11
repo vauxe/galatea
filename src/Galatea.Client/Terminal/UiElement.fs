@@ -159,9 +159,6 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member _.Remove(press: KeyPress) =
         keys.RemoveAll(fun struct (candidate, _, _) -> candidate = press) |> ignore
 
-    member this.Remove(chord: string) =
-        KeyChord.tryParse chord |> Option.iter this.Remove
-
     /// Remove every key bound to a role, such as a control's Activation role.
     member _.RemoveRole(role: BindingRole) =
         keys.RemoveAll(fun struct (_, candidate, _) -> candidate = role) |> ignore
@@ -178,8 +175,6 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
             candidate = press
             && (role <> BindingRole.StandaloneText || not (defaultArg withinTextRun false)))
         |> Option.map (fun struct (_, _, action) -> action)
-
-    member _.Keys = keys |> Seq.map (fun struct (press, _, _) -> press) |> List.ofSeq
 
     /// Typed text; return true when handled. Only focused elements receive text.
     member _.Text
@@ -200,7 +195,6 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member val TextBatchBoundary: (string -> bool) option = None with get, set
 
     member val Paste: (string -> bool) option = None with get, set
-    member val internal AcceptClick: MouseArgs -> bool = (fun _ -> true) with get, set
     member val Click: (MouseArgs -> unit) option = None with get, set
     member val HoverEnter: (unit -> unit) option = None with get, set
     member val DoubleClick: (MouseArgs -> unit) option = None with get, set
@@ -250,12 +244,22 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
 
     /// Write text at an element-relative position. Returns the relative column
     /// after the text, counting clipped columns.
-    member _.Write(column: int, row: int, text: string, style: Style, ?noSelect, ?ranges) =
+    member _.Write(column: int, row: int, text: string, style: Style, ?noSelect, ?ranges, ?separateRanges) =
         let y = bounds.Y + row
         let x = bounds.X + column
 
         if y >= visible.Y && y < visible.Bottom && x < visible.Right then
-            buffer.Write(x, y, text, style, visible.Right, visible.X, ?noSelect = noSelect, ?ranges = ranges)
+            buffer.Write(
+                x,
+                y,
+                text,
+                style,
+                visible.Right,
+                visible.X,
+                ?noSelect = noSelect,
+                ?ranges = ranges,
+                ?separateRanges = separateRanges
+            )
             - bounds.X
         else
             column + TextWidth.measure text
@@ -265,7 +269,7 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
         let x = bounds.X + column
 
         if y >= visible.Y && y < visible.Bottom && x < visible.Right then
-            buffer.WriteRange(x, y, text, start, finish, style, visible.Right, visible.X, false, [])
+            buffer.WriteRange(x, y, text, start, finish, style, visible.Right, visible.X, false, [], false)
             - bounds.X
         else
             column + TextWidth.measureSpan (text.AsSpan(start, finish - start))
@@ -371,15 +375,12 @@ type ButtonSpec =
     }
 
 [<RequireQualifiedAccess>]
-type ListValueTone =
+type ListRangeStyle =
     | Accent
     | SecondaryAccent
     | Muted
     | Attention
-    | Styled of Style
-
-[<RequireQualifiedAccess>]
-type ListRangeStyle =
+    | Value of Style
     | Styled of Style
     | BackdropForeground of Color
 
@@ -394,8 +395,6 @@ type ListSpec =
         SectionHeaders: Set<int>
         Dividers: Set<int>
         ActivateOnClick: bool
-        /// Optional `(valueStartIndex, tone)` per item for coloring a suffix, or the whole label at index zero.
-        ValueColumns: ImmutableArray<(int * ListValueTone) option>
         /// Sorted, non-overlapping style runs in UTF-16 offsets of each item label.
         StyledRanges: Map<int, (int * int * ListRangeStyle) list>
         /// Draw the active selection marker even while focus is elsewhere.
@@ -716,7 +715,6 @@ module Ui =
         }
 
     let width size (element: Element) = { element with Width = size }
-    let height size (element: Element) = { element with Height = size }
 
     let fixedWidth cells (element: Element) =
         { element with

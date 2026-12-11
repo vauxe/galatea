@@ -8,6 +8,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Transport
 open Galatea.Protocol
 
 module internal CliRequest =
@@ -256,14 +257,7 @@ module internal PrintClient =
             | _ -> ()
 
     let private belongs session notification =
-        match notification with
-        | ServerFrame.Event(HostEvent.TurnFinished(target, _))
-        | ServerFrame.Event(HostEvent.Delta(target, _, _, _)) -> session = target
-        | ServerFrame.Event(HostEvent.Session snapshot) -> session = snapshot.session
-        | ServerFrame.Event(HostEvent.Message message) -> session = message.session
-        | ServerFrame.Event(HostEvent.Task task) -> session = task.session
-        | ServerFrame.Problem problem -> problem.session = Some session
-        | _ -> false
+        NotificationRouting.detailSession notification = Some session
 
     let private endsTurn session receipt notification =
         match notification with

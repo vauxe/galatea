@@ -36,11 +36,6 @@ module internal Dialogs =
             bindShortcuts = ignore
         }
 
-    let private button (scope: PanelKeyScope) key label activate =
-        Ui.button label activate
-        |> Ui.key (scope.key key)
-        |> Ui.bind TerminalKeys.configureControl
-
     module Rename =
         let init title =
             {
@@ -71,19 +66,7 @@ module internal Dialogs =
                 Ui.editor (Ui.lineInput context.palette " ▸ " editor edit)
                 |> Ui.key (context.scope.key "title")
                 |> Ui.fixedHeight 1
-                |> Ui.bind (fun bindings ->
-                    TerminalKeys.configureEditing
-                        editor
-                        edit
-                        dismiss
-                        (fun () -> edit (editor.DeleteForward()))
-                        dismiss
-                        bindings
-
-                    TerminalKeys.configurePointerCopy copy bindings
-                    TerminalKeys.configureEditorAccept submit bindings
-                    bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                    bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
+                |> Ui.bind (TerminalKeys.configurePanelEntry editor edit dismiss copy (Some submit))
 
             let labelWidth = min 10 (max 6 (context.width / 6))
 
@@ -104,7 +87,7 @@ module internal Dialogs =
                       then
                           Ui.text
                               $"Showing up to {SessionDetail.maxTitleBytes} title bytes. Editing replaces the full title."
-                      button context.scope "rename" "Rename" submit
+                      PanelControls.button (context.scope.key "rename") "Rename" submit
                   ] with
                 header = PanelHeader.Title("Rename", session)
                 bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit
@@ -144,7 +127,8 @@ module internal Dialogs =
                                     "Stops active work and child Sessions; conversation history stays saved."
                             ]
                         ]
-                    button context.scope "confirm" "Close Session" (fun () -> context.dispatch confirm)
+                    PanelControls.button (context.scope.key "confirm") "Close Session" (fun () ->
+                        context.dispatch confirm)
                 ]
 
     module Leave =
@@ -157,11 +141,10 @@ module internal Dialogs =
                 [
                     Ui.wrapped
                         "Background tasks are running. Rejoin with galatea attach. Stopping tasks stops the host and disconnects other windows."
-                    Ui.flow
-                        [
-                            button context.scope "keep" "Leave running" (fun () -> context.dispatch (leave false))
-                            button context.scope "stop" "Stop tasks & exit" (fun () -> context.dispatch (leave true))
-                        ]
+                    PanelControls.confirmationButtons
+                        context.scope.key
+                        ("keep", "Leave running", fun () -> context.dispatch (leave false))
+                        ("stop", "Stop tasks & exit", fun () -> context.dispatch (leave true))
                 ]
 
     module Btw =

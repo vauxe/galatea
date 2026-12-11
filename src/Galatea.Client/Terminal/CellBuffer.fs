@@ -478,8 +478,19 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         this.DimRect(0, 0, width, height, tint, amount)
 
     member internal _.WriteRange
-        (x, y, text: string, first, finish, style: Style, right, left, noSelect, ranges: (int * int * Style) list)
-        =
+        (
+            x,
+            y,
+            text: string,
+            first,
+            finish,
+            style: Style,
+            right,
+            left,
+            noSelect,
+            ranges: (int * int * Style) list,
+            separateRanges
+        ) =
         let mutable remaining = ranges
         let right = min width right
         let left = max 0 left
@@ -487,20 +498,26 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         let mutable start = first
 
         while start < finish && column < right do
-            let length = StringInfo.GetNextTextElementLength(text.AsSpan(start, finish - start))
-            let columns = TextWidth.cluster text start length
             let offsetInRange = start - first
 
             while not remaining.IsEmpty
                   && (let offset, count, _ = remaining.Head in offset + count <= offsetInRange) do
                 remaining <- remaining.Tail
 
+            let segmentEnd =
+                match remaining with
+                | (offset, count, _) :: _ when separateRanges ->
+                    min finish (first + (if offsetInRange < offset then offset else offset + count))
+                | _ -> finish
+
+            let length =
+                StringInfo.GetNextTextElementLength(text.AsSpan(start, segmentEnd - start))
+
+            let columns = TextWidth.cluster text start length
+
             let style =
                 match remaining with
-                | (offset, _, highlight) :: _ when offset < offsetInRange + length ->
-                    { highlight with
-                        Attributes = highlight.Attributes ||| style.Attributes
-                    }
+                | (offset, _, highlight) :: _ when offset < offsetInRange + length -> highlight
                 | _ -> style
 
             if columns > 0 then
@@ -535,7 +552,11 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
     /// the left supports horizontal scrolling. Returns the column after the
     /// text, counting clipped columns, so consecutive writes can continue from it.
-    member this.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect, ?ranges: (int * int * Style) list) =
+    /// Each range supplies the full style for the graphemes it intersects.
+    /// Separate ranges keep independently formatted fields from joining at their boundary.
+    member this.Write
+        (x, y, text: string, style: Style, ?right, ?left, ?noSelect, ?ranges: (int * int * Style) list, ?separateRanges)
+        =
         this.WriteRange(
             x,
             y,
@@ -546,7 +567,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             defaultArg right width,
             defaultArg left 0,
             defaultArg noSelect false,
-            defaultArg ranges []
+            defaultArg ranges [],
+            defaultArg separateRanges false
         )
 
     /// The visible text of one row, for tests and diagnostics.

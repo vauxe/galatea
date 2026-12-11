@@ -13,7 +13,227 @@ open Microsoft.Data.Sqlite
 open Galatea.App.Common
 open Galatea.Protocol
 
+[<NoEquality; NoComparison>]
+type internal ClientHandlers =
+    {
+        request: Request -> CancellationToken -> Task<ServerFrame>
+        failed: exn -> unit
+        stop: unit -> unit
+        sessionSnapshot: Request -> string option -> string option * SessionDetail option
+        groupSnapshot: string option -> Result<GroupSnapshot option, string>
+        snapshots: unit -> ServerFrame list
+    }
+
+module internal ClientHandlers =
+    /// Applies the host fault policy to one request. Expected refusals and unexpected handler
+    /// faults answer that request with a problem; only a storage failure (SqliteException) or the request's own
+    /// cancellation escapes, so the caller can stop the host or drop the response.
+    let respond handle request (cancellation: CancellationToken) =
+        task {
+            let problem code text =
+                ServerFrame.Problem
+                    {
+                        owner = ProblemOwner.Request(Request.id request)
+                        code = code
+                        text = text
+                    }
+
+            try
+                match! handle request cancellation with
+                | Ok notification -> return notification
+                | Error detail -> return problem ProblemCode.Refused detail
+            with
+            | :? Microsoft.Data.Sqlite.SqliteException as failure ->
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
+            | :? OperationCanceledException as failure when cancellation.IsCancellationRequested ->
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
+            // boundary: One request's unexpected fault answers that request; the shared host keeps serving.
+            | failure ->
+                return problem ProblemCode.Internal ("The host could not complete the request: " + failure.Message)
+        }
+
+module internal NotificationRouting =
+    let detailSession =
+        function
+        | ServerFrame.Event(HostEvent.TurnFinished(session, _))
+        | ServerFrame.Event(HostEvent.Delta(session, _, _, _)) -> Some session
+        | ServerFrame.Event(HostEvent.Message message) -> Some message.session
+        | ServerFrame.Event(HostEvent.Task task) -> Some task.session
+        | ServerFrame.Event(HostEvent.Session detail) -> Some detail.session
+        | ServerFrame.Problem problem -> problem.session
+        | _ -> None
+
+    let detailGroup =
+        function
+        | ServerFrame.Event(HostEvent.GroupMessage message) -> Some message.group_id
+        | ServerFrame.Event(HostEvent.GroupUpdated snapshot) -> Some snapshot.group_id
+        // Deletion invalidates cached Groups even when they are no longer selected.
+        | _ -> None
+
+[<NoComparison>]
+type internal NotificationLine = { bytes: ReadOnlyMemory<byte> }
+
+module internal NotificationLine =
+    let encode notification =
+        let json = JsonCodec.encodeToMemory FrameCodec.server notification
+
+        let payload =
+            if json.Length <= ClientLimits.maxObjectUtf8Bytes then
+                json
+            else
+                JsonCodec.encodeToMemory
+                    FrameCodec.server
+                    (ServerFrame.Problem
+                        {
+                            owner = ProblemOwner.ofRequest (Response.requestId notification)
+                            code = ProblemCode.TooLarge
+                            text = "ServerFrame exceeds the client line limit; narrow or page the query."
+                        })
+
+        let bytes = GC.AllocateUninitializedArray<byte>(payload.Length + 1)
+        payload.Span.CopyTo(bytes)
+        bytes[payload.Length] <- 10uy
+
+        { bytes = ReadOnlyMemory bytes }
+
+// Only this writer touches the connection's output. Producers never wait for
+// a client; a full queue closes that connection.
+type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> unit) =
+    let queue =
+        Channel.CreateUnbounded<NotificationLine>(UnboundedChannelOptions(SingleReader = true))
+
+    let gate = Lock()
+    let stop = new CancellationTokenSource()
+    let mutable queued = 0L
+    let mutable ended = false
+
+    let endQueue () =
+        ended <- true
+        queue.Writer.TryComplete() |> ignore
+
+    let disconnect =
+        lazy
+            (Galatea.Sync.withLock gate endQueue
+
+             let stopped =
+                 Task.Run(
+                     Func<Task>(fun () ->
+                         task {
+                             try
+                                 do! stop.CancelAsync()
+                             finally
+                                 close ()
+                         })
+                 )
+
+             // Publication only signals disconnect. The connection owner also joins its result.
+             Galatea.Agent.TaskSignal.observeFault stopped
+
+             stopped)
+
+    let enqueue (line: NotificationLine) =
+        let bytes = int64 line.bytes.Length
+
+        let overflow =
+            Galatea.Sync.withLock gate (fun () ->
+                if ended then
+                    false
+                elif bytes > maximumBytes - queued then
+                    endQueue ()
+                    true
+                else
+                    queued <- queued + bytes
+                    queue.Writer.TryWrite(line) |> ignore
+                    false)
+
+        if overflow then
+            disconnect.Value |> ignore
+
+    let pump =
+        task {
+            let mutable pending = Task.CompletedTask
+
+            try
+                let mutable reading = true
+
+                while reading do
+                    let! available = queue.Reader.WaitToReadAsync(stop.Token)
+
+                    if not available then
+                        reading <- false
+                    else
+                        let mutable count = 0
+                        let mutable bytes = 0L
+                        let timeout = TimeSpan.FromSeconds 10.
+
+                        while count < 32 do
+                            match queue.Reader.TryRead() with
+                            | true, item ->
+                                let write = output.WriteAsync(item.bytes, stop.Token)
+
+                                if write.IsCompletedSuccessfully then
+                                    write.GetAwaiter().GetResult()
+                                else
+                                    pending <- write.AsTask()
+                                    do! pending.WaitAsync(timeout, stop.Token)
+
+                                count <- count + 1
+                                bytes <- bytes + int64 item.bytes.Length
+                            | false, _ -> count <- 32
+
+                        pending <- output.FlushAsync(stop.Token)
+                        do! pending.WaitAsync(timeout, stop.Token)
+                        Galatea.Sync.withLock gate (fun () -> queued <- queued - bytes)
+            with
+            | :? OperationCanceledException -> Galatea.Agent.TaskSignal.observeFault pending
+            | :? IOException
+            | :? System.Net.Sockets.SocketException
+            | :? ObjectDisposedException
+            | :? TimeoutException ->
+                Galatea.Agent.TaskSignal.observeFault pending
+                disconnect.Value |> ignore
+        }
+
+    let join () = Task.WhenAll(disconnect.Value, pump)
+
+    let dispose =
+        lazy
+            (task {
+                try
+                    do! join ()
+                finally
+                    stop.Dispose()
+            }
+            :> Task)
+
+    member _.Cancellation = stop.Token
+
+    /// Publication ends admission immediately. The connection owner joins teardown.
+    member _.Post(line: NotificationLine) = enqueue line
+
+    member _.Disconnect() = disconnect.Value |> ignore
+
+    member _.Complete() =
+        task {
+            Galatea.Sync.withLock gate endQueue
+
+            try
+                do! pump.WaitAsync(TimeSpan.FromSeconds 10.)
+            with :? TimeoutException ->
+                do! join ()
+        }
+
+    interface IDisposable with
+        member _.Dispose() = dispose.Value.GetAwaiter().GetResult()
+
+    interface IAsyncDisposable with
+        member _.DisposeAsync() = ValueTask(dispose.Value)
+
 module internal SocketInput =
+    let outputBytes = 8L * 1024L * 1024L
+
     module private Native =
         [<DllImport("libc")>]
         extern nativeint recv(SafeSocketHandle socket, byte& buffer, unativeint length, int flags)
@@ -183,7 +403,7 @@ module internal SocketInput =
                 use output = new BufferedStream(stream, 4096)
 
                 // The output pump drains replies after input cancellation and is joined before this connection exits.
-                let writer = new ClientOutput(output, ClientTransports.outputBytes, socket.Dispose)
+                let writer = new ClientOutput(output, outputBytes, socket.Dispose)
 
                 use _writer = writer :> IAsyncDisposable
 

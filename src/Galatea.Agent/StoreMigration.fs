@@ -3,6 +3,7 @@ namespace Galatea.Agent
 open System
 open System.IO
 open Microsoft.Data.Sqlite
+open Galatea.UnixFileStatus
 open StoreSql
 
 type internal MigratedSession =
@@ -181,3 +182,104 @@ module internal StoreMigration =
                     raise (InvalidDataException $"Session '{id}' changed unexpectedly during migration.")
 
             Ok()
+
+[<AutoOpen>]
+module internal StoreMigrationExtensions =
+    let private withExclusiveStoreLock directory dryRun action =
+        let fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath directory)
+
+        match pathStatus fullDirectory with
+        | None -> Error "There is no galatea.sqlite store to migrate."
+        | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
+            Error "The store directory must be a regular directory without links."
+        | Some _ ->
+            if not (Galatea.HostPaths.hasDatabase fullDirectory) then
+                Error "There is no galatea.sqlite store to migrate."
+            else
+                StoreInspection.requireDatabase (Path.Combine(fullDirectory, "galatea.sqlite"))
+
+                if dryRun then
+                    let flags = openFlags ()
+                    let fd = openat (-1, fullDirectory, flags.openDirectory ||| flags.noFollow)
+
+                    if fd < 0 then
+                        failIo "open store directory" (System.Runtime.InteropServices.Marshal.GetLastPInvokeError())
+
+                    use root = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
+
+                    BackupFiles.withSourceLock root "The store opened while inspecting it." (fun _ checkLock ->
+                        let result = action fullDirectory
+                        checkLock ()
+                        result)
+                else
+                    let lockPath = Path.Combine(fullDirectory, "store.lock")
+                    use _held = openLock lockPath StoreLockMode.Exclusive false
+                    action fullDirectory
+
+    let private emptyError = "An empty database cannot be migrated."
+
+    type Store with
+        /// Offline workspace path migration under the exclusive store lock.
+        /// Lets the caller prepare workspace files and roll them back if committing the plan fails.
+        static member internal MigrateWorkspace
+            (
+                directory: string,
+                oldDirectory: string,
+                newDirectory: string,
+                dryRun: bool,
+                migrateFiles: StoreMigrationPlan -> (unit -> Result<unit, string>) -> Result<'T, string>,
+                ?cwd: string
+            ) : Result<StoreMigrationPlan * 'T, string> =
+            try
+                let baseDir = defaultArg cwd (Directory.GetCurrentDirectory())
+
+                match StoreMigration.resolveDirectories baseDir oldDirectory newDirectory with
+                | Error reason -> Error reason
+                | Ok(resolvedOld, resolvedNew) ->
+                    withExclusiveStoreLock directory dryRun (fun storeDir ->
+                        let planned =
+                            StoreInspection.inspect storeDir StoreInspection.Locked (fun tx ->
+                                StoreInspection.validate (Some emptyError) tx
+                                StoreMigration.plan tx resolvedOld resolvedNew)
+
+                        match planned with
+                        | Error reason -> Error reason
+                        | Ok plan ->
+                            let checkSharedMemory () =
+                                StoreInspection.regularFileExists (Path.Combine(storeDir, "galatea.sqlite-shm"))
+                                |> ignore
+
+                            let shouldCommit = not dryRun && not plan.sessions.IsEmpty
+
+                            if shouldCommit then
+                                checkSharedMemory ()
+
+                            let commit () =
+                                if not shouldCommit then
+                                    Ok()
+                                else
+                                    checkSharedMemory ()
+                                    use connection = connect storeDir SqliteOpenMode.ReadWrite
+                                    connection.Open()
+                                    use pragmas = connection.CreateCommand()
+
+                                    pragmas.CommandText <-
+                                        "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
+
+                                    pragmas.ExecuteNonQuery() |> ignore
+
+                                    transact connection false Result.isOk (fun tx ->
+                                        if StoreInspection.isEmptyDatabase tx then
+                                            raise (InvalidDataException emptyError)
+
+                                        StoreMigration.apply tx plan)
+
+                            migrateFiles plan commit |> Result.map (fun files -> plan, files))
+            with
+            | :? InvalidDataException
+            | :? System.Text.Json.JsonException
+            | :? SqliteException
+            | :? UnauthorizedAccessException
+            | :? IOException
+            | :? ArgumentException
+            | :? NotSupportedException as failure -> Error failure.Message

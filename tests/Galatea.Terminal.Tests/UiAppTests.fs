@@ -129,7 +129,6 @@ let private view (sample: Sample) () =
                     {
                         Items = [ "first"; "second"; "third" ] |> ImmutableArray.CreateRange
                         StyledRanges = Map.empty
-                        ValueColumns = ImmutableArray.Empty
                         SectionHeaders = Set.empty
                         Dividers = Set.empty
                         ActivateOnClick = true
@@ -567,7 +566,6 @@ let private selectionTests =
                                     Dividers = Set.empty
                                     ActivateOnClick = true
                                     StyledRanges = Map.empty
-                                    ValueColumns = ImmutableArray.Empty
                                     ActiveWhenUnfocused = false
                                     ViewKey = None
                                     Selected = 0
@@ -749,16 +747,7 @@ let tests =
                             |> Ui.key "editor"
                             |> fun element -> UiLayout.arrange UiViewState.Empty "editor" element bounds bounds
 
-                        let focus =
-                            { new IFocusControl with
-                                member _.FocusNext() = ()
-                                member _.FocusPrevious() = ()
-                                member _.FocusVertical _ = ()
-                                member _.FocusHorizontal _ = ()
-                                member _.Focus _ = ()
-                            }
-
-                        let bindings = Bindings(focus, bounds)
+                        let bindings = Bindings(FocusControlStub.noop, bounds)
                         let interaction = UiInteractionState.Empty
 
                         UiDefaults.bind
@@ -2016,7 +2005,6 @@ let tests =
                                                     [ "HEADER"; "alpha"; "beta"; "FOOTER" ]
                                                     |> ImmutableArray.CreateRange
                                                 StyledRanges = Map.empty
-                                                ValueColumns = ImmutableArray.Empty
                                                 SectionHeaders = set [ 0; 3 ]
                                                 Dividers = Set.empty
                                                 ActivateOnClick = false
@@ -4420,7 +4408,6 @@ let tests =
                                             {
                                                 Items = [ "kind"; "model" ] |> ImmutableArray.CreateRange
                                                 StyledRanges = Map.empty
-                                                ValueColumns = ImmutableArray.Empty
                                                 SectionHeaders = Set.empty
                                                 Dividers = Set.empty
                                                 ActivateOnClick = true
@@ -4477,7 +4464,6 @@ let tests =
                                     {
                                         Items = items |> ImmutableArray.CreateRange
                                         StyledRanges = Map.empty
-                                        ValueColumns = ImmutableArray.Empty
                                         SectionHeaders = Set.empty
                                         Dividers = Set.empty
                                         ActivateOnClick = false
@@ -4540,7 +4526,6 @@ let tests =
                             {
                                 Items = [ "A"; "B" ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = Set.empty
                                 Dividers = Set.empty
                                 ActivateOnClick = true

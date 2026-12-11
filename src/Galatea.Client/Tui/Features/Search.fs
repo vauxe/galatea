@@ -26,19 +26,7 @@ module internal Search =
                     Placeholder = "Type to filter…"
                 }
             |> Ui.key (frame.panel.ControlKey "query")
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureEditing
-                    editor
-                    edit
-                    dismiss
-                    (fun () -> edit (editor.DeleteForward()))
-                    dismiss
-                    bindings
-
-                TerminalKeys.configurePointerCopy copy bindings
-                TerminalKeys.configureEditorAccept submit bindings
-                bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
+            |> Ui.bind (TerminalKeys.configurePanelEntry editor edit dismiss copy (Some submit))
 
         let entries = local.page |> Option.map _.entries |> Option.defaultValue []
         let cursor = SearchState.moreCursor loading local
@@ -133,7 +121,6 @@ module internal Search =
                                 local.selected
                                 (SearchMsg.Select >> send)
                                 (Map.ofSeq ranges)
-                                []
                                 results
                     for value in Option.toList cursor do
                         yield

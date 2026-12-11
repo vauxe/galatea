@@ -11,8 +11,8 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
 
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientConfigTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.Config
 
 let private multilineTargets =
     [
@@ -120,7 +120,7 @@ let private formTests =
                     (fun () ->
                         config ()
                         |> detail (SettingsDetail.Provider None)
-                        |> set (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"),
+                        |> setField (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"),
                     ClientAction.Detail DetailAction.Save
                     "Profile.New",
                     (fun () ->
@@ -210,9 +210,10 @@ let private formTests =
                     let index =
                         spec.Items |> Seq.findIndex (fun row -> row.StartsWith "Reasoning effort")
 
-                    spec.ValueColumns[index] |> Option.get |> snd
+                    let _, _, style = List.exactlyOne spec.StyledRanges[index]
+                    style
 
-                Expect.equal (tone refreshed) ListValueTone.Attention "stale effort has the warning tone"
+                Expect.equal (tone refreshed) ListRangeStyle.Attention "stale effort has the warning tone"
 
                 let picker, _ = SettingsActions.openSettingChoice field refreshed
 
@@ -231,8 +232,8 @@ let private formTests =
 
                 for model, label, expectedTone in
                     [
-                        live.slug, "Not supported", ListValueTone.Muted
-                        "private", "Manual", ListValueTone.Accent
+                        live.slug, "Not supported", ListRangeStyle.Muted
+                        "private", "Manual", ListRangeStyle.Accent
                     ] do
                     let current =
                         state model None
@@ -332,14 +333,16 @@ let private formTests =
 
                     match node.Element.Node with
                     | ListBox spec ->
-                        let expectedColumns =
+                        let expectedRanges =
                             tiers
-                            |> List.map (fun effort ->
-                                Some(0, ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette effort)))
+                            |> List.mapi (fun index effort ->
+                                let style = ListRangeStyle.Value(TerminalTheme.reasoningEffortStyle palette effort)
+                                index, [ 0, effort.Length, style ])
+                            |> Map.ofList
 
                         Expect.equal
-                            (Seq.toList spec.Items, Seq.toList spec.ValueColumns)
-                            (tiers, expectedColumns)
+                            (Seq.toList spec.Items, spec.StyledRanges)
+                            (tiers, expectedRanges)
                             "every choice styles its full label"
 
                         let view = UiPrepare.update picker.interaction.terminal.View tree
@@ -632,7 +635,7 @@ let private formTests =
 
                     for text, expected in [ " new-tier ", Some "new-tier"; "  ", None ] do
                         let updated, effects =
-                            editing |> set entry text |> act (ClientAction.Detail DetailAction.Save)
+                            editing |> setField entry text |> act (ClientAction.Detail DetailAction.Save)
 
                         expectEffortSave model expected initial updated effects
 
@@ -778,7 +781,7 @@ let private formTests =
 
                     let state =
                         if id = ConfigFieldId.Provider ProviderField.AuthFile then
-                            state |> set (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"
+                            state |> setField (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"
                         else
                             state
 
@@ -945,7 +948,8 @@ let private externalTests =
             <| fun () ->
                 let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
-                let state = config () |> detail SettingsDetail.Rules |> set key "shell(git status)"
+                let state =
+                    config () |> detail SettingsDetail.Rules |> setField key "shell(git status)"
 
                 let pending, effects = act (ClientAction.Detail DetailAction.Save) state
                 let id, _, _ = defaultSave effects
@@ -971,7 +975,8 @@ let private externalTests =
             <| fun () ->
                 let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
-                let state = config () |> detail SettingsDetail.Rules |> set key "shell(git status)"
+                let state =
+                    config () |> detail SettingsDetail.Rules |> setField key "shell(git status)"
 
                 let editing, effects = act (ClientAction.OpenPanelExternalEditor key) state
 
@@ -1042,8 +1047,8 @@ let private externalTests =
                     let state =
                         config ()
                         |> detail (SettingsDetail.Mount None)
-                        |> set args "--expected-argument"
-                        |> set env "EXPECTED_ENV"
+                        |> setField args "--expected-argument"
+                        |> setField env "EXPECTED_ENV"
 
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 84 24 actions.Add state
@@ -1090,7 +1095,7 @@ let private externalTests =
             for target, id, extension in multilineTargets do
                 testCase (sprintf "Ctrl+G opens %O / %O with %s" target id extension)
                 <| fun () ->
-                    let state = config () |> detail target |> set (field id) "original"
+                    let state = config () |> detail target |> setField (field id) "original"
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 110 40 actions.Add state
                     press "Ctrl+G" (find (PanelKeys.entry PanelKind.SettingsDetail (field id)) tree)
@@ -1136,7 +1141,7 @@ let private externalTests =
                 let state =
                     config ()
                     |> detail SettingsDetail.Instructions
-                    |> set (field ConfigFieldId.Instructions) "original"
+                    |> setField (field ConfigFieldId.Instructions) "original"
 
                 let actions = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 actions.Add state
@@ -1150,7 +1155,10 @@ let private externalTests =
                 testCase ("stale return preserves edited text in Alerts when " + scenario)
                 <| fun () ->
                     let key = field ConfigFieldId.Instructions
-                    let state = config () |> detail SettingsDetail.Instructions |> set key "original"
+
+                    let state =
+                        config () |> detail SettingsDetail.Instructions |> setField key "original"
+
                     let pending, effects = act (ClientAction.OpenPanelExternalEditor key) state
 
                     let target, version =
@@ -1162,7 +1170,7 @@ let private externalTests =
                         match scenario with
                         | "closed" -> apply ClientAction.ClosePanel pending
                         | "switched" -> pending |> apply ClientAction.ClosePanel |> detail SettingsDetail.Instructions
-                        | _ -> set key "newer" pending
+                        | _ -> setField key "newer" pending
 
                     let recovered, effects =
                         update (ClientEvent.ExternalEditFinished(target, version, Ok "precious edited text")) changed
@@ -1193,7 +1201,10 @@ let private externalTests =
             testCase "editor error keeps current form text"
             <| fun () ->
                 let key = field ConfigFieldId.Instructions
-                let state = config () |> detail SettingsDetail.Instructions |> set key "original"
+
+                let state =
+                    config () |> detail SettingsDetail.Instructions |> setField key "original"
+
                 let editor = state.panel.Value.editors[key]
 
                 let updated, _ =
@@ -1243,7 +1254,7 @@ let private runtimeTest =
                 use peer = new ClientConnectionFixture()
                 use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
                 let token = lifetime.Token
-                let terminal = TerminalInteractionTests.TestPresentation(width = 100, height = 36)
+                let terminal = TerminalTestFixture.TestPresentation(width = 100, height = 36)
 
                 let edits =
                     Channel.CreateUnbounded<(string * string) * TaskCompletionSource<Result<string, string>>>()

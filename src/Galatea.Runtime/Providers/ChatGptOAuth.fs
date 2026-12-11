@@ -25,14 +25,11 @@ module internal ChatGptOAuth =
     let objectOf (raw: string) =
         StrictJson.parseObject "ChatGPT authentication" raw
 
-    let optional name (value: JsonElement) =
-        match ProviderJson.field name value with
-        | None -> Ok None
-        | Some field when field.ValueKind = JsonValueKind.Null -> Ok None
-        | Some field ->
-            StrictJson.text field
-            |> Option.map Some
-            |> ofOption ("Expected a JSON string for ChatGPT authentication field: " + name)
+    let optional name value =
+        ProviderJson.optionalText
+            name
+            (fun () -> "Expected a JSON string for ChatGPT authentication field: " + name)
+            value
 
     let required name value =
         optional name value
@@ -45,22 +42,16 @@ module internal ChatGptOAuth =
         ProviderJson.field name value
         |> ofOption ("Missing ChatGPT authentication field: " + name)
 
-    let private integer name (value: JsonElement) =
-        match value.ValueKind, value with
-        | JsonValueKind.Number, value ->
-            match value.TryGetInt64() with
-            | true, number -> Ok number
-            | _ -> Error("Expected an integer for ChatGPT authentication field: " + name)
-        | _ -> Error("Expected an integer for ChatGPT authentication field: " + name)
+    let private integer name value =
+        ProviderJson.tryInt64 value
+        |> ofOption ("Expected an integer for ChatGPT authentication field: " + name)
 
     let int64Field name value =
         field name value |> Result.bind (integer name)
 
-    let private array name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.Array then
-            Ok(value.EnumerateArray() |> Seq.toList)
-        else
-            Error("Expected an array for ChatGPT authentication field: " + name)
+    let private array name value =
+        ProviderJson.tryItems value
+        |> ofOption ("Expected an array for ChatGPT authentication field: " + name)
 
     let arrayField name value =
         field name value |> Result.bind (array name)

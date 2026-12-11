@@ -287,10 +287,17 @@ module internal UiDraw =
                         |> resolve inherited
 
                     let ranges = spec.StyledRanges |> Map.tryFind index |> Option.defaultValue []
+
+                    let inlineRanges =
+                        ranges
+                        |> List.exists (function
+                            | _, _, (ListRangeStyle.Styled _ | ListRangeStyle.BackdropForeground _) -> true
+                            | _ -> false)
+
                     let fillRow = (selected || rowHovered) && style.Background <> Default
                     let reversed = style.Attributes.HasFlag TextAttributes.Reverse
 
-                    if fillRow && ranges.IsEmpty then
+                    if fillRow && not inlineRanges then
                         painter.Fill(0, y, painter.Width, 1, style)
 
                     let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
@@ -313,85 +320,74 @@ module internal UiDraw =
                     )
                     |> ignore
 
-                    let itemText = spec.Items[index]
+                    let ranges =
+                        ranges
+                        |> List.map (fun (start, length, range) ->
+                            let cellStyle =
+                                match range with
+                                | ListRangeStyle.Styled segment ->
+                                    let resolved = resolve style segment
 
-                    let valueSplit =
-                        if index < spec.ValueColumns.Length then
-                            spec.ValueColumns[index]
-                        else
-                            None
+                                    if (selected || rowHovered) && (reversed || segment.Background = Default) then
+                                        { (highlightForeground style focusedSelected reversed resolved) with
+                                            Attributes = segment.Attributes
+                                        }
+                                    else
+                                        resolved
+                                    |> Style.withAttributes style.Attributes
+                                | ListRangeStyle.BackdropForeground color ->
+                                    Style.foreground color |> Style.withAttributes style.Attributes
+                                | ListRangeStyle.Value custom ->
+                                    let resolved = resolve inherited custom
 
-                    match valueSplit with
-                    | Some(valStart, tone) when valStart >= 0 && valStart < itemText.Length ->
-                        let leftPart = itemText.Substring(0, valStart)
-                        let valPart = itemText.Substring valStart
+                                    if
+                                        focusedSelected
+                                        || rowHovered
+                                        || (selected && theme.ListInactiveSelected.Background <> Default)
+                                    then
+                                        let attributes =
+                                            if focusedSelected then
+                                                TextAttributes.Bold
+                                            else
+                                                style.Attributes
 
-                        let valStyle =
-                            match tone with
-                            | ListValueTone.Styled custom ->
-                                let resolved = resolve inherited custom
-
-                                if
-                                    focusedSelected
-                                    || rowHovered
-                                    || (selected && theme.ListInactiveSelected.Background <> Default)
-                                then
-                                    let attributes =
-                                        if focusedSelected then
-                                            TextAttributes.Bold
-                                        else
-                                            style.Attributes
-
-                                    resolved
-                                    |> Style.withAttributes attributes
-                                    |> highlightForeground style focusedSelected (focusedSelected && reversed)
-                                else
-                                    resolved
-                            | _ when focusedSelected && (style.Background <> Default || reversed) -> style
-                            | _ when rowHovered && not focusedSelected -> style
-                            | _ when theme.Accent.Foreground = Default -> style
-                            | _ when focusedSelected ->
-                                if tone = ListValueTone.Attention then
+                                        resolved
+                                        |> Style.withAttributes attributes
+                                        |> highlightForeground style focusedSelected (focusedSelected && reversed)
+                                    else
+                                        resolved
+                                | _ when focusedSelected && (style.Background <> Default || reversed) -> style
+                                | _ when rowHovered && not focusedSelected -> style
+                                | _ when theme.Accent.Foreground = Default -> style
+                                | ListRangeStyle.Attention when focusedSelected ->
                                     { (resolve inherited theme.Attention) with
                                         Attributes = TextAttributes.Bold
                                     }
-                                elif theme.SecondaryAccent.Foreground <> Default then
+                                | _ when focusedSelected && theme.SecondaryAccent.Foreground <> Default ->
                                     { (resolve inherited theme.SecondaryAccent) with
                                         Attributes = TextAttributes.Bold
                                     }
-                                else
-                                    style
-                            | ListValueTone.Attention -> resolve inherited theme.Attention
-                            | ListValueTone.Muted -> resolve inherited theme.Muted
-                            | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
-                                resolve inherited theme.SecondaryAccent
-                            | _ -> resolve inherited theme.Accent
+                                | _ when focusedSelected -> style
+                                | ListRangeStyle.Attention -> resolve inherited theme.Attention
+                                | ListRangeStyle.Muted -> resolve inherited theme.Muted
+                                | ListRangeStyle.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
+                                    resolve inherited theme.SecondaryAccent
+                                | _ -> resolve inherited theme.Accent
 
-                        let x1 = painter.Write(2, y, leftPart, style)
-                        painter.Write(x1, y, valPart, valStyle) |> ignore
-                    | _ ->
-                        let ranges =
-                            ranges
-                            |> List.map (fun (start, length, range) ->
-                                let cellStyle =
-                                    match range with
-                                    | ListRangeStyle.Styled segment ->
-                                        let resolved = resolve style segment
+                            start, length, cellStyle)
 
-                                        if (selected || rowHovered) && (reversed || segment.Background = Default) then
-                                            { (highlightForeground style focusedSelected reversed resolved) with
-                                                Attributes = segment.Attributes
-                                            }
-                                        else
-                                            resolved
-                                    | ListRangeStyle.BackdropForeground color -> Style.foreground color
+                    let finish =
+                        painter.Write(
+                            2,
+                            y,
+                            spec.Items[index],
+                            style,
+                            ranges = ranges,
+                            separateRanges = not inlineRanges
+                        )
 
-                                start, length, cellStyle)
-
-                        let finish = painter.Write(2, y, itemText, style, ranges = ranges)
-
-                        if fillRow && not ranges.IsEmpty && finish < painter.Width then
-                            painter.Fill(finish, y, painter.Width - finish, 1, style)
+                    if fillRow && inlineRanges && finish < painter.Width then
+                        painter.Fill(finish, y, painter.Width - finish, 1, style)
 
             ValueNone
         | Edit(spec, masked) ->

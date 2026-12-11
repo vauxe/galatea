@@ -636,3 +636,17 @@ module internal TextBoundary =
             length <- length - 1
 
         text.Substring(0, length)
+
+    let utf8PrefixLength limit (text: string) =
+        let mutable used = 0L
+        let mutable length = 0
+        let mutable runes = text.EnumerateRunes()
+
+        while used < limit && runes.MoveNext() do
+            let rune = runes.Current
+            used <- used + int64 rune.Utf8SequenceLength
+
+            if used <= limit then
+                length <- length + rune.Utf16SequenceLength
+
+        length

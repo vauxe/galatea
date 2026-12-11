@@ -8,7 +8,11 @@ open ProtocolFields
 
 let private displayText = J.utf8String SessionSummary.maxDisplayBytes
 
-let handleName = J.string |> J.stringPattern Galatea.GroupHandle.pattern
+let handleName =
+    J.string
+    |> J.refineWith J.patternMismatch (fun value ->
+        System.ArgumentNullException.ThrowIfNull(value, "input")
+        Galatea.GroupHandle.isValid value)
 
 let nonnegative = J.int64Range 0L System.Int64.MaxValue
 let positive = J.int64Range 1L System.Int64.MaxValue
@@ -51,17 +55,19 @@ let providerKind =
 
 let availableModel = AvailableModel.codec
 
-let effortChange =
+let private change discriminator field =
     let keep, writeKeep = J.record () |> J.case "keep" (fun () -> Change.Keep)
     let clear, writeClear = J.record () |> J.case "clear" (fun () -> Change.Clear)
 
     let set, writeSet =
-        J.record id |> J.req "value" identity id |> J.case "set" Change.Set
+        J.record id |> J.req field identity id |> J.case "set" Change.Set
 
-    J.tagged "action" [ keep; clear; set ] (function
+    J.tagged discriminator [ keep; clear; set ] (function
         | Change.Keep -> writeKeep ()
         | Change.Clear -> writeClear ()
         | Change.Set value -> writeSet value)
+
+let effortChange = change "action" "value"
 
 let sessionRunState =
     [
@@ -1439,10 +1445,15 @@ let groupWorkspace =
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
-let private groupPresetCodec readEffort effortField : J.Codec<GroupPreset> =
-    let memberCodec =
-        J.record (fun handle role_prompt profile is_coordinator workspace provider model effort ->
-            ({
+let private groupAgentCodec
+    constructWorkspace
+    workspaceFields
+    readEffort
+    effortField
+    : J.Codec<GroupAgentSpec<'Workspace>> =
+    J.record (fun handle role_prompt profile is_coordinator ->
+        constructWorkspace (fun workspace provider model effort ->
+            {
                 handle = handle
                 role_prompt = role_prompt
                 profile = profile
@@ -1451,17 +1462,27 @@ let private groupPresetCodec readEffort effortField : J.Codec<GroupPreset> =
                 provider = provider
                 model = model
                 reasoning_effort = readEffort effort
-            }
-            : GroupPresetMember))
-        |> J.req "handle" handleName (fun (x: GroupPresetMember) -> x.handle)
-        |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
-        |> J.opt "profile" profileName _.profile
-        |> J.req "is_coordinator" J.bool _.is_coordinator
-        |> J.req "workspace" groupWorkspace _.workspace
-        |> J.opt "provider" identity _.provider
-        |> J.opt "model" identity _.model
-        |> effortField
-        |> J.objectCodec
+            }))
+    |> J.req "handle" handleName (fun (x: GroupAgentSpec<_>) -> x.handle)
+    |> J.opt "role_prompt" (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes) _.role_prompt
+    |> J.opt "profile" profileName _.profile
+    |> J.req "is_coordinator" J.bool _.is_coordinator
+    |> workspaceFields
+    |> J.opt "provider" identity (fun (x: GroupAgentSpec<'Workspace>) -> x.provider)
+    |> J.opt "model" identity _.model
+    |> effortField
+    |> J.objectCodec
+
+let private wireEffort fields =
+    fields
+    |> J.optDefault "reasoning_effort" Change.Keep effortChange (fun (x: GroupAgentSpec<_>) -> x.reasoning_effort)
+
+let private groupPresetCodec readEffort effortField : J.Codec<GroupPreset> =
+    let presetWorkspace fields =
+        fields
+        |> J.req "workspace" groupWorkspace (fun (x: GroupPresetMember) -> x.workspace)
+
+    let memberCodec = groupAgentCodec id presetWorkspace readEffort effortField
 
     J.record (fun name title members ->
         {
@@ -1474,13 +1495,13 @@ let private groupPresetCodec readEffort effortField : J.Codec<GroupPreset> =
     |> J.req "members" (J.list memberCodec) _.members
     |> J.objectCodec
 
-let groupPreset =
-    groupPresetCodec id (J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort)
+let groupPreset = groupPresetCodec id wireEffort
 
 let groupPresetFile =
     groupPresetCodec
         Change.ofOverride
-        (J.opt "reasoning_effort" (J.option identity) (_.reasoning_effort >> Change.toOverride))
+        (J.opt "reasoning_effort" (J.option identity) (fun (x: GroupPresetMember) ->
+            Change.toOverride x.reasoning_effort))
 
 let groupPresetRequest: J.Codec<GroupPresetRequest> =
     let listCase, writeList =
@@ -1543,45 +1564,19 @@ let groupPresetReply: J.Codec<GroupPresetReply> =
         | GroupPresetReply.Deleted name -> writeDeleted name)
 
 let inlineAgentSpec: J.Codec<InlineAgentSpec> =
-    J.record (fun handle prompt profile coordinator workspace workdir provider model effort ->
-        handle, prompt, profile, coordinator, workspace, workdir, provider, model, effort)
-    |> J.req "handle" handleName (fun (handle, _, _, _, _, _, _, _, _) -> handle)
-    |> J.opt
-        "role_prompt"
-        (boundedNonblank ClientLimits.maxInstructionsUtf8Bytes)
-        (fun (_, prompt, _, _, _, _, _, _, _) -> prompt)
-    |> J.opt "profile" profileName (fun (_, _, profile, _, _, _, _, _, _) -> profile)
-    |> J.req "is_coordinator" J.bool (fun (_, _, _, coordinator, _, _, _, _, _) -> coordinator)
-    |> J.req "workspace" groupWorkspace (fun (_, _, _, _, workspace, _, _, _, _) -> workspace)
-    |> J.opt "workdir" AbsolutePath.codec (fun (_, _, _, _, _, workdir, _, _, _) -> workdir)
-    |> J.opt "provider" identity (fun (_, _, _, _, _, _, provider, _, _) -> provider)
-    |> J.opt "model" identity (fun (_, _, _, _, _, _, _, model, _) -> model)
-    |> J.optDefault "reasoning_effort" Change.Keep effortChange (fun (_, _, _, _, _, _, _, _, effort) -> effort)
-    |> J.objectCodec
+    groupAgentCodec
+        (fun build workspace workdir -> build (workspace, workdir))
+        (fun fields ->
+            fields
+            |> J.req "workspace" groupWorkspace (_.workspace >> fst)
+            |> J.opt "workdir" AbsolutePath.codec (_.workspace >> snd))
+        id
+        wireEffort
     |> J.tryMap
-        (fun (handle, prompt, profile, coordinator, workspace, workdir, provider, model, effort) ->
-            InlineWorkspace.create workspace workdir
-            |> Result.map (fun workspace ->
-                {
-                    handle = handle
-                    role_prompt = prompt
-                    profile = profile
-                    is_coordinator = coordinator
-                    workspace = workspace
-                    provider = provider
-                    model = model
-                    reasoning_effort = effort
-                }))
-        (fun spec ->
-            spec.handle,
-            spec.role_prompt,
-            spec.profile,
-            spec.is_coordinator,
-            spec.workspace.kind,
-            spec.workspace.directory,
-            spec.provider,
-            spec.model,
-            spec.reasoning_effort)
+        (fun member_ ->
+            let workspace, workdir = member_.workspace
+            InlineWorkspace.create workspace workdir |> Result.map member_.WithWorkspace)
+        (fun member_ -> member_.WithWorkspace(member_.workspace.kind, member_.workspace.directory))
 
 let groupMemberSpec: J.Codec<GroupMemberSpec> =
     let existingSessionCase, writeExistingSession =
@@ -1753,23 +1748,6 @@ let groupMemberEdit: J.Codec<GroupMemberEdit> =
         | GroupMemberEdit.Remove session_id -> writeRemove session_id
         | GroupMemberEdit.SetMuted(session_id, muted) -> writeSetMuted (session_id, muted))
 
-let groupCoordinatorChange =
-    let keep, writeKeep =
-        J.record () |> J.case "keep" (fun () -> GroupCoordinatorChange.Keep)
-
-    let clear, writeClear =
-        J.record () |> J.case "clear" (fun () -> GroupCoordinatorChange.Clear)
-
-    let set, writeSet =
-        J.record id
-        |> J.req "session_id" identity id
-        |> J.case "set" GroupCoordinatorChange.Set
-
-    J.tagged "kind" [ keep; clear; set ] (function
-        | GroupCoordinatorChange.Keep -> writeKeep ()
-        | GroupCoordinatorChange.Clear -> writeClear ()
-        | GroupCoordinatorChange.Set id -> writeSet id)
-
 let groupEdit: J.Codec<GroupEdit> =
     J.record (fun title coordinator archived additions members ->
         {
@@ -1780,7 +1758,7 @@ let groupEdit: J.Codec<GroupEdit> =
             members = members
         })
     |> J.opt "title" identity (fun (x: GroupEdit) -> x.title)
-    |> J.req "coordinator" groupCoordinatorChange _.coordinator
+    |> J.req "coordinator" (change "kind" "session_id") _.coordinator
     |> J.opt "archived" J.bool _.archived
     |> J.req "additions" (J.list groupMemberSpec) _.additions
     |> J.req "members" (J.list groupMemberEdit) _.members

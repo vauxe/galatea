@@ -8,7 +8,7 @@ open Galatea.Tui
 open System
 open System.Collections.Generic
 open Galatea.App
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private draft text =
     let state = ClientState.create "/project" "main"
@@ -333,11 +333,11 @@ let private todoTests =
     let doneItem = item "Finished" TodoStatus.Done
 
     let stateWith items =
-        ClientViewTestFixture.ready ()
-        |> ClientTransitionFixture.note (
+        ClientTestFixture.View.ready ()
+        |> ClientTestFixture.note (
             ServerFrame.Event(
                 HostEvent.Session
-                    { ClientViewTestFixture.session with
+                    { ClientTestFixture.View.session with
                         todos = Some items
                     }
             )
@@ -376,15 +376,15 @@ let private todoTests =
                 let empty = stateWith []
                 let emptyLayout = Composer.layout 80 24 empty
                 Expect.equal emptyLayout.todoRows 0 "that's zero rows for a clear"
-                let _, tree = ClientViewTestFixture.render 80 24 false empty
+                let _, tree = ClientTestFixture.View.render 80 24 false empty
                 Expect.isNone (visible tree) "there is no empty control"
 
                 for items, expected in cases do
                     let state = stateWith items
                     let layout = Composer.layout 80 24 state
-                    let buffer, tree = ClientViewTestFixture.render 80 24 false state
+                    let buffer, tree = ClientTestFixture.View.render 80 24 false state
                     let row = (visible tree).Value.Bounds
-                    let horizon = ClientViewTestFixture.bounds "composer:horizon" tree
+                    let horizon = ClientTestFixture.View.bounds "composer:horizon" tree
                     Expect.equal layout.todoRows 1 "one collapsed row"
                     Expect.equal row.Height 1 "one-row button"
                     Expect.equal (row.Y + 1) horizon.Y "immediately above horizon"
@@ -397,13 +397,12 @@ let private todoTests =
                         for index in 1..12 -> item (string<int> index + String.replicate 20 "中文") TodoStatus.InProgress
                     ]
 
-                let state =
-                    stateWith items |> ClientTransitionFixture.apply (ClientAction.ToggleTodo "s")
+                let state = stateWith items |> ClientTestFixture.apply (ClientAction.ToggleTodo "s")
 
                 let layout = Composer.layout 20 24 state
-                let buffer, tree = ClientViewTestFixture.render 20 24 false state
+                let buffer, tree = ClientTestFixture.View.render 20 24 false state
                 let row = (visible tree).Value.Bounds
-                let list = ClientViewTestFixture.bounds "composer:todo-items:s" tree
+                let list = ClientTestFixture.View.bounds "composer:todo-items:s" tree
                 Expect.equal layout.todoRows 8 "expanded strip has seven visible items"
                 Expect.equal list.Height 7 "scrolling has seven visible rows"
                 Expect.stringStarts (buffer.RowText row.Y) "▸ 0/12 · 12 active" "counts take precedence"
@@ -425,12 +424,12 @@ let private todoTests =
             testCase "todo hides under trays, docked gates, panels and Group main views"
             <| fun () ->
                 let state = stateWith [ item "Track progress" TodoStatus.Pending ]
-                let active = ClientTransitionFixture.apply
+                let active = ClientTestFixture.apply
                 let focused = focus FocusRegion.Composer.key state
 
                 for name, covered in
                     [
-                        "inline slash tray", ClientViewTestFixture.typeText "/" focused
+                        "inline slash tray", ClientTestFixture.typeText "/" focused
                         "shortcut tray", active (ClientAction.OpenShortcuts) state
                         "docked gate", active (ClientAction.OpenPanel PanelKind.Rename) state
                         "bottom sheet", active (ClientAction.OpenPanel PanelKind.Status) state
@@ -442,12 +441,12 @@ let private todoTests =
                         "shell", active (ClientAction.SetShellMode true) state
                     ] do
                     Expect.equal (Composer.layout 80 24 covered).todoRows 0 name
-                    let _, tree = ClientViewTestFixture.render 80 24 false covered
+                    let _, tree = ClientTestFixture.View.render 80 24 false covered
                     Expect.isNone (visible tree) name
         ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -562,7 +561,7 @@ let private presentationTests =
                         ] do
                         let layout = Composer.layout width height opened
                         let buffer, tree = render width height false opened
-                        let tray = ClientPanelTestFixture.find ComposerTray.shortcutsKey tree
+                        let tray = ClientTestFixture.find ComposerTray.shortcutsKey tree
                         let area = tray.Bounds
                         let close = bounds "help:escape" tree
 

@@ -79,7 +79,6 @@
     <Compile Include="Avatar/WorkerProcess.fs" />
     <Compile Include="Tui/TerminalOutputCapture.fs" />
     <Compile Include="Tui/UserShell.fs" />
-    <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />
     <Compile Include="Tui/ClientClipboard.fs" />
     <Compile Include="Tui/ClientExternalEditor.fs" />
@@ -88,15 +87,10 @@
     <Compile Include="Tui/BuiltInThemes.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientItems.fs" />
-    <Compile Include="Tui/Core/PanelScope.fs" />
     <Compile Include="Tui/Core/SurfaceIdentity.fs" />
-    <Compile Include="Tui/Core/PanelIdentity.fs" />
-    <Compile Include="Tui/Features/GroupEditorFields.fs" />
+    <Compile Include="Tui/Features/GroupEditorModel.fs" />
     <Compile Include="Tui/Features/Config/FormFields.fs" />
-    <Compile Include="Tui/Core/EditorIdentity.fs" />
-    <Compile Include="Tui/Features/PathPickerState.fs" />
     <Compile Include="Tui/RecordProjection.fs" />
-    <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/CommandCompletion.fs" />
     <Compile Include="Tui/Transcript/CodeHighlight.fs" />
     <Compile Include="Tui/Transcript/ConversationLinks.fs" />
@@ -107,32 +101,25 @@
     <Compile Include="Tui/Transcript/TranscriptLayout.fs" />
     <Compile Include="Tui/Transcript/Transcript.fs" />
     <Compile Include="Tui/Transcript/ReaderInteraction.fs" />
-    <Compile Include="Tui/Features/ChoicePickerState.fs" />
-    <Compile Include="Tui/Core/AvailableModels.fs" />
+    <Compile Include="Tui/Core/PanelIdentity.fs" />
+    <Compile Include="Tui/Features/PathPickerState.fs" />
     <Compile Include="Tui/Features/Config/ConfigModels.fs" />
-    <Compile Include="Tui/Core/PanelPresentation.fs" />
+    <Compile Include="Tui/Chrome/PanelContracts.fs" />
     <Compile Include="Tui/Features/Dialogs.fs" />
-    <Compile Include="Tui/Features/Inspectors/StatusPanelState.fs" />
     <Compile Include="Tui/Features/Inspectors/InspectorState.fs" />
-    <Compile Include="Tui/Features/RewindState.fs" />
-    <Compile Include="Tui/Features/SearchState.fs" />
+    <Compile Include="Tui/Features/HistoryPanelState.fs" />
     <Compile Include="Tui/State/ClientFeedback.fs" />
     <Compile Include="Tui/ClientGit.fs" />
     <Compile Include="Tui/State/AvatarInteraction.fs" />
     <Compile Include="Tui/State/SessionRecords.fs" />
     <Compile Include="Tui/State/SessionIndex.fs" />
     <Compile Include="Tui/Features/HubModel.fs" />
-    <Compile Include="Tui/Features/GroupEditorModel.fs" />
-    <Compile Include="Tui/Features/QuestionModel.fs" />
     <Compile Include="Tui/Features/SetupWizard.fs" />
     <Compile Include="Tui/State/ClientModel.fs" />
-    <Compile Include="Tui/TerminalLayout.fs" />
     <Compile Include="Tui/App/PanelRouter.fs" />
-    <Compile Include="Tui/Chrome/FocusResolver.fs" />
     <Compile Include="Tui/State/ClientConversations.fs" />
     <Compile Include="Tui/App/PanelEditors.fs" />
     <Compile Include="Tui/Features/Config/ConfigFieldForms.fs" />
-    <Compile Include="Tui/Features/GroupForms.fs" />
     <Compile Include="Tui/Features/Config/ConfigForms.fs" />
     <Compile Include="Tui/State/ClientShell.fs" />
     <Compile Include="Tui/State/ClientRequests.fs" />
@@ -150,7 +137,6 @@
     <Compile Include="Tui/App/PanelPickers.fs" />
     <Compile Include="Tui/Features/GroupEditorActions.fs" />
     <Compile Include="Tui/Features/Config/ConfigDetailActions.fs" />
-    <Compile Include="Tui/Features/ProfileActions.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
     <Compile Include="Tui/Surfaces/CommandRegistry.fs" />
@@ -167,7 +153,6 @@
     <Compile Include="Tui/App/PanelFocus.fs" />
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/ToolPresentation.fs" />
-    <Compile Include="Tui/Chrome/PanelContracts.fs" />
     <Compile Include="Tui/Chrome/PanelWidgets.fs" />
     <Compile Include="Tui/Features/ToolsView.fs" />
     <Compile Include="Tui/Features/Question.fs" />
@@ -177,7 +162,6 @@
     <Compile Include="Tui/Chrome/FormWidgets.fs" />
     <Compile Include="Tui/Features/Config/ConfigFormView.fs" />
     <Compile Include="Tui/Features/ChoicePicker.fs" />
-    <Compile Include="Tui/Features/Config/BackdropDimPanel.fs" />
     <Compile Include="Tui/Features/Config/ConfigDetailPanel.fs" />
     <Compile Include="Tui/Features/SetupRosterView.fs" />
     <Compile Include="Tui/Features/SetupWizardView.fs" />
@@ -203,7 +187,6 @@
     <Compile Include="Tui/Runtime/SetupWizardRunner.fs" />
     <Compile Include="Tui/Runtime/StageController.fs" />
     <Compile Include="Tui/Runtime/ClientRuntime.fs" />
-    <Compile Include="Tui/Runtime/TerminalClient.fs" />
   </ItemGroup>
 
   <ItemGroup>

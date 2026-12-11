@@ -5,7 +5,9 @@ open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
 open Microsoft.Win32.SafeHandles
+open Microsoft.Data.Sqlite
 open Galatea.UnixFileStatus
+open StoreSql
 
 /// Source names are opened relative to the directory being enumerated, even if it gets renamed.
 module internal BackupFiles =
@@ -99,6 +101,14 @@ module internal BackupFiles =
             File.SetUnixFileMode(output.SafeFileHandle, File.GetUnixFileMode input.SafeFileHandle)
             File.SetLastWriteTimeUtc(output.SafeFileHandle, File.GetLastWriteTimeUtc input.SafeFileHandle)
 
+    /// Reads cleanup intents from a private snapshot. SQLite may replay its journal.
+    let deletedSessionDirectories snapshot =
+        inspectDatabase (Path.Combine(snapshot, "galatea.sqlite")) SqliteOpenMode.ReadWrite (fun tx ->
+            if readSchemaVersion tx = StoreSchema.schemaVersion then
+                StoreSessions.deletedSessionDirectories tx |> Set.ofList
+            else
+                Set.empty)
+
     let private copy fd snapshot =
         let rec copyDirectory (deleted: Set<string>) parent relative destination =
             createPrivateDirectory destination
@@ -131,7 +141,7 @@ module internal BackupFiles =
                 writeFile file (Path.Combine(snapshot, name)) false
             | None -> ()
 
-        let deleted = Store.DeletedSessionDirectories snapshot
+        let deleted = deletedSessionDirectories snapshot
 
         match tryOpenAt fd "sessions" "sessions" with
         | Some handle ->
@@ -144,6 +154,20 @@ module internal BackupFiles =
                 copyDirectory deleted sessions "sessions" (Path.Combine(snapshot, "sessions")))
         | None -> ()
 
+    let withSourceLock root openedWhile action =
+        withDescriptor root (fun fd ->
+            use sourceLock = tryLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
+
+            let checkLock () =
+                // A lockless archive can be read on read-only media. A Host must create its lock before writing.
+                if isNull sourceLock then
+                    use appeared = tryOpenAt fd "store.lock" "store.lock" |> Option.toObj
+
+                    if not (isNull appeared) then
+                        raise (IOException openedWhile)
+
+            action fd checkLock)
+
     let withLockedSource source action =
         // An absolute pathname ignores openat's directory argument on both platforms.
         let source = Path.TrimEndingDirectorySeparator(Path.GetFullPath source)
@@ -152,17 +176,7 @@ module internal BackupFiles =
         if handleType root <> 0x4000 then
             raise (unsupported ".")
 
-        withDescriptor root (fun fd ->
-            use sourceLock = tryLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
-
-            let copyTo snapshot =
+        withSourceLock root "The source store opened while it was being copied." (fun fd checkLock ->
+            action (fun snapshot ->
                 copy fd snapshot
-
-                // A lockless archive can be read on read-only media. A Host must create its lock before writing.
-                if isNull sourceLock then
-                    use appeared = tryOpenAt fd "store.lock" "store.lock" |> Option.toObj
-
-                    if not (isNull appeared) then
-                        raise (IOException "The source store opened while it was being copied.")
-
-            action copyTo)
+                checkLock ()))

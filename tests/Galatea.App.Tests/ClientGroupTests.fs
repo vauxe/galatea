@@ -9,9 +9,9 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.TestSupport
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private groupAction action = act (ClientAction.Group action)
 let private manage action = groupAction action >> fst
@@ -533,7 +533,7 @@ let private unitTests =
                         }
                     |> manage GroupAction.ConfirmDelete
 
-                let screen, _ = ClientPanelTestFixture.frame 200 40 ignore confirming
+                let screen, _ = ClientTestFixture.Panel.frame 200 40 ignore confirming
 
                 Expect.stringContains
                     (screen.Split('\n') |> Array.map _.Trim() |> String.concat " ")
@@ -548,7 +548,7 @@ let private unitTests =
                 let deleting, effects = groupAction GroupAction.Save confirming
 
                 Expect.stringContains
-                    (ClientPanelTestFixture.frame 100 40 ignore deleting |> fst)
+                    (ClientTestFixture.Panel.frame 100 40 ignore deleting |> fst)
                     "Deleting group…"
                     "pending operation"
 
@@ -649,7 +649,7 @@ let private unitTests =
                 let opened, effects = enter snapshot (baseState ())
 
                 let screen state =
-                    ClientPanelTestFixture.frame 100 36 ignore state |> fst
+                    ClientTestFixture.Panel.frame 100 36 ignore state |> fst
 
                 let request = GroupRequest.History("group", Some 0L)
                 let historyId = groupRequest request effects
@@ -658,7 +658,7 @@ let private unitTests =
                 Expect.stringContains (screen failed) "Group history unavailable. group page failed" "failed page"
 
                 Expect.contains
-                    (ClientPanelTestFixture.clickActions 100 "group.retry-history" failed)
+                    (ClientTestFixture.Panel.clickActions 100 "group.retry-history" failed)
                     (ClientAction.RetryGroupHistory "group")
                     "retry is clickable"
 
@@ -998,7 +998,7 @@ let private unitTests =
 
                 Expect.equal question beta.question "the dock displays the selected member's question"
 
-                let switched, _ = ClientPanelTestFixture.routeFocused "Left" selected
+                let switched, _ = ClientTestFixture.Panel.routeFocused "Left" selected
 
                 Expect.equal
                     switched.groupQuestion
@@ -1026,22 +1026,11 @@ let private unitTests =
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                     let token = deadline.Token
 
-                    let inputs: TerminalClientView.FrameInputs =
-                        {
-                            columns = 100
-                            lines = 30
-                            palette = TerminalTheme.createForBackground None
-                            pulse = 0
-                            dispatch = actions.Enqueue
-
-
-                            terminalLink = None
-                            nextCompanionCharacter = None
-                            renderAvatar = None
-                        }
+                    let inputs =
+                        ClientTestFixture.frameInputs ClientTestFixture.defaultPalette 100 30 actions.Enqueue
 
                     let render () =
-                        ClientPresentationFixture.renderView inputs state
+                        ClientTestFixture.renderView inputs state
                         |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
 
                     let app, running = startView terminal render token
@@ -1129,22 +1118,11 @@ let private unitTests =
                         state <- next
                         sends effects |> List.iter requests.Enqueue
 
-                    let inputs: TerminalClientView.FrameInputs =
-                        {
-                            columns = 100
-                            lines = 30
-                            palette = TerminalTheme.createForBackground None
-                            pulse = 0
-                            dispatch = dispatch
-
-
-                            terminalLink = None
-                            nextCompanionCharacter = None
-                            renderAvatar = None
-                        }
+                    let inputs =
+                        ClientTestFixture.frameInputs ClientTestFixture.defaultPalette 100 30 dispatch
 
                     let render () =
-                        ClientPresentationFixture.renderView inputs state
+                        ClientTestFixture.renderView inputs state
                         |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
 
                     let app, running = startView terminal render token
@@ -1793,7 +1771,7 @@ let private unitTests =
                             connection = ConnectionState.Disconnected
                         }
 
-                let screen, _ = ClientPanelTestFixture.frame 100 40 ignore offline
+                let screen, _ = ClientTestFixture.Panel.frame 100 40 ignore offline
                 Expect.stringContains screen "Reconnect to load sessions." "offline candidate list"
                 Expect.isFalse (screen.Contains "No open root sessions") "unknown candidates are not empty"
 
@@ -1808,7 +1786,7 @@ let private unitTests =
                             "group",
                             {
                                 title = Some "B"
-                                coordinator = GroupCoordinatorChange.Keep
+                                coordinator = Change.Keep
                                 archived = None
                                 additions = []
                                 members = []
@@ -1817,7 +1795,7 @@ let private unitTests =
                         effects
 
                 Expect.stringContains
-                    (ClientPanelTestFixture.frame 100 40 ignore editing |> fst)
+                    (ClientTestFixture.Panel.frame 100 40 ignore editing |> fst)
                     "Saving group…"
                     "pending operation"
 
@@ -1840,7 +1818,7 @@ let private unitTests =
                         "group",
                         {
                             title = Some "A"
-                            coordinator = GroupCoordinatorChange.Keep
+                            coordinator = Change.Keep
                             archived = None
                             additions = []
                             members = []
@@ -1860,7 +1838,7 @@ let private unitTests =
                     |> groupAction GroupAction.Save
 
                 Expect.stringContains
-                    (ClientPanelTestFixture.frame 100 40 ignore saving |> fst)
+                    (ClientTestFixture.Panel.frame 100 40 ignore saving |> fst)
                     "Saving group…"
                     "pending operation"
 
@@ -1929,7 +1907,7 @@ let private unitTests =
                         "group",
                         {
                             title = Some "New title"
-                            coordinator = GroupCoordinatorChange.Keep
+                            coordinator = Change.Keep
                             archived = None
                             additions = []
                             members = [ GroupMemberEdit.SetMuted(reviewer.session_id, true) ]
@@ -2525,14 +2503,7 @@ let private exitJourney =
                         }
 
                     let running =
-                        TestTerminalClient.runWith
-                            terminal.Device
-                            terminal.Attachments
-                            (fun _ -> Ok())
-                            (Path.GetTempPath())
-                            "private"
-                            peer.Connection
-                            token
+                        TestTerminalClient.runIn terminal (Path.GetTempPath()) "private" peer.Connection token
 
                     do!
                         withAsyncCleanup
@@ -2661,14 +2632,7 @@ let private interactions =
                     let view = TestPresentation(132, 34)
 
                     let running =
-                        TestTerminalClient.runWith
-                            view.Device
-                            view.Attachments
-                            (fun _ -> Ok())
-                            (Path.GetTempPath())
-                            "private"
-                            first.Connection
-                            token
+                        TestTerminalClient.runIn view (Path.GetTempPath()) "private" first.Connection token
 
                     let read peer description pick =
                         task {
@@ -3083,15 +3047,7 @@ let private managementJourney =
                     use peer = new ClientConnectionFixture()
                     let cwd = Directory.GetCurrentDirectory()
 
-                    let running =
-                        TestTerminalClient.runWith
-                            terminal.Device
-                            terminal.Attachments
-                            (fun _ -> Ok())
-                            cwd
-                            "private"
-                            peer.Connection
-                            token
+                    let running = TestTerminalClient.runIn terminal cwd "private" peer.Connection token
 
                     do!
                         withAsyncCleanup
@@ -3238,15 +3194,7 @@ let private managementJourney =
                     use peer = new ClientConnectionFixture()
                     let cwd = System.IO.Directory.GetCurrentDirectory()
 
-                    let running =
-                        TestTerminalClient.runWith
-                            terminal.Device
-                            terminal.Attachments
-                            (fun _ -> Ok())
-                            cwd
-                            "private"
-                            peer.Connection
-                            token
+                    let running = TestTerminalClient.runIn terminal cwd "private" peer.Connection token
 
                     do!
                         withAsyncCleanup
@@ -3459,22 +3407,11 @@ let private permissionFocusJourney =
                         let terminal = TestPresentation(100, 30)
                         let actions = System.Collections.Concurrent.ConcurrentQueue<ClientAction>()
 
-                        let inputs: TerminalClientView.FrameInputs =
-                            {
-                                columns = 100
-                                lines = 30
-                                palette = TerminalTheme.createForBackground None
-                                pulse = 0
-                                dispatch = actions.Enqueue
-
-
-                                terminalLink = None
-                                nextCompanionCharacter = None
-                                renderAvatar = None
-                            }
+                        let inputs =
+                            ClientTestFixture.frameInputs ClientTestFixture.defaultPalette 100 30 actions.Enqueue
 
                         let app, running =
-                            startView terminal (fun () -> ClientPresentationFixture.renderView inputs state) token
+                            startView terminal (fun () -> ClientTestFixture.renderView inputs state) token
 
                         do!
                             (withAsyncCleanup
@@ -3524,22 +3461,11 @@ let private noticeJourney =
                     let terminal = TestPresentation(100, 30)
                     let mutable state = notice initial
 
-                    let inputs: TerminalClientView.FrameInputs =
-                        {
-                            columns = 100
-                            lines = 30
-                            palette = TerminalTheme.createForBackground None
-                            pulse = 0
-                            dispatch = ignore
-
-
-                            terminalLink = None
-                            nextCompanionCharacter = None
-                            renderAvatar = None
-                        }
+                    let inputs =
+                        ClientTestFixture.frameInputs ClientTestFixture.defaultPalette 100 30 ignore
 
                     let app, running =
-                        startView terminal (fun () -> ClientPresentationFixture.renderView inputs state) token
+                        startView terminal (fun () -> ClientTestFixture.renderView inputs state) token
 
                     do!
                         withAsyncCleanup
@@ -3632,7 +3558,7 @@ let private workspaceAndCockpit =
         apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.HubQuery, query)))
 
     let render width height =
-        ClientPanelTestFixture.frame width height ignore
+        ClientTestFixture.Panel.frame width height ignore
 
     testList
         "workspace and cockpit/unit"
@@ -3646,7 +3572,7 @@ let private workspaceAndCockpit =
 
                 let key = PanelList.Hub.terminalKey
 
-                match (ClientPanelTestFixture.find key tree).Element.Node with
+                match (ClientTestFixture.find key tree).Element.Node with
                 | ListBox spec ->
                     Expect.equal
                         (spec.SectionHeaders |> Seq.map (fun i -> spec.Items[i]) |> Seq.toList)
@@ -3654,7 +3580,7 @@ let private workspaceAndCockpit =
                         "one list renders both headings"
                 | _ -> failtest "Expected the grouped list"
 
-                let editor, _ = ClientPanelTestFixture.routeFocused "Alt+Right" state
+                let editor, _ = ClientTestFixture.Panel.routeFocused "Alt+Right" state
                 let screen, _ = render 80 24 editor
                 Expect.stringContains screen "Title" "editor offers a title"
                 Expect.isFalse (screen.Contains "@bob") "no prefilled roster"
@@ -3749,7 +3675,7 @@ let private workspaceAndCockpit =
                     )
 
                 let press key =
-                    ClientPanelTestFixture.routeFocused key >> fst
+                    ClientTestFixture.Panel.routeFocused key >> fst
 
                 let onSession = press "Down" loaded
 
@@ -3769,7 +3695,7 @@ let private workspaceAndCockpit =
                 let _, tree = render 110 40 removed
                 let key = PanelList.Hub.terminalKey
 
-                match (ClientPanelTestFixture.find key tree).Element.Node with
+                match (ClientTestFixture.find key tree).Element.Node with
                 | ListBox spec -> Expect.stringContains spec.Items[spec.Selected] "session-a" "Session A is highlighted"
                 | _ -> failtest "Expected the grouped list"
 
@@ -3852,7 +3778,7 @@ let private workspaceAndCockpit =
                     (Some(HubRowId.Session "new"))
                     "focus follows new entries"
 
-                let active, _ = ClientPanelTestFixture.routeFocused "Alt+Right" next
+                let active, _ = ClientTestFixture.Panel.routeFocused "Alt+Right" next
                 Expect.equal active.active (ActiveSurface.Session "new") "the new Session is actionable"
 
             testCase "group arrows never follow the previous child Session's tree"
@@ -3906,7 +3832,7 @@ let private workspaceAndCockpit =
 
                 Expect.isNone opened.groupReturn "the child has no Group return"
                 let typed = apply (ClientAction.TypeComposerText "/back") opened
-                let returned, _ = ClientPanelTestFixture.routeFocused "Enter" typed
+                let returned, _ = ClientTestFixture.Panel.routeFocused "Enter" typed
                 Expect.equal returned.active (ActiveSurface.Session parent.session) "the slash command opens the parent"
 
             testCase "space navigation preserves drafts and returns through group siblings"
@@ -3916,13 +3842,13 @@ let private workspaceAndCockpit =
                 let state, _ = enter (group [ a; b ]) (baseState ())
                 let state = composer "group draft" state
 
-                let moved, _ = ClientPanelTestFixture.routeFocused "Left" state
+                let moved, _ = ClientTestFixture.Panel.routeFocused "Left" state
                 Expect.isNone moved.panel "nonempty Left stays in the draft"
                 Expect.equal (editorText moved) "group draft" "Left does not clear text"
 
-                let opened, _ = ClientPanelTestFixture.routeFocused "Alt+Left" moved
+                let opened, _ = ClientTestFixture.Panel.routeFocused "Alt+Left" moved
                 Expect.equal opened.panel.Value.name PanelKind.Hub "Alt+Left opens Hub with a draft"
-                let state, _ = ClientPanelTestFixture.routeFocused "Alt+Left" opened
+                let state, _ = ClientTestFixture.Panel.routeFocused "Alt+Left" opened
                 Expect.equal (editorText state) "group draft" "Hub closes back to the group"
 
                 let navigate value = apply (ClientAction.Navigate value)
@@ -3938,7 +3864,7 @@ let private workspaceAndCockpit =
                 Expect.equal (editorText returned) "group draft" "Alt+Left returns to the same group with its draft"
 
                 let empty = composer "" returned
-                let browser, _ = ClientPanelTestFixture.routeFocused "Left" empty
+                let browser, _ = ClientTestFixture.Panel.routeFocused "Left" empty
                 Expect.equal browser.panel.Value.name PanelKind.Hub "bare Left from empty group opens Hub"
 
             testCase "80-column member strip retains approval access and a compact empty hint"
@@ -4001,7 +3927,7 @@ let private workspaceAndCockpit =
                 let snapshot = group [ alpha; agent "bravo" SessionRunState.Running ]
                 let opened, _ = enter snapshot (baseState ())
                 let a = apply (ClientAction.OpenGroupQuestion alpha.session_id) opened
-                let a, _ = ClientPanelTestFixture.routeFocused "Down" a
+                let a, _ = ClientTestFixture.Panel.routeFocused "Down" a
 
                 Expect.isSome
                     (a.activeGroup.Value.answerOptions.TryFind(alpha.session_id, "shared"))
@@ -4022,7 +3948,7 @@ let private workspaceAndCockpit =
 
                 Expect.equal concurrent.focusOrigin a.focusOrigin "arriving Bravo leaves focus alone"
                 Expect.equal concurrent.groupQuestion (Some(alpha.session_id, "shared")) "Alpha remains selected"
-                let b, _ = ClientPanelTestFixture.routeFocused "Right" concurrent
+                let b, _ = ClientTestFixture.Panel.routeFocused "Right" concurrent
                 Expect.equal b.groupQuestion (Some(bravo.session_id, "shared")) "Right on choices switches members"
 
                 let b =
@@ -4042,7 +3968,7 @@ let private workspaceAndCockpit =
                             }
                     }
 
-                let same, _ = ClientPanelTestFixture.routeFocused "Left" b
+                let same, _ = ClientTestFixture.Panel.routeFocused "Left" b
                 Expect.equal same.groupQuestion b.groupQuestion "Left inside the answer editor moves only the cursor"
 
                 let remote =

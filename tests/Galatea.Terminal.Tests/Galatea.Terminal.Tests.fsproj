@@ -8,6 +8,7 @@
     <Compile Include="../TerminalSupport/UnixPty.fs" Link="UnixPty.fs" />
     <Compile Include="../TerminalSupport/VirtualTerminal.fs" Link="VirtualTerminal.fs" />
     <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
+    <Compile Include="../TerminalSupport/FocusControlStub.fs" Link="FocusControlStub.fs" />
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="TerminalScreen.fs" />
     <Compile Include="CellTests.fs" />

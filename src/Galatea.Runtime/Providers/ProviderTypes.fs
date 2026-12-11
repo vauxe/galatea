@@ -5,6 +5,7 @@ open System.Net.Http
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 type internal DiscoveredModel =
     {
@@ -152,16 +153,36 @@ module internal ProviderJson =
     let peekText name value =
         field name value |> Option.bind StrictJson.text
 
+    let present name value =
+        field name value
+        |> Option.filter (fun found -> found.ValueKind <> JsonValueKind.Null)
+
+    let optionalText name invalid value =
+        present name value
+        |> traverseOption (fun found ->
+            match StrictJson.text found with
+            | Some text -> Ok text
+            | None -> Error(invalid ()))
+
+    let tryInt64 (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Number then
+            match value.TryGetInt64() with
+            | true, number -> Some number
+            | _ -> None
+        else
+            None
+
+    let tryItems (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Array then
+            Some(value.EnumerateArray() |> Seq.toList)
+        else
+            None
+
     let totalWindow item =
         let positive name =
             field name item
-            |> Option.bind (fun value ->
-                if value.ValueKind = JsonValueKind.Number then
-                    match value.TryGetInt64() with
-                    | true, n when n > 0L -> Some n
-                    | _ -> None
-                else
-                    None)
+            |> Option.bind tryInt64
+            |> Option.filter (fun number -> number > 0L)
 
         positive "context_window"
         |> Option.orElseWith (fun () -> positive "context_length")

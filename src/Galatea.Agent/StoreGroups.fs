@@ -14,17 +14,7 @@ module internal GroupTimeline =
         if bytes text <= maxBytes then
             text
         else
-            let mutable used = 0
-            let mutable length = 0
-            let mutable runes = text.EnumerateRunes()
-
-            while used <= maxBytes && runes.MoveNext() do
-                used <- used + runes.Current.Utf8SequenceLength
-
-                if used <= maxBytes then
-                    length <- length + runes.Current.Utf16SequenceLength
-
-            text.Substring(0, length)
+            text.Substring(0, TextBoundary.utf8PrefixLength (int64 maxBytes) text)
 
     let finalText (SessionId sid) (MessageId mid) text =
         if bytes text <= Galatea.ContentLimits.maximumGroupContentBytes then

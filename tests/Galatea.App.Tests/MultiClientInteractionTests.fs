@@ -3,54 +3,29 @@ module Galatea.App.MultiClientInteractionTests
 open System
 open System.Diagnostics
 open System.IO
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Protocol
 open Galatea.Tui
-
-let private readRequest (reader: ClientConnectionFixture) cancellation =
-    task { return! reader.ReadRequest(cancellation) }
-
-let private send (writer: ClientConnectionFixture) notification cancellation =
-    task { return! writer.Notify(notification, cancellation) }
-
-let private query writer kind id (json: string) cancellation =
-    task {
-        use document = JsonDocument.Parse json
-
-        return!
-            send
-                writer
-                ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
-                  else
-                      (if kind = "history" then
-                           HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
-                       else
-                           QueryResponseFixtures.notification (kind, id, document.RootElement))))
-                cancellation
-
-    }
 
 let private settings =
     SettingsFixtures.json """{"version":"v1","saved":{"kind":"openai","model":"echo"}}"""
 
-let private readMessage reader writer cancellation =
+let private readMessage (reader: ClientConnectionFixture) (writer: ClientConnectionFixture) cancellation =
     let rec next () =
         task {
-            let! awaited4 = readRequest reader cancellation
+            let! awaited4 = reader.ReadRequest(cancellation)
 
             match awaited4 with
             | Request.Message message when not message.context_only -> return message
-            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
-                do! query writer "settings" id settings cancellation
+            | SettingsRequest(id, body) when TestJson.fieldText "kind" body = "get" ->
+                do! writer.NotifyQuery("settings", id, settings, cancellation)
                 return! next ()
             | HistoryRequest(id, _) ->
-                do! query writer "history" id """{"entries":[]}""" cancellation
+                do! writer.NotifyQuery("history", id, """{"entries":[]}""", cancellation)
                 return! next ()
             | request -> return failtestf "Expected a message, got %O" request
         }
@@ -72,18 +47,23 @@ let private occurrenceCount (needle: string) (value: string) =
 
     count
 
-let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reader writer cancellation =
+let private expectNoAutomaticMessage
+    (connection: ClientConnectionFixture)
+    (reader: ClientConnectionFixture)
+    (writer: ClientConnectionFixture)
+    cancellation
+    =
     task {
         let timer = Stopwatch.StartNew()
 
         while timer.Elapsed < TimeSpan.FromMilliseconds 600. do
             if connection.PendingRequests > 0 then
-                let! awaited10 = readRequest reader cancellation
+                let! awaited10 = reader.ReadRequest(cancellation)
 
                 match awaited10 with
-                | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
-                    do! query writer "settings" id settings cancellation
-                | HistoryRequest(id, _) -> do! query writer "history" id """{"entries":[]}""" cancellation
+                | SettingsRequest(id, body) when TestJson.fieldText "kind" body = "get" ->
+                    do! writer.NotifyQuery("settings", id, settings, cancellation)
+                | HistoryRequest(id, _) -> do! writer.NotifyQuery("history", id, """{"entries":[]}""", cancellation)
                 | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
                 | request -> failtestf "Unexpected reconnect request: %O" request
             else
@@ -118,20 +98,16 @@ let tests =
                                     let second = TestPresentation()
 
                                     let firstRunning =
-                                        TestTerminalClient.runWith
-                                            first.Device
-                                            first.Attachments
-                                            (fun _ -> Ok())
+                                        TestTerminalClient.runIn
+                                            first
                                             (Path.GetTempPath())
                                             "shared"
                                             firstConnection
                                             cancellation.Token
 
                                     let secondRunning =
-                                        TestTerminalClient.runWith
-                                            second.Device
-                                            second.Attachments
-                                            (fun _ -> Ok())
+                                        TestTerminalClient.runIn
+                                            second
                                             (Path.GetTempPath())
                                             "shared"
                                             secondConnection
@@ -170,9 +146,8 @@ let tests =
                                         "other draft survives first submission"
 
                                     do!
-                                        send
-                                            firstWriter
-                                            (ServerFrame.Reply(
+                                        firstWriter.Notify(
+                                            ServerFrame.Reply(
                                                 firstMessage.id,
                                                 HostReply.Accepted(
                                                     AdmissionKind.Message,
@@ -180,8 +155,9 @@ let tests =
                                                     "first-input",
                                                     1L
                                                 )
-                                            ))
+                                            ),
                                             cancellation.Token
+                                        )
 
 
                                     let snapshot =
@@ -198,23 +174,23 @@ let tests =
 
                                     for writer in [ firstWriter; secondWriter ] do
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(HostEvent.Session snapshot))
+                                            writer.Notify(
+                                                ServerFrame.Event(HostEvent.Session snapshot),
                                                 cancellation.Token
+                                            )
 
                                         do!
-                                            send
-                                                writer
-                                                (ServerFrame.Event(
+                                            writer.Notify(
+                                                ServerFrame.Event(
                                                     HostEvent.Delta(
                                                         (SessionTarget.ofSelector "shared"),
                                                         Some "turn-1",
                                                         false,
                                                         "shared stream"
                                                     )
-                                                ))
+                                                ),
                                                 cancellation.Token
+                                            )
 
 
                                     do! first.WaitFor("shared stream", cancellation.Token)
@@ -232,8 +208,8 @@ let tests =
                                                 2L
                                                 "confirmed reply"
 
-                                        do! send writer reply cancellation.Token
-                                        do! send writer reply cancellation.Token
+                                        do! writer.Notify(reply, cancellation.Token)
+                                        do! writer.Notify(reply, cancellation.Token)
 
                                     do! first.WaitFor("confirmed reply", cancellation.Token)
                                     do! second.WaitFor("confirmed reply", cancellation.Token)
@@ -278,9 +254,8 @@ let tests =
                                         "remaining client targets existing Session"
 
                                     do!
-                                        send
-                                            secondWriter
-                                            (ServerFrame.Reply(
+                                        secondWriter.Notify(
+                                            ServerFrame.Reply(
                                                 secondMessage.id,
                                                 HostReply.Accepted(
                                                     AdmissionKind.Message,
@@ -288,8 +263,9 @@ let tests =
                                                     "second-input",
                                                     3L
                                                 )
-                                            ))
+                                            ),
                                             cancellation.Token
+                                        )
 
                                     second.Push("\u0004")
                                     do! secondRunning.WaitAsync(TimeSpan.FromSeconds 3.)
@@ -315,10 +291,8 @@ let tests =
                                     let presentation = TestPresentation()
 
                                     let running =
-                                        TestTerminalClient.runWith
-                                            presentation.Device
-                                            presentation.Attachments
-                                            (fun _ -> Ok())
+                                        TestTerminalClient.runIn
+                                            presentation
                                             (Path.GetTempPath())
                                             "reconnect"
                                             firstPeer.Connection

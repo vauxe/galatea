@@ -9,6 +9,19 @@ open System.Text
 open Galatea.Terminal
 open Galatea.Protocol
 
+[<NoEquality; NoComparison>]
+type internal PanelRenderFrame =
+    {
+        state: ClientSnapshot
+        panel: ClientPanel
+        request: Request option
+        terminalLink: string option
+        width: int
+        height: int
+        palette: TerminalPalette
+        dispatch: ClientAction -> unit
+    }
+
 [<RequireQualifiedAccess>]
 type internal PanelTone =
     | Accent
@@ -31,6 +44,12 @@ type internal PanelListRow<'item> =
     | Item of 'item
     | Heading of string
     | Divider
+
+[<RequireQualifiedAccess>]
+type internal PanelListInteraction =
+    | ClickToActivate of controlKey: string
+    | ClickToSelect of controlKey: string
+    | EditorSelection of viewKey: string
 
 module internal ModelControls =
     let loadingModels target previous =
@@ -96,14 +115,14 @@ module internal PanelWidgets =
     let optionalValue fallback =
         Option.map emphasized >> Option.defaultValue fallback
 
-    let private listTone =
+    let private listValueStyle =
         function
-        | PanelTone.Styled style -> ListValueTone.Styled style
-        | PanelTone.SecondaryAccent -> ListValueTone.SecondaryAccent
-        | PanelTone.Muted -> ListValueTone.Muted
-        | PanelTone.Attention -> ListValueTone.Attention
+        | PanelTone.Styled style -> ListRangeStyle.Value style
+        | PanelTone.SecondaryAccent -> ListRangeStyle.SecondaryAccent
+        | PanelTone.Muted -> ListRangeStyle.Muted
+        | PanelTone.Attention -> ListRangeStyle.Attention
         | PanelTone.Accent
-        | PanelTone.Foreground -> ListValueTone.Accent
+        | PanelTone.Foreground -> ListRangeStyle.Accent
 
     let menuLabelWidth width labels =
         labels
@@ -119,21 +138,15 @@ module internal PanelWidgets =
             ClientChrome.abbreviate (menuValueWidth width labelWidth) (safeDisplay value.text)
 
         let gap = max 0 (labelWidth - TextWidth.measure label)
-        label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
+        label + String.replicate gap " " + text, [ label.Length + gap, text.Length, listValueStyle value.tone ]
+
+    let private editorActions frame =
+        let dispatch = renderDispatch frame
+        (fun () -> dispatch ClientAction.Escape), (ClientAction.Copy >> dispatch)
 
     let renderConfigurePanelEditor (frame: PanelRenderFrame) editor onChange (bindings: Bindings) =
-        let stepBack () =
-            renderDispatch frame ClientAction.Escape
-
-        TerminalKeys.configureEditing
-            editor
-            onChange
-            stepBack
-            (fun () -> onChange (editor.DeleteForward()))
-            stepBack
-            bindings
-
-        TerminalKeys.configurePointerCopy (ClientAction.Copy >> renderDispatch frame) bindings
+        let dismiss, copy = editorActions frame
+        TerminalKeys.configurePanelEditing editor onChange dismiss copy bindings
 
     let renderChangePage (frame: PanelRenderFrame) action =
         let dispatch = renderDispatch frame
@@ -144,15 +157,16 @@ module internal PanelWidgets =
     let note palette value =
         Ui.spans Wrap [ [ TerminalTheme.secondary palette (safeDisplay value) ] ]
 
+    let coloredNote color value =
+        Ui.spans Wrap [ [ Ui.span value (TerminalTheme.foreground color) ] ]
+
     let attentionNote (palette: TerminalPalette) value =
-        Ui.spans Wrap [ [ Ui.span (safeDisplay value) (TerminalTheme.foreground palette.Attention) ] ]
+        coloredNote palette.Attention (safeDisplay value)
 
     let mutedNote (frame: PanelRenderFrame) = note frame.palette
 
     let renderButton (frame: PanelRenderFrame) control label action =
-        Ui.button (safeDisplay label) action
-        |> Ui.key (buttonKey frame.panel control)
-        |> Ui.bind TerminalKeys.configureControl
+        PanelControls.button (buttonKey frame.panel control) (safeDisplay label) action
 
     let buttons values = Ui.flow values
 
@@ -186,7 +200,7 @@ module internal PanelWidgets =
         =
         let width = frame.width
         let palette = frame.palette
-        let configurePanelEditor = renderConfigurePanelEditor frame
+        let dismiss, copy = editorActions frame
         let cleanLabel = (safeDisplay displayLabel).TrimEnd(':')
 
         let placeholder =
@@ -207,13 +221,7 @@ module internal PanelWidgets =
             |> Ui.key key
             |> Ui.fixedHeight 1
             |> Ui.bind (fun bindings ->
-                configurePanelEditor editor onChange bindings
-
-                onAccept
-                |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings)
-
-                bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)
+                TerminalKeys.configurePanelEntry editor onChange dismiss copy onAccept bindings
                 configure bindings)
 
         let labelWidth =
@@ -245,6 +253,19 @@ module internal PanelWidgets =
             (fun next -> change (PanelAction.SetField(field, next)))
             ignore
 
+    let inputFrame (palette: TerminalPalette) label input =
+        Ui.border
+            {
+                Style = TerminalTheme.foreground palette.Muted
+                FocusedStyle =
+                    Some(
+                        TerminalTheme.foreground palette.SecondaryAccent
+                        |> Style.withAttributes TextAttributes.Bold
+                    )
+                Title = label
+            }
+            (TerminalTheme.inputWell palette input)
+
     let renderMultilineEditor (frame: PanelRenderFrame) label field value =
         let editor = ClientEditors.pageEditor frame.panel field value
         let rows = max 1 (min 8 (frame.height - 4))
@@ -274,19 +295,51 @@ module internal PanelWidgets =
                 TerminalKeys.bindAction bindings KeyActionId.OpenExternalEditor (fun () ->
                     renderDispatch frame (ClientAction.OpenPanelExternalEditor field)))
 
-        Ui.border
-            {
-                Style = TerminalTheme.foreground frame.palette.Muted
-                FocusedStyle =
-                    Some(
-                        TerminalTheme.foreground frame.palette.SecondaryAccent
-                        |> Style.withAttributes TextAttributes.Bold
-                    )
-                Title = safeDisplay label
-            }
-            (TerminalTheme.inputWell frame.palette editorElement)
+        inputFrame frame.palette (safeDisplay label) editorElement
 
-    let list key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
+    let private listBox
+        interaction
+        (headers, dividers)
+        (selected, select, activate)
+        pointerKeys
+        (items: string seq, ranges)
+        =
+        let activateOnClick, activeWhenUnfocused, viewKey =
+            match interaction with
+            | PanelListInteraction.ClickToActivate key -> true, false, Some key
+            | PanelListInteraction.ClickToSelect _ -> false, true, None
+            | PanelListInteraction.EditorSelection key -> false, true, Some key
+
+        let element =
+            Ui.listBox
+                {
+                    Items = ImmutableArray.CreateRange items
+                    StyledRanges = ranges
+                    SectionHeaders = headers
+                    Dividers = dividers
+                    ActivateOnClick = activateOnClick
+                    ActiveWhenUnfocused = activeWhenUnfocused
+                    ViewKey = viewKey
+                    Selected = selected
+                    OnFocus = select
+                    OnActivate = activate
+                }
+            |> Ui.pointerRows pointerKeys
+
+        match interaction with
+        | PanelListInteraction.ClickToActivate key -> element |> Ui.key key |> Ui.bind TerminalKeys.configureControl
+        | PanelListInteraction.ClickToSelect key -> element |> Ui.key key
+        | PanelListInteraction.EditorSelection _ -> element
+
+    let styledListBox interaction sections selection pointerKeys rows =
+        let items, styles = List.unzip rows
+
+        let ranges =
+            styles |> List.indexed |> List.filter (snd >> List.isEmpty >> not) |> Map.ofList
+
+        listBox interaction sections selection pointerKeys (items, ranges)
+
+    let list key height selected select ranges (rows: (string * string * (unit -> unit)) list) =
         let keys = rows |> List.map (fun (id, _, _) -> Some id)
         let rows = Array.ofList rows
 
@@ -295,26 +348,20 @@ module internal PanelWidgets =
             |> Option.bind (fun selected -> rows |> Array.tryFindIndex (fun (id, _, _) -> id = selected))
             |> Option.defaultValue 0
 
-        Ui.listBox
-            {
-                Items =
-                    rows
-                    |> Seq.map (fun (_, label, _) -> safeDisplay label)
-                    |> ImmutableArray.CreateRange
-                StyledRanges = ranges
-                ValueColumns = columns |> ImmutableArray.CreateRange
-                SectionHeaders = Set.empty
-                Dividers = Set.empty
-                ActivateOnClick = true
-                ActiveWhenUnfocused = false
-                ViewKey = Some key
-                Selected = selected
-                OnFocus = fun index -> Array.tryItem index rows |> Option.iter (fun (id, _, _) -> select id)
-                OnActivate = fun index -> Array.tryItem index rows |> Option.iter (fun (_, _, action) -> action ())
-            }
-        |> Ui.pointerRows keys
-        |> Ui.key key
-        |> Ui.bind TerminalKeys.configureControl
+        let focus index =
+            Array.tryItem index rows |> Option.iter (fun (id, _, _) -> select id)
+
+        let activate index =
+            Array.tryItem index rows |> Option.iter (fun (_, _, action) -> action ())
+
+        let items = rows |> Seq.map (fun (_, label, _) -> safeDisplay label)
+
+        listBox
+            (PanelListInteraction.ClickToActivate key)
+            (Set.empty, Set.empty)
+            (selected, focus, activate)
+            keys
+            (items, ranges)
         |> Ui.fixedHeight (max 1 (min height rows.Length))
 
     let renderRows
@@ -368,16 +415,14 @@ module internal PanelWidgets =
                     | _ -> None)
                 |> menuLabelWidth frame.width
 
-            let labels, columns, actions =
+            let labels, actions =
                 items
                 |> List.map (fun (text, action) ->
                     match text with
-                    | PanelRowText.Plain label -> (safeDisplay label, []), None, action
-                    | PanelRowText.Styled parts -> styledLabel parts, None, action
-                    | PanelRowText.WithValue(label, value) ->
-                        let label, column = formatMenuRow frame.width labelWidth label value
-                        (label, []), column, action)
-                |> List.unzip3
+                    | PanelRowText.Plain label -> (safeDisplay label, []), action
+                    | PanelRowText.Styled parts -> styledLabel parts, action
+                    | PanelRowText.WithValue(label, value) -> formatMenuRow frame.width labelWidth label value, action)
+                |> List.unzip
 
             let initial = actions |> List.findIndex Option.isSome
 
@@ -389,37 +434,21 @@ module internal PanelWidgets =
                     |> Option.defaultValue initial
                 | None -> initial
 
-            let valueColumns = if List.exists Option.isSome columns then columns else []
+            let focus index =
+                List.tryItem index actions |> Option.flatten |> Option.iter (fst >> select)
 
-            let widget =
-                Ui.listBox
-                    {
-                        Items = labels |> Seq.map fst |> ImmutableArray.CreateRange
-                        StyledRanges =
-                            labels
-                            |> List.mapi (fun index (_, ranges) -> index, ranges)
-                            |> List.filter (snd >> List.isEmpty >> not)
-                            |> Map.ofList
-                        ValueColumns = valueColumns |> ImmutableArray.CreateRange
-                        SectionHeaders = headers
-                        Dividers = dividers
-                        ActivateOnClick = true
-                        ActiveWhenUnfocused = false
-                        ViewKey = Some(panel.listViewKey slot)
-                        Selected = selected
-                        OnFocus =
-                            fun index -> List.tryItem index actions |> Option.flatten |> Option.iter (fst >> select)
-                        OnActivate =
-                            fun index ->
-                                List.tryItem index actions
-                                |> Option.flatten
-                                |> Option.iter (fun (_, activate) -> activate ())
-                    }
-                |> Ui.pointerRows (actions |> List.map (Option.map fst))
-                |> Ui.key (panel.listViewKey slot)
-                |> Ui.bind TerminalKeys.configureControl
+            let activate index =
+                List.tryItem index actions
+                |> Option.flatten
+                |> Option.iter (fun (_, activate) -> activate ())
 
-            widget.FixedHeight(rows)
+            styledListBox
+                (PanelListInteraction.ClickToActivate(panel.listViewKey slot))
+                (headers, dividers)
+                (selected, focus, activate)
+                (actions |> List.map (Option.map fst))
+                labels
+            |> Ui.fixedHeight rows
 
     let renderList frame slot selected select height emptyFocus values =
         values
@@ -897,24 +926,14 @@ module internal PanelWidgets =
     let readerKey (slot: ReaderSlot) = "reader-" + slot.key
 
     let button scope key label activate =
-        Ui.button (safeDisplay label) activate
-        |> Ui.key ((scope: PanelKeyScope).key key)
-        |> Ui.bind TerminalKeys.configureControl
+        PanelControls.button ((scope: PanelKeyScope).key key) (safeDisplay label) activate
 
     let filterEntry (palette: TerminalPalette) key (editor: TextEditor) change dismiss submit down copy =
         Ui.editor (Ui.lineInput palette "⌕ " editor change)
         |> Ui.key key
         |> Ui.fillWidth
         |> Ui.bind (fun bindings ->
-            TerminalKeys.configureEditing
-                editor
-                change
-                dismiss
-                (fun () -> change (editor.DeleteForward()))
-                dismiss
-                bindings
-
-            TerminalKeys.configurePointerCopy copy bindings
+            TerminalKeys.configurePanelEditing editor change dismiss copy bindings
             TerminalKeys.configureEditorAccept submit bindings
             bindings.Bind(KeyPress.Of Key.Down, down))
         |> TerminalTheme.inputWell palette

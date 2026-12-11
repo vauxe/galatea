@@ -176,30 +176,3 @@ module ProviderPresets =
         | ProviderKind.OpenAi
         | ProviderKind.ChatGpt -> Some(characterId chatGpt)
         | ProviderKind.OpenAiCompat -> savedCompatible name endpoint |> Option.map characterId
-
-namespace Galatea.Protocol
-
-open Galatea.App.Common
-
-type ModelDto =
-    {
-        provider: string
-        model: string
-        max_tokens: int64 option
-        context_window: int64 option
-        reasoning_effort: string option
-        reasoning_summary: ReasoningSummary option
-    }
-
-module internal ModelDto =
-    let select provider model effort previous =
-        let existing = previous |> Option.filter (fun value -> value.provider = provider)
-
-        {
-            provider = provider
-            model = model
-            max_tokens = existing |> Option.bind _.max_tokens
-            context_window = existing |> Option.bind _.context_window
-            reasoning_effort = defaultArg effort (existing |> Option.bind _.reasoning_effort)
-            reasoning_summary = existing |> Option.bind _.reasoning_summary
-        }

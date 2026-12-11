@@ -11,10 +11,9 @@ open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientPresentationFixture
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.ClientTestFixture
+open Galatea.App.TerminalTestFixture
 open System.Collections.Generic
-open Galatea.App.ClientTransitionFixture
 
 let private session id parent =
     { QueryResponseFixtures.snapshot id with
@@ -56,17 +55,14 @@ let private inspectView render columns lines state verify =
             let next, emitted = ClientTransition.update 0L (ClientEvent.Act action) current
             Volatile.Write(&published, (next, effects @ emitted))
 
-        let panels =
-            {
-                dispatch = act
-                palette = TerminalTheme.createForBackground None
-            }
-
         let presentation = TestPresentation(columns, lines)
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
         let app, running =
-            startView presentation (fun () -> render panels (fst (snapshot ())) columns lines) cancellation.Token
+            startView
+                presentation
+                (fun () -> render act defaultPalette (fst (snapshot ())) columns lines)
+                cancellation.Token
 
         let update action =
             task {
@@ -84,11 +80,11 @@ let private inspectView render columns lines state verify =
                 stopView app running)
     }
 
-let private inspectSized = inspectView ClientPresentationFixture.renderPanels
+let private inspectSized = inspectView ClientTestFixture.renderPanels
 
 let private inspectClient =
-    inspectView (fun panels state columns lines ->
-        ClientPanelTestFixture.renderWithPalette panels.palette columns lines panels.dispatch state)
+    inspectView (fun dispatch palette state columns lines ->
+        ClientTestFixture.Panel.renderWithPalette palette columns lines dispatch state)
 
 let private inspect state verify =
     task { return! inspectSized 110 32 state verify }
@@ -331,7 +327,7 @@ let private existingTests =
                         "Config opens on its settings list"
 
                     Expect.equal
-                        (ClientConfigTestFixture.settingsSelection config.panel.Value)
+                        (ClientTestFixture.Config.settingsSelection config.panel.Value)
                         (Some((FormField.Avatar AvatarSettingField.Display).key))
                         "Display is selected"
 
@@ -344,14 +340,7 @@ let private existingTests =
                         let presentation = TestPresentation(110, 32)
 
                         let running =
-                            TestTerminalClient.runWith
-                                presentation.Device
-                                presentation.Attachments
-                                (fun _ -> Ok())
-                                "/report"
-                                "draft"
-                                peer.Connection
-                                token
+                            TestTerminalClient.runIn presentation "/report" "draft" peer.Connection token
 
                         do!
                             withAsyncCleanup
@@ -1182,7 +1171,7 @@ let private existingTests =
                                 "focus returns to the settings list"
 
                             Expect.equal
-                                (ClientConfigTestFixture.settingsSelection returned.panel.Value)
+                                (ClientTestFixture.Config.settingsSelection returned.panel.Value)
                                 (Some (FormField.Session SettingField.Tools).key)
                                 "the Allowed tools row stays selected"
                         })
@@ -1968,7 +1957,7 @@ let private profileMode (panel: ClientPanel) =
     | _ -> failtest "Expected Profile detail"
 
 
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private panelInteractionTests =
     testList
@@ -2088,7 +2077,7 @@ let private panelInteractionTests =
                     |> PanelRouter.openPanel (
                         PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
                     )
-                    |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
+                    |> setField (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
 
                 let confirmed =
                     edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
@@ -2182,7 +2171,7 @@ let private panelInteractionTests =
                         |> PanelRouter.openPanel (
                             PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
                         )
-                        |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
+                        |> setField (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
 
                     let confirmation =
                         edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)

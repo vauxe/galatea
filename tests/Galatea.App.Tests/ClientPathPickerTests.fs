@@ -8,8 +8,8 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.TerminalTestFixture
+open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 
 let private directory =
@@ -357,7 +357,7 @@ let private existingTests =
                     Expect.equal selected.panel.Value.name PanelKind.Settings "confirmation returns to Config"
 
                     Expect.equal
-                        (ClientConfigTestFixture.settingsSelection selected.panel.Value)
+                        (ClientTestFixture.Config.settingsSelection selected.panel.Value)
                         (Some workdir.key)
                         "confirmation returns to the same row"
 
@@ -529,7 +529,7 @@ let private existingTests =
                             }
 
                         let view =
-                            ClientPresentationFixture.renderPanel
+                            ClientTestFixture.renderPanel
                                 ignore
                                 (TerminalTheme.createForBackground None)
                                 None
@@ -546,8 +546,7 @@ let private existingTests =
 
                                 let control =
                                     UiLayout.tryFind
-                                        (fun node ->
-                                            Galatea.App.TerminalInteractionTests.matchesMetric key node.Element.Key)
+                                        (fun node -> Galatea.App.TerminalTestFixture.matchesMetric key node.Element.Key)
                                         layout
                                     |> Option.get
 
@@ -718,14 +717,7 @@ let private existingTests =
                         let key = PanelList.SettingsFields.terminalKey
 
                         let running =
-                            TestTerminalClient.runWith
-                                presentation.Device
-                                presentation.Attachments
-                                (fun _ -> Ok())
-                                directory
-                                "main"
-                                peer.Connection
-                                lifetime.Token
+                            TestTerminalClient.runIn presentation directory "main" peer.Connection lifetime.Token
 
                         do!
                             Galatea.TestSupport.withAsyncCleanup
@@ -919,7 +911,7 @@ let private staleWorker =
 
 
 open Galatea.TestSupport
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private panelInteractionTests =
     testList
@@ -1076,7 +1068,7 @@ let private panelInteractionTests =
                     invoke
                         "Enter"
                         (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
-                        (state |> set FormField.PathFilter "src")
+                        (state |> setField FormField.PathFilter "src")
 
                 Expect.isEmpty effects "filter does not read disk"
 
@@ -1089,7 +1081,7 @@ let private panelInteractionTests =
                     invoke
                         "Enter"
                         (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
-                        (state |> set FormField.PathFilter "~/src")
+                        (state |> setField FormField.PathFilter "~/src")
 
                 Expect.isTrue
                     (effects

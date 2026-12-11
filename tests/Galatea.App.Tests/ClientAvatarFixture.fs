@@ -13,8 +13,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.ClientTestFixture
 
 let observe now state tracker =
     AvatarDirectorFixture.observe now 0 0. 30. state tracker
@@ -100,19 +99,7 @@ type Packs(?installed: bool) =
     let companions = Path.Combine(root, "companions")
 
     let add id color =
-        let directory = Path.Combine(companions, id)
-        Directory.CreateDirectory directory |> ignore
-        let bitmap = RgbaBitmap(32, 48)
-        fillRect bitmap (RectF(8.f, 2.f, 28.f, 48.f)) color
-        let bytes = png bitmap
-        File.WriteAllBytes(Path.Combine(directory, "pose.png"), bytes)
-        File.WriteAllBytes(Path.Combine(directory, "proud.png"), bytes)
-        File.WriteAllText(Path.Combine(directory, "LICENSE.txt"), "Synthetic test art. MIT.")
-
-        let json =
-            """{"schema_version":1,"id":"ID","display_name":"Fixture","author":"Test","license":"MIT","license_file":"LICENSE.txt","model_match":["ID"],"canvas":{"width":32,"height":48},"face_rect":{"x":8,"y":4,"width":16,"height":12,"rotation_deg":0},"poses":{"natural":"pose.png","proud":"proud.png","doze":"pose.png"}}"""
-
-        File.WriteAllText(Path.Combine(directory, "pack.json"), json.Replace("ID", id))
+        CompanionPackFixture.writeInstalledPack (Path.Combine(companions, id)) id color
 
     do
         Directory.CreateDirectory companions |> ignore
@@ -187,20 +174,11 @@ let expectPlaceholder width height element =
         Expect.equal cells[x, y].Style.Background (Rgb(r, g, b)) "placeholder uses the stage background"
 
 let changeRevision (packs: Packs) id =
-    let manifest = Path.Combine(packs.Directory, id, "pack.json")
+    let manifest = CompanionPackFixture.manifestPath (Path.Combine(packs.Directory, id))
     File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("Fixture", "Updated fixture"))
 
 let elementBindings (element: Element) =
-    let focus =
-        { new IFocusControl with
-            member _.FocusNext() = ()
-            member _.FocusPrevious() = ()
-            member _.FocusVertical _ = ()
-            member _.FocusHorizontal _ = ()
-            member _.Focus _ = ()
-        }
-
-    let bindings = Bindings(focus)
+    let bindings = Bindings(FocusControlStub.noop)
     element.Configure |> List.iter (fun configure -> configure bindings)
     bindings
 

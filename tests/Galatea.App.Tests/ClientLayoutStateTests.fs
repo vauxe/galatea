@@ -7,7 +7,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private sentId effects =
     effects
@@ -114,17 +114,10 @@ let tests =
                             |> QueryResponseFixtures.configured catalog
 
                         let frame width height (state: ClientSnapshot) =
-                            let inputs: TerminalClientView.FrameInputs =
-                                {
-                                    columns = width
-                                    lines = height
-                                    palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
-                                    pulse = 0
-                                    dispatch = ignore
+                            let palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
 
-
-                                    terminalLink = None
-                                    nextCompanionCharacter = None
+                            let inputs =
+                                { frameInputs palette width height ignore with
                                     renderAvatar =
                                         Some(fun columns rows _ ->
                                             Some(
@@ -147,7 +140,7 @@ let tests =
                             UiLayout.arrange
                                 UiViewState.Empty
                                 ""
-                                (ClientPresentationFixture.renderView inputs state)
+                                (ClientTestFixture.renderView inputs state)
                                 bounds
                                 bounds
 
@@ -251,17 +244,8 @@ let tests =
                                     Height = 25
                                 }
 
-                            let inputs: TerminalClientView.FrameInputs =
-                                {
-                                    columns = viewport.Width
-                                    lines = viewport.Height
-                                    palette = palette
-                                    pulse = 0
-                                    dispatch = ignore
-
-
-                                    terminalLink = None
-                                    nextCompanionCharacter = None
+                            let inputs =
+                                { frameInputs palette viewport.Width viewport.Height ignore with
                                     renderAvatar =
                                         Some(fun _ _ _ ->
                                             Some(
@@ -284,7 +268,7 @@ let tests =
                                 UiLayout.arrange
                                     UiViewState.Empty
                                     ""
-                                    (ClientPresentationFixture.renderView inputs state)
+                                    (ClientTestFixture.renderView inputs state)
                                     viewport
                                     viewport
 

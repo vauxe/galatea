@@ -17,12 +17,7 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
-#ifdef _WIN32
-#include <windows.h>
-#define API __declspec(dllexport)
-#else
 #define API __attribute__((visibility("default")))
-#endif
 #define DROP(kind, x)                                                          \
   do {                                                                         \
     if (x) {                                                                   \
@@ -37,6 +32,15 @@ typedef struct {
   uint32_t color_mode, backdrop_rgb, foreground_rgb, flags;
 } StageUniform;
 _Static_assert(sizeof(StageUniform) == 32, "Stage uniform layout");
+
+/* Matches Frame in scene.wgsl and resolve.wgsl. */
+typedef struct {
+  _Alignas(16) float focus[4];
+  float camera[4], projection[4], viewport[4];
+  float key[4], environment[4], shadow_center[4], studio[4];
+  float head[4], head_forward[4], post[4];
+} FrameUniform;
+_Static_assert(sizeof(FrameUniform) == 176 && _Alignof(FrameUniform) == 16, "Frame uniform layout");
 
 typedef struct {
   WGPUTexture texture;
@@ -66,24 +70,14 @@ static void release_readback(Readback *readback) {
 }
 
 static double monotonic_seconds(void) {
-#ifdef _WIN32
-  LARGE_INTEGER counter, frequency;
-  QueryPerformanceCounter(&counter); QueryPerformanceFrequency(&frequency);
-  return (double)counter.QuadPart / (double)frequency.QuadPart;
-#else
   struct timespec time;
   clock_gettime(CLOCK_MONOTONIC, &time);
   return (double)time.tv_sec + (double)time.tv_nsec / 1e9;
-#endif
 }
 
 static void yield_readback(void) {
-#ifdef _WIN32
-  SwitchToThread();
-#else
   struct timespec delay = {0, 50000};
   nanosleep(&delay, NULL);
-#endif
 }
 
 #define VERTEX_STRIDE 48
@@ -136,9 +130,6 @@ struct Renderer {
   WGPULimits limits;
   size_t staging_size, glyph_bytes;
   Readback *readback;
-#ifdef _WIN32
-  HANDLE readback_timer;
-#endif
   float anisotropy;
   unsigned char *tex_encoded;
   size_t tex_encoded_cap;
@@ -369,9 +360,6 @@ API void avatar_gpu_destroy(Renderer *r) {
   if (!r->device) r->device = r->lifecycle.requested_device;
   r->lifecycle.requested_device = NULL;
   avatar_gpu_cancel_cells(r);
-#ifdef _WIN32
-  if(r->readback_timer) CloseHandle(r->readback_timer);
-#endif
   clear_targets(r);
   for (int i = 0; r->materials && i < r->material_count; i++) {
     DROP(BindGroup, r->materials[i].group);
@@ -586,7 +574,7 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
   WGPUBindGroupLayoutEntry frame = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
   frame.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
   frame.buffer.type = WGPUBufferBindingType_Uniform;
-  frame.buffer.minBindingSize = 192;
+  frame.buffer.minBindingSize = sizeof(FrameUniform);
   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
   desc.entryCount = 1; desc.entries = &frame;
   WGPUBindGroupLayout groups[3];
@@ -702,7 +690,7 @@ static WGPUPipelineLayout compute_layout(Renderer *r, const uint32_t *bindings, 
         binding == 2 ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
       if (binding == 3) entries[i].buffer.minBindingSize = sizeof(StageUniform);
       if (binding == 13) entries[i].buffer.minBindingSize = 16;
-      if (binding == 11) entries[i].buffer.minBindingSize = 192;
+      if (binding == 11) entries[i].buffer.minBindingSize = sizeof(FrameUniform);
     }
   }
   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
@@ -832,9 +820,8 @@ static int choose_device(Renderer *r, const char *selector, const char *wsl_name
   return fail(r, message);
 }
 
-API Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset_count, int textures,
-                                int materials, const char *selection,
-                                char *error, int capacity) {
+API Renderer *avatar_gpu_create_from_assets_v2(const AvatarAsset *assets, int asset_count,
+    int textures, int materials, const char *selection, char *error, int capacity) {
   if (!error || capacity < 1) return NULL;
   Renderer *r = calloc(1, sizeof(*r));
   if (!r) {
@@ -903,12 +890,10 @@ API Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset
       extras.backends = WGPUInstanceBackend_Vulkan;
     else if (!strcmp(backend, "gl"))
       extras.backends = WGPUInstanceBackend_GL;
-    else if (!strcmp(backend, "dx12"))
-      extras.backends = WGPUInstanceBackend_DX12;
     else if (!strcmp(backend, "metal"))
       extras.backends = WGPUInstanceBackend_Metal;
     else {
-      fail(r, "GALATEA_GPU_BACKEND must be auto, vulkan, gl, dx12, or metal.");
+      fail(r, "GALATEA_GPU_BACKEND must be auto, vulkan, gl, or metal.");
       goto failed;
     }
   }
@@ -1000,7 +985,7 @@ API Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset
   DROP(ShaderModule,module);
   if (atomic_load(&r->lifecycle.failed)) goto failed;
   r->uniform =
-      buffer(r, 192, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
+      buffer(r, sizeof(FrameUniform), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   r->options =
       buffer(r, sizeof(StageUniform), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   for (int i = 0; i < 2 * BLOOM_LEVELS; i++)
@@ -1012,7 +997,7 @@ API Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset
   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
   entry.binding = 0;
   entry.buffer = r->uniform;
-  entry.size = 192;
+  entry.size = sizeof(FrameUniform);
   WGPUBindGroupLayout layout =
       wgpuRenderPipelineGetBindGroupLayout(r->scene, 0);
   r->scene_group = bind(r, layout, &entry, 1);
@@ -1437,8 +1422,7 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   if (index < 0 || index >= r->material_count || first < 0 || count < 0 ||
       first > r->index_count - count || tex < -1 || tex >= r->texture_count)
     return fail(r, "Invalid material range.");
-  if (index<0 || index>=r->material_count ||
-      sphere< -1 || sphere>=r->texture_count || toon< -1 || toon>=r->texture_count || mode<0 || mode>2)
+  if (sphere< -1 || sphere>=r->texture_count || toon< -1 || toon>=r->texture_count || mode<0 || mode>2)
     return fail(r,"Invalid PMX material or texture reference.");
   for (int i=0;i<7;i++)
     if (!isfinite(values[i]) || values[i]<0 || (i!=3 && values[i]>1))
@@ -1450,7 +1434,7 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   if (desc->profiled) {
     values = desc->pbr;
     for(int i=0;i<8;i++)
-      if(!isfinite(values[i]) || values[i]<0 || values[i]>(i==4?4.f:1.f))
+      if(i!=4 && (!isfinite(values[i]) || values[i]<0 || values[i]>1.f))
         return fail(r,"Studio material values are outside their supported range.");
     if(values[0]<.08f || values[6]!=1.f || values[7]!=0.f)
       return fail(r,"Studio material requires roughness >= 0.08, enabled one, and reserved zero.");
@@ -1492,7 +1476,6 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   data[3] = diffuse[3];
   data[4] = (float)index;
   data[7] = 1.f;    /* default selfShadow = 1.0 */
-  data[9] = 0.55f;  /* default unprofiled Studio outlineTint = 0.55 */
   data[12] = 1.f;
   data[60] = 1.f; data[61] = 1.f; data[62] = 1.f; data[63] = diffuse[3];
   memcpy(m->data, data, sizeof(data));
@@ -1505,7 +1488,7 @@ API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *de
   m->data[25] = sphere < 0 ? 0 : (float)mode;
   m->data[26] = toon >= 0 ? 1 : 0;
   memcpy(m->data+8, surface, 8*sizeof(float));
-  m->data[9] = 0.55f;
+  m->data[9] = 0.55f; /* default unprofiled Studio outlineTint */
   m->data[24] = surface[1];
   if (desc->profiled) {
     memcpy(m->data+28, desc->pbr, 8*sizeof(float));
@@ -1801,7 +1784,7 @@ static WGPUBindGroup bind_compute(Renderer *r, WGPUComputePipeline pipeline, con
     case 7: entries[i].textureView = bloom_result(r); break;
     case 8: entries[i].sampler = r->linear_clamp; break;
     case 10: entries[i].textureView = r->geometry.view; break;
-    case 11: entries[i].buffer = r->uniform; entries[i].size = 192; break;
+    case 11: entries[i].buffer = r->uniform; entries[i].size = sizeof(FrameUniform); break;
     case 12: entries[i].buffer = r->resolved_high; entries[i].size = target * 8; break;
     case 13: entries[i].buffer = params; entries[i].size = 16; break;
     }
@@ -1949,7 +1932,6 @@ typedef struct AvatarFrameDescriptor {
   float yaw;
   float pitch;
   float pixel_aspect;
-  float floor_anchor[2];
   float zoom;
   float far_plane;
   float model_height;
@@ -1958,20 +1940,19 @@ typedef struct AvatarFrameDescriptor {
   float head_radius;
   float head_forward[3];
 } AvatarFrameDescriptor;
-_Static_assert(sizeof(AvatarFrameDescriptor) == 80, "Avatar frame descriptor size");
+_Static_assert(sizeof(AvatarFrameDescriptor) == 72, "Avatar frame descriptor size");
 _Static_assert(offsetof(AvatarFrameDescriptor, target) == 0, "Target offset");
 _Static_assert(offsetof(AvatarFrameDescriptor, distance) == 12, "Distance offset");
 _Static_assert(offsetof(AvatarFrameDescriptor, yaw) == 16, "Yaw offset");
 _Static_assert(offsetof(AvatarFrameDescriptor, pitch) == 20, "Pitch offset");
 _Static_assert(offsetof(AvatarFrameDescriptor, pixel_aspect) == 24, "PixelAspect offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, floor_anchor) == 28, "FloorAnchor offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, zoom) == 36, "Zoom offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, far_plane) == 40, "FarPlane offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, model_height) == 44, "ModelHeight offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, shadow_scale) == 48, "ShadowScale offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, head_position) == 52, "HeadPosition offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, head_radius) == 64, "HeadRadius offset");
-_Static_assert(offsetof(AvatarFrameDescriptor, head_forward) == 68, "HeadForward offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, zoom) == 28, "Zoom offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, far_plane) == 32, "FarPlane offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, model_height) == 36, "ModelHeight offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, shadow_scale) == 40, "ShadowScale offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_position) == 44, "HeadPosition offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_radius) == 56, "HeadRadius offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_forward) == 60, "HeadForward offset");
 
 /* Compute texel-snapped adaptive shadow sphere for portrait/close-up framing. */
 static void compute_shadow_volume(const Renderer *r, const AvatarFrameDescriptor *descriptor, float out_volume[4]) {
@@ -2018,34 +1999,28 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
   if (resized <= 0) return resized;
   /* Scene passes run on the supersampled target; downsampling restores the 8x16 grid. */
   int width = r->target_width, height = r->target_height;
-  float frame[48] = {0};
-  memcpy(frame, descriptor->target, sizeof(descriptor->target));
-  frame[4] = cosf(descriptor->yaw); frame[5] = sinf(descriptor->yaw);
-  frame[6] = cosf(descriptor->pitch); frame[7] = sinf(descriptor->pitch);
-  frame[8] = descriptor->distance;
-  frame[9] = 3.14f * (float)height / ((float)width * descriptor->pixel_aspect);
-  frame[10] = descriptor->far_plane;
-  frame[11] = descriptor->model_height; /* modelHeight */
-  frame[12] = (float)width; frame[13] = (float)height;
-  frame[14] = descriptor->pixel_aspect; frame[15] = descriptor->zoom;
-  /* The floor-shadow anchor arrives in grid pixels; targets are supersampled. */
-  frame[16] = descriptor->floor_anchor[0] * (float)r->scale; frame[17] = descriptor->floor_anchor[1] * (float)r->scale; frame[18] = 0.f;
-  memcpy(frame + 20, r->lighting, 8 * sizeof(float));
-  compute_shadow_volume(r, descriptor, frame + 28);
-  frame[32] = 1.f;
-  frame[33] = r->lighting[12];
-  frame[34] = r->lighting[13];
-  frame[35] = 0.f;
-  memcpy(frame + 36, descriptor->head_position, sizeof(descriptor->head_position));
-  frame[39] = descriptor->head_radius;
-  memcpy(frame + 40, descriptor->head_forward, sizeof(descriptor->head_forward));
-  memcpy(frame + 44, r->post, 4 * sizeof(float));
+  FrameUniform frame = {
+    .camera = {cosf(descriptor->yaw), sinf(descriptor->yaw),
+               cosf(descriptor->pitch), sinf(descriptor->pitch)},
+    .projection = {descriptor->distance, 3.14f * (float)height / ((float)width * descriptor->pixel_aspect),
+                   descriptor->far_plane, descriptor->model_height},
+    .viewport = {(float)width, (float)height, descriptor->pixel_aspect, descriptor->zoom},
+    .studio = {1.f, r->lighting[12], r->lighting[13], 0.f},
+  };
+  memcpy(frame.focus, descriptor->target, sizeof(descriptor->target));
+  memcpy(frame.key, r->lighting, sizeof(frame.key));
+  memcpy(frame.environment, r->lighting + 4, sizeof(frame.environment));
+  compute_shadow_volume(r, descriptor, frame.shadow_center);
+  memcpy(frame.head, descriptor->head_position, sizeof(descriptor->head_position));
+  frame.head[3] = descriptor->head_radius;
+  memcpy(frame.head_forward, descriptor->head_forward, sizeof(descriptor->head_forward));
+  memcpy(frame.post, r->post, sizeof(frame.post));
   StageUniform options = {(uint32_t)grid_width / 8, (uint32_t)grid_height / 16,
                          (uint32_t)!r->history, r->mode, r->color_mode, r->backdrop_rgb,
                          r->foreground_rgb, (uint32_t)r->software_adapter};
   if (!r->skinning_group || !r->pose_ready)
     return fail(r,"A complete pose is required before rendering.");
-  wgpuQueueWriteBuffer(r->queue, r->uniform, 0, frame, sizeof(frame));
+  wgpuQueueWriteBuffer(r->queue, r->uniform, 0, &frame, sizeof(frame));
   wgpuQueueWriteBuffer(r->queue, r->options, 0, &options, sizeof(options));
   int bloom_active = r->post[1] > 0.f;
 
@@ -2313,38 +2288,23 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
   return r->readback != NULL && !atomic_load(&r->lifecycle.failed);
 }
 
-API int avatar_gpu_poll_cells(Renderer *r) {
+static int poll_cells(Renderer *r) {
   if (!r->readback) { fail(r, "No readback is pending."); return -1; }
   return poll_readback(r, r->readback);
 }
 
 API int avatar_gpu_wait_cells(Renderer *r) {
-  int state=avatar_gpu_poll_cells(r);
+  int state=poll_cells(r);
   if(state!=0) return state;
   double deadline=monotonic_seconds()+0.002;
   unsigned delay_us=25;
-  while((state=avatar_gpu_poll_cells(r))==0) {
+  while((state=poll_cells(r))==0) {
     double remaining=deadline-monotonic_seconds();
     if(remaining<=0.) break;
     unsigned sleep_us=(unsigned)fmin(delay_us,remaining*1e6);
     if(!sleep_us) break;
-#ifdef _WIN32
-    if(!r->readback_timer) {
-      r->readback_timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_MODIFY_STATE|SYNCHRONIZE);
-      if(!r->readback_timer)
-        r->readback_timer=CreateWaitableTimerExW(NULL,NULL,0,TIMER_MODIFY_STATE|SYNCHRONIZE);
-      if(!r->readback_timer) { fail(r,"Cannot create GPU readback timer.");return -1; }
-    }
-    LARGE_INTEGER due;due.QuadPart=-(LONGLONG)sleep_us*10;
-    if(!SetWaitableTimer(r->readback_timer,&due,0,NULL,NULL,FALSE) ||
-       WaitForSingleObject(r->readback_timer,1)==WAIT_FAILED) {
-      fail(r,"GPU readback timer failed.");return -1;
-    }
-#else
     struct timespec delay={0,(long)sleep_us*1000};
     nanosleep(&delay,NULL);
-#endif
     if(delay_us<200) delay_us*=2;
   }
   return state;
@@ -2383,11 +2343,9 @@ API int avatar_gpu_collect_capture(Renderer *r, uint32_t *out, size_t bytes,
   return collect(r, out, bytes, samples, sample_bytes);
 }
 
-API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
-                                int rows, const AvatarFrameDescriptor *descriptor) {
+API int avatar_gpu_submit_cells(Renderer *r, int columns, int rows, const AvatarFrameDescriptor *descriptor) {
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024)
     return fail(r, "Invalid terminal grid dimensions.");
-  if (vertices) return fail(r, "CPU vertex uploads are unsupported.");
   return submit(r, columns * 8, rows * 16, 2, 0, 0, descriptor, 0);
 }
 

@@ -19,16 +19,16 @@ open Galatea.App.Transport
 
 /// A stored model turn reads as `reply`, the event these tests wait for.
 let private kind (item: JsonElement) =
-    match ClientJson.assistantReply item with
+    match TestJson.assistantReply item with
     | Some _ -> "reply"
     | None when
         TestJson.operation item = "session.message"
-        && ClientJson.text "type" item = "event"
+        && TestJson.fieldText "type" item = "event"
         ->
         "stored-message"
     | None -> TestJson.operation item
 
-let private requestId = ClientJson.notificationId
+let private requestId = TestJson.notificationId
 
 let private connect directory =
     Fixtures.connectSocket (Fixtures.sharedSocketPath directory) CancellationToken.None
@@ -2030,13 +2030,13 @@ let tests =
                                                                     "page"
 
                                                         Expect.isTrue
-                                                            (ClientJson.array "messages" anchored
+                                                            (TestJson.fieldArray "messages" anchored
                                                              |> List.exists (fun item ->
-                                                                 ClientJson.text "id" item = firstInput))
+                                                                 TestJson.fieldText "id" item = firstInput))
                                                             "byte trimming keeps the requested jump target visible"
 
                                                         Expect.equal
-                                                            (ClientJson.text "cursor" anchored)
+                                                            (TestJson.fieldText "cursor" anchored)
                                                             ""
                                                             "the anchored page reaches the oldest record"
 

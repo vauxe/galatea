@@ -170,9 +170,6 @@ type internal SessionCoordinator(publish: Event -> unit) =
     let pending = ResizeArray<unit -> unit>()
     let lifecyclePending = ResizeArray<unit -> unit>()
 
-    let newSignal () =
-        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
     let emptySession =
         {
             instructions = None
@@ -251,10 +248,44 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     let startStep = { cancellation = None; rerun = false }
 
+    let tryStart id rerun =
+        let state = live id
+
+        match state.lifecycle, state.step with
+        | Some _, _ -> false
+        | None, Some step ->
+            if rerun then
+                replace
+                    id
+                    { state with
+                        step = Some { step with rerun = true }
+                    }
+
+            false
+        | None, None ->
+            replace id { state with step = Some startStep }
+            true
+
     let interruptStep state =
         { state with
             step = state.step |> Option.map (fun step -> { step with rerun = false })
             stopBlocks = 0
+        }
+
+    let clientTurn state =
+        match state.activeTurn with
+        | Some(ActiveTurn.Client turn) -> Some turn
+        | _ -> None
+
+    let clearProgress state =
+        { state with
+            instructions = None
+            observation = None
+            observationTicket = None
+            context = ContextView.Full None
+            stopBlocks = 0
+            turnSteps = 0
+            toolFailures = 0
         }
 
     let forSessions project =
@@ -262,12 +293,8 @@ type internal SessionCoordinator(publish: Event -> unit) =
         |> Seq.choose (fun (KeyValue(id, state)) -> project id state)
         |> Seq.toArray
 
-    let mutable checkoutReservations = 0
     let mutable budgetRevision = 0L
     let charges = Dictionary<SessionId, RootCharges>()
-
-    let chargeSignal () =
-        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let dispatchAfter (mutex: Lock) (queue: ResizeArray<unit -> unit>) action =
         let outcome, queued =
@@ -357,28 +384,6 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member _.Owner = owner
 
-    member this.ReserveCheckout(store: Store, limit) =
-        this.Run(fun () ->
-            if store.ActiveWorktreeCount() + checkoutReservations >= limit then
-                Error(StoreWorktrees.activeLimitError limit)
-            else
-                checkoutReservations <- checkoutReservations + 1
-                let mutable reserved = true
-
-                let release () =
-                    if reserved then
-                        reserved <- false
-                        checkoutReservations <- checkoutReservations - 1
-
-                let register (tree, now) =
-                    this.Run(fun () ->
-                        if not reserved then
-                            Error "The worktree checkout slot has already been released."
-                        else
-                            store.ReserveWorktree(tree, now) |> Result.map release)
-
-                Ok(new WorktreeCheckout(register, fun () -> this.Run release)))
-
     member _.BudgetChanged(root) =
         owner.Settle(fun () ->
             budgetRevision <- budgetRevision + 1L
@@ -387,7 +392,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | true, entry ->
                 charges[root] <-
                     { entry with
-                        released = chargeSignal ()
+                        released = TaskSignal.create ()
                     }
 
                 entry.released.SetResult()
@@ -421,7 +426,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
                                         else
                                             {
                                                 active = 1
-                                                released = chargeSignal ()
+                                                released = TaskSignal.create ()
                                             }
 
                                     let mutable released = 0
@@ -478,7 +483,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
 
     member this.Track(id, running: Task, ?taskId: TaskId) =
-        let drained = newSignal ()
+        let drained = TaskSignal.create<unit>()
 
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
@@ -593,21 +598,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
             |> Seq.exists (fun state -> not (idle state) || not state.workers.IsEmpty || state.activeTurn.IsSome))
 
     member _.TryStart(id, rerun) =
-        owner.ReadOrChange(fun () ->
-            let state = live id
-
-            if state.lifecycle.IsSome then
-                false
-            else
-                match state.step with
-                | Some step ->
-                    if rerun then
-                        changeStep id (fun _ -> Some { step with rerun = true })
-
-                    false
-                | None ->
-                    changeStep id (fun _ -> Some startStep)
-                    true)
+        owner.ReadOrChange(fun () -> tryStart id rerun)
 
     member _.EndStep(id, open_, more) =
         owner.Settle(fun () ->
@@ -636,6 +627,20 @@ type internal SessionCoordinator(publish: Event -> unit) =
 
     member _.InterruptStep(id) =
         owner.Settle(fun () -> edit id interruptStep)
+
+    member _.StopClosed(id) =
+        owner.Settle(fun () ->
+            let state = live id
+            let released = if state.step.IsNone then clientTurn state else None
+            let activeTurn = if released.IsSome then None else state.activeTurn
+
+            replace
+                id
+                { interruptStep state with
+                    activeTurn = activeTurn
+                }
+
+            state.step |> Option.bind _.cancellation, released)
 
     member _.BeginInterrupt(id, receipt) =
         owner.Settle(fun () ->
@@ -766,10 +771,7 @@ type internal SessionCoordinator(publish: Event -> unit) =
         owner.Settle(fun () -> editTask id (fun task -> { task with prompt = None }))
 
     member _.HasClientTurn(id) =
-        owner.ReadOrChange(fun () ->
-            match (live id).activeTurn with
-            | Some(ActiveTurn.Client _) -> true
-            | _ -> false)
+        owner.ReadOrChange(fun () -> (live id |> clientTurn).IsSome)
 
     member _.StartClientTurn(id, receipt) =
         owner.ReadOrChange(fun () ->
@@ -777,15 +779,17 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 { state with
                     activeTurn = Some(ActiveTurn.Client { receipt = receipt; interrupt = None })
                     stopBlocks = 0
-                }))
+                })
+
+            tryStart id true |> ignore)
 
     member _.ReleaseClientTurn(id) =
         owner.Settle(fun () ->
-            match (live id).activeTurn with
-            | Some(ActiveTurn.Client turn) ->
+            live id
+            |> clientTurn
+            |> Option.map (fun turn ->
                 edit id (fun state -> { state with activeTurn = None })
-                Some turn
-            | _ -> None)
+                turn))
 
     member _.HasTurn(id) =
         owner.ReadOrChange(fun () -> (live id).activeTurn.IsSome)
@@ -796,12 +800,30 @@ type internal SessionCoordinator(publish: Event -> unit) =
             | Some(ActiveTurn.Group turn) -> Some turn
             | _ -> None)
 
-    member _.SetGroupTurn(id, turn) =
+    member _.StartGroupTurn(id, wake) =
         owner.ReadOrChange(fun () ->
             edit id (fun state ->
                 { state with
-                    activeTurn = Some(ActiveTurn.Group turn)
+                    activeTurn =
+                        Some(
+                            ActiveTurn.Group
+                                {
+                                    wake = wake
+                                    post = GroupTurnPost.Unposted
+                                }
+                        )
+                    preferOrdinary = true
                 }))
+
+    member _.SetGroupPost(id, post, ?group) =
+        owner.ReadOrChange(fun () ->
+            edit id (fun state ->
+                match state.activeTurn with
+                | Some(ActiveTurn.Group turn) when group |> Option.forall ((=) turn.wake.groupId) ->
+                    { state with
+                        activeTurn = Some(ActiveTurn.Group { turn with post = post })
+                    }
+                | _ -> state))
 
     member _.ReleaseGroupTurn(id) =
         owner.Settle(fun () ->
@@ -917,17 +939,28 @@ type internal SessionCoordinator(publish: Event -> unit) =
                 }))
 
     member _.ClearSessionProgress(id) =
+        owner.Settle(fun () -> edit id clearProgress)
+
+    member _.ClearClosed(ids) =
         owner.Settle(fun () ->
-            edit id (fun state ->
-                { state with
-                    instructions = None
-                    observation = None
-                    observationTicket = None
-                    context = ContextView.Full None
-                    stopBlocks = 0
-                    turnSteps = 0
-                    toolFailures = 0
-                }))
+            for id in ids do
+                let state = live id
+
+                let activeTurn =
+                    match state.activeTurn with
+                    | Some(ActiveTurn.Group _) -> None
+                    | other -> other
+
+                replace
+                    id
+                    { clearProgress state with
+                        activeTurn = activeTurn
+                        preferOrdinary = false
+                        suspension = None
+                    }
+
+                state.suspension
+                |> Option.iter (fun turn -> turn.settled.TrySetResult() |> ignore))
 
     member _.Instructions(id, key) =
         owner.ReadOrChange(fun () ->

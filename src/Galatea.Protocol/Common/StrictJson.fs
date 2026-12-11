@@ -105,6 +105,17 @@ module StrictJson =
         else
             Ok found
 
+    let internal tryProperty name (root: JsonElement) =
+        if root.ValueKind = JsonValueKind.Object then
+            match uniqueProperty name root with
+            | Ok(ValueSome value) -> Some value
+            | _ -> None
+        else
+            None
+
+    let internal tryTextProperty name root =
+        tryProperty name root |> Option.bind text
+
     let internal trySingle (element: JsonElement) =
         if element.ValueKind = JsonValueKind.Number then
             match element.TryGetSingle() with

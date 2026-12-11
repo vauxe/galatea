@@ -350,11 +350,10 @@ module internal GroupEditor =
                          + warning)
 
                 yield
-                    buttons
-                        [
-                            renderButton frame "detail:cancel-delete" "Cancel" (renderClose frame)
-                            command frame "detail:confirm-delete" "Delete group" GroupAction.Save
-                        ]
+                    PanelControls.confirmationButtons
+                        (buttonKey frame.panel)
+                        ("detail:cancel-delete", "Cancel", renderClose frame)
+                        ("detail:confirm-delete", "Delete group", fun () -> dispatch frame GroupAction.Save)
             }
 
     let presentation frame detail =

@@ -131,100 +131,9 @@ type internal SessionStaging(sessions: string) =
         member _.Dispose() =
             owned |> Option.iter (fun folder -> Directory.Delete(folder, true))
 
-/// Shared persistent storage for Sessions, messages, and tasks.
-type Store
-    private
-    (
-        directory: string,
-        writeConnection: SqliteConnection,
-        readConnection: SqliteConnection,
-        observationConnection: SqliteConnection,
-        held: Microsoft.Win32.SafeHandles.SafeFileHandle,
-        cancellation: CancellationToken
-    ) =
-    let writeGate = Lock()
-    let cleanupGate = Lock()
-    let readGate = Lock()
-    let observationGate = Lock()
-    let historyGate = Lock()
-    let historyShutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
-    let mutable historyClosed = false
-    let historyAdmissions = new CountdownEvent(1)
-    let historySlots = new SemaphoreSlim(2, 2)
-    let mutable activeHistoryQueries = 0
-    let mutable queuedHistoryReaders = 0
-
-    static let connect directory mode =
-        new SqliteConnection(
-            SqliteConnectionStringBuilder(
-                DataSource = Path.Combine(directory, "galatea.sqlite"),
-                Mode = mode,
-                Pooling = false,
-                DefaultTimeout = 10
-            )
-                .ToString()
-        )
-
-    static let initializeConnection (connection: SqliteConnection) =
-        connection.CreateCollation(
-            "listing_ordinal",
-            Comparison<string>(fun left right -> String.CompareOrdinal(left, right))
-        )
-
-        connection.CreateFunction(
-            "workspace_overlaps",
-            Func<string | null, string, bool>(fun directory path ->
-                match directory with
-                | Null -> false
-                | NonNull directory -> StoreWorktrees.overlaps directory path),
-            true
-        )
-
-        let contains (needle: string) =
-            function
-            | Null -> false
-            | NonNull(text: string) -> text.Contains(needle, StringComparison.OrdinalIgnoreCase)
-
-        connection.CreateFunction(
-            "listing_contains",
-            Func<string | null, string, bool>(fun value needle -> contains needle value),
-            true
-        )
-
-        connection.CreateFunction(
-            "listing_search",
-            Func<string, string, string | null, string | null, string | null, string, bool>
-                (fun needle id title selector directory preview ->
-                    id.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                    || contains needle title
-                    || contains needle selector
-                    || contains needle directory
-                    || (StoreJson.readParts preview |> Part.previewText)
-                        .Contains(needle, StringComparison.OrdinalIgnoreCase)),
-            true
-        )
-
-    static let openReader directory =
-        let connection = connect directory SqliteOpenMode.ReadOnly
-
-        try
-            connection.Open()
-            initializeConnection connection
-            use pragmas = connection.CreateCommand()
-
-            pragmas.CommandText <-
-                "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA query_only = ON;"
-
-            pragmas.ExecuteNonQuery() |> ignore
-            connection
-        with _ ->
-            connection.Dispose()
-            reraise ()
-
-    static let isEmptyDatabase transaction =
-        let found =
-            query transaction "PRAGMA user_version" [] (fun row -> row.GetInt64 0)
-            |> List.exactlyOne
+module internal StoreInspection =
+    let isEmptyDatabase transaction =
+        let found = readSchemaVersion transaction
 
         if found = 0L then
             if hasRow transaction "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1" [] then
@@ -239,7 +148,7 @@ type Store
                     $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
             )
 
-    static let tableColumns transaction =
+    let private tableColumns transaction =
         query
             transaction
             """SELECT t.name, t.type, t.strict, c.name, c.type, c.pk, c."notnull"
@@ -256,7 +165,7 @@ type Store
                 row.GetInt32 6)
         |> Set.ofList
 
-    static let schemaObjects transaction =
+    let private schemaObjects transaction =
         // Automatic UNIQUE and primary-key indexes have no DDL in sqlite_schema.
         query
             transaction
@@ -272,7 +181,7 @@ type Store
         |> List.map (fun (name, rows) -> name, List.map snd rows)
         |> Map.ofList
 
-    static let foreignKeys transaction =
+    let private foreignKeys transaction =
         query
             transaction
             """SELECT t.name, f."table", f.on_delete,
@@ -283,7 +192,7 @@ type Store
             (fun row -> row.GetString 0, row.GetString 1, row.GetString 2, row.GetString 3)
         |> Set.ofList
 
-    static let requiredSchema =
+    let private requiredSchema =
         lazy
             (use reference = new SqliteConnection("Data Source=:memory:;Pooling=False")
              reference.Open()
@@ -301,20 +210,7 @@ type Store
 
              tableColumns tx, indexes, foreignKeys tx)
 
-    static let deletedSessionDirectories transaction =
-        query
-            transaction
-            "SELECT c.id, s.id IS NOT NULL FROM session_cleanup c LEFT JOIN sessions s ON s.id=c.id ORDER BY c.id;"
-            []
-            (fun row ->
-                let id = row.GetString 0
-
-                if not (validSessionId id) || row.GetBoolean 1 then
-                    raise (InvalidDataException "Invalid queued Session directory cleanup.")
-
-                id)
-
-    static let validateExisting transaction =
+    let validateExisting transaction =
         let requiredColumns, indexes, requiredForeignKeys = requiredSchema.Value
         let objects = schemaObjects transaction
 
@@ -382,30 +278,12 @@ type Store
         if incompatible then
             raise (InvalidDataException "This store contains invalid Root Session lineage or Group membership.")
 
-    static let transact (connection: SqliteConnection) deferred shouldCommit (body: SqliteTransaction -> 'T) =
-        use transaction = connection.BeginTransaction(deferred = deferred)
-        let result = body transaction
-
-        if shouldCommit result then
-            transaction.Commit()
-
-        result
-
-    static let inspectDatabase source mode action =
-        use connection =
-            new SqliteConnection(
-                SqliteConnectionStringBuilder(DataSource = source, Mode = mode, Pooling = false).ToString()
-            )
-
-        connection.Open()
-        transact connection true (fun _ -> false) action
-
-    static let inspectImmutable database action =
+    let private inspectImmutable database action =
         let source = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
         inspectDatabase source SqliteOpenMode.ReadOnly action
 
     // SQLite may create shared memory or recover a journal even for inspection.
-    static let inspectPrivateCopy database sidecars action =
+    let private inspectPrivateCopy database sidecars action =
         let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
 
         try
@@ -419,106 +297,132 @@ type Store
         finally
             temporary.Delete true
 
-    static let preflight directory allowEmpty =
-        let database = Path.Combine(directory, "galatea.sqlite")
-
-        let validate tx =
-            if isEmptyDatabase tx then
-                if not allowEmpty then
-                    raise (InvalidDataException "An empty database is not a Galatea backup.")
-            else
-                validateExisting tx
-
-        let wal = File.Exists(database + "-wal")
-        let journal = File.Exists(database + "-journal")
-
-        if not (wal || journal) then
-            inspectImmutable database validate
-        elif
-            not journal
-            && File.Exists(database + "-shm")
-            && inspectImmutable database (fun tx ->
-                query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ])
-        then
-            // A live writer owns the WAL. Read its committed snapshot under SQLite locks.
-            inspectDatabase database SqliteOpenMode.ReadOnly validate
-        else
-            let sidecars =
-                [ "-wal"; "-journal" ]
-                |> Seq.filter (fun suffix -> File.Exists(database + suffix))
-
-            inspectPrivateCopy database sidecars validate
-
-    static let requireRegularFile path label =
+    let regularFileExists path =
         match pathStatus path with
-        | Some entry when int entry.mode &&& 0xf000 = 0x8000 -> ()
-        | Some _ -> raise (IOException $"Expected a regular {label} file without links.")
-        | None -> raise (FileNotFoundException $"Missing {label} file.")
-
-    static let checkMigrationSidecar database suffix =
-        match pathStatus (database + suffix) with
         | None -> false
         | Some entry when int entry.mode &&& 0xf000 = 0x8000 -> true
-        | Some _ -> raise (IOException $"Expected a regular galatea.sqlite{suffix} file without links.")
+        | Some _ -> raise (IOException $"Expected a regular {Path.GetFileName path} file without links.")
 
-    static let inspectReadOnlyLocked directory action =
+    let requireDatabase database =
+        if not (regularFileExists database) then
+            raise (FileNotFoundException "Missing galatea.sqlite file.")
+
+    type Source =
+        | Preflight
+        | Locked
+
+    let inspect directory source action =
         let database = Path.Combine(directory, "galatea.sqlite")
-        requireRegularFile database "galatea.sqlite"
+        let suffixes = [ "-wal"; "-journal" ]
 
-        let wal = checkMigrationSidecar database "-wal"
-        let journal = checkMigrationSidecar database "-journal"
+        let exists =
+            match source with
+            | Preflight -> fun suffix -> File.Exists(database + suffix)
+            | Locked ->
+                requireDatabase database
+                fun suffix -> regularFileExists (database + suffix)
 
-        if not (wal || journal) then
-            inspectImmutable database action
+        match List.filter exists suffixes with
+        | [] -> inspectImmutable database action
+        | [ "-wal" ] when
+            source = Preflight
+            && File.Exists(database + "-shm")
+            && inspectImmutable database readSchemaVersion = schemaVersion
+            ->
+            // A live writer owns the WAL. Read its committed snapshot under SQLite locks.
+            inspectDatabase database SqliteOpenMode.ReadOnly action
+        | sidecars ->
+            let copiedSidecars =
+                match source with
+                | Preflight -> Seq.filter exists suffixes
+                | Locked -> Seq.ofList sidecars
+
+            inspectPrivateCopy database copiedSidecars action
+
+    let validate emptyError tx =
+        if isEmptyDatabase tx then
+            emptyError |> Option.iter (fun message -> raise (InvalidDataException message))
         else
-            let sidecars =
-                [
-                    if wal then
-                        "-wal"
+            validateExisting tx
 
-                    if journal then
-                        "-journal"
-                ]
+/// Shared persistent storage for Sessions, messages, and tasks.
+type Store
+    private
+    (
+        directory: string,
+        writeConnection: SqliteConnection,
+        readConnection: SqliteConnection,
+        observationConnection: SqliteConnection,
+        held: Microsoft.Win32.SafeHandles.SafeFileHandle,
+        cancellation: CancellationToken
+    ) =
+    let writeGate = Lock()
+    let cleanupGate = Lock()
+    let readGate = Lock()
+    let observationGate = Lock()
+    let historyGate = Lock()
+    let historyShutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
+    let mutable historyClosed = false
+    let historyAdmissions = new CountdownEvent(1)
+    let historySlots = new SemaphoreSlim(2, 2)
+    let mutable activeHistoryQueries = 0
+    let mutable queuedHistoryReaders = 0
 
-            inspectPrivateCopy database sidecars action
+    static let initializeConnection (connection: SqliteConnection) =
+        connection.CreateCollation(
+            "listing_ordinal",
+            Comparison<string>(fun left right -> String.CompareOrdinal(left, right))
+        )
 
-    static let withExclusiveStoreLock directory dryRun action =
-        let fullDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath directory)
+        connection.CreateFunction(
+            "workspace_overlaps",
+            Func<string | null, string, bool>(fun directory path ->
+                match directory with
+                | Null -> false
+                | NonNull directory -> StoreWorktrees.overlaps directory path),
+            true
+        )
 
-        match pathStatus fullDirectory with
-        | None -> Error "There is no galatea.sqlite store to migrate."
-        | Some entry when int entry.mode &&& 0xf000 <> 0x4000 ->
-            Error "The store directory must be a regular directory without links."
-        | Some _ ->
-            if not (Galatea.HostPaths.hasDatabase fullDirectory) then
-                Error "There is no galatea.sqlite store to migrate."
-            else
-                requireRegularFile (Path.Combine(fullDirectory, "galatea.sqlite")) "galatea.sqlite"
+        let contains (needle: string) =
+            function
+            | Null -> false
+            | NonNull(text: string) -> text.Contains(needle, StringComparison.OrdinalIgnoreCase)
 
-                if dryRun then
-                    let flags = openFlags ()
-                    let fd = openat (-1, fullDirectory, flags.openDirectory ||| flags.noFollow)
+        connection.CreateFunction(
+            "listing_contains",
+            Func<string | null, string, bool>(fun value needle -> contains needle value),
+            true
+        )
 
-                    if fd < 0 then
-                        failIo "open store directory" (System.Runtime.InteropServices.Marshal.GetLastPInvokeError())
+        connection.CreateFunction(
+            "listing_search",
+            Func<string, string, string | null, string | null, string | null, string, bool>
+                (fun needle id title selector directory preview ->
+                    id.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    || contains needle title
+                    || contains needle selector
+                    || contains needle directory
+                    || (StoreJson.readParts preview |> Part.previewText)
+                        .Contains(needle, StringComparison.OrdinalIgnoreCase)),
+            true
+        )
 
-                    use root = new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint fd, true)
+    static let openReader directory =
+        let connection = connect directory SqliteOpenMode.ReadOnly
 
-                    withDescriptor root (fun dirFd ->
-                        use held = tryLock dirFd "store.lock" StoreLockMode.Exclusive |> Option.toObj
-                        let result = action fullDirectory
+        try
+            connection.Open()
+            initializeConnection connection
+            use pragmas = connection.CreateCommand()
 
-                        if isNull held then
-                            use appeared = tryOpenAt dirFd "store.lock" "store.lock" |> Option.toObj
+            pragmas.CommandText <-
+                "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA query_only = ON;"
 
-                            if not (isNull appeared) then
-                                raise (IOException "The store opened while inspecting it.")
-
-                        result)
-                else
-                    let lockPath = Path.Combine(fullDirectory, "store.lock")
-                    use _held = openLock lockPath StoreLockMode.Exclusive false
-                    action fullDirectory
+            pragmas.ExecuteNonQuery() |> ignore
+            connection
+        with _ ->
+            connection.Dispose()
+            reraise ()
 
     let readOn gate connection body =
         Galatea.Sync.withLock gate (fun () -> transact connection true (fun _ -> true) body)
@@ -612,20 +516,6 @@ type Store
         else
             Ok next
 
-    let borrowerError = "Cannot reclaim a worktree while an open Session mounts it."
-
-    let checkReclaimAccess tx excluded borrowerError (row: WorktreeRecord) =
-        if
-            row.ownerSession
-            |> Option.bind (sessionIn tx)
-            |> Option.exists (fun owner -> not owner.closed)
-        then
-            Error "Cannot reclaim a worktree while its owner Session is open."
-        elif StoreWorktrees.hasOpenWorktreeBorrowers tx row.id excluded then
-            Error borrowerError
-        else
-            Ok row
-
     let reviewMount tx (reader: Session) id =
         StoreWorktrees.get tx id
         |> Option.map (fun tree ->
@@ -706,12 +596,6 @@ type Store
 
     member internal _.WriteTransaction action = writeResult action
 
-    member _.GetWorktree(id: string) =
-        read (fun tx -> StoreWorktrees.get tx id)
-
-    member _.ListWorktrees() =
-        read (fun tx -> query tx (StoreWorktrees.select + " ORDER BY created_at,id") [] StoreWorktrees.read)
-
     member internal _.HasPendingChildWork(id) =
         read (fun tx ->
             hasQueuedIn tx id true
@@ -740,131 +624,6 @@ type Store
                         stored))
 
             parent, notice)
-
-    member _.WorktreePage(after: (int64 * string) option, take: int) =
-        read (fun tx ->
-            let where, parameters =
-                match after with
-                | Some(at, id) ->
-                    " WHERE updated_at < @at OR (updated_at = @at AND id > @id)", [ "@at", box at; "@id", box id ]
-                | None -> "", []
-
-            query
-                tx
-                (StoreWorktrees.select + where + " ORDER BY updated_at DESC,id LIMIT @take")
-                (("@take", box take) :: parameters)
-                StoreWorktrees.read)
-
-    member internal _.OwnedWorktrees(ids: SessionId list) =
-        let owners = ids |> List.map (fun (SessionId id) -> id)
-
-        read (fun tx ->
-            query
-                tx
-                (StoreWorktrees.select
-                 + " WHERE owner_session_id IN (SELECT value FROM json_each(@owners)) ORDER BY id")
-                [ "@owners", box (StoreJson.strings owners) ]
-                StoreWorktrees.read)
-
-    member _.ActiveWorktreeCount() = read StoreWorktrees.activeCount
-
-    member _.ReserveWorktree(wt: WorktreeRef, now) =
-        writeResult (fun tx ->
-            let overlaps =
-                hasRow
-                    tx
-                    """SELECT 1 FROM sessions WHERE closed=0 AND workspace_access='read_write'
-                       AND workspace_overlaps(workspace_path,@path) LIMIT 1"""
-                    [ "@path", box wt.path ]
-
-            if overlaps then
-                Error "A writable directory overlaps the managed worktree."
-            else
-                StoreWorktrees.register tx wt None now)
-
-    member _.ActivateWorktree(id, now) =
-        writeResult (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
-
-    member _.SealWorktree(id, diffSummary, now) =
-        writeResult (fun tx ->
-            match StoreWorktrees.get tx id with
-            | Some row when
-                row.state <> WorktreeState.ReclaimPending
-                && row.state <> WorktreeState.Reclaimed
-                ->
-                StoreWorktrees.change tx id row.state WorktreeState.Sealed diffSummary now
-            | _ -> Error "The worktree is unavailable for sealing.")
-
-    member _.TryBeginAutoReclaimWorktree(id, now) =
-        writeResult (fun tx ->
-            match StoreWorktrees.get tx id with
-            | Some row when
-                row.state = WorktreeState.Sealed
-                && (checkReclaimAccess tx Set.empty borrowerError row |> Result.isOk)
-                ->
-                StoreWorktrees.change tx id row.state WorktreeState.ReclaimPending None now
-                |> Result.map (fun () -> true)
-            | _ -> Ok false)
-
-    member internal _.WorktreeForApply(id, reclaim) =
-        read (fun tx ->
-            match StoreWorktrees.get tx id with
-            | Some row when row.state = WorktreeState.Sealed ->
-                if reclaim then
-                    checkReclaimAccess tx Set.empty borrowerError row
-                else
-                    Ok row
-            | _ -> Error "A sealed managed worktree is required.")
-
-    member internal _.BeginWorktreeReclaim(id, now, excludeSessions, borrowerError) =
-        writeResult (fun tx ->
-            match StoreWorktrees.get tx id with
-            | None -> Error "The worktree is unavailable."
-            | Some row when row.state = WorktreeState.Reclaimed -> Error "The worktree has already been reclaimed."
-            | Some row when
-                row.ownerSession.IsSome
-                && (row.state = WorktreeState.Creating || row.state = WorktreeState.Active)
-                ->
-                Error "Cannot reclaim an active worktree. Close its Session first."
-            | Some row ->
-                checkReclaimAccess tx excludeSessions borrowerError row
-                |> Result.bind (fun row ->
-                    StoreWorktrees.change tx id row.state WorktreeState.ReclaimPending None now
-                    |> Result.map (fun () -> row)))
-
-    member this.BeginWorktreeReclaim(id, now) =
-        this.BeginWorktreeReclaim(id, now, Set.empty, borrowerError)
-
-    member _.RestoreSealedWorktree(id: string, now: DateTimeOffset) =
-        writeResult (fun tx ->
-            match StoreWorktrees.get tx id with
-            | Some row ->
-                StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Sealed row.diffSummary now
-            | None -> Error "The worktree is unavailable.")
-
-    member _.MarkWorktreeReclaimed(id, now) =
-        writeResult (fun tx ->
-            StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Reclaimed None now)
-
-    member _.OpenWorktreeBorrowerCount(id) =
-        read (fun tx -> StoreWorktrees.openWorktreeBorrowerCount tx id)
-
-    member _.HasOpenWorktreeBorrowers(id, ?excludeSessions) =
-        read (fun tx -> StoreWorktrees.hasOpenWorktreeBorrowers tx id (defaultArg excludeSessions Set.empty))
-
-    member _.MarkUnclaimedWorktreeForReclaim(id, now) =
-        writeResult (fun tx ->
-            match StoreWorktrees.get tx id with
-            | Some wt when
-                wt.ownerSession.IsNone
-                && wt.state <> WorktreeState.Reclaimed
-                && not (StoreWorktrees.hasOpenWorktreeBorrowers tx id Set.empty)
-                ->
-                StoreWorktrees.change tx id wt.state WorktreeState.ReclaimPending None now
-            | _ -> Error "An unclaimed worktree with no open borrowers is required.")
-
-    member _.RemoveReclaimedWorktree(id) =
-        write (fun tx -> StoreWorktrees.removeUnowned tx id)
 
     member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
 
@@ -920,81 +679,12 @@ type Store
 
     member _.SessionDirectory(id) = sessionDirectory id
 
-    /// Reads deletion intents from a private backup snapshot. SQLite may replay its journal here.
-    static member internal DeletedSessionDirectories(directory: string) =
-        inspectDatabase (Path.Combine(directory, "galatea.sqlite")) SqliteOpenMode.ReadWrite (fun tx ->
-            if query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ] then
-                deletedSessionDirectories tx |> Set.ofList
-            else
-                Set.empty)
-
     /// Checks a copied database without initializing or upgrading it.
-    static member Validate(directory: string) = preflight directory false
-
-    /// Offline workspace path migration under the exclusive store lock.
-    /// Lets the caller prepare workspace files and roll them back if committing the plan fails.
-    static member internal MigrateWorkspace
-        (
-            directory: string,
-            oldDirectory: string,
-            newDirectory: string,
-            dryRun: bool,
-            migrateFiles: StoreMigrationPlan -> (unit -> Result<unit, string>) -> Result<'T, string>,
-            ?cwd: string
-        ) : Result<StoreMigrationPlan * 'T, string> =
-        try
-            let baseDir = defaultArg cwd (Directory.GetCurrentDirectory())
-
-            match StoreMigration.resolveDirectories baseDir oldDirectory newDirectory with
-            | Error reason -> Error reason
-            | Ok(resolvedOld, resolvedNew) ->
-                withExclusiveStoreLock directory dryRun (fun storeDir ->
-                    let planned =
-                        inspectReadOnlyLocked storeDir (fun tx ->
-                            if isEmptyDatabase tx then
-                                raise (InvalidDataException "An empty database cannot be migrated.")
-                            else
-                                validateExisting tx
-                                StoreMigration.plan tx resolvedOld resolvedNew)
-
-                    match planned with
-                    | Error reason -> Error reason
-                    | Ok plan ->
-                        if not dryRun && not plan.sessions.IsEmpty then
-                            checkMigrationSidecar (Path.Combine(storeDir, "galatea.sqlite")) "-shm"
-                            |> ignore
-
-                        let commit () =
-                            if dryRun || plan.sessions.IsEmpty then
-                                Ok()
-                            else
-                                checkMigrationSidecar (Path.Combine(storeDir, "galatea.sqlite")) "-shm"
-                                |> ignore
-
-                                use connection = connect storeDir SqliteOpenMode.ReadWrite
-                                connection.Open()
-                                use pragmas = connection.CreateCommand()
-
-                                pragmas.CommandText <-
-                                    "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
-
-                                pragmas.ExecuteNonQuery() |> ignore
-
-                                transact connection false Result.isOk (fun tx ->
-                                    if isEmptyDatabase tx then
-                                        raise (InvalidDataException "An empty database cannot be migrated.")
-
-                                    StoreMigration.apply tx plan)
-
-                        migrateFiles plan commit |> Result.map (fun files -> plan, files))
-        with
-        | :? InvalidDataException
-        | :? System.Text.Json.JsonException
-        | :? SqliteException
-        | :? UnauthorizedAccessException
-        | :? IOException
-        | :? ArgumentException
-        | :? NotSupportedException as failure -> Error failure.Message
+    static member Validate(directory: string) =
+        StoreInspection.inspect
+            directory
+            StoreInspection.Preflight
+            (StoreInspection.validate (Some "An empty database is not a Galatea backup."))
 
     /// Opens a store directory, creating it and its schema when absent.
     /// The store holds its directory lock until disposal.
@@ -1003,7 +693,7 @@ type Store
         cancellation.ThrowIfCancellationRequested()
 
         if Galatea.HostPaths.hasDatabase directory then
-            preflight directory true
+            StoreInspection.inspect directory StoreInspection.Preflight (StoreInspection.validate None)
 
         Directory.CreateDirectory directory |> ignore
 
@@ -1018,7 +708,7 @@ type Store
             initializeConnection writeConnection
 
             transact writeConnection false (fun _ -> true) (fun transaction ->
-                let empty = isEmptyDatabase transaction
+                let empty = StoreInspection.isEmptyDatabase transaction
 
                 if empty then
                     execute transaction (schema + $"PRAGMA user_version = %d{schemaVersion};") []
@@ -1027,7 +717,7 @@ type Store
                 execute transaction auxiliaryIndexes [] |> ignore
 
                 if not empty then
-                    validateExisting transaction)
+                    StoreInspection.validateExisting transaction)
 
             use pragmas = writeConnection.CreateCommand()
 

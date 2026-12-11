@@ -92,7 +92,7 @@ let private post stream reader id raw =
             let! line = receive reader stop.Token
             let item = parseJson line
 
-            if ClientJson.notificationId item = Some id then
+            if TestJson.notificationId item = Some id then
                 reply <- Some item
 
         return reply.Value

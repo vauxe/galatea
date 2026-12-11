@@ -5,13 +5,13 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private palette = TerminalTheme.createForBackground None
 
 let private keybar width state =
-    let buffer, tree = ClientConfigTestFixture.drawFrame palette width 40 ignore state
+    let buffer, tree = ClientTestFixture.drawFrame palette width 40 ignore state
     let scope = state.panel.Value.keyScope
     let bar = find (scope.key "keybar") tree
     Expect.equal bar.Bounds.Height 1 "the keybar takes one row"
@@ -211,7 +211,7 @@ let tests =
                     let tree = UiLayout.arrange terminal.View "" element bounds bounds
 
                     let buffer =
-                        ClientViewTestFixture.drawArranged
+                        ClientTestFixture.drawArranged
                             (TerminalTheme.theme palette)
                             terminal.View
                             ""
@@ -256,9 +256,9 @@ let tests =
             testCase "Backdrop dim renders its pending save in the keybar without adding rows"
             <| fun () ->
                 let editing =
-                    ClientConfigTestFixture.config ()
+                    ClientTestFixture.Config.config ()
                     |> apply (ClientAction.OpenSettingChoice FormField.BackdropDim)
-                    |> ClientConfigTestFixture.set FormField.BackdropDim "75"
+                    |> ClientTestFixture.setField FormField.BackdropDim "75"
 
                 let pending, effects =
                     act (panelGesture [ ClientAction.SubmitBackdropDim ] editing) editing
@@ -701,7 +701,7 @@ let tests =
                         ))
                         loading
 
-                let filtered = config |> set FormField.SettingsFilter "Configure provider"
+                let filtered = config |> setField FormField.SettingsFilter "Configure provider"
 
                 Expect.stringContains
                     (frame 110 40 ignore filtered |> fst)
@@ -727,7 +727,7 @@ let tests =
                 let config =
                     initial ()
                     |> openPanel PanelKind.Settings
-                    |> set FormField.SettingsFilter "model"
+                    |> setField FormField.SettingsFilter "model"
 
                 let configScroll = config.panel.Value.ControlKey "scroll"
                 let config = config |> withScroll configScroll 3
@@ -764,12 +764,12 @@ let tests =
                 let profiles =
                     initial ()
                     |> PanelRouter.openPanel (PanelPage.Profiles(ProfilesModel.Create [ "first" ]))
-                    |> set FormField.ProfileFilter "fir"
+                    |> setField FormField.ProfileFilter "fir"
 
                 let editor =
                     profiles
                     |> apply (ClientAction.Detail DetailAction.NewProfile)
-                    |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) "second"
+                    |> setField (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) "second"
 
                 let pending, effects =
                     editor |> act (panelGesture [ ClientAction.Detail DetailAction.Save ] editor)
@@ -1740,19 +1740,9 @@ let tests =
                 Expect.equal blocked.panel panel.panel "the panel retains its instance"
                 Expect.equal blocked.interaction.editors panel.interaction.editors "the draft stays covered"
 
-                let inputs: TerminalClientView.FrameInputs =
-                    {
-                        columns = 19
-                        lines = 5
-                        palette = TerminalTheme.createForBackground None
-                        terminalLink = None
-                        pulse = 0
-                        dispatch = ignore
-                        nextCompanionCharacter = None
-                        renderAvatar = None
-                    }
+                let inputs = frameInputs defaultPalette 19 5 ignore
 
-                let element = ClientPresentationFixture.renderView inputs blocked
+                let element = ClientTestFixture.renderView inputs blocked
 
                 let bounds =
                     { Rect.Empty with

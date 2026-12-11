@@ -2,7 +2,6 @@ namespace Galatea.Agent
 
 open System
 open System.Text
-open System.Text.Json
 
 module internal SessionQuery =
     let spec =
@@ -15,12 +14,14 @@ module internal SessionQuery =
         }
 
     let parse arguments =
-        let decode (root: JsonElement) =
-            if root.TryGetProperty("action") |> fst then
+        let decode root =
+            let fields = ToolArguments.fields root
+
+            if List.contains "action" fields then
                 Error """Use {"sql":"SELECT ..."} for session_query."""
-            elif root.EnumerateObject() |> Seq.exists (fun p -> not (p.NameEquals "sql")) then
+            elif List.exists (fun field -> field <> "sql") fields then
                 Error "session_query accepts only 'sql'."
-            elif root.EnumerateObject() |> Seq.length <> 1 then
+            elif fields <> [ "sql" ] then
                 Error "session_query requires exactly one 'sql' field."
             else
                 match ToolArguments.text root "sql" with

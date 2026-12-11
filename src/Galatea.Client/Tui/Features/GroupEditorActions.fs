@@ -73,11 +73,7 @@ module internal GroupEditorActions =
                     {
                         title = changed group.title title
                         archived = changed group.archived archived
-                        coordinator =
-                            match managing.coordinatorChange with
-                            | Change.Keep -> GroupCoordinatorChange.Keep
-                            | Change.Clear -> GroupCoordinatorChange.Clear
-                            | Change.Set id -> GroupCoordinatorChange.Set id
+                        coordinator = managing.coordinatorChange
                         additions = additions
                         members = Map.values managing.memberEdits |> Seq.toList
                     }

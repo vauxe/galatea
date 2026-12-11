@@ -7,7 +7,7 @@ open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open System.Collections.Generic
 open System.IO
 open Galatea.App
@@ -3446,7 +3446,7 @@ let private existingTests =
     ]
 
 
-open Galatea.App.ClientViewTestFixture
+open Galatea.App.ClientTestFixture.View
 
 let private presentationTests =
     testList
@@ -3488,7 +3488,7 @@ let private presentationTests =
 
 
 open Galatea.TestSupport
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private panelInteractionTests =
     testList

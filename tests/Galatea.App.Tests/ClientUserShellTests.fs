@@ -294,7 +294,7 @@ let tests =
                         (ClientEvent.Received(
                             HistoryResponseFixtures.notification
                                 "session"
-                                (request, JsonFixture.objectValue [ "entries", TestJson.element entries ])
+                                (request, TestJson.objectValue [ "entries", box entries ])
                         ))
                         loading
 

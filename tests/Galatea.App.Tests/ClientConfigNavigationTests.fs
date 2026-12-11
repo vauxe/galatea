@@ -12,8 +12,8 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
 
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientConfigTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.Config
 
 
 let private choice action (state: ClientSnapshot) =
@@ -83,7 +83,7 @@ let tests =
                                 detail (SettingsDetail.Provider None) state, "[Esc Back]", "↑↓ field"
                                 detail SettingsDetail.Instructions state, "[Esc Back]", "Enter newline"
                                 picker, "[Esc Back]", "Enter"
-                                set FormField.ModelFilter "echo" picker, "[Esc Clear filter]", "Enter"
+                                setField FormField.ModelFilter "echo" picker, "[Esc Clear filter]", "Enter"
                             ] do
                             let screen, _ = frame 110 40 ignore panel
 
@@ -163,16 +163,17 @@ let tests =
                         for label, expected in
                             [
                                 "Reasoning effort",
-                                ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette "medium")
-                                "Permission mode", ListValueTone.SecondaryAccent
-                                "Theme", ListValueTone.SecondaryAccent
-                                "Notifications", ListValueTone.SecondaryAccent
+                                ListRangeStyle.Value(TerminalTheme.reasoningEffortStyle palette "medium")
+                                "Permission mode", ListRangeStyle.SecondaryAccent
+                                "Theme", ListRangeStyle.SecondaryAccent
+                                "Notifications", ListRangeStyle.SecondaryAccent
                             ] do
                             let index = List.findIndex ((=) label) labels
-                            let column, tone = spec.ValueColumns[index] |> Option.get
+                            let column, length, tone = List.exactlyOne spec.StyledRanges[index]
                             let value = spec.Items[index][column..]
                             Expect.stringStarts value "‹ " "choice opens with a left marker"
                             Expect.isTrue (value.EndsWith " ›") "choice closes with a right marker"
+                            Expect.equal length value.Length "the range covers the full choice"
                             Expect.equal tone expected label
                     testCase "filter activation stays on the top rule and Escape clears before closing"
                     <| fun () ->
@@ -199,7 +200,7 @@ let tests =
 
                         Expect.equal (find listKey tree).Bounds.Y (find listKey baseline).Bounds.Y "list never shifts"
                         Expect.stringContains screen "[Esc Clear filter]" "active empty filter is visible"
-                        let filtered = set FormField.SettingsFilter "model" active
+                        let filtered = setField FormField.SettingsFilter "model" active
                         let screen, _ = frame 84 24 ignore filtered
 
                         let total =
@@ -242,7 +243,7 @@ let tests =
                         let state =
                             config ()
                             |> apply (ClientAction.FocusPanelFilter FormField.SettingsFilter)
-                            |> set FormField.SettingsFilter "backdrop"
+                            |> setField FormField.SettingsFilter "backdrop"
 
                         let actions = ResizeArray<ClientAction>()
                         let screen, tree = frame 24 24 actions.Add state
@@ -269,7 +270,7 @@ let tests =
                             expectHeading screen
                     testCase "returning to an empty filter still focuses SettingsFields"
                     <| fun () ->
-                        let state = config () |> set FormField.SettingsFilter "no rows match"
+                        let state = config () |> setField FormField.SettingsFilter "no rows match"
 
                         let returned =
                             state |> detail SettingsDetail.Instructions |> apply ClientAction.Escape
@@ -394,7 +395,10 @@ let tests =
                     testCase "General Model opens the same picker and restores the retained Config list"
                     <| fun () ->
                         let selected = (FormField.Session SettingField.Model).key
-                        let state = config () |> set FormField.SettingsFilter "model" |> select selected
+
+                        let state =
+                            config () |> setField FormField.SettingsFilter "model" |> select selected
+
                         let actions = ResizeArray<ClientAction>()
                         let _, tree = frame 110 40 actions.Add state
                         press "Enter" (find listKey tree)
@@ -414,8 +418,8 @@ let tests =
                             "query retained"
 
                         Expect.equal
-                            (ClientConfigTestFixture.settingsSelection returned.panel.Value)
-                            (ClientConfigTestFixture.settingsSelection state.panel.Value)
+                            (ClientTestFixture.Config.settingsSelection returned.panel.Value)
+                            (ClientTestFixture.Config.settingsSelection state.panel.Value)
                             "selection retained"
 
                         Expect.equal
@@ -454,7 +458,7 @@ let tests =
                                 state
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
                                 |> QueryResponseFixtures.configured settings
-                                |> set FormField.SettingsFilter "Token budget"
+                                |> setField FormField.SettingsFilter "Token budget"
 
                             let screen, _ = frame 84 24 ignore state
 
@@ -470,8 +474,8 @@ let tests =
                                 let index = spec.Items |> Seq.findIndex (fun row -> row.Contains "Token budget")
 
                                 Expect.equal
-                                    (spec.ValueColumns[index] |> Option.map snd)
-                                    (Some ListValueTone.Muted)
+                                    (spec.StyledRanges[index] |> List.map (fun (_, _, style) -> style))
+                                    [ ListRangeStyle.Muted ]
                                     "unavailable value is muted"
                     testCase "a closed child can visit its open root from the Token budget row"
                     <| fun () ->
@@ -492,7 +496,7 @@ let tests =
                             |> receive (ServerFrame.Event(HostEvent.Session root))
                             |> fst
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> set FormField.SettingsFilter "Token budget"
+                            |> setField FormField.SettingsFilter "Token budget"
                             |> select FormField.TokenBudget.key
 
                         let actions = ResizeArray<ClientAction>()
@@ -519,7 +523,7 @@ let tests =
 
                             let saved, effects =
                                 state
-                                |> set (field ConfigFieldId.TokenBudget) value
+                                |> setField (field ConfigFieldId.TokenBudget) value
                                 |> act (ClientAction.Detail DetailAction.Save)
 
                             Expect.contains
@@ -551,7 +555,7 @@ let tests =
                                 |> apply (ClientAction.OpenPanel PanelKind.Settings)
                                 |> QueryResponseFixtures.configured settings
                                 |> detail SettingsDetail.TokenBudget
-                                |> set (field ConfigFieldId.TokenBudget) value
+                                |> setField (field ConfigFieldId.TokenBudget) value
 
                             let refused, effects = act (ClientAction.Detail DetailAction.Save) state
                             Expect.isEmpty effects "invalid budget never sends"
@@ -917,7 +921,7 @@ let tests =
                         Expect.isFalse ((buffer.RowText y).Contains "Loading models") "the footer clears when settled"
 
                         let route key state =
-                            ClientPanelTestFixture.routeFocused key state
+                            ClientTestFixture.Panel.routeFocused key state
 
                         let unsupported, _ = route "Down" ready
                         let custom, _ = route "Down" unsupported
@@ -1065,7 +1069,7 @@ let tests =
 
                         Expect.equal again.availableModels.Count 2 "both catalogs retained"
                         Expect.isEmpty requests "revisiting a loaded provider is local"
-                        let filtered = set FormField.ModelFilter "LOCAL 405" again
+                        let filtered = setField FormField.ModelFilter "LOCAL 405" again
                         let screen, _ = frame 110 40 ignore filtered
                         Expect.stringContains screen "vendor/405" "filter matches display name"
                         Expect.isFalse (screen.Contains "vendor/404") "other models are hidden"
@@ -1601,7 +1605,7 @@ let tests =
                             |> apply (ClientAction.OpenSettingChoice field)
 
                         Expect.equal
-                            (ClientConfigTestFixture.choiceSelection picker.panel.Value)
+                            (ClientTestFixture.Config.choiceSelection picker.panel.Value)
                             (Some "auto")
                             "global Auto is the displayed choice"
 
@@ -1861,7 +1865,7 @@ let tests =
                                     }
 
                             let picker = openPicker state
-                            let editing, _ = ClientPanelTestFixture.routeFocused "Enter" picker
+                            let editing, _ = ClientTestFixture.Panel.routeFocused "Enter" picker
 
                             Expect.equal
                                 editing.panel.Value.settingField
@@ -1870,8 +1874,8 @@ let tests =
 
                             let selected, effects =
                                 editing
-                                |> set FormField.CustomModel "next"
-                                |> ClientPanelTestFixture.routeFocused "Enter"
+                                |> setField FormField.CustomModel "next"
+                                |> ClientTestFixture.Panel.routeFocused "Enter"
 
                             if active then
                                 let id, patch = binding effects
@@ -1917,7 +1921,7 @@ let tests =
                             let selected, effects =
                                 picker
                                 |> detail (SettingsDetail.Model false)
-                                |> set (field (ConfigFieldId.Model ModelField.Model)) "next"
+                                |> setField (field (ConfigFieldId.Model ModelField.Model)) "next"
                                 |> act (ClientAction.Detail DetailAction.Save)
 
                             Expect.isFalse
@@ -1985,7 +1989,7 @@ let tests =
                         Expect.isNone closed.panel.Value.settingField "custom entry closed"
 
                         let actions = ResizeArray<ClientAction>()
-                        let state = set FormField.CustomModel "custom-s" state
+                        let state = setField FormField.CustomModel "custom-s" state
                         let _, tree = frame 110 40 actions.Add state
                         press "Enter" (find (PanelKeys.entry PanelKind.ModelPicker FormField.CustomModel) tree)
 
@@ -2021,7 +2025,7 @@ let tests =
                         Expect.sequenceEqual initial.Items [ "Setup…"; "Model limits & advanced…" ] "unconfigured rows"
                         Expect.equal initial.Items[initial.Selected] "Setup…" "Setup is selected initially"
 
-                        let advanced, _ = ClientPanelTestFixture.routeFocused "Down" state
+                        let advanced, _ = ClientTestFixture.Panel.routeFocused "Down" state
                         let advancedList = modelList advanced
 
                         Expect.equal
@@ -2029,7 +2033,7 @@ let tests =
                             "Model limits & advanced…"
                             "Down selects advanced"
 
-                        let setup, _ = ClientPanelTestFixture.routeFocused "Up" advanced
+                        let setup, _ = ClientTestFixture.Panel.routeFocused "Up" advanced
                         let setupList = modelList setup
                         Expect.equal setupList.Items[setupList.Selected] "Setup…" "Up returns to Setup after redraw"
 

@@ -198,14 +198,7 @@ module internal HookRunner =
                     let exchange =
                         Task.WhenAll [| writing :> Task; output :> Task; launched.completion :> Task |]
 
-                    exchange.ContinueWith(
-                        (fun (finished: Task) -> finished.Exception |> ignore),
-                        CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted
-                        ||| TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default
-                    )
-                    |> ignore
+                    TaskSignal.observeFault exchange
 
                     do! exchange.WaitAsync deadline.Token
                     deadline.Token.ThrowIfCancellationRequested()

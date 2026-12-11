@@ -1298,7 +1298,7 @@ module internal ClientNotifications =
                 PanelRouter.reply pending apply next, []
             | Request.Sessions(_, query), true ->
                 let owner =
-                    Seq.append (Option.toList next.panel) (Seq.map fst next.coveredPanels)
+                    next.panels
                     |> Seq.tryFind (PanelRouter.matchesRequest pending)
                     |> Option.bind _.sessions
 

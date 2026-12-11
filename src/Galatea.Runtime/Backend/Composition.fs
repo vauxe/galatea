@@ -37,13 +37,6 @@ module internal Composition =
     let private sessionFiles directory (SessionId session) (FileRef file) =
         File.OpenRead(Path.Combine(Config.storeDirectory directory, "sessions", session, file)) :> Stream
 
-    let private imageExtension mediaType =
-        match mediaType with
-        | "image/jpeg" -> ".jpg"
-        | "image/gif" -> ".gif"
-        | "image/webp" -> ".webp"
-        | _ -> ".png"
-
     let private describeImage path (image: PreparedImage) =
         let size =
             if image.width = image.sourceWidth && image.height = image.sourceHeight then
@@ -57,7 +50,9 @@ module internal Composition =
         bytes
         |> ImagePreparation.tryPrepareHigh
         |> Result.map (fun image ->
-            let name = Path.GetFileNameWithoutExtension path + imageExtension image.mediaType
+            let fallback = if image.mediaType = "image/gif" then ".gif" else ".png"
+            let extension = ImagePreparation.extension fallback image.mediaType
+            let name = Path.GetFileNameWithoutExtension path + extension
 
             let saved = context.save name image.bytes
             [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
@@ -65,21 +60,9 @@ module internal Composition =
     let readFile =
         FileTools.read BackendContent.maximumImageBytes ContentMedia.detect readImage
 
-    let private unconfigured _ : ModelAdapter =
+    let private refusedModel kind detail : ModelAdapter =
         {
-            stream =
-                fun _ _ _ ->
-                    Task.FromResult(
-                        Error
-                            {
-                                kind = ProviderErrorKind.Authentication
-                                message =
-                                    "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
-                                started = false
-                                retryOverride = None
-                                retryAfter = None
-                            }
-                    )
+            stream = fun _ _ _ -> Task.FromResult(Error(ProviderErrors.beforeRequest kind detail))
         }
 
     let internal cachedScopeKey (loadKey: unit -> Result<byte array, string>) =
@@ -234,22 +217,11 @@ module internal Composition =
                                         (sessionFiles directory)
                                         registrations
                                         binding
-                                | Ok None -> unconfigured binding
-                                | Error detail ->
-                                    {
-                                        stream =
-                                            fun _ _ _ ->
-                                                Task.FromResult(
-                                                    Error
-                                                        {
-                                                            kind = ProviderErrorKind.InvalidRequest
-                                                            message = detail
-                                                            started = false
-                                                            retryOverride = None
-                                                            retryAfter = None
-                                                        }
-                                                )
-                                    }
+                                | Ok None ->
+                                    refusedModel
+                                        ProviderErrorKind.Authentication
+                                        "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
+                                | Error detail -> refusedModel ProviderErrorKind.InvalidRequest detail
 
                             {
                                 model = model

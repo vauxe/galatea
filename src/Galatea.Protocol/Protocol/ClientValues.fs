@@ -1,53 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open System.Text.Json
-open System.Text.Json.Serialization
-open Galatea.App.Common
-open Galatea.App.Common.ResultWorkflow
-
-[<RequireQualifiedAccess>]
-type ToolIdentity =
-    | Unspecified
-    | ReadFile
-    | LoadSkill
-    | FetchWeb
-    | Mcp of string
-    | Other of string
-
-    member this.name =
-        match this with
-        | ToolIdentity.Unspecified -> ""
-        | ToolIdentity.ReadFile -> "read"
-        | ToolIdentity.LoadSkill -> "skill"
-        | ToolIdentity.FetchWeb -> "web_fetch"
-        | ToolIdentity.Mcp name
-        | ToolIdentity.Other name -> name
-
-module ToolIdentity =
-    let ofName name =
-        match name with
-        | "read" -> ToolIdentity.ReadFile
-        | "skill" -> ToolIdentity.LoadSkill
-        | "web_fetch" -> ToolIdentity.FetchWeb
-        | name when
-            name.StartsWith("mcp_", StringComparison.Ordinal)
-            || name.StartsWith("mcp/", StringComparison.Ordinal)
-            ->
-            ToolIdentity.Mcp name
-        | name -> ToolIdentity.Other name
-
-[<RequireQualifiedAccess>]
-type NoticeDisposition =
-    | Failure
-    | Interrupted
-
-module NoticeDisposition =
-    let ofText =
-        function
-        | "Interrupted."
-        | "Compaction interrupted." -> NoticeDisposition.Interrupted
-        | _ -> NoticeDisposition.Failure
 
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
@@ -106,16 +59,13 @@ type SessionRunState =
         | SessionRunState.Waiting -> "waiting"
         | SessionRunState.Closed -> "closed"
 
-    static member internal ofWireKey =
-        function
+    static member internal tryOfKey value =
+        match value with
         | "idle" -> Some SessionRunState.Idle
         | "running" -> Some SessionRunState.Running
         | "waiting" -> Some SessionRunState.Waiting
         | "closed" -> Some SessionRunState.Closed
         | _ -> None
-
-    static member internal tryOfKey value = SessionRunState.ofWireKey value
-
 
 /// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
 [<RequireQualifiedAccess>]
@@ -132,16 +82,13 @@ type SessionPermissionMode =
         | SessionPermissionMode.Plan -> "plan"
         | SessionPermissionMode.Bypass -> "bypass"
 
-    static member internal ofWireKey =
-        function
+    static member tryOfKey value =
+        match value with
         | "auto" -> Some SessionPermissionMode.Auto
         | "ask" -> Some SessionPermissionMode.Ask
         | "plan" -> Some SessionPermissionMode.Plan
         | "bypass" -> Some SessionPermissionMode.Bypass
         | _ -> None
-
-    static member tryOfKey value = SessionPermissionMode.ofWireKey value
-
 
 [<Struct>]
 type PartIndex =

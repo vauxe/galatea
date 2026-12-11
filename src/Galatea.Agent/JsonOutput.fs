@@ -51,6 +51,3 @@ module internal JsonOutput =
 type internal Json =
     static member write(value: string) =
         JsonOutput.render (JsonOutput.text value)
-
-    static member inline read< ^T when ^T: (static member Parse: string * JsonDocumentOptions -> ^T)>(text: string) =
-        ((^T): (static member Parse: string * JsonDocumentOptions -> ^T) (text, JsonDocumentOptions()))

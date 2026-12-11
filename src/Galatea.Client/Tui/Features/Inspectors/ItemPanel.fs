@@ -304,7 +304,6 @@ module internal ItemPanel =
                         local.selected
                         (ItemMsg.Select >> select frame)
                         Map.empty
-                        []
                         actionsList
         ]
 
@@ -369,7 +368,6 @@ module internal ItemPanel =
                             (Option.map string<int> selectedPartIndex)
                             (int >> selectPart)
                             Map.empty
-                            []
                             rows
 
                 match selectedPartIndex with
@@ -435,7 +433,6 @@ module internal ItemPanel =
                         local.selected
                         (ItemMsg.Select >> select frame)
                         Map.empty
-                        []
                         (links
                          |> List.map (fun url ->
                              url, "Open " + url, (fun () -> renderDispatch frame (ClientAction.OpenLink url))))

@@ -1,5 +1,70 @@
 namespace Galatea.Tui
 
+open System
+open System.Globalization
+open Galatea.Terminal
+
+module internal EmptyEditor =
+    let value = TextEditor()
+
+[<Struct>]
+type PanelId = PanelId of int64
+
+[<Struct>]
+type PanelKeyScope =
+    {
+        id: PanelId
+    }
+
+    member this.key local =
+        let (PanelId id) = this.id
+        "p" + id.ToString(CultureInfo.InvariantCulture) + ":" + local
+
+module PanelKeyScope =
+    let tryOwner (key: string) =
+        let separator = key.IndexOf ':'
+
+        if separator > 1 && key[0] = 'p' then
+            match Int64.TryParse(key.AsSpan(1, separator - 1), NumberStyles.None, CultureInfo.InvariantCulture) with
+            | true, id -> Some(PanelId id)
+            | _ -> None
+        else
+            None
+
+[<RequireQualifiedAccess>]
+type PanelSurface =
+    | Fullscreen
+    | Sheet
+    | Dock of compactMaxRows: int option
+
+[<RequireQualifiedAccess>]
+type TranscriptOverlay =
+    | Preserve
+    | Cover
+    | GhostAfter of targetItemId: string
+
+type PanelMeta =
+    {
+        destructive: bool
+        transcriptOverlay: TranscriptOverlay
+        browsing: bool
+    }
+
+module PanelMeta =
+    let standard =
+        {
+            destructive = false
+            transcriptOverlay = TranscriptOverlay.Preserve
+            browsing = true
+        }
+
+    let internal covered =
+        { standard with
+            transcriptOverlay = TranscriptOverlay.Cover
+        }
+
+type PanelFocusRequest = { scope: PanelKeyScope; local: string }
+
 [<RequireQualifiedAccess>]
 type PanelKind =
     | Setup
@@ -106,3 +171,35 @@ type ReaderKey =
     | Conversation of conversation: string
     | Group of groupId: string
     | Panel of scope: PanelId * conversation: string * slot: ReaderSlot
+
+module internal PanelKeys =
+    let button (panel: PanelKind) (local: string) = panel.key + ":button:" + local
+    let entry (panel: PanelKind) (field: FormField) = panel.key + ":entry:" + field.key
+    let scroll (panel: PanelKind) (local: string) = panel.key + ":scroll:" + local
+
+[<RequireQualifiedAccess>]
+[<NoEquality; NoComparison>]
+type internal PanelHeader =
+    | Title of title: string * summary: string
+    | FilterBar of Element
+
+[<NoEquality; NoComparison>]
+type internal PanelPresentation =
+    {
+        header: PanelHeader
+        body: Element list
+        pinnedActions: Element list
+        readers: Map<ReaderKey, TranscriptState>
+        hint: string
+        bindShortcuts: Bindings -> unit
+    }
+
+[<NoEquality; NoComparison>]
+type internal PanelRenderContext<'msg> =
+    {
+        scope: PanelKeyScope
+        dispatch: 'msg -> unit
+        palette: TerminalPalette
+        width: int
+        height: int
+    }

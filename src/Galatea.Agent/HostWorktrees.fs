@@ -21,14 +21,14 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
 
     let acquiring = HashSet<TaskCompletionSource<unit>>()
     let active = Dictionary<string, WorktreeOperation>()
+    let mutable checkoutReservations = 0
 
     let borrowedForDelete = "Cannot delete while an open Session borrows this worktree."
     let busy = "The worktree is busy."
 
     // Caller holds the admission gate until the operation is registered.
     let start id operation run =
-        let completed =
-            TaskCompletionSource<Result<'a, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let completed = TaskSignal.create<Result<'a, string>>()
 
         active.Add(id, operation completed.Task)
 
@@ -54,6 +54,31 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
         completed.Task
 
     let refreshed id = store.GetWorktree id |> Option.get
+
+    // The operation gate covers both the capacity check and the conversion to a durable Creating row.
+    let reserveCheckout () =
+        coordinator.Run(fun () ->
+            let limit = config.worktrees.maxActive
+
+            if store.ActiveWorktreeCount() + checkoutReservations >= limit then
+                Error(StoreWorktrees.activeLimitError limit)
+            else
+                checkoutReservations <- checkoutReservations + 1
+                let mutable reserved = true
+
+                let release () =
+                    if reserved then
+                        reserved <- false
+                        checkoutReservations <- checkoutReservations - 1
+
+                let register (tree, now) =
+                    coordinator.Run(fun () ->
+                        if reserved then
+                            store.ReserveWorktree(tree, now) |> Result.map release
+                        else
+                            Error "The worktree checkout slot has already been released.")
+
+                Ok(new WorktreeCheckout(register, fun () -> coordinator.Run release)))
 
     let remove (wt: WorktreeRef) ct =
         task {
@@ -117,13 +142,12 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
         task {
             ct.ThrowIfCancellationRequested()
 
-            let settled =
-                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let settled = TaskSignal.create<unit>()
 
             owner.ReadOrChange(fun () -> acquiring.Add settled |> ignore)
 
             try
-                match coordinator.ReserveCheckout(store, config.worktrees.maxActive) with
+                match reserveCheckout () with
                 | Error reason -> return Error reason
                 | Ok slot ->
                     use _slot = slot
@@ -239,7 +263,7 @@ type internal HostWorktrees(store: Store, config: HostConfig, coordinator: Sessi
             sessions
             |> List.exists (fun s ->
                 Workspace.ownedWorktree s.settings.workspace
-                |> Option.exists (fun wt -> store.HasOpenWorktreeBorrowers(wt.id, subtree)))
+                |> Option.exists (fun wt -> store.OpenWorktreeBorrowerCount(wt.id, subtree) > 0))
 
         if borrowed then Error borrowedForDelete else Ok()
 

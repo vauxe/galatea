@@ -9,7 +9,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private caps depth background =
     { TerminalCapabilities.Unknown with
@@ -85,25 +85,9 @@ let private stagePack (fixture: CompanionPackFixture.PackFixture) =
 
     fixture.Load()
 
-let private drawAt focused hover width height theme element =
-    let bounds =
-        {
-            X = 0
-            Y = 0
-            Width = width
-            Height = height
-        }
-
-    let tree = UiLayout.arrange UiViewState.Empty focused element bounds bounds
-
-    ClientViewTestFixture.drawArranged
-        (TerminalTheme.theme theme)
-        (UiPrepare.update UiViewState.Empty tree)
-        focused
-        hover
-        width
-        height
-        tree
+let private drawAt focused hover width height palette element =
+    ClientTestFixture.drawElement palette width height UiViewState.Empty focused hover element
+    |> fst
 
 let private draw width height theme element =
     drawAt "" ValueNone width height theme element
@@ -212,7 +196,7 @@ let tests =
 
                     for theme in ClientTheme.ordered @ [ ClientTheme.Custom "tokyo-night" ] do
                         let edited = { baseline with theme = theme }
-                        Expect.equal (ClientPresentationFixture.savePreferences path edited) (Ok()) "save"
+                        Expect.equal (ClientTestFixture.savePreferences path edited) (Ok()) "save"
                         Expect.equal (ClientPreferences.load path) (Ok edited) "reload"
                         use json = JsonDocument.Parse(File.ReadAllText path)
 
@@ -1665,18 +1649,7 @@ let tests =
                     let state = ClientState.create "" "main"
 
                     let render width height snapshot =
-                        ClientPresentationFixture.renderView
-                            {
-                                columns = width
-                                lines = height
-                                palette = p
-                                terminalLink = None
-                                pulse = 0
-                                dispatch = ignore
-                                nextCompanionCharacter = None
-                                renderAvatar = None
-                            }
-                            snapshot
+                        ClientTestFixture.renderView (ClientTestFixture.frameInputs p width height ignore) snapshot
                         |> draw width height p
 
                     let check (buffer: CellBuffer) =
@@ -1946,8 +1919,9 @@ let tests =
                 let panel = ClientPanel.create (PanelId 1L) initial.selected (PanelPage.Hub hub)
 
                 let element =
-                    ClientPresentationFixture.renderPanels
-                        { palette = p; dispatch = ignore }
+                    ClientTestFixture.renderPanels
+                        ignore
+                        p
                         { initial with
                             panelStack = PanelStack.show (panel, [])
                             sessions = QueryResponseFixtures.listed page.entries
@@ -1989,7 +1963,6 @@ let tests =
                 let spec =
                     {
                         Items = [ "Sessions"; "first"; "second" ] |> ImmutableArray.CreateRange
-                        ValueColumns = ImmutableArray.Empty
                         StyledRanges = Map.empty
                         SectionHeaders = Set.singleton 0
                         Dividers = Set.empty

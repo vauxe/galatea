@@ -26,8 +26,6 @@ type internal ProjectionContext =
         instance: string
         group: GroupId option
         worktree: WorktreeRecord option
-        /// What a call acts on, for summaries: a path or command extracted by its tool.
-        subject: string -> string -> string option
         inlineToolFacts: StoredMessage -> string -> TaskFacts option
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
@@ -221,8 +219,8 @@ module internal BackendProjection =
             )
         | _ -> None
 
-    let private subject (context: ProjectionContext) name arguments =
-        context.subject name arguments
+    let private subject arguments =
+        CallArguments.displaySubject arguments
         |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
 
     let private returnedSummary complete (text: string) =
@@ -397,7 +395,7 @@ module internal BackendProjection =
                             name = call.name
                             arguments = arguments
                             arguments_complete = not cut
-                            subject = subject context call.name call.arguments
+                            subject = subject call.arguments
                         })
 
                 MessageContent.Assistant(content, reasoning |> Option.map fst, calls)
@@ -421,7 +419,7 @@ module internal BackendProjection =
         }
 
     /// A task as the protocol carries it, with its host-derived display summary.
-    let taskRecord (context: ProjectionContext) (task: TaskRecord) : TaskSnapshot =
+    let taskRecord (task: TaskRecord) : TaskSnapshot =
         let state, outcome =
             match task.state with
             | ((TaskState.Active ActiveTaskState.Pending) | (TaskState.Active ActiveTaskState.Approved)) ->
@@ -448,7 +446,7 @@ module internal BackendProjection =
             summary =
                 {
                     action = task.name
-                    subject = subject context task.name task.arguments
+                    subject = subject task.arguments
                     outcome = outcome
                 }
         }
@@ -874,7 +872,7 @@ module internal BackendProjection =
                 {
                     snapshot = Some window.watermark
                     messages = messages |> List.map (messageRecord context fileLength)
-                    tasks = fetchTasks messages |> List.map (taskRecord context)
+                    tasks = fetchTasks messages |> List.map taskRecord
                     cursor = next
                 }
 

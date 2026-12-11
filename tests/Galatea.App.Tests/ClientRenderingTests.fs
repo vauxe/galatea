@@ -3,7 +3,7 @@ module Galatea.App.ClientRenderingTests
 open System.Collections.Immutable
 open System
 open System.Threading
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.TestSupport
 open Expecto
 open Galatea.App.TestPaths
@@ -91,15 +91,6 @@ let private stubRenderer () =
 
         member _.CloseAsync _ =
             System.Threading.Tasks.Task.CompletedTask
-    }
-
-let private stubFocusControl () =
-    { new IFocusControl with
-        member _.FocusNext() = ()
-        member _.FocusPrevious() = ()
-        member _.FocusVertical _ = ()
-        member _.FocusHorizontal _ = ()
-        member _.Focus _ = ()
     }
 
 let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
@@ -245,10 +236,12 @@ let tests =
                                     Ui.listBox
                                         {
                                             Items = [ tier; tier ] |> ImmutableArray.CreateRange
-                                            StyledRanges = Map.empty
-                                            ValueColumns =
-                                                List.replicate 2 (Some(0, ListValueTone.Styled style))
-                                                |> ImmutableArray.CreateRange
+                                            StyledRanges =
+                                                Map.ofList
+                                                    [
+                                                        for row in 0..1 ->
+                                                            row, [ 0, tier.Length, ListRangeStyle.Value style ]
+                                                    ]
                                             SectionHeaders = Set.empty
                                             Dividers = Set.empty
                                             ActivateOnClick = true
@@ -267,7 +260,7 @@ let tests =
                                 let tree = UiLayout.arrange UiViewState.Empty "list" controls bounds bounds
 
                                 let hover y =
-                                    ClientViewTestFixture.drawArranged
+                                    ClientTestFixture.drawArranged
                                         theme
                                         (UiPrepare.update UiViewState.Empty tree)
                                         "list"
@@ -351,7 +344,7 @@ let tests =
                             let tree = UiLayout.arrange UiViewState.Empty "" border bounds bounds
 
                             let buffer =
-                                ClientViewTestFixture.drawArranged
+                                ClientTestFixture.drawArranged
                                     theme
                                     UiViewState.Empty
                                     ""
@@ -538,7 +531,7 @@ let tests =
                                     bounds
 
                             let buffer =
-                                ClientViewTestFixture.drawArranged
+                                ClientTestFixture.drawArranged
                                     (TerminalTheme.theme palette)
                                     UiViewState.Empty
                                     ""
@@ -1483,7 +1476,7 @@ let tests =
                                 state
 
                         let palette = TerminalTheme.createForBackground None
-                        let buffer, _ = ClientConfigTestFixture.drawFrame palette 100 36 ignore state
+                        let buffer, _ = ClientTestFixture.drawFrame palette 100 36 ignore state
                         let screen = Array.init buffer.Height buffer.RowText |> String.concat "\n"
 
                         Expect.stringContains
@@ -1515,8 +1508,7 @@ let tests =
                                                 effort = Change.Set effort
                                             }))
 
-                                let buffer, _ =
-                                    Galatea.App.ClientConfigTestFixture.drawFrame palette 100 36 ignore state
+                                let buffer, _ = Galatea.App.ClientTestFixture.drawFrame palette 100 36 ignore state
 
                                 let rows = Array.init buffer.Height buffer.RowText
                                 let mode = (ClientState.permissionMode None state).key
@@ -1615,14 +1607,7 @@ let tests =
                         let bright = Rgb(250uy, 240uy, 230uy)
 
                         let inputs: TerminalClientView.FrameInputs =
-                            {
-                                columns = bounds.Width
-                                lines = bounds.Height
-                                palette = palette
-                                pulse = 0
-                                dispatch = ignore
-                                terminalLink = None
-                                nextCompanionCharacter = None
+                            { ClientTestFixture.frameInputs palette bounds.Width bounds.Height ignore with
                                 renderAvatar =
                                     Some(fun _ _ _ ->
                                         let character =
@@ -1678,7 +1663,7 @@ let tests =
                                 UiLayout.arrange
                                     UiViewState.Empty
                                     ""
-                                    (ClientPresentationFixture.renderView inputs state)
+                                    (ClientTestFixture.renderView inputs state)
                                     bounds
                                     bounds
 

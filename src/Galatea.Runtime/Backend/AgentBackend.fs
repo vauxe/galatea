@@ -49,18 +49,20 @@ module internal AgentRequests =
                 | Some path -> Config.projectModel service.Directory path config
                 | None -> Ok config.model
 
+            let! applyModel =
+                SessionBindings.select
+                    service.Configuration
+                    config
+                    defaults
+                    profile
+                    {
+                        provider = setup.provider
+                        model = setup.model
+                        effort = Change.toOverride setup.reasoning_effort
+                    }
+
             let choose requested field =
-                requested |> Option.orElseWith (fun () -> profile |> Option.bind field)
-
-            let provider = choose setup.provider _.provider
-            let model = choose setup.model _.model
-
-            let effort =
-                Change.toOverride setup.reasoning_effort
-                |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
-
-            let! selected =
-                Config.selectModel service.Configuration.LookupWindow config defaults provider model effort
+                SessionBindings.fromProfile profile requested field
 
             let whitelist = choose setup.tools _.tools |> Option.map Set.ofList
             let available = service.RootToolNames
@@ -72,13 +74,10 @@ module internal AgentRequests =
 
             let settings =
                 {
-                    providerProfile = service.Configuration.Bindings.Snapshot selected
+                    providerProfile = None
                     instructions = choose setup.instructions (fun role -> Some role.system_prompt)
-                    model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
-                    effort =
-                        selected
-                        |> Option.bind _.reasoningEffort
-                        |> Option.orElse (Option.flatten effort)
+                    model = ""
+                    effort = None
                     workspace =
                         full
                         |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
@@ -92,7 +91,7 @@ module internal AgentRequests =
                         |> Option.defaultValue config.permissions.mode
                 }
 
-            return settings, (profile |> Option.bind _.display_name), whitelist.IsNone
+            return applyModel settings, (profile |> Option.bind _.display_name), whitelist.IsNone
         }
 
     let private prepareMember (service: AgentService) spec =
@@ -271,7 +270,7 @@ module internal AgentRequests =
     let private namedSession (request: Galatea.Protocol.Message) =
         match request.target with
         | MessageTarget.Session id -> SessionId id
-        | MessageTarget.Selector(selector, _) -> Selectors.session selector
+        | MessageTarget.Selector(selector, _) -> SessionId(SessionTarget.ofSelector selector)
 
     let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
         result {
@@ -291,49 +290,33 @@ module internal AgentRequests =
                     change
                     directory
 
-            let! provider =
-                change.provider
-                |> traverseOption (fun name ->
-                    service.RefreshConfiguration() |> Result.map (fun config -> config, name))
+            let! config =
+                change.provider |> traverseOption (fun _ -> service.RefreshConfiguration())
 
             let apply current =
                 let updated = applyBinding current
 
-                match provider, change.model with
+                match change.provider, change.model with
                 | None, None -> Ok updated
                 | _ ->
-                    result {
-                        let! profile = service.Configuration.Bindings.Read current
-
-                        let config, selection =
-                            match provider with
-                            | Some(config, name) -> config, Some name
-                            | None -> service.Configuration.Current, None
-
-                        let! selected =
-                            Config.rebindModel
-                                service.Configuration.LookupWindow
-                                config
-                                profile
-                                selection
-                                change.model
-                                (Change.toOverride change.reasoning_effort)
-
-                        match selected with
-                        | None -> return updated
-                        | Some model ->
-                            return
-                                { updated with
-                                    providerProfile = service.Configuration.Bindings.Snapshot selected
-                                    model = model.model
-                                    effort = model.reasoningEffort
-                                }
-                    }
+                    SessionBindings.rebind
+                        service.Configuration
+                        current
+                        (fun () -> config |> Option.defaultWith (fun () -> service.Configuration.Current))
+                        {
+                            provider = change.provider
+                            model = change.model
+                            effort = Change.toOverride change.reasoning_effort
+                        }
+                    |> Result.map (fun applyModel ->
+                        match applyModel with
+                        | Some apply -> apply updated
+                        | None -> updated)
 
             return directory, apply
         }
 
-    let private admit (service: AgentService) (request: Galatea.Protocol.Message) (client: ClientRequest) =
+    let private admit (service: AgentService) id (request: Galatea.Protocol.Message) (client: ClientRequest) =
         result {
             do!
                 check
@@ -366,13 +349,11 @@ module internal AgentRequests =
 
             let! workdir, binding, newRoot =
                 match request.target with
-                | MessageTarget.Session id ->
-                    service.Store.Session(SessionId id)
+                | MessageTarget.Session _ ->
+                    service.Store.Session id
                     |> ofOption "Session ID is unavailable."
                     |> Result.bind existing
                 | MessageTarget.Selector(selector, setup) ->
-                    let id = Selectors.session selector
-
                     match service.Store.Session id with
                     | Some session ->
                         check
@@ -385,7 +366,6 @@ module internal AgentRequests =
                         |> Result.map (fun (settings, title, _) ->
                             settings.directory, None, Some(settings, selector, title, setup.max_budget))
 
-            let id = namedSession request
             let! attached = BackendFiles.read workdir request.attachments
             let! plans = BackendContent.plan attached
 
@@ -499,15 +479,14 @@ module internal AgentRequests =
 
         service.ChangeSessions(
             [ target ],
-            (fun () -> replay () |> Option.defaultWith (fun () -> admit service request client)),
+            (fun () -> replay () |> Option.defaultWith (fun () -> admit service target request client)),
             cancellation = cancellation,
             duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal))
         )
 
     /// Copies the kept messages and stored files of a Session into a new root Session.
-    let private fork (service: AgentService) (source: Session) selector (kept: Galatea.Agent.Message list) =
+    let private fork (service: AgentService) (source: Session) id selector (kept: Galatea.Agent.Message list) =
         result {
-            let id = Selectors.session selector
             do! check (service.Store.Session id).IsNone "The fork selector already names a Session."
 
             let settings =
@@ -586,9 +565,11 @@ module internal AgentRequests =
                         return Result.map (fun () -> session) rewound
                 })
         | ControlRequest.Fork(source, selector, before) ->
-            change source [ Selectors.session selector ] false (fun session ->
+            let destination = SessionId(SessionTarget.ofSelector selector)
+
+            change source [ destination ] false (fun session ->
                 service.Store.ReadForkPath(session.id, Option.map MessageId before)
-                |> Result.bind (fun (source, kept) -> fork service source selector kept)
+                |> Result.bind (fun (source, kept) -> fork service source destination selector kept)
                 |> Task.FromResult)
         | ControlRequest.Budget(source, tokens) ->
             update source (fun session ->

@@ -19,7 +19,7 @@ static void *run(void *argument) {
   char error[4096] = "";
   AvatarAsset assets[AVATAR_ASSET_COUNT] = {0};
   if (!read_assets(assets, check->shaders, check->studio)) { free_assets(assets); return NULL; }
-  Renderer *renderer = avatar_gpu_create_from_assets(
+  Renderer *renderer = avatar_gpu_create_from_assets_v2(
       assets, AVATAR_ASSET_COUNT, 0, 1, check->gpu, error, sizeof(error));
   /* Exercise deferred studio upload after every caller buffer has been invalidated. */
   for (int i = 0; i < AVATAR_ASSET_COUNT; i++) memset((void *)assets[i].data, 0xff, assets[i].size);

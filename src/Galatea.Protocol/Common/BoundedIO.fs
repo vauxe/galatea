@@ -21,12 +21,9 @@ module internal BoundedIO =
             | _ -> false
         | _ -> false
 
-    let private loopError () =
-        if OperatingSystem.IsMacOS() then 62 else 40
-
     let isSymlinkLoop (failure: exn) =
         match failure.InnerException with
-        | :? Win32Exception as error -> error.NativeErrorCode = loopError ()
+        | :? Win32Exception as error -> error.NativeErrorCode = Galatea.UnixFileStatus.symlinkLoopError
         | _ -> false
 
     let tryFile action =

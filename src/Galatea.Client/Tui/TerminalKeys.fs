@@ -2,6 +2,19 @@ namespace Galatea.Tui
 
 open Galatea.Terminal
 
+/// Legacy terminals send some Ctrl chords as the bytes of named keys, so a
+/// binding for one also needs the key those terminals actually report.
+module TerminalInput =
+    let mapPress (press: KeyPress) =
+        if press.Modifiers = Modifiers.Ctrl then
+            match press.Key with
+            | Key.Character("I" | "i") -> KeyPress.Of Key.Tab
+            | Key.Character("J" | "j" | "M" | "m") -> KeyPress.Of Key.Enter
+            | Key.Character("H" | "h") -> KeyPress.Of Key.Backspace
+            | _ -> press
+        else
+            press
+
 [<RequireQualifiedAccess>]
 type KeyActionId =
     | ComposerSend
@@ -248,3 +261,16 @@ module TerminalKeys =
         configureLineEditing editor onChange bindings
         bindAction bindings KeyActionId.ComposerUndo (fun () -> onChange (editor.Undo()))
         bindAction bindings KeyActionId.PanelDismiss dismiss
+
+    let configurePanelEditing (editor: TextEditor) onChange dismiss copy bindings =
+        configureEditing editor onChange dismiss (fun () -> onChange (editor.DeleteForward())) dismiss bindings
+        configurePointerCopy copy bindings
+
+    let configureVerticalFocus (bindings: Bindings) =
+        bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
+        bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)
+
+    let configurePanelEntry editor onChange dismiss copy accept bindings =
+        configurePanelEditing editor onChange dismiss copy bindings
+        Option.iter (fun action -> configureEditorAccept action bindings) accept
+        configureVerticalFocus bindings

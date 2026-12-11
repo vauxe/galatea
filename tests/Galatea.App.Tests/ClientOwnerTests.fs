@@ -17,7 +17,7 @@ open Galatea.TestSupport
 type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
     let peer = new ClientConnectionFixture()
     let lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-    let terminal = TerminalInteractionTests.TestPresentation()
+    let terminal = TerminalTestFixture.TestPresentation()
 
     let owner =
         ClientRun(
@@ -344,7 +344,7 @@ let private integrationTests =
                         }
 
                     let error =
-                        match ClientPresentationFixture.savePreferences path preferences with
+                        match ClientTestFixture.savePreferences path preferences with
                         | Error message -> message
                         | Ok() -> failtest "the fixture path is invalid"
 
@@ -746,7 +746,7 @@ let private copyTests =
     let input final button x y =
         sprintf "\u001b[<%d;%d;%d%c" button (x + 1) (y + 1) final
 
-    let failFrameCopy (terminal: TerminalInteractionTests.TestPresentation) token =
+    let failFrameCopy (terminal: TerminalTestFixture.TestPresentation) token =
         task {
             let source = "Galatea"
             let label = "◇ " + source
@@ -782,7 +782,7 @@ let private copyTests =
                                 }
                         }
 
-                    match ClientPresentationFixture.savePreferences preferencesPath preferences with
+                    match ClientTestFixture.savePreferences preferencesPath preferences with
                     | Ok() -> ()
                     | Error reason -> failtest reason
 

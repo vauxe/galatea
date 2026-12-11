@@ -39,18 +39,7 @@ type internal TaskOutput(path: string) =
                     if int64 length <= remaining then
                         text.Length
                     else
-                        let mutable count = 0
-                        let mutable used = 0L
-                        let mutable runes = text.EnumerateRunes()
-
-                        while used <= remaining && runes.MoveNext() do
-                            let rune = runes.Current
-                            used <- used + int64 rune.Utf8SequenceLength
-
-                            if used <= remaining then
-                                count <- count + rune.Utf16SequenceLength
-
-                        count
+                        TextBoundary.utf8PrefixLength remaining text
 
                 if chars > 0 then
                     let pool = ArrayPool<byte>.Shared
@@ -91,9 +80,6 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
     let tasks = Dictionary<TaskId, ToolExecution>()
     let maxTasks = max 1 config.maxTasks
     let mutable leafRunning = 0
-
-    let publishTask id =
-        store.Task id |> Option.iter (Event.TaskChanged >> config.publish)
 
     let dispatch work operation =
         let execute () =
@@ -174,7 +160,10 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         |> Option.map _.Cancel()
         |> Option.defaultValue Task.CompletedTask
 
-    member _.Start
+    member _.PublishTask(id) =
+        store.Task id |> Option.iter (Event.TaskChanged >> config.publish)
+
+    member this.Start
         (
             record: TaskRecord,
             turnCancellation: CancellationToken,
@@ -185,12 +174,10 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
             report: Outcome -> unit
         ) =
         let leaf = HostTools.usesLeafSlot record.name
+        let query = record.name = BuiltInTool.SessionQuery
 
-        let completion =
-            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-        let worker =
-            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let completion = TaskSignal.create<unit>()
+        let worker = TaskSignal.createCompletion ()
 
         let execute (token: CancellationToken option) =
             task {
@@ -207,7 +194,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                         started <- tryStart token
 
                                     if started then
-                                        publishTask record.id
+                                        this.PublishTask record.id
                                         let (FileRef output) = record.output
                                         let directory = store.SessionDirectory record.session
 
@@ -217,7 +204,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                                 return! run writer.Write token
                                             }
 
-                                        if record.name = SessionQuery.spec.name then
+                                        if query then
                                             return result
                                         else
                                             let outcome, files =
@@ -242,7 +229,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                         }
 
                 let outcome =
-                    if record.name = SessionQuery.spec.name then
+                    if query then
                         { outcome with
                             outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome
                         }
@@ -271,7 +258,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                 // A subscriber can fail after commit. The model must still receive the durable result.
                 try
                     if changed then
-                        publishTask record.id
+                        this.PublishTask record.id
                 finally
                     let notification =
                         try

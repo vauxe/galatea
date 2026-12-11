@@ -4,8 +4,8 @@ open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.Panel
 
 let private screen state = frame 110 64 ignore state |> fst
 
@@ -148,7 +148,7 @@ let tests =
 
             testCase "cancel updates transcript, execution, activity and interrupt hint"
             <| fun () ->
-                let running = ClientViewTestFixture.running ()
+                let running = ClientTestFixture.View.running ()
                 let stopping = apply ClientAction.HandleInterrupt running
 
                 Expect.equal
@@ -178,7 +178,7 @@ let tests =
                     ClientState.requestSessionMetadata false "draft" "session" bound
 
                 let horizon s =
-                    BottomChrome.horizonSpans ClientViewTestFixture.palette 100 0 s
+                    BottomChrome.horizonSpans ClientTestFixture.View.palette 100 0 s
 
                 let badge label s =
                     horizon s |> List.find (fun span -> span.Text.Contains(label: string))
@@ -187,7 +187,7 @@ let tests =
 
                 Expect.equal
                     (badge "Loading…" loading).Style.Foreground
-                    ClientViewTestFixture.palette.Muted
+                    ClientTestFixture.View.palette.Muted
                     "loading color"
 
                 let failed = refuse (requestId effects) loading
@@ -195,7 +195,7 @@ let tests =
 
                 Expect.equal
                     (badge "Unavailable" failed).Style.Foreground
-                    ClientViewTestFixture.palette.Attention
+                    ClientTestFixture.View.palette.Attention
                     "failure color"
 
             testCase "clipboard and composer editor feedback completes at the right severity"
@@ -320,7 +320,7 @@ let tests =
 
                 let search entries cursor =
                     state
-                    |> ClientConfigTestFixture.settlePanelRequests
+                    |> ClientTestFixture.settlePanelRequests
                     |> PanelRouter.update (fun panel ->
                         { panel with
                             state =
@@ -447,7 +447,7 @@ let tests =
                     initial ()
                     |> handle (ClientEvent.Disconnected "lost")
                     |> apply ClientAction.OpenHubGroups
-                    |> set FormField.HubQuery "  review  "
+                    |> setField FormField.HubQuery "  review  "
 
                 let _, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
 

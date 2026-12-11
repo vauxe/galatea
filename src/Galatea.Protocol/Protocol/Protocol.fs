@@ -1,8 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open System.Text.Json
-open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common

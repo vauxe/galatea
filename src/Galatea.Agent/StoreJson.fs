@@ -422,3 +422,45 @@ module internal StoreJson =
     let encodeTaskState value = render (taskState value)
     let decodeTaskState json = read readTaskState json
     let decodeActiveTaskState json = read readActiveTaskState json
+
+module internal TaskFactsJson =
+    let write (TaskFacts.Shell(exitCode, timedOut)) =
+        JsonOutput.fields
+            [
+                "exitCode", JsonOutput.optional (int64 >> JsonOutput.number) exitCode
+                "kind", JsonOutput.text "shell"
+                "timedOut", JsonOutput.boolean timedOut
+            ]
+        |> JsonOutput.render
+
+    let read (text: string) =
+        use doc = JsonDocument.Parse text
+        let value = doc.RootElement
+
+        let invalid () =
+            raise (JsonException "Invalid stored shell task facts.")
+
+        if
+            value.ValueKind <> JsonValueKind.Object
+            || Seq.length (value.EnumerateObject()) <> 3
+        then
+            invalid ()
+
+        match value.TryGetProperty "kind", value.TryGetProperty "exitCode", value.TryGetProperty "timedOut" with
+        | (true, kind), (true, code), (true, timedOut) when
+            kind.ValueKind = JsonValueKind.String
+            && kind.ValueEquals "shell"
+            && (timedOut.ValueKind = JsonValueKind.True
+                || timedOut.ValueKind = JsonValueKind.False)
+            ->
+            let exitCode =
+                match code.ValueKind with
+                | JsonValueKind.Null -> None
+                | JsonValueKind.Number ->
+                    match code.TryGetInt32() with
+                    | true, n -> Some n
+                    | _ -> invalid ()
+                | _ -> invalid ()
+
+            TaskFacts.Shell(exitCode, timedOut.GetBoolean())
+        | _ -> invalid ()

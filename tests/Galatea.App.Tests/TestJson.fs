@@ -5,6 +5,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
 open Galatea.App.Common
+open Galatea.Tui
 
 let decode codec value =
     JsonCodec.decode codec value |> Result.mapError string
@@ -74,6 +75,8 @@ let objectValue (fields: (string * (obj | null)) list) =
         w.WriteEndObject())
     |> JsonElement.Parse
 
+let emptyObject = objectValue []
+
 let overlay (prior: JsonElement) (fields: (string * (obj | null)) list) =
     let root = (JsonNode.Parse(prior.GetRawText()) |> nonNull).AsObject()
 
@@ -99,3 +102,46 @@ let operation (frame: JsonElement) =
     | "reply" when fst (frame.TryGetProperty "error") -> "error"
     | "reply" -> (payload frame).GetProperty("op").GetString() |> nonNull
     | _ -> invalidArg "frame" "Unknown protocol frame family."
+
+let tryField (name: string) (element: JsonElement) =
+    if element.ValueKind = JsonValueKind.Object then
+        match element.TryGetProperty name with
+        | true, value -> Some value
+        | _ -> None
+    else
+        None
+
+let fieldText name element =
+    match tryField name element with
+    | Some value when value.ValueKind = JsonValueKind.String -> value.GetString() |> nonNull
+    | _ -> ""
+
+let fieldInt64 name element =
+    let mutable value = 0L
+
+    match tryField name element with
+    | Some field when field.ValueKind = JsonValueKind.Number && field.TryGetInt64(&value) -> value
+    | _ -> 0L
+
+let fieldArray name element =
+    match tryField name element with
+    | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray() |> Seq.toList
+    | _ -> []
+
+let notificationId item =
+    if fieldText "type" item = "reply" then
+        Some(fieldText "id" item)
+    else
+        None
+
+/// The Session and text of a raw notification that stores a model turn.
+let assistantReply item =
+    if operation item <> "session.message" then
+        None
+    else
+        match decode FrameCodec.server item with
+        | Ok(ServerFrame.Event(HostEvent.Message {
+                                                     session = session
+                                                     body = MessageContent.Assistant(content, _, _)
+                                                 })) -> Some(session, RecordProjection.textOf content.parts)
+        | _ -> None

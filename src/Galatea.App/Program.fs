@@ -149,55 +149,17 @@ let private stop selector =
                 return! CliRequest.withNamedSession selector CancellationToken.None stopSession connection
         })
 
-/// Runs `work` with a token that Ctrl+C, SIGTERM, and SIGHUP cancel, so shutdown is orderly.
-let private shutdownHandlers (shutdown: CancellationTokenSource) =
-    let gate = Lock()
-    let mutable disposed = false
-
-    let requestShutdown () =
-        Galatea.Sync.withLock gate (fun () ->
-            if not disposed then
-                shutdown.Cancel())
-
-    let cancel =
-        ConsoleCancelEventHandler(fun _ event ->
-            event.Cancel <- true
-            requestShutdown ())
-
-    let register signal =
-        PosixSignalRegistration.Create(
-            signal,
-            fun context ->
-                context.Cancel <- true
-                requestShutdown ()
-        )
-
-    let term = register PosixSignal.SIGTERM
-
-    try
-        let hangup = register PosixSignal.SIGHUP
-        Console.CancelKeyPress.AddHandler cancel
-
-        { new IDisposable with
-            member _.Dispose() =
-                Galatea.Sync.withLock gate (fun () -> disposed <- true)
-                Console.CancelKeyPress.RemoveHandler cancel
-                hangup.Dispose()
-                term.Dispose()
-        }
-    with _ ->
-        term.Dispose()
-        reraise ()
+let private shutdownSignals = [ PosixSignal.SIGTERM; PosixSignal.SIGHUP ]
 
 let private withShutdown (work: CancellationToken -> 'value) =
     use shutdown = new CancellationTokenSource()
-    use _handlers = shutdownHandlers shutdown
+    use _handlers = ShutdownSignals.register shutdown shutdownSignals
     work shutdown.Token
 
 let private withShutdownAsync (work: CancellationToken -> Task<'value>) =
     task {
         use shutdown = new CancellationTokenSource()
-        use _handlers = shutdownHandlers shutdown
+        use _handlers = ShutdownSignals.register shutdown shutdownSignals
         return! work shutdown.Token
     }
 
@@ -647,19 +609,20 @@ let private run arguments =
         else
             attachTerminal setupLaunch selection
 
-    match arguments with
-    | [| "help" |]
-    | [| "auth" |] ->
+    match CliArgs.command arguments with
+    | Error detail -> finish (Error detail)
+    | Ok CliInvocation.Help ->
         usage Console.Out
         0
-    | args when CliArgs.isHelp args ->
-        usage Console.Out
-        0
-    | [| "setup" |] -> attach SetupLaunch.Always SessionSelection.New
-    | args when Array.tryHead args = Some "setup" -> finish (Error "Usage: galatea setup")
-    | [| "auth"; action |] -> AuthCommands.run action None |> finish
-    | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> finish
-    | [| "backup"; destination |] when not (destination.StartsWith("-", StringComparison.Ordinal)) ->
+    | Ok CliInvocation.Usage ->
+        usage Console.Error
+        1
+    | Ok CliInvocation.Open -> attach SetupLaunch.WhenUnconfigured SessionSelection.New
+    | Ok CliInvocation.Setup -> attach SetupLaunch.Always SessionSelection.New
+    | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection
+    | Ok(CliInvocation.Print options) -> print options
+    | Ok(CliInvocation.Auth(action, path)) -> AuthCommands.run action path |> finish
+    | Ok(CliInvocation.Backup destination) ->
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
         | Error detail -> finish (Error detail)
         | Ok() ->
@@ -671,7 +634,7 @@ let private run arguments =
             )
 
             0
-    | [| "restore"; source |] when not (source.StartsWith("-", StringComparison.Ordinal)) ->
+    | Ok(CliInvocation.Restore source) ->
         let directory = AgentDirectory.defaultPath ()
 
         match Maintenance.restore directory source with
@@ -691,55 +654,20 @@ let private run arguments =
             )
 
             0
-    | [||] -> attach SetupLaunch.WhenUnconfigured SessionSelection.New
-    | [| "attach" |] -> attach SetupLaunch.Manual SessionSelection.New
-    | [| "attach"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
-        attach SetupLaunch.Manual (SessionSelection.Resume selector)
-    | args when args[0] = "attach" -> finish (Error "Usage: galatea attach [session]")
-    | args when args[0] = "backup" -> finish (Error "Usage: galatea backup <destination>")
-    | args when args[0] = "restore" -> finish (Error "Usage: galatea restore <source>")
-    | args when Array.tryHead args = Some "migrate" ->
-        match CliArgs.migrate args with
-        | Error reason -> finish (Error reason)
-        | Ok options ->
-            let directory = AgentDirectory.defaultPath ()
+    | Ok(CliInvocation.Migrate options) ->
+        let directory = AgentDirectory.defaultPath ()
 
-            match Maintenance.migrate directory options.oldDirectory options.newDirectory options.dryRun with
-            | Error detail -> finish (Error detail)
-            | Ok report ->
-                printMigration directory report
-                0
-    | args when Array.tryHead args = Some "worktrees" ->
-        match CliArgs.worktrees args with
-        | Ok(request, json) -> worktrees request json
-        | Error reason -> finish (Error reason)
-    | [| "status" |] -> status false false
-    | [| "status"; "--watch" |] -> status true false
-    | [| "status"; "--json" |] -> status false true
-    | [| "status"; "--json"; "--watch" |]
-    | [| "status"; "--watch"; "--json" |] -> status true true
-    | args when args[0] = "status" -> finish (Error "Usage: galatea status [--watch] [--json]")
-    | [| "delete"; session |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
-        deleteSession session false
-    | [| "delete"; "--force"; session |]
-    | [| "delete"; session; "--force" |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
-        deleteSession session true
-    | args when args[0] = "delete" -> finish (Error "Usage: galatea delete <session> [--force]")
-    | [| "list" |] -> listSessions().GetAwaiter().GetResult() |> finish
-    | [| "stop" |] -> (stop None).GetAwaiter().GetResult() |> finish
-    | [| "stop"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
-        (stop (Some selector)).GetAwaiter().GetResult() |> finish
-    | args when args[0] = "stop" -> finish (Error "Usage: galatea stop [session]")
-    | [| "host" |] -> host false
-    | [| "host"; "--background" |] -> host true
-    | args when args |> Array.exists (fun arg -> arg.StartsWith("-", StringComparison.Ordinal)) ->
-        match CliArgs.parse (Directory.GetCurrentDirectory()) args with
-        | Error reason -> finish (Error reason)
-        | Ok(CliInvocation.Attach selection) -> attach SetupLaunch.Manual selection
-        | Ok(CliInvocation.Print options) -> print options
-    | _ ->
-        usage Console.Error
-        1
+        match Maintenance.migrate directory options.oldDirectory options.newDirectory options.dryRun with
+        | Error detail -> finish (Error detail)
+        | Ok report ->
+            printMigration directory report
+            0
+    | Ok(CliInvocation.Worktrees(request, json)) -> worktrees request json
+    | Ok(CliInvocation.Status(watch, json)) -> status watch json
+    | Ok(CliInvocation.Delete(session, force)) -> deleteSession session force
+    | Ok CliInvocation.List -> listSessions().GetAwaiter().GetResult() |> finish
+    | Ok(CliInvocation.Stop selector) -> (stop selector).GetAwaiter().GetResult() |> finish
+    | Ok(CliInvocation.Host background) -> host background
 
 [<EntryPoint>]
 let main arguments =

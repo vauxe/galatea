@@ -291,11 +291,11 @@ module internal StatusPanel =
         let labelWidth =
             rows |> Seq.map (fun (_, (label, _), _) -> label) |> menuLabelWidth frame.width
 
-        let items, columns =
+        let items, ranges =
             rows
-            |> List.map (fun (key, (label, value), message) ->
-                let label, column = formatMenuRow frame.width labelWidth label value
-                (key, label, fun () -> renderDispatch frame message), column)
+            |> List.mapi (fun index (key, (label, value), message) ->
+                let label, ranges = formatMenuRow frame.width labelWidth label value
+                (key, label, fun () -> renderDispatch frame message), (index, ranges))
             |> List.unzip
 
         PanelWidgets.list
@@ -303,8 +303,7 @@ module internal StatusPanel =
             (frame.height - 6)
             (local.selected.TryFind slot)
             (fun key -> send frame (PanelMsg.Status(StatusMsg.Select(slot, key))))
-            Map.empty
-            columns
+            (Map.ofList ranges)
             items
 
     let private host (frame: PanelRenderFrame) pending (local: StatusPanelState) (status: HostStatusSnapshot) =

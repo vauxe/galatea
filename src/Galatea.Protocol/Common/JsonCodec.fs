@@ -199,7 +199,7 @@ module JsonCodec =
 
         codec (fun writer value -> inner.write writer (backward value)) read
 
-    let private refineWith message accepts inner =
+    let internal refineWith message accepts inner =
         let write w x =
             if not (accepts x) then
                 invalidArg "value" message
@@ -232,6 +232,8 @@ module JsonCodec =
 
         refineWith outOfRange (fun value -> value >= low && value <= high) int64
 
+    let internal patternMismatch = "does not match the required pattern."
+
     let stringPattern pattern (inner: Codec<string>) =
         let regex =
             Text.RegularExpressions.Regex(pattern, Text.RegularExpressions.RegexOptions.CultureInvariant)
@@ -240,7 +242,7 @@ module JsonCodec =
             if pattern = @"\S" then
                 "must contain a non-whitespace character."
             else
-                "does not match the required pattern."
+                patternMismatch
 
         refineWith message (fun (value: string) -> regex.IsMatch value) inner
 

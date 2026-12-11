@@ -8,6 +8,7 @@
     <Compile Include="../TerminalSupport/UnixPty.fs" Link="UnixPty.fs" />
     <Compile Include="../TerminalSupport/VirtualTerminal.fs" Link="VirtualTerminal.fs" />
     <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
+    <Compile Include="../TerminalSupport/FocusControlStub.fs" Link="FocusControlStub.fs" />
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="../StoreFixture.fs" Link="StoreFixture.fs" />
     <Compile Include="../ModelFixture.fs" Link="ModelFixture.fs" />
@@ -17,13 +18,12 @@
     <Compile Include="TestJson.fs" />
     <Compile Include="../LoopbackHttp.fs" Link="LoopbackHttp.fs" />
     <Compile Include="Fixtures.fs" />
-    <Compile Include="JsonFixture.fs" />
     <Compile Include="JsonCodecTests.fs" />
     <Compile Include="SettingsFixtures.fs" />
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />
-    <Compile Include="ClientPresentationFixture.fs" />
-    <Compile Include="ClientTransitionFixture.fs" />
+    <Compile Include="TerminalTestFixture.fs" />
+    <Compile Include="ClientTestFixture.fs" />
     <Compile Include="TestAgentBackend.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="BoundedIOTests.fs" />
@@ -84,12 +84,8 @@
     <Compile Include="TeamAcceptanceTests.fs" />
     <Compile Include="AgentBackendTests.fs" />
     <Compile Include="CollaborationTests.fs" />
-    <Compile Include="ClientViewTestFixture.fs" />
     <Compile Include="ClientThemeTests.fs" />
-    <Compile Include="ClientPanelScreenTestFixture.fs" />
-    <Compile Include="ClientConfigTestFixture.fs" />
     <Compile Include="ClientRenderingTests.fs" />
-    <Compile Include="ClientPanelTestFixture.fs" />
     <Compile Include="ClientAvatarFixture.fs" />
     <Compile Include="CommandCompletionTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />

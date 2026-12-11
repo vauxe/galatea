@@ -159,7 +159,6 @@ module internal Question =
                                 selected
                                 select
                                 Map.empty
-                                []
                                 rows
                             |> Ui.bind (fun bindings ->
                                 let down = bindings.TryFind(KeyPress.Of Key.Down)
@@ -198,10 +197,8 @@ module internal Question =
                         dispatch (ClientAction.SubmitQuestionAnswer(session, question.id))
 
                     let entryElement =
-                        let editor =
-                            ClientEditors.editor (ClientState.answerEditorKey session question.id state) "" state
-
                         let key = ClientState.answerEditorKey session question.id state
+                        let editor = ClientEditors.editor key "" state
 
                         renderEditorRowWith
                             false

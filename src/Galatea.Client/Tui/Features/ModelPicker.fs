@@ -118,8 +118,8 @@ module internal ModelPicker =
     let private discovery panel (state: ClientSnapshot) =
         availableModelsTarget panel state
         |> Option.bind (fun target ->
-            state.availableModels.TryFind target
-            |> Option.map (fun entry -> defaultArg target "provider", entry.state))
+            availableModelsState target state
+            |> Option.map (fun discovery -> defaultArg target "provider", discovery))
 
     let discoveryActivity panel state =
         match discovery panel state with
@@ -415,7 +415,7 @@ module internal ModelPicker =
 
                 match availableModelsTarget frame.panel frame.state with
                 | Some provider ->
-                    match frame.state.availableModels.TryFind provider |> Option.map _.state with
+                    match availableModelsState provider frame.state with
                     | Some(AvailableModelState.Loading _) -> ()
                     | _ -> bindings.Bind("R", fun () -> renderDispatch frame ClientAction.RefreshAvailableModels)
                 | _ -> ()

@@ -589,6 +589,9 @@ module Config =
 
     let configurationPath directory = Path.Combine(directory, "config.json")
 
+    let internal readBytes =
+        BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration"
+
     let version (bytes: byte[]) =
         ContentDigest.compute bytes |> ContentDigest.toText
 
@@ -596,9 +599,7 @@ module Config =
         let path = configurationPath directory
 
         result {
-            let! bytes, raw =
-                readText (fun () -> BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path)
-
+            let! bytes, raw = readText (fun () -> readBytes path)
             let! configuration = parse raw
             return configuration, version bytes
         }

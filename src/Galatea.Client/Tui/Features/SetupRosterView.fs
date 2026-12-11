@@ -7,13 +7,12 @@ open Galatea.Terminal
 open SetupWizard
 
 module internal SetupControls =
+    open PanelWidgets
+
     let color = TerminalTheme.foreground
 
     let bold tone =
         color tone |> Style.withAttributes TextAttributes.Bold
-
-    let note tone value =
-        Ui.spans Wrap [ [ Ui.span value (color tone) ] ]
 
     let fieldNote palette label value tone =
         Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan palette label; Ui.span value (color tone) ] ]
@@ -48,12 +47,13 @@ module internal SetupControls =
 
     let feedback (palette: TerminalPalette) =
         function
-        | Confirm text -> note palette.Accent text
+        | Confirm text -> coloredNote palette.Accent text
         | Problem reason
-        | CopyProblem reason -> note palette.Attention reason
-        | Notice text -> note palette.Muted text
+        | CopyProblem reason -> coloredNote palette.Attention reason
+        | Notice text -> coloredNote palette.Muted text
 
 module internal SetupRosterView =
+    open PanelWidgets
     open SetupControls
 
     let private mib (bytes: int64) = float bytes / (1024. * 1024.)
@@ -76,7 +76,7 @@ module internal SetupRosterView =
         if cells + 1 + TextWidth.measure amount <= width then
             Ui.spans Wrap [ bar @ [ Ui.span (" " + amount) (color palette.Foreground) ] ]
         else
-            Ui.vertical [ Ui.spans Wrap [ bar ]; note palette.Foreground amount ]
+            Ui.vertical [ Ui.spans Wrap [ bar ]; coloredNote palette.Foreground amount ]
 
     type Geometry =
         | Strip
@@ -153,7 +153,7 @@ module internal SetupRosterView =
                 [
                     yield! Option.toList confirm
                     if job.cancelling then
-                        note palette.Attention "Cancelling download…"
+                        coloredNote palette.Attention "Cancelling download…"
                     else
                         btn "cancel-download" "Cancel download" Msg.Escape
                         |> Ui.bind (fun bindings -> bindings.HoverEnter <- Some(fun () -> dispatch (Msg.FocusTile 4)))
@@ -319,13 +319,13 @@ module internal SetupRosterView =
             card
                 spec.DisplayName
                 ("Download this companion? " + size spec)
-                [ note palette.Muted ("Art by " + spec.Author + " · " + spec.License) ]
+                [ coloredNote palette.Muted ("Art by " + spec.Author + " · " + spec.License) ]
                 (primary "download" (label "Download companion" "Download") Msg.Download)
                 (btn "back" "Back" Msg.Escape)
                 "Enter confirm · Tab switch · Esc back"
         | SavingCompanion _ -> statusCard 36 "Saving companion preferences…" []
         | OfferDownload when state.packScan.IsSome ->
-            statusCard 32 "Checking local companions…" [ note palette.Muted "Esc skip · Ctrl+C exit" ]
+            statusCard 32 "Checking local companions…" [ coloredNote palette.Muted "Esc skip · Ctrl+C exit" ]
         | OfferDownload ->
             let caption =
                 if not form.failures.IsEmpty then
@@ -344,8 +344,8 @@ module internal SetupRosterView =
                     CompanionReleaseCatalog.all
                     |> List.map tileName
                     |> String.concat " · "
-                    |> note palette.Foreground
-                    note palette.Muted "Art by ZipZipPipe · CC-BY-NC-SA-4.0 & author sharing statement"
+                    |> coloredNote palette.Foreground
+                    coloredNote palette.Muted "Art by ZipZipPipe · CC-BY-NC-SA-4.0 & author sharing statement"
                 ]
                 download
                 (btn "skip" (label "Skip · Text only" "Text only") Msg.SkipCharacter)
@@ -566,7 +566,7 @@ module internal SetupRosterView =
                             if columns < 76 then
                                 for spec in Option.toList (tiles |> List.tryItem form.focus |> Option.flatten) do
                                     for reason in Option.toList (form.failures.TryFind spec.Id) do
-                                        yield note palette.Attention reason
+                                        yield coloredNote palette.Attention reason
                             yield! notice
                         ]
 

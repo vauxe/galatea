@@ -1,7 +1,6 @@
 namespace Galatea.Protocol
 
 open System
-open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -100,17 +99,31 @@ type GroupWorkspace =
         | GroupWorkspace.Worktree -> "worktree"
 
 
-type GroupPresetMember =
+type GroupAgentSpec<'Workspace> =
     {
         handle: string
         role_prompt: string option
         profile: string option
         is_coordinator: bool
-        workspace: GroupWorkspace
+        workspace: 'Workspace
         provider: string option
         model: string option
         reasoning_effort: Change<string>
     }
+
+    member internal this.WithWorkspace(workspace: 'Other) : GroupAgentSpec<'Other> =
+        {
+            handle = this.handle
+            role_prompt = this.role_prompt
+            profile = this.profile
+            is_coordinator = this.is_coordinator
+            workspace = workspace
+            provider = this.provider
+            model = this.model
+            reasoning_effort = this.reasoning_effort
+        }
+
+type GroupPresetMember = GroupAgentSpec<GroupWorkspace>
 
 type GroupPreset =
     {
@@ -165,17 +178,7 @@ module internal InlineWorkspace =
         | GroupWorkspace.None, Some _ -> Error "workdir is only used by coding members."
         | _ -> Error "workdir must be an absolute path for coding members."
 
-type InlineAgentSpec =
-    {
-        handle: string
-        role_prompt: string option
-        profile: string option
-        is_coordinator: bool
-        workspace: InlineWorkspace
-        provider: string option
-        model: string option
-        reasoning_effort: Change<string>
-    }
+type InlineAgentSpec = GroupAgentSpec<InlineWorkspace>
 
 [<RequireQualifiedAccess>]
 type GroupMemberSpec =
@@ -270,16 +273,10 @@ type GroupMemberEdit =
         | GroupMemberEdit.Remove id
         | GroupMemberEdit.SetMuted(id, _) -> id
 
-[<RequireQualifiedAccess>]
-type GroupCoordinatorChange =
-    | Keep
-    | Clear
-    | Set of sessionId: string
-
 type GroupEdit =
     {
         title: string option
-        coordinator: GroupCoordinatorChange
+        coordinator: Change<string>
         archived: bool option
         additions: GroupMemberSpec list
         members: GroupMemberEdit list
@@ -365,17 +362,7 @@ module GroupRequest =
 
 module GroupPreset =
     let private memberFor (m: GroupPresetMember) workspace =
-        GroupMemberSpec.InlineAgent
-            {
-                handle = m.handle
-                is_coordinator = m.is_coordinator
-                workspace = workspace
-                profile = m.profile
-                role_prompt = m.role_prompt
-                provider = m.provider
-                model = m.model
-                reasoning_effort = m.reasoning_effort
-            }
+        GroupMemberSpec.InlineAgent(m.WithWorkspace workspace)
 
     let internal withWorkdir (member_: GroupPresetMember) workdir =
         workdir

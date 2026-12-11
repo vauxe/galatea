@@ -3,7 +3,6 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
@@ -105,15 +104,8 @@ module ShellTool =
             let! command = ToolJson.requiredString root "command"
             let! description = ToolJson.optionalString root "description"
 
-            let flag name =
-                match root.TryGetProperty(name: string) with
-                | false, _ -> Ok false
-                | true, value when value.ValueKind = JsonValueKind.True -> Ok true
-                | true, value when value.ValueKind = JsonValueKind.False -> Ok false
-                | _ -> Error $"'%s{name}' must be a boolean."
-
-            let! background = flag "background"
-            let! unsandboxed = flag "unsandboxed"
+            let! background = ToolJson.flag root "background"
+            let! unsandboxed = ToolJson.flag root "unsandboxed"
 
             let! launch =
                 result {
@@ -122,7 +114,7 @@ module ShellTool =
 
                         do!
                             check
-                                (not (root.TryGetProperty "network" |> fst))
+                                (StrictJson.tryProperty "network" root |> Option.isNone)
                                 "'unsandboxed' cannot be combined with 'network'."
 
                         do!
@@ -132,7 +124,7 @@ module ShellTool =
 
                         return ShellLaunch.Unsandboxed
                     else
-                        let! network = flag "network"
+                        let! network = ToolJson.flag root "network"
 
                         return
                             ShellLaunch.Sandboxed(
@@ -360,14 +352,7 @@ module ShellTool =
 
                     let output = pump child.stdout capture.Add :> Task
 
-                    output.ContinueWith(
-                        (fun (finished: Task) -> finished.Exception |> ignore),
-                        CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted
-                        ||| TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default
-                    )
-                    |> ignore
+                    TaskSignal.observeFault output
 
                     use timeout = new CancellationTokenSource()
                     request.timeoutMs |> Option.iter timeout.CancelAfter

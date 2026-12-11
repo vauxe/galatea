@@ -7,9 +7,9 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
 open Galatea.Protocol
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 open Galatea.Tui
-open Galatea.App.ClientPresentationFixture
+open Galatea.App.ClientTestFixture
 open Galatea.Terminal
 
 let private item id kind text availability =
@@ -95,12 +95,6 @@ let private withItemMenu source selected contextText code check =
 
             invalidate ()
 
-        let panels =
-            {
-                dispatch = dispatch
-                palette = TerminalTheme.createForBackground None
-            }
-
         let presentation = TestPresentation(80, 18)
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
@@ -111,7 +105,7 @@ let private withItemMenu source selected contextText code check =
                     let snapshot = current ()
 
                     if snapshot.panel.IsSome then
-                        ClientPresentationFixture.renderPanels panels snapshot 68 18
+                        renderPanels dispatch defaultPalette snapshot 68 18
                     else
                         Ui.empty)
                 cancellation.Token
@@ -384,12 +378,12 @@ let tests =
                                             Expect.isSome sent "copy requests a retained read"
 
                                             Expect.equal
-                                                (ClientJson.text "kind" (sent.Value.GetProperty("view")))
+                                                (TestJson.fieldText "kind" (sent.Value.GetProperty("view")))
                                                 "record_text"
                                                 "read asks for exact text"
 
                                             Expect.equal
-                                                (ClientJson.text "record" (sent.Value.GetProperty("view")))
+                                                (TestJson.fieldText "record" (sent.Value.GetProperty("view")))
                                                 "record:reply"
                                                 "read targets the message record"
 

@@ -267,10 +267,18 @@ module internal ProviderErrors =
             retryAfter = if permanent then None else retryAfter
         }
 
+    let beforeRequest kind message : ProviderError =
+        {
+            kind = kind
+            message = message
+            started = false
+            retryOverride = None
+            retryAfter = None
+        }
+
     /// A refusal decided locally, before any request was sent.
     let localError message =
-        Fault.create ProviderErrorKind.Authentication (Fault.bounded 300 message)
-        |> Fault.toProviderError false
+        beforeRequest ProviderErrorKind.Authentication (Fault.bounded 300 message)
 
     let private nonBlank value =
         value |> Option.filter (String.IsNullOrWhiteSpace >> not)
@@ -471,5 +479,4 @@ module internal ProviderErrors =
         Fault.toProviderError false fault
 
     let notSentError (failure: exn) =
-        Fault.create ProviderErrorKind.Unavailable (Fault.bounded 300 failure.Message)
-        |> Fault.toProviderError false
+        beforeRequest ProviderErrorKind.Unavailable (Fault.bounded 300 failure.Message)

@@ -1869,7 +1869,9 @@ let private unchangedChild =
                 let! _ =
                     request (Request.Control("fork", ControlRequest.Fork(sid, "retained-fork", None)))
 
-                let fork = (store.Session(Selectors.session "retained-fork")).Value
+                let fork =
+                    (store.Session(SessionId(SessionTarget.ofSelector "retained-fork"))).Value
+
                 Expect.equal fork.settings.workspace Workspace.None "retained conversation has no checkout"
 
                 Expect.equal
@@ -2116,18 +2118,27 @@ let private worktreePages =
 let private controlledApply =
     testCaseTask "controlled apply preserves the sealed index and refuses unsafe targets and oversized patches"
     <| fun () ->
-        withTeam (fun _ _ -> []) (fun data repo _ store service _ request ->
+        withTeam (fun _ _ -> []) (fun data repo root store service _ request ->
             task {
                 let ct = CancellationToken.None
+                let managed = WorktreeHost.root data |> ok
+
+                for number in 1..15 do
+                    let id = $"reserved-%d{number}"
+
+                    store.ReserveWorktree(
+                        {
+                            id = id
+                            path = Path.Combine(managed, id)
+                            repoRoot = repo
+                            baseCommit = "base"
+                        },
+                        DateTimeOffset.UtcNow
+                    )
+                    |> ok
 
                 let acquire () =
-                    task {
-                        match service.Host.Runtime.ReserveCheckout(store, 1) with
-                        | Error reason -> return Error reason
-                        | Ok lease ->
-                            use lease = lease
-                            return! WorktreeHost.acquireWorktree data store lease.Register repo ct
-                    }
+                    service.Host.AcquireWorktree root.id repo ct
 
                 let! reservations = Task.WhenAll [| acquire (); acquire () |]
                 let wt = reservations |> Array.choose Result.toOption |> Array.exactlyOne

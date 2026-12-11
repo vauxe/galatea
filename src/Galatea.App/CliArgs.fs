@@ -29,11 +29,6 @@ type internal PrintOptions =
         budget: int64 option
     }
 
-[<RequireQualifiedAccess>]
-type internal CliInvocation =
-    | Attach of SessionSelection
-    | Print of PrintOptions
-
 type internal MigrateOptions =
     {
         oldDirectory: string
@@ -41,7 +36,36 @@ type internal MigrateOptions =
         dryRun: bool
     }
 
+[<RequireQualifiedAccess>]
+type internal AuthAction =
+    | Login of requestConsent: bool
+    | Status
+    | Models
+    | Logout
+
+[<RequireQualifiedAccess>]
+type internal CliInvocation =
+    | Help
+    | Usage
+    | Open
+    | Setup
+    | Attach of SessionSelection
+    | Print of PrintOptions
+    | Auth of action: AuthAction * path: string option
+    | Backup of destination: string
+    | Restore of source: string
+    | Migrate of MigrateOptions
+    | Worktrees of request: WorktreeRequest * json: bool
+    | Status of watch: bool * json: bool
+    | Delete of session: string * force: bool
+    | List
+    | Stop of selector: string option
+    | Host of background: bool
+
 module internal CliArgs =
+    let private isOption (argument: string) =
+        argument.StartsWith("-", StringComparison.Ordinal)
+
     let isHelp (arguments: string array) =
         arguments
         |> Array.takeWhile ((<>) "--")
@@ -61,8 +85,7 @@ module internal CliArgs =
 
     let private value (option: string) action =
         function
-        | (value: string) :: rest when not (value.StartsWith("-", StringComparison.Ordinal)) ->
-            action value |> Result.map (fun parsed -> parsed, rest)
+        | value :: rest when not (isOption value) -> action value |> Result.map (fun parsed -> parsed, rest)
         | _ -> Error(option + " requires a value.")
 
     let private printFormat =
@@ -147,7 +170,7 @@ module internal CliArgs =
         | [ "--" ] -> Ok parsed
         | [ "--"; prompt ] when parsed.prompt.IsNone -> Ok { parsed with prompt = Some prompt }
         | "--" :: _ -> Error "Supply at most one positional prompt."
-        | (argument: string) :: rest when argument.StartsWith("-", StringComparison.Ordinal) ->
+        | argument :: rest when isOption argument ->
             let option = optionName argument
 
             if seen.Contains option then
@@ -158,7 +181,7 @@ module internal CliArgs =
         | prompt :: rest when parsed.prompt.IsNone -> collect seen { parsed with prompt = Some prompt } rest
         | _ -> Error "Supply at most one positional prompt."
 
-    let validateWorktreeId label id =
+    let private validateWorktreeId label id =
         WorktreeId.tryCreate id |> Result.mapError (fun reason -> label + " " + reason)
 
     let worktrees arguments =
@@ -227,7 +250,7 @@ module internal CliArgs =
             | [] -> finish dryRun (List.rev dirs)
             | "--" :: rest -> finish dryRun (List.rev dirs @ rest)
             | "--dry-run" :: rest when not dryRun -> parse true dirs rest
-            | (argument: string) :: _ when argument.StartsWith("-", StringComparison.Ordinal) -> Error usage
+            | argument :: _ when isOption argument -> Error usage
             | dir :: rest when List.length dirs < 2 -> parse dryRun (dir :: dirs) rest
             | _ -> Error usage
 
@@ -309,3 +332,61 @@ module internal CliArgs =
                 do! check (selection <> SessionSelection.New) "Specify --print, --continue, or --resume."
                 return CliInvocation.Attach selection
         }
+
+    let private auth action path =
+        let parsedAction =
+            match action with
+            | "login" -> Ok(AuthAction.Login false)
+            | "consent" -> Ok(AuthAction.Login true)
+            | "status" -> Ok AuthAction.Status
+            | "models" -> Ok AuthAction.Models
+            | "logout" -> Ok AuthAction.Logout
+            | _ -> Error "Unknown authentication action. Run galatea auth --help for available commands."
+
+        result {
+            let! action = parsedAction
+
+            match path with
+            | Some(file: string) when not (Path.IsPathFullyQualified file) ->
+                return! Error "Authentication file must be absolute."
+            | _ -> return CliInvocation.Auth(action, path)
+        }
+
+    let command arguments =
+        match Array.toList arguments with
+        | [ "help" ]
+        | [ "auth" ] -> Ok CliInvocation.Help
+        | _ when isHelp arguments -> Ok CliInvocation.Help
+        | [] -> Ok CliInvocation.Open
+        | [ "setup" ] -> Ok CliInvocation.Setup
+        | "setup" :: _ -> Error "Usage: galatea setup"
+        | [ "auth"; action ] -> auth action None
+        | [ "auth"; action; path ] -> auth action (Some path)
+        | [ "attach" ] -> Ok(CliInvocation.Attach SessionSelection.New)
+        | [ "attach"; selector ] when not (isOption selector) ->
+            Ok(CliInvocation.Attach(SessionSelection.Resume selector))
+        | "attach" :: _ -> Error "Usage: galatea attach [session]"
+        | [ "backup"; destination ] when not (isOption destination) -> Ok(CliInvocation.Backup destination)
+        | "backup" :: _ -> Error "Usage: galatea backup <destination>"
+        | [ "restore"; source ] when not (isOption source) -> Ok(CliInvocation.Restore source)
+        | "restore" :: _ -> Error "Usage: galatea restore <source>"
+        | "migrate" :: _ -> migrate arguments |> Result.map CliInvocation.Migrate
+        | "worktrees" :: _ -> worktrees arguments |> Result.map CliInvocation.Worktrees
+        | [ "status" ] -> Ok(CliInvocation.Status(false, false))
+        | [ "status"; "--watch" ] -> Ok(CliInvocation.Status(true, false))
+        | [ "status"; "--json" ] -> Ok(CliInvocation.Status(false, true))
+        | [ "status"; "--json"; "--watch" ]
+        | [ "status"; "--watch"; "--json" ] -> Ok(CliInvocation.Status(true, true))
+        | "status" :: _ -> Error "Usage: galatea status [--watch] [--json]"
+        | [ "delete"; session ] when not (isOption session) -> Ok(CliInvocation.Delete(session, false))
+        | [ "delete"; "--force"; session ]
+        | [ "delete"; session; "--force" ] when not (isOption session) -> Ok(CliInvocation.Delete(session, true))
+        | "delete" :: _ -> Error "Usage: galatea delete <session> [--force]"
+        | [ "list" ] -> Ok CliInvocation.List
+        | [ "stop" ] -> Ok(CliInvocation.Stop None)
+        | [ "stop"; selector ] when not (isOption selector) -> Ok(CliInvocation.Stop(Some selector))
+        | "stop" :: _ -> Error "Usage: galatea stop [session]"
+        | [ "host" ] -> Ok(CliInvocation.Host false)
+        | [ "host"; "--background" ] -> Ok(CliInvocation.Host true)
+        | args when List.exists isOption args -> parse (Directory.GetCurrentDirectory()) arguments
+        | _ -> Ok CliInvocation.Usage

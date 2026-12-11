@@ -21,38 +21,6 @@ module internal HostFilePath =
         Galatea.UnixFileStatus.tryExecutableMode path
         |> Option.exists (fun mode -> mode &&& 0xF000us = 0x8000us && mode &&& 0o111us <> 0us && access (path, 1) = 0)
 
-    [<DllImport("libc", ExactSpelling = true)>]
-    extern nativeint private realpath([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, nativeint buffer)
-
-    [<DllImport("libc")>]
-    extern void private free(nativeint buffer)
-
-    let trustedLinuxExecutable path =
-        let buffer = realpath (path, 0n)
-
-        if buffer = 0n then
-            None
-        else
-            try
-                let resolved = Marshal.PtrToStringUTF8 buffer |> nonNull
-
-                let user = geteuid ()
-
-                let rec protectedPath path =
-                    Galatea.UnixFileStatus.tryPathPermissions path
-                    |> Option.exists (fun status ->
-                        (status.owner = 0u || status.owner = user) && status.mode &&& 0o022us = 0us)
-                    && (match Path.GetDirectoryName path with
-                        | null -> true
-                        | parent -> protectedPath parent)
-
-                if linuxExecutable resolved && protectedPath resolved then
-                    Some resolved
-                else
-                    None
-            finally
-                free buffer
-
     let fullPathFrom = Galatea.HostPaths.fullPathFrom
     let fullPath = Galatea.HostPaths.fullPath
 

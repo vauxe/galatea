@@ -17,7 +17,6 @@
     <Compile Include="Common/ReasoningEffort.fs" />
     <Compile Include="Common/ModelRegistry.fs" />
     <Compile Include="Common/Text.fs" />
-    <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/JsonCodec.fs" />
     <Compile Include="Common/BoundaryValues.fs" />
     <Compile Include="Common/ModelReasoning.fs" />
@@ -28,9 +27,6 @@
     <Compile Include="Common/BoundedIO.fs" />
     <Compile Include="Common/CommandProcess.fs" />
     <Compile Include="Common/AgentDirectory.fs" />
-    <Compile Include="Common/ApiKeyStore.fs" />
-    <Compile Include="Common/HttpPool.fs" />
-    <Compile Include="Common/HttpBody.fs" />
     <Compile Include="Common/ContentMedia.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
@@ -44,7 +40,6 @@
     <Compile Include="Protocol/ProtocolCodecs.fs" />
     <Compile Include="Protocol/FrameCodec.fs" />
     <Compile Include="Protocol/ProtocolIO.fs" />
-    <Compile Include="Protocol/ClientProtocol.fs" />
   </ItemGroup>
 
   <ItemGroup>

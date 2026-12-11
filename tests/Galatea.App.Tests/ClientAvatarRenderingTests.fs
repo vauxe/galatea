@@ -13,9 +13,8 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
 
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 open Galatea.App.ClientAvatarFixture
 
 let private backpressure =
@@ -1630,15 +1629,8 @@ let private cadenceTests =
                                 )
 
                             let cells =
-                                ClientPresentationFixture.renderView
-                                    {
-                                        columns = 84
-                                        lines = 24
-                                        palette = palette
-                                        pulse = 0
-                                        dispatch = ignore
-                                        terminalLink = None
-                                        nextCompanionCharacter = None
+                                ClientTestFixture.renderView
+                                    { ClientTestFixture.frameInputs palette 84 24 ignore with
                                         renderAvatar =
                                             Some(fun _ _ _ -> backdrop |> Option.map (fun stage -> stage, None))
                                     }

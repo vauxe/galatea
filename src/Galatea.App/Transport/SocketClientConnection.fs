@@ -59,14 +59,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 :> Task
 
              // The reader can disconnect before the owner calls Close.
-             pending.ContinueWith(
-                 (fun (failed: Task) -> failed.Exception |> ignore),
-                 CancellationToken.None,
-                 TaskContinuationOptions.OnlyOnFaulted
-                 ||| TaskContinuationOptions.ExecuteSynchronously,
-                 TaskScheduler.Default
-             )
-             |> ignore
+             Galatea.Agent.TaskSignal.observeFault pending
 
              pending)
 

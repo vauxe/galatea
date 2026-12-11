@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Text.Json
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -45,6 +46,25 @@ type ClientConnectionFixture
         | _ -> ()
 
         notifications.Writer.WriteAsync(notification, cancellation).AsTask()
+
+    member this.NotifyQuery(kind, id, json: string, cancellation, ?historySession) =
+        task {
+            use document = JsonDocument.Parse json
+            let data = document.RootElement
+
+            let reply =
+                match kind with
+                | "settings" when not (fst (data.TryGetProperty "entries")) ->
+                    ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot data))
+                | "history" ->
+                    let session =
+                        historySession |> Option.defaultWith (fun () -> this.HistorySession id)
+
+                    HistoryResponseFixtures.notification session (id, data)
+                | _ -> QueryResponseFixtures.notification (kind, id, data)
+
+            return! this.Notify(reply, cancellation)
+        }
 
     member _.Disconnect() = disconnect ()
     member this.Connection = this :> IClientConnection
@@ -146,6 +166,9 @@ module internal TestTerminalClient =
 
     let runWith device attach copyText workdir selector connection cancellation =
         runWithPreferences device attach copyText None workdir selector connection cancellation
+
+    let runIn (presentation: TerminalTestFixture.TestPresentation) workdir selector connection cancellation =
+        runWith presentation.Device presentation.Attachments (fun _ -> Ok()) workdir selector connection cancellation
 
     let runWithEffects
         runExternalEditor

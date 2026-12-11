@@ -6,8 +6,8 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
-open Galatea.App.ClientTransitionFixture
-open Galatea.App.ClientPanelTestFixture
+open Galatea.App.ClientTestFixture
+open Galatea.App.ClientTestFixture.Panel
 open System.IO
 open System.Text.Json.Nodes
 open Galatea.App.Common
@@ -32,7 +32,7 @@ let private expectHighlight width state key text focusable =
 
         let draw focused hover =
             let buffer =
-                ClientViewTestFixture.drawArranged theme view focused hover width bounds.Height tree
+                ClientTestFixture.drawArranged theme view focused hover width bounds.Height tree
 
             Expect.stringContains (buffer.RowText y) text key
             buffer
@@ -160,7 +160,7 @@ let private existingTests =
                     let detail =
                         state
                         |> apply (ClientAction.Group(GroupAction.Manage "group"))
-                        |> ready
+                        |> settlePanelRequests
                         |> apply (ClientAction.Group(GroupAction.SelectMember worker.session_id))
 
                     let actions =
@@ -384,7 +384,7 @@ let private existingTests =
                         [ ClientAction.FocusPanelFilter FormField.HubQuery ]
                         "filter action"
 
-                    let filtered = browser |> set FormField.HubQuery "root"
+                    let filtered = browser |> setField FormField.HubQuery "root"
                     let screen, _ = frame 110 40 ignore filtered
                     Expect.stringContains screen "[Esc Clear filter]" "the first Escape clears the filter"
 
@@ -408,8 +408,8 @@ let private existingTests =
                 testCase "non-compact Config choices highlight the value on focus and hover"
                 <| fun () ->
                     let state =
-                        Galatea.App.ClientConfigTestFixture.config ()
-                        |> Galatea.App.ClientConfigTestFixture.detail (SettingsDetail.Provider None)
+                        Galatea.App.ClientTestFixture.Config.config ()
+                        |> Galatea.App.ClientTestFixture.Config.detail (SettingsDetail.Provider None)
 
                     let key = PanelKeys.button PanelKind.SettingsDetail "detail:choice:provider:kind"
                     expectHighlight 110 state key "openai" true
@@ -529,7 +529,7 @@ let private existingTests =
                         let _, tree = frame 110 40 ignore filtering
                         Expect.equal (find key tree).Bounds.Height 1 "inline editor occupies one row"
                         Expect.equal (find listKey tree).Bounds.Y top "filter does not shift rows"
-                        let filtered = filtering |> set field "r"
+                        let filtered = filtering |> setField field "r"
                         let cleared = routeFocused "Esc" filtered |> fst
                         Expect.equal (ClientState.pageText field "" cleared) "" "first Escape clears"
 
@@ -568,7 +568,9 @@ let private existingTests =
                     testCase (sprintf "%O Enter submits inline search and returns to list" kind)
                     <| fun () ->
                         let state =
-                            create () |> apply (ClientAction.FocusPanelFilter field) |> set field "read"
+                            create ()
+                            |> apply (ClientAction.FocusPanelFilter field)
+                            |> setField field "read"
 
                         let next, _ = invoke "Enter" (PanelKeys.entry kind field) state
 
@@ -792,7 +794,7 @@ let private listScalingTests =
                 let palette = TerminalTheme.createForBackground None
 
                 let dock =
-                    ClientPresentationFixture.renderPanel ignore palette None state state.panel.Value 110 10
+                    ClientTestFixture.renderPanel ignore palette None state state.panel.Value 110 10
 
                 Expect.equal (UiMeasure.height dock 110) 10 "prompt rows use the dock's full height budget"
 
@@ -850,8 +852,6 @@ let private listScalingTests =
         ]
 
 
-open Galatea.App.ClientPanelScreenTestFixture
-
 let private sheetGeometryTests =
     testList
         "sheet geometry/unit"
@@ -860,7 +860,7 @@ let private sheetGeometryTests =
             <| fun () ->
                 let grid =
                     PanelWidgets.kvGrid
-                        palette
+                        defaultPalette
                         140
                         [ "ID", PanelWidgets.plain "value"; "Name", PanelWidgets.plain "label" ]
 
@@ -876,7 +876,7 @@ let private sheetGeometryTests =
                     Expect.equal row.Children[1].Bounds.X 8 "values align after the longest label and its padding"
 
                 let state =
-                    initial ()
+                    unconfigured ()
                     |> apply (ClientAction.OpenPanel PanelKind.Settings)
                     |> apply (
                         ClientAction.UpdatePanel(
@@ -884,7 +884,7 @@ let private sheetGeometryTests =
                         )
                     )
 
-                let _, tree = frame 140 40 ignore state
+                let _, tree = ClientTestFixture.frame 140 40 ignore state
 
                 match (find PanelList.SettingsFields.terminalKey tree).Element.Node with
                 | ListBox spec ->
@@ -898,15 +898,16 @@ let private sheetGeometryTests =
             <| fun () ->
                 for width, height in [ 40, 12; 80, 24; 140, 40; 160, 16 ] do
                     let state =
-                        initial ()
+                        unconfigured ()
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
                         |> QueryResponseFixtures.configured SettingsFixtures.unconfigured
 
                     let geometry state =
-                        let _, tree = frame width height ignore state in (find "inspector.sheet" tree).Bounds
+                        let _, tree = ClientTestFixture.frame width height ignore state in
+                        (find "inspector.sheet" tree).Bounds
 
                     let baseline = geometry state
-                    let _, tree = frame width height ignore state
+                    let _, tree = ClientTestFixture.frame width height ignore state
 
                     Expect.equal
                         (find (PanelList.SettingsFields.terminalKey) tree).Bounds.Width
@@ -953,8 +954,8 @@ let private sheetGeometryTests =
                     Expect.equal (geometry loading) baseline "loading does not move chrome"
             testCase "embedded rules without right tokens reach the edge without a trailing gap"
             <| fun () ->
-                let state = initial () |> apply (ClientAction.OpenPanel PanelKind.Context)
-                let screen, _ = frame 84 24 ignore state
+                let state = unconfigured () |> apply (ClientAction.OpenPanel PanelKind.Context)
+                let screen, _ = ClientTestFixture.frame 84 24 ignore state
                 let rules = screen.Split('\n') |> Array.filter (fun row -> row.StartsWith("── "))
                 Expect.isGreaterThan rules.Length 0 "embedded chrome is present"
 

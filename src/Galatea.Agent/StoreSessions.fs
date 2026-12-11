@@ -233,3 +233,16 @@ module internal StoreSessions =
             match Workspace.ownedWorktree settings.workspace with
             | Some wt -> StoreWorktrees.claim transaction child.id wt now |> Result.map (fun () -> child)
             | None -> Ok child)
+
+    let deletedSessionDirectories transaction =
+        query
+            transaction
+            "SELECT c.id, s.id IS NOT NULL FROM session_cleanup c LEFT JOIN sessions s ON s.id=c.id ORDER BY c.id;"
+            []
+            (fun row ->
+                let id = row.GetString 0
+
+                if not (validSessionId id) || row.GetBoolean 1 then
+                    raise (InvalidDataException "Invalid queued Session directory cleanup.")
+
+                id)

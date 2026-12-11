@@ -4,7 +4,7 @@ open Expecto
 open System.Text.Json
 open Galatea.Protocol
 open Galatea.Tui
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
@@ -20,7 +20,7 @@ let private sentHistory effects =
     effects
     |> List.pick (function
         | ClientEffect.Send(HistoryRequest(id, body)) ->
-            Some(id, ClientJson.text "around" (body.GetProperty("view").GetProperty("conversation_query")))
+            Some(id, TestJson.fieldText "around" (body.GetProperty("view").GetProperty("conversation_query")))
         | _ -> None)
 
 let private target id (state: ClientSnapshot) =
@@ -33,7 +33,7 @@ let private answer id state =
     receive
         (HistoryResponseFixtures.notification
             (target id state)
-            (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ]))
+            (id, TestJson.objectValue [ "entries", box ([||]: obj array) ]))
         state
 
 let private answerWithEntry id state =
@@ -45,19 +45,17 @@ let private answerWithEntry id state =
 
     (ClientTransition.update 0L)
         (ClientEvent.Received(
-            HistoryResponseFixtures.notification
-                (target id state)
-                (id, JsonFixture.objectValue [ "entries", TestJson.element entries ])
+            HistoryResponseFixtures.notification (target id state) (id, TestJson.objectValue [ "entries", box entries ])
         ))
         state
 
 let private projectedIds state =
-    let presented = ClientPresentationFixture.initialize 100 40 state
+    let presented = ClientTestFixture.initialize state
 
     presented.interaction.readers[(ReaderKey.Conversation "main")].Entries
     |> List.map _.id
 
-let private historyPage entries continuation state =
+let private historyPage entries (continuation: string option) state =
     let cursor = state.conversations["main"].cursor
     let loading, effects = act (ClientAction.LoadHistory(cursor, None)) state
 
@@ -74,12 +72,10 @@ let private historyPage entries continuation state =
             ClientRequests.historyRead "main" loading |> Option.map fst |> Option.get
 
     let fields =
-        [ "entries", TestJson.element entries ]
-        @ (continuation
-           |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
-           |> Option.defaultValue [])
+        ("entries", box entries)
+        :: (continuation |> Option.map (fun cursor -> "cursor", box cursor) |> Option.toList)
 
-    note (HistoryResponseFixtures.notification "session" (request, JsonFixture.objectValue fields)) loading
+    note (HistoryResponseFixtures.notification "session" (request, TestJson.objectValue fields)) loading
 
 let private observationEntries turn _observation sequence reasoning answer =
     [|
@@ -1072,7 +1068,7 @@ let tests =
                                 | _ -> None)
 
                         Expect.equal
-                            (ClientJson.text "kind" (body.GetProperty("view").GetProperty "field"))
+                            (TestJson.fieldText "kind" (body.GetProperty("view").GetProperty "field"))
                             "arguments"
                             "the read targets tool arguments"
 

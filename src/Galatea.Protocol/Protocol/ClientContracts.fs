@@ -3,7 +3,6 @@ namespace Galatea.Protocol
 open System
 open System.Text
 open System.Text.Json
-open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 

@@ -519,16 +519,14 @@ module internal ClientState =
     let pickerEffort (local: ModelPickerModel) provider model (state: ClientSnapshot) =
         let activeProvider, activeModel, activeEffort = modelPickerBinding state
         let activeEffort = Option.filter ModelReasoning.isEffort activeEffort
-        let sameModel = provider = activeProvider && model = activeModel
-
         let support = reasoningSupport state.conversationDefaults provider model state
+        let chosen = local.effort |> Option.orElse activeEffort
 
-        let effort =
-            match support with
-            | ReasoningSupport.Supported _ -> local.effort |> Option.orElse activeEffort
-            | _ -> activeEffort
+        let retained =
+            activeEffort
+            |> Option.filter (fun _ -> provider = activeProvider && model = activeModel)
 
-        support, AvailableModels.reconcileEffort support sameModel effort
+        support, AvailableModels.reconcileEffort support chosen retained
 
     let pickerHighlight local (state: ClientSnapshot) =
         let provider, model, _ = modelPickerBinding state
@@ -1343,6 +1341,9 @@ module internal ClientState =
             ModelPickerModel.discoveryProvider state.conversationDefaults provider model picker
         | _ -> None
 
+    let availableModelsState provider (state: ClientSnapshot) =
+        state.availableModels.TryFind provider |> Option.map _.state
+
     let pickerModels (state: ClientSnapshot) (picker: ModelPickerModel) =
         let activeProvider, activeModel, _ = modelPickerBinding state
         let settings = state.conversationDefaults
@@ -1353,19 +1354,11 @@ module internal ClientState =
                 let provider = Some name
 
                 let rows =
-                    match
-                        state.availableModels.TryFind provider
-                        |> Option.bind (fun entry -> entry.state.models)
-                    with
+                    match availableModelsState provider state |> Option.bind _.models with
                     | Some listed ->
                         [
-                            for item in listed do
-                                if AvailableModel.matches query item.slug item.display_name then
-                                    item.slug,
-                                    (if item.display_name = item.slug then
-                                         item.slug, None
-                                     else
-                                         item.display_name, Some item.slug)
+                            for slug, name in AvailableModels.candidates listed [] |> AvailableModels.matching query do
+                                slug, (name, if name = slug then None else Some slug)
                             for slug in Option.toList activeModel do
                                 if
                                     provider = activeProvider
@@ -1375,9 +1368,9 @@ module internal ClientState =
                                     slug, (slug, Some "bound, outside account list")
                         ]
                     | _ ->
-                        SettingFields.modelChoicesFor provider settings
-                        |> List.filter (fun slug -> AvailableModel.matches query slug slug)
-                        |> List.map (fun slug -> slug, (slug, None))
+                        AvailableModels.candidates [] (SettingFields.modelChoicesFor provider settings)
+                        |> AvailableModels.matching query
+                        |> List.map (fun (slug, name) -> slug, (name, None))
 
                 if query = "" || not rows.IsEmpty then
                     yield provider, rows
@@ -1457,11 +1450,11 @@ module internal ClientState =
 
             match next.panel |> Option.bind (fun panel -> availableModelsTarget panel next) with
             | Some provider when next.connected ->
-                match next.availableModels.TryFind provider with
+                match availableModelsState provider next with
                 | None -> loadAvailableModels provider next
-                | Some {
-                           state = (AvailableModelState.Failed _ | AvailableModelState.Ready [])
-                       } when not (PanelRouter.exists (fun old -> old.scope = panel.scope) prior) ->
+                | Some(AvailableModelState.Failed _ | AvailableModelState.Ready []) when
+                    not (PanelRouter.exists (fun old -> old.scope = panel.scope) prior)
+                    ->
                     loadAvailableModels provider next
                 | _ -> next, []
             | _ -> next, []

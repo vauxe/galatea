@@ -852,15 +852,17 @@ module ComposerTray =
                 (Ui.listBox
                     {
                         Items = Seq.map fst rows |> ImmutableArray.CreateRange
-                        StyledRanges = Map.empty
-                        ValueColumns =
+                        StyledRanges =
+                            let style = TerminalTheme.foreground palette.EditedFile |> ListRangeStyle.Value
+
                             rows
-                            |> Seq.map (fun (label, token) ->
+                            |> List.indexed
+                            |> List.choose (fun (index, (label, token)) ->
                                 if Some label = token then
-                                    Some(0, ListValueTone.Styled(TerminalTheme.foreground palette.EditedFile))
+                                    Some(index, [ 0, label.Length, style ])
                                 else
                                     None)
-                            |> ImmutableArray.CreateRange
+                            |> Map.ofList
                         SectionHeaders =
                             rows
                             |> List.indexed

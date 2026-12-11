@@ -3,7 +3,6 @@ module Galatea.App.TerminalLayoutInteractionTests
 open System
 open System.IO
 open System.Collections.Concurrent
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -11,33 +10,9 @@ open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Tui
 open Galatea.Terminal
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 
 let private awaitUnit (work: Task) = task { return! work }
-
-let private read (reader: ClientConnectionFixture) cancellation =
-    task { return! reader.ReadRequest(cancellation) }
-
-let private send (writer: ClientConnectionFixture) notification cancellation =
-    task { return! writer.Notify(notification, cancellation) }
-
-let private respond (writer: ClientConnectionFixture) kind id (value: string) cancellation =
-    task {
-        use document = JsonDocument.Parse value
-
-        return!
-            send
-                writer
-                ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      ServerFrame.Reply(id, HostReply.Settings(SettingsFixtures.snapshot document.RootElement))
-                  else
-                      (if kind = "history" then
-                           HistoryResponseFixtures.notification "s" (id, document.RootElement)
-                       else
-                           QueryResponseFixtures.notification (kind, id, document.RootElement))))
-                cancellation
-
-    }
 
 let private settings =
     SettingsFixtures.json
@@ -52,14 +27,14 @@ let private next
     =
     let rec loop () =
         task {
-            let! request = read reader cancellation
+            let! request = reader.ReadRequest(cancellation)
 
             match request with
-            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
-                do! respond writer "settings" id settings cancellation
+            | SettingsRequest(id, body) when TestJson.fieldText "kind" body = "get" ->
+                do! writer.NotifyQuery("settings", id, settings, cancellation)
                 return! loop ()
             | HistoryRequest(id, _) ->
-                do! respond writer "history" id """{"entries":[]}""" cancellation
+                do! writer.NotifyQuery("history", id, """{"entries":[]}""", cancellation, historySession = "s")
                 return! loop ()
             | other -> return failtestf "Expected workspace %s, got %O. Screen:\n%s" expected other presentation.Screen
         }
@@ -137,21 +112,13 @@ let tests =
 
                             let mutable redraw = ignore
 
+                            let dispatch action =
+                                state <- update (ClientEvent.Act action) state
+                                redraw ()
+
                             let view () =
-                                ClientPresentationFixture.renderView
-                                    {
-                                        columns = 80
-                                        lines = 24
-                                        palette = palette
-                                        terminalLink = None
-                                        pulse = 0
-                                        dispatch =
-                                            fun action ->
-                                                state <- update (ClientEvent.Act action) state
-                                                redraw ()
-                                        nextCompanionCharacter = None
-                                        renderAvatar = None
-                                    }
+                                ClientTestFixture.renderView
+                                    (ClientTestFixture.frameInputs palette 80 24 dispatch)
                                     state
 
                             let app =
@@ -263,17 +230,8 @@ let tests =
                                 |> fst
 
                             let view () =
-                                ClientPresentationFixture.renderView
-                                    {
-                                        columns = 100
-                                        lines = 24
-                                        palette = palette
-                                        terminalLink = None
-                                        pulse = 0
-                                        dispatch = actions.Enqueue
-                                        nextCompanionCharacter = None
-                                        renderAvatar = None
-                                    }
+                                ClientTestFixture.renderView
+                                    (ClientTestFixture.frameInputs palette 100 24 actions.Enqueue)
                                     state
 
                             let app =
@@ -379,10 +337,8 @@ let tests =
                             let presentation = TestPresentation(width = 40, height = 12)
 
                             let running =
-                                TestTerminalClient.runWith
-                                    presentation.Device
-                                    presentation.Attachments
-                                    (fun _ -> Ok())
+                                TestTerminalClient.runIn
+                                    presentation
                                     (Path.GetTempPath())
                                     "main"
                                     peer.Connection
@@ -445,10 +401,8 @@ let tests =
                             let presentation = TestPresentation(width = 40, height = 12)
 
                             let running =
-                                TestTerminalClient.runWith
-                                    presentation.Device
-                                    presentation.Attachments
-                                    (fun _ -> Ok())
+                                TestTerminalClient.runIn
+                                    presentation
                                     (Path.GetTempPath())
                                     "main"
                                     peer.Connection

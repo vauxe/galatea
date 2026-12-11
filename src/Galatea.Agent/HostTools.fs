@@ -176,70 +176,53 @@ module internal HostTools =
 
         Loop.offered isChild builtins tools settings
 
-    let reasoningEffort tool (root: JsonElement) =
-        match root.TryGetProperty "reasoning_effort" with
-        | false, _ -> Ok None
-        | true, value when value.ValueKind = JsonValueKind.Null -> Ok(Some None)
-        | true, value ->
+    let reasoningEffort tool root =
+        match ToolArguments.property root "reasoning_effort" with
+        | None -> Ok None
+        | Some value when value.ValueKind = JsonValueKind.Null -> Ok(Some None)
+        | Some value ->
             match ToolArguments.tryText value with
             | Some tier when not (String.IsNullOrWhiteSpace tier || tier.Contains '\000') -> Ok(Some(Some tier))
             | _ -> Error $"%s{tool} invalid field 'reasoning_effort'."
 
-    let private spawnArguments parent (root: JsonElement) =
+    let private spawnArguments parent root =
         let field = ToolArguments.text root
-
-        let stringFields =
-            set
-                [
-                    "prompt"
-                    "context"
-                    "workspace"
-                    "worktree_id"
-                    "provider"
-                    "model"
-                    "profile"
-                    "instructions"
-                ]
-
-        let properties = root.EnumerateObject() |> Seq.toList
+        let fields = ToolArguments.fields root
 
         let invalid =
-            properties
-            |> List.tryFind (fun p ->
-                match p.Name with
+            fields
+            |> List.tryFind (function
                 | "wait"
                 | "auto_close"
                 | "reasoning_effort"
                 | "tools" -> false
-                | name ->
-                    not (stringFields.Contains name)
-                    || (field name
-                        |> Option.forall (fun text -> String.IsNullOrWhiteSpace text || text.Contains '\000')))
+                | "prompt"
+                | "context"
+                | "workspace"
+                | "worktree_id"
+                | "provider"
+                | "model"
+                | "profile"
+                | "instructions" as name ->
+                    field name
+                    |> Option.forall (fun text -> String.IsNullOrWhiteSpace text || text.Contains '\000')
+                | _ -> true)
 
-        let prompt = ToolArguments.requiredText BuiltInTool.AgentSpawn root "prompt"
+        let prompt = ToolArguments.requiredText BuiltInTool.AgentSpawn "prompt" root
 
         let tools =
-            match root.TryGetProperty "tools" with
-            | false, _ -> Ok None
-            | true, value when value.ValueKind = JsonValueKind.Array ->
-                let values = value.EnumerateArray() |> Seq.map ToolArguments.tryText |> Seq.toList
-
-                if List.forall Option.isSome values then
-                    Ok(Some(values |> List.choose id |> Set.ofList))
-                else
-                    Error "agent_spawn 'tools' must be an array of strings."
-            | _ -> Error "agent_spawn 'tools' must be an array of strings."
+            ToolArguments.optional root "tools" (ToolArguments.array ToolArguments.tryText >> Option.map Some) None
 
         let context = SpawnContext.tryParse (field "context")
         let workspace = SpawnWorkspace.tryParse (field "workspace") (field "worktree_id")
 
         match prompt, invalid, context, workspace, tools with
         | Error reason, _, _, _, _ -> Error reason
-        | _, Some property, _, _, _ -> Error $"agent_spawn invalid field '%s{property.Name}'."
+        | _, Some name, _, _, _ -> Error $"agent_spawn invalid field '%s{name}'."
         | _, _, None, _, _ -> Error "agent_spawn context must be fresh or fork."
         | _, _, _, None, _ -> Error "agent_spawn workspace or worktree_id is invalid."
-        | _, _, _, _, Error reason -> Error reason
-        | Ok prompt, None, Some context, Some workspace, Ok tools ->
+        | _, _, _, _, None -> Error "agent_spawn 'tools' must be an array of strings."
+        | Ok prompt, None, Some context, Some workspace, Some tools ->
             let wait = ToolArguments.optionalBool root "wait" false
 
             let autoClose =
@@ -248,8 +231,7 @@ module internal HostTools =
             match wait, autoClose, reasoningEffort BuiltInTool.AgentSpawn root with
             | None, _, _ -> Error "agent_spawn wait must be a boolean."
             | _, None, _ -> Error "agent_spawn auto_close must be a boolean."
-            | _ when properties.Length <> (properties |> List.distinctBy _.Name).Length ->
-                Error "agent_spawn contains duplicate fields."
+            | _ when not (ToolArguments.unique fields) -> Error "agent_spawn contains duplicate fields."
             | _, _, Error reason -> Error reason
             | Some wait, Some autoClose, Ok effort ->
                 Ok
@@ -265,7 +247,7 @@ module internal HostTools =
                         profile = field "profile"
                         instructions = field "instructions"
                         effort = effort
-                        tools = tools
+                        tools = Option.map Set.ofList tools
                     }
 
     let agentArguments parent =
@@ -556,14 +538,7 @@ module internal HostTools =
 
                                             track judged
 
-                                            judged.ContinueWith(
-                                                (fun (failed: Task<_>) -> failed.Exception |> ignore),
-                                                CancellationToken.None,
-                                                TaskContinuationOptions.OnlyOnFaulted
-                                                ||| TaskContinuationOptions.ExecuteSynchronously,
-                                                TaskScheduler.Default
-                                            )
-                                            |> ignore
+                                            TaskSignal.observeFault judged
 
                                             return! judged.WaitAsync token
                                     with :? OperationCanceledException when token.IsCancellationRequested ->

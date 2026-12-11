@@ -4,6 +4,14 @@ open System
 open Galatea.Protocol
 open Galatea.Terminal
 
+[<RequireQualifiedAccess>]
+[<NoComparison>]
+type PanelOutcome =
+    | Stay
+    | Focus of PanelFocusRequest
+    | PathPicker of PathPickerCommand
+    | ChoicePicker of ChoiceOutcome
+
 module internal PanelRouter =
     let update transform (state: ClientSnapshot) =
         match state.panel with
@@ -165,14 +173,8 @@ module internal PanelRouter =
                 panelStack = PanelStack.create None ((panel, focus) :: state.coveredPanels)
             }
 
-    let pages (state: ClientSnapshot) =
-        [
-            yield! Option.toList state.panel
-            for panel, _ in state.coveredPanels -> panel
-        ]
-
     let evictClosed (state: ClientSnapshot) =
-        let live = pages state |> List.map _.scope |> Set.ofList
+        let live = state.panels |> Seq.map _.scope |> Set.ofSeq
 
         let readers =
             state.interaction.readers
@@ -258,8 +260,8 @@ module internal PanelRouter =
 
     let showConversation (state: ClientSnapshot) =
         let state =
-            pages state
-            |> List.fold (fun current panel -> restoreRewindScroll panel current) state
+            state.panels
+            |> Seq.fold (fun current panel -> restoreRewindScroll panel current) state
 
         let next, _ = deactivate state
 

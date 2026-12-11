@@ -61,7 +61,7 @@ let private integration =
                                 notifications = mode
                             }
 
-                        ClientPresentationFixture.savePreferences path expected |> ok
+                        ClientTestFixture.savePreferences path expected |> ok
                         Expect.equal (ClientPreferences.load path |> ok) expected mode.key
 
                     File.WriteAllText(path, """{"notifications":"invalid"}""")
@@ -80,7 +80,7 @@ let private integration =
                                 backdropDim = value
                             }
 
-                        ClientPresentationFixture.savePreferences path preferences |> ok
+                        ClientTestFixture.savePreferences path preferences |> ok
                         Expect.equal (ClientPreferences.load path |> ok) preferences "round trip"
                         use json = JsonDocument.Parse(File.ReadAllText path)
 
@@ -95,7 +95,7 @@ let private integration =
 
                     for invalid in [ -1; 101 ] do
                         Expect.isError
-                            (ClientPresentationFixture.savePreferences
+                            (ClientTestFixture.savePreferences
                                 path
                                 { ClientPreferences.defaults with
                                     backdropDim = invalid
@@ -218,7 +218,7 @@ let private integration =
                             avatar = Some configured
                         }
 
-                    ClientPresentationFixture.savePreferences nested prefs |> ok
+                    ClientTestFixture.savePreferences nested prefs |> ok
                     Expect.equal (ClientPreferences.load nested |> ok) prefs "saved avatar options round-trip"
 
                     let fields () =
@@ -235,7 +235,7 @@ let private integration =
                             Display = AvatarDisplay.Auto
                         }
 
-                    ClientPresentationFixture.savePreferences
+                    ClientTestFixture.savePreferences
                         nested
                         { ClientPreferences.defaults with
                             avatar = Some defaults
@@ -249,7 +249,7 @@ let private integration =
                         (Some defaults)
                         "omitted values load defaults"
 
-                    ClientPresentationFixture.savePreferences nested prefs |> ok
+                    ClientTestFixture.savePreferences nested prefs |> ok
 
                     let leftovers = Directory.GetFiles(nestedDir, "*.tmp")
 
@@ -261,7 +261,7 @@ let private integration =
                         }
 
                     Expect.isError
-                        (ClientPresentationFixture.savePreferences
+                        (ClientTestFixture.savePreferences
                             nested
                             { ClientPreferences.defaults with
                                 avatar = Some invalid
@@ -273,8 +273,7 @@ let private integration =
                         prefs
                         "rejected save preserves previous valid file"
 
-                    ClientPresentationFixture.savePreferences nested ClientPreferences.defaults
-                    |> ok
+                    ClientTestFixture.savePreferences nested ClientPreferences.defaults |> ok
 
                     Expect.equal
                         (ClientPreferences.load nested |> ok)
@@ -282,14 +281,14 @@ let private integration =
                         "saving defaults disables avatar cleanly"
 
                     Expect.isError
-                        (ClientPresentationFixture.savePreferences "relative/tui.json" prefs)
+                        (ClientTestFixture.savePreferences "relative/tui.json" prefs)
                         "relative target path refused"
 
                     let dirPath = Path.Combine(root, "as-dir")
                     Directory.CreateDirectory dirPath |> ignore
 
                     Expect.equal
-                        (ClientPresentationFixture.savePreferences dirPath prefs)
+                        (ClientTestFixture.savePreferences dirPath prefs)
                         (Error "Preferences path is a directory.")
                         "directory target refused"
 
@@ -299,7 +298,7 @@ let private integration =
                         }
 
                     Expect.equal
-                        (ClientPresentationFixture.savePreferences
+                        (ClientTestFixture.savePreferences
                             nested
                             { ClientPreferences.defaults with
                                 avatar = Some oversized
@@ -317,7 +316,7 @@ let private integration =
                             File.Delete target
 
                         Expect.equal
-                            (ClientPresentationFixture.savePreferences link prefs)
+                            (ClientTestFixture.savePreferences link prefs)
                             (Error "Preferences file cannot be a link.")
                             "saving never follows symbolic links")
             testCase "unknown terminal background uses ANSI 16 semantic colors on the default canvas"
@@ -640,10 +639,7 @@ let private updateCorruptPreferences =
                 File.WriteAllBytes(path, bytes)
                 Expect.isError (ClientPreferences.load path) "startup reports the corrupt file"
 
-                Expect.equal
-                    (ClientPresentationFixture.updatePreferences path edit)
-                    (Ok expected)
-                    "edit starts from defaults"
+                Expect.equal (ClientTestFixture.updatePreferences path edit) (Ok expected) "edit starts from defaults"
 
                 Expect.equal (ClientPreferences.load path) (Ok expected) "saved edit loads cleanly"
 
@@ -652,7 +648,7 @@ let private updateCorruptPreferences =
             File.CreateSymbolicLink(path, target) |> ignore
 
             Expect.equal
-                (ClientPresentationFixture.updatePreferences path (fun _ -> failtest "edit received a link"))
+                (ClientTestFixture.updatePreferences path (fun _ -> failtest "edit received a link"))
                 (Error "Preferences file cannot be a link.")
                 "refuse the link before applying the edit"
 

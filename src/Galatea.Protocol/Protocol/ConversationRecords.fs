@@ -1,9 +1,5 @@
 namespace Galatea.Protocol
 
-open System.Text.Json.Serialization
-open Galatea.App.Common
-open Galatea.App.Common.ResultWorkflow
-
 [<RequireQualifiedAccess>]
 type OriginKind =
     | Session
@@ -100,7 +96,6 @@ type MessageSnapshot =
         body: MessageContent
     }
 
-    [<JsonIgnore>]
     member this.queued =
         match this.body with
         | MessageContent.Input(_, _, queued) -> queued

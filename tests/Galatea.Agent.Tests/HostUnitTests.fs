@@ -357,13 +357,16 @@ let tests =
                     Expect.isFalse (Directory.Exists path) "the directory was removed"
 
                     Expect.equal
-                        (Store.DeletedSessionDirectories f.store.Directory)
+                        (BackupFiles.deletedSessionDirectories f.store.Directory)
                         (Set.singleton (sessionText session.id))
                         "the cleanup intent remains"
 
                     execute "DROP TRIGGER refuse_cleanup"
                     f.store.ReclaimDeletedDirectories()
-                    Expect.isEmpty (Store.DeletedSessionDirectories f.store.Directory) "retry clears the cleanup intent"
+
+                    Expect.isEmpty
+                        (BackupFiles.deletedSessionDirectories f.store.Directory)
+                        "retry clears the cleanup intent"
                 }
 
             testCaseTask "suspended settlement faults drain the turn and wait for throwing fault subscribers"

@@ -1,5 +1,8 @@
 namespace Galatea.Tui
 
+open Galatea.App.Common
+open Galatea.Protocol
+
 [<RequireQualifiedAccess>]
 type ActiveSurface =
     | Session of key: string
@@ -116,3 +119,66 @@ type OmniControl =
         match this with
         | OmniControl.Editor -> "omni:editor"
         | OmniControl.Card -> "omni:card"
+
+/// Composer state is scoped by conversation and input mode.
+[<RequireQualifiedAccess>]
+type EditorKey =
+    | Message of conversation: string
+    | GroupMessage of groupId: string
+    | Shell of conversation: string
+    | PrivateAnswer of conversation: string * session: string * question: string
+    | GroupAnswer of group: string * session: string * question: string
+
+    static member prompt =
+        function
+        | ActiveSurface.Session key -> EditorKey.Message key
+        | ActiveSurface.Group cid -> EditorKey.GroupMessage cid
+
+    static member composer conversation shell =
+        if shell then
+            EditorKey.Shell conversation
+        else
+            EditorKey.Message conversation
+
+[<RequireQualifiedAccess>]
+type AvailableModelState =
+    | Loading of requestId: string * previous: AvailableModel list option
+    | Ready of AvailableModel list
+    | Failed of reason: string * previous: AvailableModel list option
+
+    member this.models =
+        match this with
+        | Ready models -> Some models
+        | Loading(_, previous)
+        | Failed(_, previous) -> previous
+
+type AvailableModelEntry =
+    {
+        definition: ProviderDto option
+        state: AvailableModelState
+    }
+
+module internal AvailableModels =
+    let candidates (models: AvailableModel list) suggestions =
+        [
+            for item in models -> item.slug, item.display_name
+            for slug in suggestions -> slug, slug
+        ]
+
+    let matching query =
+        List.filter (fun (slug, name) -> AvailableModel.matches query slug name)
+
+    let finish previous =
+        function
+        | Ok models -> AvailableModelState.Ready models
+        | Error reason -> AvailableModelState.Failed(reason, previous)
+
+    let reconcileEffort support chosen retained =
+        match support with
+        | ReasoningSupport.Supported(levels, preferred) ->
+            chosen
+            |> Option.filter (fun value -> List.contains value levels)
+            |> Option.defaultValue preferred
+            |> Some
+        | ReasoningSupport.Unknown -> retained
+        | ReasoningSupport.Unsupported -> None

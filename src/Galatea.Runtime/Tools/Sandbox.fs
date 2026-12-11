@@ -348,6 +348,38 @@ module Sandbox =
                  ||| UnixFileMode.OtherExecute))
            <> enum<UnixFileMode> 0
 
+    [<DllImport("libc", ExactSpelling = true)>]
+    extern nativeint private realpath([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, nativeint buffer)
+
+    [<DllImport("libc")>]
+    extern void private free(nativeint buffer)
+
+    let internal trustedLinuxExecutable path =
+        let buffer = realpath (path, 0n)
+
+        if buffer = 0n then
+            None
+        else
+            try
+                let resolved = Marshal.PtrToStringUTF8 buffer |> nonNull
+
+                let user = HostFilePath.geteuid ()
+
+                let rec protectedPath path =
+                    Galatea.UnixFileStatus.tryPathPermissions path
+                    |> Option.exists (fun status ->
+                        (status.owner = 0u || status.owner = user) && status.mode &&& 0o022us = 0us)
+                    && (match Path.GetDirectoryName path with
+                        | null -> true
+                        | parent -> protectedPath parent)
+
+                if HostFilePath.linuxExecutable resolved && protectedPath resolved then
+                    Some resolved
+                else
+                    None
+            finally
+                free buffer
+
     let internal requireLinux resolveExecutable dataDirectory =
         [ "/usr/bin/bwrap"; "/bin/bwrap" ]
         |> List.tryPick resolveExecutable
@@ -357,7 +389,7 @@ module Sandbox =
 
     let require dataDirectory =
         if OperatingSystem.IsLinux() then
-            requireLinux HostFilePath.trustedLinuxExecutable dataDirectory
+            requireLinux trustedLinuxExecutable dataDirectory
         elif OperatingSystem.IsMacOS() then
             if executable "/usr/bin/sandbox-exec" then
                 Ok(Seatbelt dataDirectory)

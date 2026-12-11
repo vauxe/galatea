@@ -477,13 +477,14 @@ module internal Hub =
                         yield mutedNote frame progress
                     else
                         yield
-                            buttons
-                                [
-                                    renderButton frame "detail:confirm-delete" label (fun () ->
-                                        dispatch (ClientAction.Detail DetailAction.AcceptHubConfirmation))
-                                    renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
-                                        dispatch (ClientAction.Detail DetailAction.CancelHubConfirmation))
-                                ]
+                            PanelControls.confirmationButtons
+                                (buttonKey frame.panel)
+                                ("detail:confirm-delete",
+                                 label,
+                                 fun () -> dispatch (ClientAction.Detail DetailAction.AcceptHubConfirmation))
+                                ("detail:cancel-delete",
+                                 "Cancel",
+                                 fun () -> dispatch (ClientAction.Detail DetailAction.CancelHubConfirmation))
             ]
 
         let listHeight =
@@ -507,7 +508,6 @@ module internal Hub =
                                 | index, (Some(HubRowId.Session _ | HubRowId.Group _), _, ranges) -> Some(index, ranges)
                                 | _ -> None)
                             |> Map.ofList
-                        ValueColumns = ImmutableArray.Empty
                         SectionHeaders = headings
                         Dividers = Set.empty
                         ActivateOnClick = canAct

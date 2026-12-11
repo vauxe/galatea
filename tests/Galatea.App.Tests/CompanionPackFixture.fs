@@ -1,15 +1,10 @@
 module internal Galatea.App.CompanionPackFixture
 
 open System
-open System.Buffers.Binary
 open System.IO
 open System.IO.Compression
-open System.Numerics
 open System.Security.Cryptography
-open System.Text
-open System.Text.Json
 open System.Threading
-open System.Threading.Tasks
 open Expecto
 open Galatea.App.ImageFixture
 open Galatea.Avatar
@@ -18,8 +13,49 @@ open Galatea.Terminal
 let refused result =
     Expect.isError result "external input must be refused"
 
+let private packManifest (id: string, displayName: string, author: string, license: string) modelMatch geometry assets =
+    $$"""{"schema_version":1,"id":"{{id}}","display_name":"{{displayName}}","author":"{{author}}","license":"{{license}}","license_file":"LICENSE.txt","model_match":{{modelMatch}},{{geometry}},{{assets}}}"""
+
+let private whaleManifest =
+    packManifest ("deepseek", "Whale", "Test Artist", "CC BY-NC-SA 4.0")
+
+let private smallGeometry =
+    """"canvas":{"width":32,"height":48},"face_rect":{"x":8,"y":4,"width":16,"height":12,"rotation_deg":0}"""
+
 let manifest =
-    """{"schema_version":1,"id":"deepseek","display_name":"Whale","author":"Test Artist","license":"CC BY-NC-SA 4.0","license_file":"LICENSE.txt","model_match":["deepseek","whale"],"canvas":{"width":32,"height":48},"face_rect":{"x":8,"y":4,"width":16,"height":12,"rotation_deg":0},"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","weary_open":"blue.png","cheerful":"green.png"}},"overlays":{}}"""
+    whaleManifest
+        """["deepseek","whale"]"""
+        smallGeometry
+        """"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","weary_open":"blue.png","cheerful":"green.png"}},"overlays":{}"""
+
+let incrementalManifest =
+    whaleManifest
+        """["deepseek"]"""
+        """"canvas":{"width":288,"height":432},"face_rect":{"x":119,"y":67,"width":64,"height":48,"rotation_deg":31}"""
+        """"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","calm_blink":"blue.png","calm_lip_small":"lip.png","weary_open":"blue.png"}},"overlays":{"sparkle":"green.png"}"""
+
+let private installedManifest id =
+    packManifest
+        (id, "Fixture", "Test", "MIT")
+        $"""["{id}"]"""
+        smallGeometry
+        """"poses":{"natural":"pose.png","proud":"proud.png","doze":"pose.png"}"""
+
+let manifestPath directory = Path.Combine(directory, "pack.json")
+
+let private writeManifest directory (text: string) =
+    File.WriteAllText(manifestPath directory, text)
+
+let writeInstalledPack directory (id: string) color =
+    Directory.CreateDirectory directory |> ignore
+    let bitmap = RgbaBitmap(32, 48)
+    fillRect bitmap (RectF(8.f, 2.f, 28.f, 48.f)) color
+    let bytes = png bitmap
+    File.WriteAllBytes(Path.Combine(directory, "pose.png"), bytes)
+    File.WriteAllBytes(Path.Combine(directory, "proud.png"), bytes)
+    File.WriteAllText(Path.Combine(directory, "LICENSE.txt"), "Synthetic test art. MIT.")
+
+    writeManifest directory (installedManifest id)
 
 let writePng path width height color silhouette =
     let bitmap = RgbaBitmap(width, height)
@@ -37,7 +73,7 @@ type PackFixture() =
 
     do
         Directory.CreateDirectory root |> ignore
-        File.WriteAllText(Path.Combine(root, "pack.json"), manifest)
+        writeManifest root manifest
         File.WriteAllText(Path.Combine(root, "LICENSE.txt"), "Test Artist. CC BY-NC-SA 4.0.")
         writePng (Path.Combine(root, "pose.png")) 32 48 (OneImage.Rgba32(220uy, 160uy, 100uy, 255uy)) true
         writePng (Path.Combine(root, "green.png")) 16 12 Colors.lime false
@@ -48,8 +84,7 @@ type PackFixture() =
     member _.Load() =
         CompanionPack.load CancellationToken.None root |> Fixtures.ok
 
-    member _.Manifest(text: string) =
-        File.WriteAllText(Path.Combine(root, "pack.json"), text)
+    member _.Manifest(text: string) = writeManifest root text
 
     interface IDisposable with
         member _.Dispose() = Directory.Delete(root, true)

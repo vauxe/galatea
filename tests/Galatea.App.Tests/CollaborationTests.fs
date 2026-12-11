@@ -310,6 +310,8 @@ let private profileServiceTests =
 
                     Expect.isFalse reader.IsCompleted "the holder retains its lease"
 
+                    let destination = SessionId(SessionTarget.ofSelector "exclusive-fork")
+
                     let pending =
                         AgentRequests.handle
                             service
@@ -324,9 +326,7 @@ let private profileServiceTests =
                             (pending.Wait(TimeSpan.FromMilliseconds 200.))
                             "fork waits for shared admissions to leave"
 
-                        Expect.isNone
-                            (service.Store.Session(Selectors.session "exclusive-fork"))
-                            "no destination is exposed while fork waits"
+                        Expect.isNone (service.Store.Session destination) "no destination is exposed while fork waits"
                     finally
                         release.Set()
                         reader.GetAwaiter().GetResult()
@@ -334,12 +334,12 @@ let private profileServiceTests =
                     Expect.isOk (pending.GetAwaiter().GetResult()) "fork completes after the admission releases"
 
                     Expect.equal
-                        (service.Store.Session(Selectors.session "exclusive-fork")).Value.activatedTools
+                        (service.Store.Session destination).Value.activatedTools
                         (Set.singleton "mounted")
                         "fork inherits selected activations"
 
                     Expect.equal
-                        (service.Store.Path(Selectors.session "exclusive-fork") |> List.map _.body)
+                        (service.Store.Path destination |> List.map _.body)
                         (service.Store.Path source.id |> List.map _.body)
                         "the completed destination has its entire history")
 
@@ -401,7 +401,10 @@ let private profileServiceTests =
                         |> fun work -> work.GetAwaiter().GetResult()
 
                     Expect.isOk result "child fork succeeds"
-                    let fork = service.Store.Session(Selectors.session "child-fork") |> Option.get
+
+                    let fork =
+                        service.Store.Session(SessionId(SessionTarget.ofSelector "child-fork"))
+                        |> Option.get
 
                     Expect.equal
                         (fork.settings.profile, fork.settings.rawPrompt)
@@ -647,7 +650,7 @@ let private profileServiceTests =
                         service.Host.CreateSession(
                             service.Store,
                             settings service.Directory,
-                            id = Selectors.session selector,
+                            id = SessionId(SessionTarget.ofSelector selector),
                             selector = selector
                         )
                         |> ok
@@ -757,7 +760,7 @@ let private profileServiceTests =
             testCase "uncommitted first input leaves no receipt, root, occupied selector or publication"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let id = Selectors.session "pending"
+                    let id = SessionId(SessionTarget.ofSelector "pending")
                     let key = BackendProjection.sessionText id
                     let path = service.Store.SessionDirectory id
                     Directory.CreateDirectory path |> ignore
@@ -828,7 +831,7 @@ let private profileServiceTests =
                         |> ignore
 
                         service.PublishSession source.id
-                        let target = Selectors.session "forked"
+                        let target = SessionId(SessionTarget.ofSelector "forked")
 
                         let files =
                             Directory
@@ -1119,7 +1122,7 @@ let private profileServiceTests =
                     let source =
                         service.Host.CreateSession(service.Store, settings service.Directory) |> ok
 
-                    let target = Selectors.session "copying"
+                    let target = SessionId(SessionTarget.ofSelector "copying")
 
                     service.ChangeSessions(
                         [ source.id; target ],
@@ -1381,7 +1384,7 @@ let private wireTests =
                             "group",
                             {
                                 title = Some "Draft"
-                                coordinator = GroupCoordinatorChange.Keep
+                                coordinator = Change.Keep
                                 archived = None
                                 additions = []
                                 members = []
@@ -1530,7 +1533,7 @@ let private wireTests =
 let private patch =
     {
         title = None
-        coordinator = GroupCoordinatorChange.Keep
+        coordinator = Change.Keep
         archived = None
         additions = []
         members = []
@@ -1622,7 +1625,7 @@ let private creationTests =
                                                 service
                                                 (change
                                                     { patch with
-                                                        coordinator = GroupCoordinatorChange.Clear
+                                                        coordinator = Change.Clear
                                                         additions = [ sessionSpec b "bravo" ]
                                                     })
                                         )
@@ -2692,7 +2695,7 @@ let private admission =
                                     (GroupRequest.Edit(
                                         gid,
                                         { patch with
-                                            coordinator = GroupCoordinatorChange.Set other
+                                            coordinator = Change.Set other
                                         }
                                     ))
 

@@ -6,6 +6,40 @@ open System.Text.Json
 open System.Collections.Generic
 open Galatea.App.Common
 
+module internal ProfileJson =
+    open ResultWorkflow
+
+    let property (name: string) (element: JsonElement) =
+        match element.TryGetProperty name with
+        | true, value -> Some value
+        | false, _ -> None
+
+    let required fieldKind name element =
+        property name element |> ofOption ("Missing " + fieldKind + " field: " + name)
+
+    let fields fieldKind objectError allowed (element: JsonElement) =
+        result {
+            do! check (element.ValueKind = JsonValueKind.Object) objectError
+
+            for field in element.EnumerateObject() do
+                do! check (List.contains field.Name allowed) ("Unknown " + fieldKind + " field: " + field.Name)
+        }
+
+    let scalar name value =
+        StrictJson.trySingle value |> ofOption ("Expected a number for " + name + ".")
+
+    let vector name shapeError (element: JsonElement) =
+        result {
+            do! check (element.ValueKind = JsonValueKind.Array && element.GetArrayLength() = 3) shapeError
+            let! x = scalar name element[0]
+            let! y = scalar name element[1]
+            let! z = scalar name element[2]
+            return Vector3(x, y, z)
+        }
+
+    let between minimum maximum value =
+        Single.IsFinite value && value >= minimum && value <= maximum
+
 /// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
     open ResultWorkflow
@@ -83,8 +117,8 @@ module SecondaryMotion =
                     || s.Tip.Length() < height * 0.0001f
                     || s.Tip.Length() > height
                     || s.Gravity.Length() > height * 20.f
-                    || not (Single.IsFinite s.Stiffness && s.Stiffness >= 0.f && s.Stiffness <= 400.f)
-                    || not (Single.IsFinite s.Damping && s.Damping >= 0.f && s.Damping <= 50.f)
+                    || not (ProfileJson.between 0.f 400.f s.Stiffness)
+                    || not (ProfileJson.between 0.f 50.f s.Damping)
                     || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= height * 0.2f)
                     || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= maxAngleLimit)
                 then
@@ -451,18 +485,8 @@ module SecondaryMotion =
 
             let! root = StrictJson.parseObject "Motion profile" json
 
-            let fields allowed (element: JsonElement) =
-                result {
-                    do! check (element.ValueKind = JsonValueKind.Object) "Motion entries must be objects."
-
-                    for field in element.EnumerateObject() do
-                        do! check (List.contains field.Name allowed) ("Unknown motion field: " + field.Name)
-                }
-
-            let required (name: string) (element: JsonElement) =
-                match element.TryGetProperty name with
-                | true, value -> Ok value
-                | false, _ -> Error("Missing motion field: " + name)
+            let fields = ProfileJson.fields "motion" "Motion entries must be objects."
+            let required = ProfileJson.required "motion"
 
             do! fields [ "modelSha256"; "springs"; "colliders" ] root
             let! digest = required "modelSha256" root
@@ -491,26 +515,12 @@ module SecondaryMotion =
                     return index
                 }
 
-            let scalar name value =
-                StrictJson.trySingle value |> ofOption ("Expected a number for " + name + ".")
-
             let vector name entry =
-                result {
-                    let! value = required name entry
-
-                    do!
-                        check
-                            (value.ValueKind = JsonValueKind.Array && value.GetArrayLength() = 3)
-                            "Motion vectors require three components."
-
-                    let! x = scalar name value[0]
-                    let! y = scalar name value[1]
-                    let! z = scalar name value[2]
-                    return Vector3(x, y, z)
-                }
+                required name entry
+                |> Result.bind (ProfileJson.vector name "Motion vectors require three components.")
 
             let number name entry =
-                required name entry |> Result.bind (scalar name)
+                required name entry |> Result.bind (ProfileJson.scalar name)
 
             let entries name maximum read =
                 result {

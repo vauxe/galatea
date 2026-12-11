@@ -10,6 +10,8 @@ open Microsoft.Win32.SafeHandles
 
 /// Linux statx and Darwin stat64 expose the same file type and identity on both host platforms.
 module internal UnixFileStatus =
+    let symlinkLoopError = if OperatingSystem.IsMacOS() then 62 else 40
+
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 16)>]
     type private StatxTimestamp =
         val mutable seconds: int64
@@ -165,6 +167,12 @@ module internal UnixFileStatus =
     let statusAt parent name =
         checkedStatus (fun err -> err = 2 && name <> "") parent name 0x10bu
 
+    let sameEntry (expected: FileStatus) (actual: FileStatus) =
+        actual.device = expected.device && actual.inode = expected.inode
+
+    let matchesAt parent name expected =
+        statusAt parent name |> Option.exists (sameEntry expected)
+
     let pathStatus path = statusAt (cwd ()) path
 
     let tryExecutableMode path =
@@ -189,6 +197,9 @@ module internal UnixFileStatus =
 
     [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
     extern int openat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
+
+    [<DllImport("libc", ExactSpelling = true, SetLastError = true)>]
+    extern int unlinkat(int parent, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name, int flags)
 
     // Darwin ARM64 places variadic arguments on the stack after the eight register slots.
     let private appleArm64 =
@@ -368,6 +379,12 @@ module internal UnixFileStatus =
 
         raise (IOException(message, error))
 
+    let checkOpenDescriptor fd =
+        if fd < 0 then
+            failIo "open file" (Marshal.GetLastPInvokeError())
+
+        fd
+
     [<DllImport("libc", SetLastError = true)>]
     extern int private fsync(int fd)
 
@@ -406,9 +423,8 @@ module internal UnixFileStatus =
 
     let private openError name (code: int) =
         let failure = IOException($"Cannot open {name}.", Win32Exception code)
-        let symbolicLink = if OperatingSystem.IsMacOS() then 62 else 40
 
-        if code = symbolicLink then
+        if code = symlinkLoopError then
             FileLockError.SymbolicLink failure
         else
             FileLockError.Failed failure

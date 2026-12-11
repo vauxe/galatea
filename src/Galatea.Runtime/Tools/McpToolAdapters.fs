@@ -13,9 +13,24 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
+open Galatea.App.Media
 open ModelContextProtocol
 open ModelContextProtocol.Client
 open ModelContextProtocol.Protocol
+
+[<RequireQualifiedAccess>]
+type McpMountTransport =
+    | Stdio of maximumMessageBytes: int * command: string * arguments: string list * environment: Set<string>
+    | Http of maximumResponseBytes: int * url: string * auth: CredentialSource option
+
+type McpMountOptions =
+    {
+        prefix: string
+        required: bool
+        discoveryTimeout: TimeSpan
+        callTimeout: TimeSpan
+        transport: McpMountTransport
+    }
 
 module McpToolAdapters =
     let private maximumMediaBytes = 20 * 1024 * 1024
@@ -229,14 +244,7 @@ module McpToolAdapters =
                                 let! _ = exited.WaitAsync ResourceCleanup.timeout
                                 do! stderr.WaitAsync ResourceCleanup.timeout
                             finally
-                                stderr.ContinueWith(
-                                    (fun (failed: Task) -> failed.Exception |> ignore),
-                                    CancellationToken.None,
-                                    TaskContinuationOptions.OnlyOnFaulted
-                                    ||| TaskContinuationOptions.ExecuteSynchronously,
-                                    TaskScheduler.Default
-                                )
-                                |> ignore
+                                TaskSignal.observeFault stderr
                         }
                         :> Task
 
@@ -439,12 +447,7 @@ module McpToolAdapters =
                                 | true ->
                                     match prepareImage (image.DecodedData.ToArray()) with
                                     | Ok(mediaType, bytes) ->
-                                        let extension =
-                                            match mediaType with
-                                            | "image/png" -> ".png"
-                                            | "image/jpeg" -> ".jpg"
-                                            | "image/webp" -> ".webp"
-                                            | _ -> ".bin"
+                                        let extension = ImagePreparation.extension ".bin" mediaType
 
                                         Part.Image(context.save (name + extension) bytes, mediaType)
                                     | Error reason -> Part.Text("MCP image could not be prepared. " + reason)

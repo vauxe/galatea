@@ -200,11 +200,9 @@ module internal ClientGroups =
             state, []
 
     let list (state: ClientSnapshot) =
-        let browsers = Option.toList state.panel @ List.map fst state.coveredPanels
-
         match
-            browsers
-            |> List.tryPick (fun panel -> panel.sessions |> Option.filter (fun b -> not b.attentionOnly))
+            state.panels
+            |> Seq.tryPick (fun panel -> panel.sessions |> Option.filter (fun b -> not b.attentionOnly))
         with
         | Some browser -> listFor (HubModel.query browser).query state
         | None -> state, []

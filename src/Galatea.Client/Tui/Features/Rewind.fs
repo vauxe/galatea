@@ -56,7 +56,6 @@ module internal Rewind =
                     selected
                     (RewindMsg.Select >> PanelMsg.Rewind >> PanelWidgets.send frame)
                     Map.empty
-                    []
                     rows
                 |> Ui.bind (fun bindings ->
                     for alias, original in [ Key.Left, Key.Up; Key.Right, Key.Down ] do

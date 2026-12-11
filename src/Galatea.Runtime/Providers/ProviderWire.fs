@@ -79,9 +79,10 @@ type internal Delta = { reasoning: bool; text: string }
 
 /// Result-returning readers for provider JSON. Malformed input is an expected failure, not an exception.
 module internal Json =
-    let parse (raw: string) =
-        StrictJson.withParsedObject "Provider JSON" raw _.Clone()
-        |> Result.mapError Fault.malformed
+    open ResultWorkflow
+
+    let parse raw =
+        StrictJson.parseObject "Provider JSON" raw |> Result.mapError Fault.malformed
 
     let withParsed raw consume =
         StrictJson.withParsedObject "Provider JSON" raw consume
@@ -90,35 +91,26 @@ module internal Json =
     let field = ProviderJson.field
 
     /// A field that is present and not JSON null.
-    let present name value =
-        field name value
-        |> Option.filter (fun found -> found.ValueKind <> JsonValueKind.Null)
+    let present = ProviderJson.present
+
+    let private textError name =
+        Fault.malformed (name + " must be a JSON string.")
 
     let textValue name value =
         match value with
         | None -> Error(Fault.malformed ("Missing " + name))
-        | Some found ->
-            StrictJson.text found
-            |> Option.map Ok
-            |> Option.defaultValue (Error(Fault.malformed (name + " must be a JSON string.")))
+        | Some found -> StrictJson.text found |> ofOption (textError name)
 
     let text name value = textValue name (field name value)
 
     let optText name value =
-        match present name value with
-        | None -> Ok None
-        | Some found ->
-            StrictJson.text found
-            |> Option.map (Some >> Ok)
-            |> Option.defaultValue (Error(Fault.malformed (name + " must be a JSON string.")))
+        ProviderJson.optionalText name (fun () -> textError name) value
 
     /// The string field when it is one; other shapes read as absent. Used for classification only.
     let peekText = ProviderJson.peekText
 
     let required name value =
-        field name value
-        |> Option.map Ok
-        |> Option.defaultValue (Error(Fault.malformed ("Missing " + name)))
+        field name value |> ofOption (Fault.malformed ("Missing " + name))
 
     let obj name value =
         required name value
@@ -134,11 +126,10 @@ module internal Json =
         | Some found when found.ValueKind = JsonValueKind.Object -> Ok(Some found)
         | Some _ -> Error(Fault.malformed (name + " must be a JSON object."))
 
-    let private arrayOf name (found: JsonElement) =
-        if found.ValueKind = JsonValueKind.Array then
-            Ok(found.EnumerateArray() |> Seq.toList)
-        else
-            Error(Fault.malformed (name + " must be a JSON array."))
+    let private arrayOf name found =
+        match ProviderJson.tryItems found with
+        | Some items -> Ok items
+        | None -> Error(Fault.malformed (name + " must be a JSON array."))
 
     let items name value =
         required name value |> Result.bind (arrayOf name)
@@ -151,21 +142,13 @@ module internal Json =
     let int32 name value =
         required name value
         |> Result.bind (fun found ->
-            if found.ValueKind = JsonValueKind.Number then
-                match found.TryGetInt32() with
-                | true, number -> Ok number
-                | _ -> Error(Fault.malformed (name + " must be a 32-bit JSON integer."))
-            else
-                Error(Fault.malformed (name + " must be a 32-bit JSON integer.")))
+            match StrictJson.tryInt32 found with
+            | Some number -> Ok number
+            | None -> Error(Fault.malformed (name + " must be a 32-bit JSON integer.")))
 
     /// A non-negative token count; other shapes read as unreported.
-    let countValue (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.Number then
-            match value.TryGetInt64() with
-            | true, number when number >= 0L -> Some number
-            | _ -> None
-        else
-            None
+    let countValue value =
+        ProviderJson.tryInt64 value |> Option.filter (fun number -> number >= 0L)
 
     let count name value =
         field name value |> Option.bind countValue

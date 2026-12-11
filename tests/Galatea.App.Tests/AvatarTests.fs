@@ -19,7 +19,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
+open Galatea.App.TerminalTestFixture
 
 let internal graphicsText (frame: CellFrame) =
     match frame.TryGetGraphicsUtf8() with
@@ -557,7 +557,7 @@ let private withClientTerminalFull environment kitty sixel cellPixels attach pre
                 else
                     None
 
-            ClientPresentationFixture.writePreferences
+            ClientTestFixture.writePreferences
                 path
                 { preferences with
                     avatar = resolvedAvatar
@@ -740,15 +740,6 @@ let tests =
                             use renderer = new FakeRenderer()
                             use view = new AvatarView(options, renderer, ignore)
 
-                            let focus =
-                                { new IFocusControl with
-                                    member _.FocusNext() = ()
-                                    member _.FocusPrevious() = ()
-                                    member _.FocusVertical _ = ()
-                                    member _.FocusHorizontal _ = ()
-                                    member _.Focus _ = ()
-                                }
-
                             for width, height in [ 40, 12; 24, 8 ] do
                                 let actions = ResizeArray<ClientAction>()
 
@@ -768,7 +759,7 @@ let tests =
                                         Height = height
                                     }
 
-                                let bindings = Bindings(focus, bounds)
+                                let bindings = Bindings(FocusControlStub.noop, bounds)
                                 stage.Configure |> List.iter (fun configure -> configure bindings)
 
                                 let start =
@@ -2053,9 +2044,9 @@ let tests =
                         for name, path in expected do
                             Expect.sequenceEqual (AvatarAssets.read name) (File.ReadAllBytes path) name
 
-                    testCase "frame descriptor has the native 80-byte inline layout"
+                    testCase "frame descriptor has the native 72-byte inline layout"
                     <| fun () ->
-                        Expect.equal (sizeof<GpuRaster.AvatarFrameDescriptor>) 80 "managed stride"
+                        Expect.equal (sizeof<GpuRaster.AvatarFrameDescriptor>) 72 "managed stride"
 
                         Expect.isFalse
                             (RuntimeHelpers.IsReferenceOrContainsReferences<GpuRaster.AvatarFrameDescriptor>())
@@ -2068,19 +2059,18 @@ let tests =
                                 Yaw = 5.f,
                                 Pitch = 6.f,
                                 PixelAspect = 7.f,
-                                FloorAnchor = Vector2(8.f, 9.f),
-                                Zoom = 10.f,
-                                FarPlane = 11.f,
-                                ModelHeight = 12.f,
-                                ShadowScale = 13.f,
-                                HeadPosition = Vector3(14.f, 15.f, 16.f),
-                                HeadRadius = 17.f,
-                                HeadForward = Vector3(18.f, 19.f, 20.f)
+                                Zoom = 8.f,
+                                FarPlane = 9.f,
+                                ModelHeight = 10.f,
+                                ShadowScale = 11.f,
+                                HeadPosition = Vector3(12.f, 13.f, 14.f),
+                                HeadRadius = 15.f,
+                                HeadForward = Vector3(16.f, 17.f, 18.f)
                             )
 
                         let bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(&desc, 1))
 
-                        for i in 0..19 do
+                        for i in 0..17 do
                             Expect.equal (BitConverter.ToSingle(bytes.Slice(i * 4, 4))) (float32 (i + 1)) $"float {i}"
 
                     testCase "material descriptor has the native 264-byte inline layout"
@@ -2162,7 +2152,7 @@ let tests =
                                 let name = metadata.GetString m.Name
 
                                 name.StartsWith("avatar_gpu_", StringComparison.Ordinal)
-                                && name <> "avatar_gpu_create_from_assets"
+                                && name <> "avatar_gpu_create_from_assets_v2"
                                 && name <> "avatar_gpu_destroy")
                             |> Seq.toList
 
@@ -2701,22 +2691,13 @@ let tests =
                                             initialPresence
                                             "the intended initial presence is visible"
 
-                                        let focus =
-                                            { new IFocusControl with
-                                                member _.FocusNext() = ()
-                                                member _.FocusPrevious() = ()
-                                                member _.FocusVertical _ = ()
-                                                member _.FocusHorizontal _ = ()
-                                                member _.Focus _ = ()
-                                            }
-
                                         let bounds =
                                             { Rect.Empty with
                                                 Width = 80
                                                 Height = 20
                                             }
 
-                                        let bindings = Bindings(focus, bounds)
+                                        let bindings = Bindings(FocusControlStub.noop, bounds)
 
                                         let actions = ResizeArray<ClientAction>()
 
@@ -4472,13 +4453,11 @@ let tests =
                                                 avatar = Some options
                                             }
 
-                                        ClientPresentationFixture.writePreferences path initial
-                                        |> Result.defaultWith failtest
+                                        ClientTestFixture.writePreferences path initial |> Result.defaultWith failtest
 
                                         let loaded = ClientPreferences.load path |> Result.defaultWith failtest
 
-                                        ClientPresentationFixture.writePreferences path loaded
-                                        |> Result.defaultWith failtest
+                                        ClientTestFixture.writePreferences path loaded |> Result.defaultWith failtest
 
                                         return
                                             Expect.equal
@@ -5286,8 +5265,7 @@ let tests =
                                         avatar = Some current
                                     }
 
-                                ClientPresentationFixture.savePreferences path defaults
-                                |> Result.defaultWith failtest
+                                ClientTestFixture.savePreferences path defaults |> Result.defaultWith failtest
 
                                 let savedAvatar () =
                                     (ClientPreferences.load path |> Result.defaultWith failtest).avatar.Value
@@ -6259,19 +6237,17 @@ let tests =
                                                 saved.SetResult preferences
                                             | _ -> failtestf "Unexpected effect from arrow navigation: %O" effect
 
-                                    let actions: ClientPresentationFixture.PanelActions =
-                                        {
-                                            dispatch = dispatch
-                                            palette = TerminalTheme.createForBackground None
-                                        }
-
                                     let ui =
                                         UiApp(
                                             presentation.Device,
                                             (fun () ->
                                                 UiFrame.Plain(
-                                                    ((fun () ->
-                                                        ClientPresentationFixture.renderPanels actions state width 24)) ()
+                                                    ClientTestFixture.renderPanels
+                                                        dispatch
+                                                        ClientTestFixture.defaultPalette
+                                                        state
+                                                        width
+                                                        24
                                                 )),
                                             interaction = (fun () -> state.interaction.terminal),
                                             onInteractionChange =

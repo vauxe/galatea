@@ -13,7 +13,7 @@ open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Transport
-open Galatea.App.ClientTransitionFixture
+open Galatea.App.ClientTestFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
@@ -136,24 +136,20 @@ let private sentSettings effects =
         | ClientEffect.Send(SettingsRequest(id, body)) -> Some(id, body)
         | _ -> None)
 
-let private projectDefaults workdir model effort =
-    JsonFixture.objectValue
-        [
-            "saved",
-            JsonFixture.objectValue
-                [
-                    "model", JsonFixture.value "global"
-                    "reasoning_effort", JsonFixture.value "low"
-                ]
-            "project",
-            JsonFixture.objectValue
-                [
-                    "provider", JsonFixture.value "openai"
-                    "workdir", JsonFixture.value workdir
-                    "model", JsonFixture.value model
-                    "reasoning_effort", JsonFixture.value effort
-                ]
-        ]
+let private projectDefaults (workdir: string) (model: string) (effort: string) =
+    let saved =
+        TestJson.objectValue [ "model", box "global"; "reasoning_effort", box "low" ]
+
+    let project =
+        TestJson.objectValue
+            [
+                "provider", box "openai"
+                "workdir", box workdir
+                "model", box model
+                "reasoning_effort", box effort
+            ]
+
+    TestJson.objectValue [ "saved", box saved; "project", box project ]
 
 let tests =
     testList
@@ -623,8 +619,8 @@ let tests =
 
                         let request, effects = act (ClientAction.LoadHistory(None, None)) bound
                         let payload = sentHistoryRead effects
-                        Expect.equal (ClientJson.text "session" payload) "s" "recall targets explicit Session"
-                        Expect.isNone (ClientJson.field "selector" payload) "recall does not send selector field"
+                        Expect.equal (TestJson.fieldText "session" payload) "s" "recall targets explicit Session"
+                        Expect.isNone (TestJson.tryField "selector" payload) "recall does not send selector field"
                         use page = JsonDocument.Parse "{\"entries\":[],\"cursor\":\"older\"}"
 
                         let firstId =
@@ -701,10 +697,10 @@ let tests =
                                 | ClientEffect.Send(ControlRequest(_, body)) -> Some body
                                 | _ -> None)
 
-                        Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
+                        Expect.isNone (TestJson.tryField "reasoning_effort" payload) "omitted override stays omitted"
 
                         Expect.equal
-                            (ClientJson.text "workdir" (payload.GetProperty "change"))
+                            (TestJson.fieldText "workdir" (payload.GetProperty "change"))
                             "/other"
                             "directory updated"
                     testCase "detail queries use session_id while settings are untargeted"
@@ -724,10 +720,10 @@ let tests =
                                 | ClientEffect.Send(SettingsRequest(_, body)) -> Some body
                                 | _ -> None)
 
-                        Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
+                        Expect.isNone (TestJson.tryField "session_id" payload) "settings query has no Session target"
 
                         let _, effects = act (ClientAction.LoadHistory(None, None)) bound
-                        Expect.equal (ClientJson.text "session" (sentHistoryRead effects)) "s" "detail uses ID"
+                        Expect.equal (TestJson.fieldText "session" (sentHistoryRead effects)) "s" "detail uses ID"
                     testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
                     <| fun () ->
                         for current, expected in
@@ -1067,7 +1063,11 @@ let tests =
                             ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                         let id, request = sentSettings effects
-                        Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
+
+                        Expect.equal
+                            (TestJson.fieldText "workdir" request)
+                            "/project"
+                            "query names this draft directory"
 
                         let _, effects =
                             ClientDrafts.beginMessage
@@ -1151,7 +1151,7 @@ let tests =
                         let id, request = sentSettings effects
 
                         Expect.equal
-                            (ClientJson.text "workdir" request)
+                            (TestJson.fieldText "workdir" request)
                             "/second"
                             "new directory receives its own query"
 
@@ -1294,7 +1294,11 @@ let tests =
 
                         let returningOther, effects = act (ClientAction.SelectSession "other") background
                         let newOtherId, request = sentSettings effects
-                        Expect.equal (ClientJson.text "workdir" request) "/third" "returning reads its directory again"
+
+                        Expect.equal
+                            (TestJson.fieldText "workdir" request)
+                            "/third"
+                            "returning reads its directory again"
 
                         let otherLoaded = configure newOtherId "/third" "third-model" returningOther
 
@@ -1307,7 +1311,7 @@ let tests =
                         let _, request = sentSettings effects
 
                         Expect.equal
-                            (ClientJson.text "workdir" request)
+                            (TestJson.fieldText "workdir" request)
                             "/first"
                             "returning reads the displaced preview"
 
@@ -1418,7 +1422,7 @@ let tests =
                         let id, request = sentSettings effects
 
                         Expect.isNone
-                            (ClientJson.field "workdir" request)
+                            (TestJson.tryField "workdir" request)
                             "existing Session queries global configuration"
 
                         use response = JsonDocument.Parse """{"saved":{"model":"global"},"project":null}"""
@@ -1543,7 +1547,7 @@ let tests =
                         Expect.equal message.id "shell-run" "share request tracks local command"
                         Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
 
-                        let projected = ClientPresentationFixture.initialize 80 24 sharing
+                        let projected = ClientTestFixture.initialize sharing
 
                         let shell =
                             projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1790,7 +1794,7 @@ let tests =
                         let _, referenceEffects = act ClientAction.CopyLatest referenced
 
                         Expect.equal
-                            (ClientJson.text "kind" ((sentHistoryRead referenceEffects).GetProperty("view")))
+                            (TestJson.fieldText "kind" ((sentHistoryRead referenceEffects).GetProperty("view")))
                             "record_text"
                             "an exact record containing references still requires source loading"
 
@@ -1816,14 +1820,14 @@ let tests =
                         Expect.isEmpty effects "copy reuses the transcript's in-flight read"
 
                         Expect.equal
-                            (ClientJson.text "record" (firstBody.GetProperty("view")))
+                            (TestJson.fieldText "record" (firstBody.GetProperty("view")))
                             "m-turn"
                             "the read names the stored message"
 
                         Expect.isFalse (fst (firstBody.TryGetProperty "entry")) "display identity stays client-side"
 
                         Expect.equal
-                            (ClientJson.number "maximum_bytes" (firstBody.GetProperty("view").GetProperty("range")))
+                            (TestJson.fieldInt64 "maximum_bytes" (firstBody.GetProperty("view").GetProperty("range")))
                             16384L
                             "backend chunk bound"
 
@@ -1845,7 +1849,7 @@ let tests =
                                 | _ -> None)
 
                         Expect.equal
-                            (ClientJson.number "offset" (secondBody.GetProperty("view").GetProperty("range")))
+                            (TestJson.fieldInt64 "offset" (secondBody.GetProperty("view").GetProperty("range")))
                             3L
                             "next chunk starts at byte boundary"
 
@@ -2149,12 +2153,12 @@ let tests =
                                          |> Seq.exists (fun entry ->
                                              let body = entry.GetProperty "body"
 
-                                             ClientJson.text "kind" body = "input"
-                                             && ClientJson.text "kind" (body.GetProperty "source") = "user"
-                                             && (ClientJson.array "parts" (body.GetProperty "content")
+                                             TestJson.fieldText "kind" body = "input"
+                                             && TestJson.fieldText "kind" (body.GetProperty "source") = "user"
+                                             && (TestJson.fieldArray "parts" (body.GetProperty "content")
                                                  |> List.exists (fun part ->
-                                                     ClientJson.text "kind" part = "text"
-                                                     && ClientJson.text "text" part = "hello"))))
+                                                     TestJson.fieldText "kind" part = "text"
+                                                     && TestJson.fieldText "text" part = "hello"))))
                                         "conversation wire response preserves exact admitted text part"
 
                                     do! client.Close().WaitAsync(timeout.Token)

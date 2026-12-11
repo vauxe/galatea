@@ -318,15 +318,14 @@ let tests =
                         let hasEvent kind id =
                             resumed
                             |> List.exists (fun item ->
-                                TestJson.operation item = kind
-                                && Galatea.Tui.ClientJson.notificationId item = Some id)
+                                TestJson.operation item = kind && TestJson.notificationId item = Some id)
 
                         Expect.isTrue (hasEvent "session.message" "first") "redelivery does not reread configuration"
 
                         let explicitKinds =
                             resumed
                             |> List.choose (fun item ->
-                                match Galatea.Tui.ClientJson.notificationId item with
+                                match TestJson.notificationId item with
                                 | Some "explicit" -> Some(TestJson.operation item)
                                 | _ -> None)
 
@@ -450,8 +449,7 @@ let tests =
                         task {
                             let! events = run home [ command ]
 
-                            let response =
-                                events |> List.find (fun e -> Galatea.Tui.ClientJson.notificationId e = Some id)
+                            let response = events |> List.find (fun e -> TestJson.notificationId e = Some id)
 
                             Expect.equal (TestJson.operation response) kind (response.GetRawText())
                         }
@@ -562,7 +560,7 @@ let tests =
                         |> List.choose (fun item ->
                             let kind = TestJson.operation item
 
-                            if Galatea.Tui.ClientJson.notificationId item |> Option.isSome then
+                            if TestJson.notificationId item |> Option.isSome then
                                 Some kind
                             else
                                 None)

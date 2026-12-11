@@ -61,42 +61,6 @@ module internal ClientSettings =
             status = status
         }
 
-    let private snapshot lookup loadedMcp (saved: HostConfiguration) version project =
-        let configured =
-            [
-                yield! Option.toList saved.model
-                yield! Option.toList saved.classifierModel
-                yield! project |> Option.map snd |> Option.toList
-            ]
-
-        let providerModels =
-            saved.providers
-            |> Map.map (fun name _ ->
-                configured
-                |> List.filter (fun model -> model.provider = name)
-                |> List.map _.model
-                |> List.distinct)
-
-        {
-            version = version
-            saved = Option.map (modelView lookup) saved.model
-            config = saved.document
-            project =
-                project
-                |> Option.map (fun (workdir, model: ProviderConfiguration) ->
-                    {
-                        workdir = workdir
-                        context_window = Some(Config.previewWindow lookup model)
-                        provider = model.provider
-                        model = model.model
-                        reasoning_effort = model.reasoningEffort
-                    })
-            provider_models = providerModels
-            provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
-            restart_required = Set.ofList saved.mcp <> Set.ofList loadedMcp
-            notices = None
-        }
-
     let private replyBytes codec value =
         (JsonCodec.encodeToBytes codec value).Length
 
@@ -175,6 +139,50 @@ module internal ClientSettings =
                         Some
                             $"{path} reasoning_effort '{effort}': {detail} Choose a supported effort or clear the setting.")))
 
+    let private lookupWindow lookup definition slug =
+        lookup definition slug
+        |> Option.bind (fun item -> item.available.context_window)
+
+    let private snapshot lookup loadedMcp (saved: HostConfiguration) version project =
+        let window = lookupWindow lookup
+        let projectModel = Option.map snd project
+
+        let configured =
+            [
+                yield! Option.toList saved.model
+                yield! Option.toList saved.classifierModel
+                yield! Option.toList projectModel
+            ]
+
+        let providerModels =
+            saved.providers
+            |> Map.map (fun name _ ->
+                configured
+                |> List.filter (fun model -> model.provider = name)
+                |> List.map _.model
+                |> List.distinct)
+
+        {
+            version = version
+            saved = Option.map (modelView window) saved.model
+            config = saved.document
+            project =
+                project
+                |> Option.map (fun (workdir, model: ProviderConfiguration) ->
+                    {
+                        workdir = workdir
+                        context_window = Some(Config.previewWindow window model)
+                        provider = model.provider
+                        model = model.model
+                        reasoning_effort = model.reasoningEffort
+                    })
+            provider_models = providerModels
+            provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
+            restart_required = Set.ofList saved.mcp <> Set.ofList loadedMcp
+            notices = None
+        }
+        |> fun view -> withNotices view (effortNotices lookup saved projectModel) |> checkReply
+
     let private apply (config: ConfigDto) section =
         match section with
         | ConfigurationSection.Providers providers -> { config with providers = providers }
@@ -247,10 +255,6 @@ module internal ClientSettings =
                             catalogs <- catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
                             None))
 
-        let lookupWindow lookup definition slug =
-            lookup definition slug
-            |> Option.bind (fun item -> item.available.context_window)
-
         let publish version next =
             if currentVersion <> Some version then
                 currentVersion <- Some version
@@ -292,9 +296,7 @@ module internal ClientSettings =
                 let version = Config.version bytes
 
                 let! view =
-                    snapshot (lookupWindow catalog) mounts next version None
-                    |> fun view -> withNotices view (effortNotices catalog next None)
-                    |> checkReply
+                    snapshot catalog mounts next version None
                     |> Result.mapError SettingsWriteError.Refused
 
                 let commit publishFile =
@@ -302,10 +304,7 @@ module internal ClientSettings =
                         result {
                             use! _claim = claimConfig directory
 
-                            let latest =
-                                BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
-
-                            let versionMatches = Config.version latest = previous
+                            let versionMatches = Config.version (Config.readBytes path) = previous
 
                             return!
                                 Galatea.Sync.withLock gate (fun () ->
@@ -380,12 +379,7 @@ module internal ClientSettings =
                             return model |> Option.map (fun configured -> fullPath, configured)
                         })
 
-                let project = Option.flatten project
-                let view = snapshot (lookupWindow lookup) loadedMcp saved previous project
-
-                return!
-                    withNotices view (effortNotices lookup saved (Option.map snd project))
-                    |> checkReply
+                return! snapshot lookup loadedMcp saved previous (Option.flatten project)
             }
 
         member _.WithReloadNotices(view, notices) =

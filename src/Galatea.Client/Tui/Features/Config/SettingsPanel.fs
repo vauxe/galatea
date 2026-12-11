@@ -471,8 +471,8 @@ module internal SettingsPanel =
                         |> Ui.bind (fun bindings ->
                             bindings.ListClick <-
                                 Some(fun index args ->
-                                    match rows[index], spec.ValueColumns[index] with
-                                    | PanelListRow.Item({ mode = RowMode.Choice _ } as row), Some(start, _) ->
+                                    match rows[index], spec.StyledRanges.TryFind index with
+                                    | PanelListRow.Item({ mode = RowMode.Choice _ } as row), Some [ start, _, _ ] ->
                                         let item = spec.Items[index]
                                         let left = 2 + TextWidth.measureSpan (item.AsSpan(0, start))
                                         let right = 1 + TextWidth.measure item

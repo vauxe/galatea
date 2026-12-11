@@ -64,26 +64,14 @@ type Host
             publish (Event.MessageAppended message)
             message)
 
-    let budgetSpent (current: Session) =
-        Loop.budgetSpent current
-        || (current.root <> current.id
-            && store.Session current.root |> Option.exists Loop.budgetSpent)
+    let budgetSpent = Loop.sessionBudgetSpent store.Session
 
     let cancel (operation: OperationCancellation) = operation.Cancel() |> ignore
 
     let context = HostContext(store, config, runtime, catalog)
 
-    let clearClosed ids =
-        for id in ids do
-            runtime.PreferOrdinary(id, false)
-            runtime.ReleaseGroupTurn id |> ignore
-            runtime.FinishSuspension id
-            runtime.ClearSessionProgress id
-
     let isStepping id = runtime.IsStepping id
-
-    let publishTask id =
-        store.Task id |> Option.iter (Event.TaskChanged >> publish)
+    let publishTask = taskRunner.PublishTask
 
     let syncTools id change =
         match store.Session id with
@@ -113,6 +101,12 @@ type Host
         | None -> Error "The Session does not exist."
         | Some current when current.closed -> Error "The Session is closed."
         | Some current -> Ok current
+
+    let privateSession id =
+        if (store.GroupOf id).IsSome then
+            Error "This Session belongs to a Group; post in the Group instead."
+        else
+            Ok()
 
     let checkAttach edits action =
         if
@@ -168,14 +162,7 @@ type Host
                 :> Task
 
              // A synchronous disposer can reach its deadline before shutdown reports a fault.
-             completed.ContinueWith(
-                 (fun (failed: Task) -> failed.Exception |> ignore),
-                 CancellationToken.None,
-                 TaskContinuationOptions.OnlyOnFaulted
-                 ||| TaskContinuationOptions.ExecuteSynchronously,
-                 TaskScheduler.Default
-             )
-             |> ignore
+             TaskSignal.observeFault completed
 
              completed)
 
@@ -232,11 +219,6 @@ type Host
                 runtime.Run this.WakeReady
 
         message
-
-    member private this.StartInput(stored: StoredMessage) =
-        let id = stored.message.session
-        runtime.TryStart(id, true) |> ignore
-        this.ScheduleLoop id false (Some stored)
 
     /// Queues input and wakes the Session. Input waits for a boundary, so call pairing stays intact.
     member private this.Deliver id body =
@@ -432,8 +414,7 @@ type Host
 
     member private this.RunStep (current: Session) cancellation =
         task {
-            let completion =
-                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let completion = TaskSignal.create<unit>()
 
             let current, adapters =
                 runtime.Run(fun () ->
@@ -532,8 +513,7 @@ type Host
                 ))
 
     member private this.PublishStepRelease id afterRelease settle =
-        let published =
-            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let published = TaskSignal.create<unit>()
 
         let mutable released = None
 
@@ -702,15 +682,7 @@ type Host
                                                             store.ClaimGroupWake(candidate, readable, now ()))
                                                     with
                                                     | Some(w, stored) ->
-                                                        runtime.SetGroupTurn(
-                                                            id,
-                                                            {
-                                                                wake = w
-                                                                post = GroupTurnPost.Unposted
-                                                            }
-                                                        )
-
-                                                        runtime.PreferOrdinary(id, true)
+                                                        runtime.StartGroupTurn(id, w)
                                                         [ stored ]
                                                     | None -> ordinary ()
 
@@ -793,11 +765,7 @@ type Host
     member private this.StopClosed id =
         let token, tasks, changed, messages, released =
             runtime.Run(fun () ->
-                let released = if isStepping id then None else runtime.ReleaseClientTurn id
-                runtime.InterruptStep id
-
-                let token = runtime.StepCancellation id
-
+                let token, released = runtime.StopClosed id
                 let tasks = store.UnfinishedTasks id |> List.map _.id
 
                 let changed, messages = store.Recover(id, Recovery.close, now ())
@@ -1011,10 +979,12 @@ type Host
                 | Decision.Deny reason ->
                     let outcome = Outcome.Denied reason
 
-                    if call.name = SessionQuery.spec.name then
-                        TaskState.Done(SessionQuery.boundOutcome config.inlineChars outcome)
-                    else
-                        TaskState.Done outcome
+                    TaskState.Done(
+                        if call.name = BuiltInTool.SessionQuery then
+                            SessionQuery.boundOutcome config.inlineChars outcome
+                        else
+                            outcome
+                    )
                 | Decision.Ask
                 | Decision.Classify ->
                     (TaskState.Active(ActiveTaskState.WaitingForPermission current.settings.directory))
@@ -1025,11 +995,10 @@ type Host
                 | Decision.Allow when deferMutation -> (TaskState.Active ActiveTaskState.Approved)
                 | Decision.Allow -> (TaskState.Active ActiveTaskState.Pending)
 
+            let pending = initial = TaskState.Active ActiveTaskState.Pending
+
             let inlineTodo =
-                if
-                    initial = (TaskState.Active ActiveTaskState.Pending)
-                    && call.name = BuiltInTool.Todo
-                then
+                if pending && call.name = BuiltInTool.Todo then
                     Some(HostBuiltIns.todo call.arguments)
                 else
                     None
@@ -1060,7 +1029,7 @@ type Host
                         | _ -> ()
 
                         let completed =
-                            if initial = (TaskState.Active ActiveTaskState.Pending) && inlineTodo.IsNone then
+                            if pending && inlineTodo.IsNone then
                                 this.Launch
                                     current
                                     record
@@ -1157,14 +1126,8 @@ type Host
                 ?groupYield = (groupYield |> Option.map (fun active -> active.wake.inputId))
             )
 
-        groupYield
-        |> Option.iter (fun active ->
-            runtime.SetGroupTurn(
-                session,
-                { active with
-                    post = GroupTurnPost.Settled
-                }
-            ))
+        if groupYield.IsSome then
+            runtime.SetGroupPost(session, GroupTurnPost.Settled)
 
         for _, outcome in completed do
             runtime.RecordToolOutcome(session, outcome)
@@ -1379,10 +1342,7 @@ type Host
                                             replies = ordered
                                             yieldRequested = yieldRequested
                                             interrupted = false
-                                            settled =
-                                                TaskCompletionSource<unit>(
-                                                    TaskCreationOptions.RunContinuationsAsynchronously
-                                                )
+                                            settled = TaskSignal.create ()
                                         }
                                     )
 
@@ -1477,9 +1437,9 @@ type Host
                                     | Some { state = TaskState.Done outcome } -> finished outcome
                                     | Some {
                                                state = TaskState.Active ActiveTaskState.Approved
-                                               name = name
+                                               name = BuiltInTool.Todo
                                                arguments = arguments
-                                           } when name = BuiltInTool.Todo ->
+                                           } ->
                                         let outcome =
                                             if turn.interrupted then
                                                 Outcome.Cancelled
@@ -1685,13 +1645,7 @@ type Host
                                         let committed =
                                             store.AppendGroupReply(current.id, active.wake.inputId, posted, turn, now)
 
-                                        runtime.SetGroupTurn(
-                                            current.id,
-                                            { active with
-                                                post = GroupTurnPost.Settled
-                                            }
-                                        )
-
+                                        runtime.SetGroupPost(current.id, GroupTurnPost.Settled)
                                         committed
                                     | _ -> store.Append(current.id, MessageBody.Assistant turn, now), None
 
@@ -1728,9 +1682,10 @@ type Host
         if next <> previous then
             runtime.InvalidateBinding id
 
-    member private this.StartClientTurn id (stored: StoredMessage) =
+    member private this.StartClientTurn(stored: StoredMessage) =
+        let id = stored.message.session
         runtime.StartClientTurn(id, stored.message.id)
-        this.StartInput stored
+        this.ScheduleLoop id false (Some stored)
 
     member internal this.CreateRootInput
         (settings, id, selector, title, budget, stage: SessionStaging, source, parts, client, requireIdle, length)
@@ -1756,7 +1711,7 @@ type Host
                 context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
 
                 if attached then
-                    this.StartClientTurn id stored
+                    this.StartClientTurn stored
                 elif source = Source.User then
                     this.Wake id
 
@@ -1772,15 +1727,9 @@ type Host
                 context.CacheInstructions session (InstructionSnapshot.PreparedLength length)
                 session))
 
-    member private this.PrivateSession(id) =
-        if (store.GroupOf id).IsSome then
-            Error "This Session belongs to a Group; post in the Group instead."
-        else
-            Ok()
-
     member this.Send(id, parts: Part list, ?client: ClientRequest) =
         runtime.Admit(fun () ->
-            this.PrivateSession id
+            privateSession id
             |> Result.bind (fun () -> requireOpen id)
             |> Result.bind (fun _ -> store.Queue(id, MessageBody.Input(Source.User, parts), now (), ?client = client))
             |> Result.map (fun stored ->
@@ -1796,7 +1745,7 @@ type Host
         runtime.Admit(fun () ->
             let busy = shutdown.IsCancellationRequested || not (runtime.IsIdle id)
 
-            this.PrivateSession id
+            privateSession id
             |> Result.bind (fun _ ->
                 store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy))
             |> Result.map (fun (stored, admitted) ->
@@ -1809,16 +1758,16 @@ type Host
 
                     match source with
                     | Source.System _ -> ()
-                    | Source.User -> this.StartClientTurn id stored
+                    | Source.User -> this.StartClientTurn stored
                     | _ ->
                         runtime.ResetStopBlocks id
                         this.Wake id)
 
                 stored))
 
-    member this.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
+    member _.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
         runtime.Admit(fun () ->
-            this.PrivateSession id
+            privateSession id
             |> Result.bind (fun () -> requireOpen id)
             |> Result.bind (fun _ -> store.Queue(id, MessageBody.Input(source, parts), now (), ?client = client)))
 
@@ -1963,8 +1912,7 @@ type Host
 
                             store.SetTaskState(id, next, now ()) |> ignore
 
-                            let announced =
-                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let announced = TaskSignal.create ()
 
                             runtime.BeginPromptNotification(id, announced)
                             task, announced))))
@@ -2017,7 +1965,7 @@ type Host
 
                             let seal = defaultArg seal (this.SealStopped true)
                             let seals = active |> List.map (fun s -> s.id, seal s.id)
-                            clearClosed closed
+                            runtime.ClearClosed closed
                             seals, closed |> List.choose store.GroupOf |> List.distinct
                         | _ -> [], [])
 
@@ -2059,8 +2007,7 @@ type Host
                                     else
                                         sessions |> List.map _.id
 
-                                let finished =
-                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                let finished = TaskSignal.createCompletion ()
 
                                 runtime.BeginLifecycle(ids, SessionLifecycle.Deleting finished.Task)
                                 Choice2Of2(ids, finished))
@@ -2113,7 +2060,7 @@ type Host
                                 let committed =
                                     finalize (fun () ->
                                         let deleted = store.DeleteRows(id, reclaimed = reclaimed)
-                                        clearClosed deleted
+                                        runtime.ClearClosed deleted
                                         deleted)
 
                                 if Result.isOk committed then
@@ -2185,8 +2132,7 @@ type Host
                                     rewind = (id, head, detached, abandonedChildren |> List.map _.id)
                                 )
 
-                                let finished =
-                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                let finished = TaskSignal.createCompletion ()
 
                                 runtime.BeginLifecycle(id :: closed, SessionLifecycle.Rewinding finished.Task)
 
@@ -2194,7 +2140,7 @@ type Host
                                     attempt (fun () -> (this.SealStopped true) session |> ignore)
 
                                 attempt (fun () -> runtime.ClearSessionProgress id)
-                                attempt (fun () -> clearClosed closed)
+                                attempt (fun () -> runtime.ClearClosed closed)
 
                                 let stops = ResizeArray<unit -> Task>()
 
@@ -2272,46 +2218,43 @@ type Host
                     |> Result.bind (fun current ->
                         if shutdown.IsCancellationRequested then
                             Error "The host is stopping."
-                        elif (store.GroupOf id).IsSome then
-                            Error "This Session belongs to a Group; post in the Group instead."
-                        elif budgetSpent current then
-                            Error "The Session budget is spent."
-                        elif
-                            not (runtime.IsIdle id)
-                            || store.HasQueued id
-                            || not (store.UnfinishedTasks id).IsEmpty
-                        then
-                            Error "Side questions require an idle Session."
                         else
-                            let path = store.Path id
-
-                            let pendingInput =
-                                match List.tryLast path with
-                                | Some { body = MessageBody.Input _ } -> true
-                                | _ -> false
-
-                            if pendingInput || not (Loop.completeToolHistory path) then
-                                Error "The Session has unfinished main work."
-                            else
-                                let view, _, assemble = context.CaptureRequest current (catalog.Adapters current)
-
-                                let source =
-                                    CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
-
-                                source.CancelAfter(TimeSpan.FromSeconds 60.)
-                                runtime.TryStart(id, false) |> ignore
-
-                                this.LaunchStep(
-                                    id,
-                                    run current view.ReportedInputAnchor assemble path,
-                                    source = source,
-                                    preserveCancelledResult = Result.isError
-                                )
-                                |> Ok)
+                            privateSession id |> Result.map (fun () -> current))
 
                 match admitted with
-                | Ok worker -> worker
                 | Error reason -> Task.FromResult(Error reason)
+                | Ok current when budgetSpent current -> Task.FromResult(Error "The Session budget is spent.")
+                | Ok _ when
+                    not (runtime.IsIdle id)
+                    || store.HasQueued id
+                    || not (store.UnfinishedTasks id).IsEmpty
+                    ->
+                    Task.FromResult(Error "Side questions require an idle Session.")
+                | Ok current ->
+                    let path = store.Path id
+
+                    let pendingInput =
+                        match List.tryLast path with
+                        | Some { body = MessageBody.Input _ } -> true
+                        | _ -> false
+
+                    if pendingInput || not (Loop.completeToolHistory path) then
+                        Task.FromResult(Error "The Session has unfinished main work.")
+                    else
+                        let view, _, assemble = context.CaptureRequest current (catalog.Adapters current)
+
+                        let source =
+                            CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
+
+                        source.CancelAfter(TimeSpan.FromSeconds 60.)
+                        runtime.TryStart(id, false) |> ignore
+
+                        this.LaunchStep(
+                            id,
+                            run current view.ReportedInputAnchor assemble path,
+                            source = source,
+                            preserveCancelledResult = Result.isError
+                        )
         )
 
     /// Summarizes the active path now, as the loop does near the context limit. It occupies the Session

@@ -158,7 +158,9 @@ module internal SettingsActions =
         let support = reasoningSupport settings provider (Some model) state
 
         let effort =
-            AvailableModels.reconcileEffort support (activeModel = Some model) current
+            let retained = current |> Option.filter (fun _ -> activeModel = Some model)
+
+            AvailableModels.reconcileEffort support current retained
             |> Option.filter ModelReasoning.isEffort
 
         let defaults = modelDefault provider (Some model) effort state

@@ -209,7 +209,7 @@ let checkExternalHost (app: string) =
 
         match error.InnerException with
         | :? EntryPointNotFoundException as missing ->
-            Expect.stringContains missing.Message "avatar_gpu_create_from_assets" "asset table ABI"
+            Expect.stringContains missing.Message "avatar_gpu_create_from_assets_v2" "asset table ABI"
         | _ -> failtestf "Expected a missing native export: %O" error
 
 let private runFsi directory args =
@@ -1143,7 +1143,7 @@ let tests =
                                         let marker = Path.Combine(root, "worker")
                                         let path = Path.Combine(root, "tui.json")
 
-                                        ClientPresentationFixture.writePreferences
+                                        ClientTestFixture.writePreferences
                                             path
                                             { ClientPreferences.defaults with
                                                 avatar = Some options

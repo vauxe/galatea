@@ -3,11 +3,10 @@ namespace Galatea.App.Backend
 open System
 open System.IO
 open System.Text
-open System.Text.RegularExpressions
-open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open Galatea.App.Tools
 open Galatea.Protocol
 
 module internal PresetFiles =
@@ -117,11 +116,7 @@ module internal Profiles =
     let private maximumProfiles = 256
     let private encoding = UTF8Encoding(false, true)
 
-    let private frontmatter =
-        Regex(
-            "\\A---[ \\t]*\\r?\\n(?<yaml>[\\s\\S]*?)^---[ \\t]*(?:\\r?\\n|\\z)",
-            RegexOptions.Multiline ||| RegexOptions.CultureInvariant
-        )
+    let private frontmatter = YamlFrontmatter.delimiters @"---[ \t]*"
 
     let private fields =
         set
@@ -138,37 +133,32 @@ module internal Profiles =
 
     let private scalar key (node: YamlNode) =
         match node with
-        | :? YamlScalarNode as value -> value.Value |> Option.ofObj |> ofOption ("Profile " + key + " must be text.")
+        | :? YamlScalarNode ->
+            YamlFrontmatter.scalarText node
+            |> ofOption ("Profile " + key + " must be text.")
         | _ -> Error("Profile " + key + " must be a scalar.")
 
-    let private mapping (text: string) =
-        try
-            let stream = YamlStream()
-            use reader = new StringReader(text)
-            stream.Load reader
+    let private mapping text =
+        YamlFrontmatter.mapping
+            text
+            "Profile frontmatter must contain one YAML document."
+            "Profile frontmatter must be a mapping."
+            (fun detail -> "Invalid profile frontmatter: " + detail)
+        |> Result.bind (fun root ->
+            root.Children
+            |> Seq.map (fun entry ->
+                result {
+                    let! key = scalar "field" entry.Key
+                    do! check (fields.Contains key) ("Unknown profile field: " + key)
+                    return key, entry.Value
+                })
+            |> Seq.toList
+            |> traverse id
+            |> Result.bind (fun entries ->
+                let fields = Map.ofList entries
 
-            match List.ofSeq stream.Documents with
-            | [ document ] ->
-                match document.RootNode with
-                | :? YamlMappingNode as root ->
-                    root.Children
-                    |> Seq.map (fun entry ->
-                        result {
-                            let! key = scalar "field" entry.Key
-                            do! check (fields.Contains key) ("Unknown profile field: " + key)
-                            return key, entry.Value
-                        })
-                    |> Seq.toList
-                    |> traverse id
-                    |> Result.bind (fun entries ->
-                        let fields = Map.ofList entries
-
-                        check (entries.Length = fields.Count) "Duplicate profile field."
-                        |> Result.map (fun () -> fields))
-                | _ -> Error "Profile frontmatter must be a mapping."
-            | _ -> Error "Profile frontmatter must contain one YAML document."
-        with :? YamlException as failure ->
-            Error("Invalid profile frontmatter: " + failure.Message)
+                check (entries.Length = fields.Count) "Duplicate profile field."
+                |> Result.map (fun () -> fields)))
 
     let private parseRaw =
         function
@@ -184,9 +174,11 @@ module internal Profiles =
                      |> Option.exists (fun length -> length <= maximumBytes))
                     "Profile must be valid UTF-8 and at most 80 KiB."
 
-            let header = frontmatter.Match text
-            do! check header.Success "Profile must start with YAML frontmatter delimited by ---."
-            let! fields = mapping header.Groups["yaml"].Value
+            let! yaml, bodyStart =
+                YamlFrontmatter.split frontmatter text
+                |> ofOption "Profile must start with YAML frontmatter delimited by ---."
+
+            let! fields = mapping yaml
 
             let optional key read =
                 traverseOption read (Map.tryFind key fields)
@@ -227,7 +219,7 @@ module internal Profiles =
                         permission_mode = mode
                         tools = tools
                         raw_prompt = raw
-                        system_prompt = text.Substring(header.Length)
+                        system_prompt = text.Substring bodyStart
                     }
         }
 

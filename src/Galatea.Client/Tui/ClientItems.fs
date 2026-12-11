@@ -125,6 +125,37 @@ type CallRunState =
         | CallRunState.Blocked -> "blocked"
 
 [<RequireQualifiedAccess>]
+type ToolIdentity =
+    | Unspecified
+    | ReadFile
+    | LoadSkill
+    | FetchWeb
+    | Mcp of string
+    | Other of string
+
+    member this.name =
+        match this with
+        | ToolIdentity.Unspecified -> ""
+        | ToolIdentity.ReadFile -> "read"
+        | ToolIdentity.LoadSkill -> "skill"
+        | ToolIdentity.FetchWeb -> "web_fetch"
+        | ToolIdentity.Mcp name
+        | ToolIdentity.Other name -> name
+
+module ToolIdentity =
+    let ofName name =
+        match name with
+        | "read" -> ToolIdentity.ReadFile
+        | "skill" -> ToolIdentity.LoadSkill
+        | "web_fetch" -> ToolIdentity.FetchWeb
+        | name when
+            name.StartsWith("mcp_", StringComparison.Ordinal)
+            || name.StartsWith("mcp/", StringComparison.Ordinal)
+            ->
+            ToolIdentity.Mcp name
+        | name -> ToolIdentity.Other name
+
+[<RequireQualifiedAccess>]
 type CallTargetView =
     | Model
     | Tool of ToolIdentity
@@ -264,6 +295,18 @@ type ToolItemBody =
         fieldAvailability: Map<RecordField, ContentAvailability>
         output: ToolOutput
     }
+
+[<RequireQualifiedAccess>]
+type NoticeDisposition =
+    | Failure
+    | Interrupted
+
+module NoticeDisposition =
+    let ofText =
+        function
+        | "Interrupted."
+        | "Compaction interrupted." -> NoticeDisposition.Interrupted
+        | _ -> NoticeDisposition.Failure
 
 [<RequireQualifiedAccess>]
 type ClientItemBody =

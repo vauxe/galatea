@@ -9,10 +9,9 @@ open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.App.TerminalInteractionTests
-open Galatea.App.ClientPresentationFixture
+open Galatea.App.TerminalTestFixture
+open Galatea.App.ClientTestFixture
 open Galatea.TestSupport
-open Galatea.App.ClientTransitionFixture
 
 let private recordOnly record : HistoryTarget = { record = record; entry = None }
 
@@ -75,24 +74,7 @@ let private referencePicker state =
 let private composerText (state: ClientSnapshot) = (ClientState.composerEditor state).Text
 
 let private referenceList state dispatch =
-    let actions =
-        {
-            dispatch = dispatch
-            palette = TerminalTheme.createForBackground None
-        }
-
-    ClientPresentationFixture.renderView
-        {
-            columns = 68
-            lines = 18
-            palette = actions.palette
-            terminalLink = None
-            pulse = 0
-            dispatch = actions.dispatch
-            nextCompanionCharacter = None
-            renderAvatar = None
-        }
-        state
+    renderView (frameInputs defaultPalette 68 18 dispatch) state
     |> findList "reference:completion"
     |> Option.get
 
@@ -174,14 +156,8 @@ let tests =
                                 (Some(HubPage.create ([ "original" ]) (Some "original-next")))
                                 "result and cursor stay with their page"
 
-                            let actions =
-                                {
-                                    dispatch = ignore
-                                    palette = TerminalTheme.createForBackground None
-                                }
-
                             let list =
-                                ClientPresentationFixture.renderPanels actions returned 68 18
+                                renderPanels ignore defaultPalette returned 68 18
                                 |> findList "hub:list"
                                 |> Option.get
 
@@ -230,14 +206,8 @@ let tests =
                                     )
                             }
 
-                        let actions =
-                            {
-                                dispatch = (fun action -> state <- act action state |> fst)
-                                palette = TerminalTheme.createForBackground None
-                            }
-
                         let list =
-                            ClientPresentationFixture.renderPanels actions state 68 18
+                            renderPanels (fun action -> state <- act action state |> fst) defaultPalette state 68 18
                             |> findList (state.panel.Value.ControlKey "results")
                             |> Option.defaultWith (fun () -> failtest "missing results")
 
@@ -335,16 +305,10 @@ let tests =
                         let originalId = state.panel.Value.scope
                         let queued = ResizeArray<ClientAction>()
 
-                        let actions =
-                            {
-                                dispatch = queued.Add
-                                palette = TerminalTheme.createForBackground None
-                            }
-
                         let loadMore =
-                            ClientPresentationFixture.renderPanel
-                                actions.dispatch
-                                actions.palette
+                            ClientTestFixture.renderPanel
+                                queued.Add
+                                defaultPalette
                                 None
                                 state
                                 { state.panel.Value with
@@ -622,26 +586,22 @@ let tests =
                             |> findList (PanelList.SettingsFields.terminalKey)
                             |> Option.defaultWith (fun () -> failtest "missing settings list")
 
-                        let firstSplit, firstTone = list.ValueColumns[0].Value
+                        let firstSplit, firstLength, firstTone = List.exactlyOne list.StyledRanges[0]
+                        let secondSplit, _, secondTone = List.exactlyOne list.StyledRanges[1]
 
                         Expect.equal firstSplit (label.Length + 2) "the value follows the full label and two spaces"
 
-                        Expect.equal
-                            (list.ValueColumns[1] |> Option.map fst)
-                            (Some firstSplit)
-                            "shorter labels share the same compact value column"
+                        Expect.equal secondSplit firstSplit "shorter labels share the same compact value column"
 
                         Expect.equal
                             (list.Items[0].Substring firstSplit)
                             "blocked"
                             "the displayed value starts at its own column"
 
-                        Expect.equal firstTone ListValueTone.Accent "value text cannot set its tone"
+                        Expect.equal firstLength (list.Items[0].Length - firstSplit) "the range covers the full value"
+                        Expect.equal firstTone ListRangeStyle.Accent "value text cannot set its tone"
 
-                        Expect.equal
-                            (list.ValueColumns[1] |> Option.map snd)
-                            (Some ListValueTone.Muted)
-                            "the supplied muted tone is kept"
+                        Expect.equal secondTone ListRangeStyle.Muted "the supplied muted tone is kept"
 
                     testCase "covered Settings reject queued edits and accept them after return"
                     <| fun () ->
